@@ -536,29 +536,36 @@ export default function AuditPage() {
                       const rows = [
                         <Table.Row key={e.id} id={String(e.id)} className="cursor-pointer hover:bg-surface-hover" onAction={() => setExpanded(isOpen ? null : String(e.id))}>
                           <Table.Cell className="text-text-muted whitespace-nowrap text-2xs">
+                            {/* FE-010: HeroUI's Tooltip.Trigger renders its own
+                                div role="button" with a tabIndex whether or not
+                                anyone named it, so an UNNAMED trigger here was a
+                                blank stop in the tab order six times per audit
+                                row. These wrap a non-interactive span, which is
+                                the documented use for a trigger — they just have
+                                to say which cell they explain. */}
                             <Tooltip>
-                              <Tooltip.Trigger><span>{fmtDateTime(e.createdAt)}</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label={`Event time ${fmtDateTime(e.createdAt)} — the relative time is in the tooltip`}><span>{fmtDateTime(e.createdAt)}</span></Tooltip.Trigger>
                               <Tooltip.Content>{e.createdAt ? timeAgo(e.createdAt) : "—"}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
                           <Table.Cell>
                             <Chip color={String(e.action || "").includes("approved") ? "success" : String(e.action || "").includes("failed") ? "danger" : "default"} variant="soft" size="sm" className="font-mono text-2xs">
                               <Tooltip>
-                                <Tooltip.Trigger><span>{humanAuditAction(e.action || "")}</span></Tooltip.Trigger>
+                                <Tooltip.Trigger aria-label={`Action ${humanAuditAction(e.action || "")} — the raw event name is in the tooltip`}><span>{humanAuditAction(e.action || "")}</span></Tooltip.Trigger>
                                 <Tooltip.Content>{e.action}</Tooltip.Content>
                               </Tooltip>
                             </Chip>
                           </Table.Cell>
                           <Table.Cell className="text-text-secondary">
                             <Tooltip>
-                              <Tooltip.Trigger><span>{humanTarget(e)}</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label={`Target ${humanTarget(e)} — its type and id are in the tooltip`}><span>{humanTarget(e)}</span></Tooltip.Trigger>
                               <Tooltip.Content>{`${e.targetType || ""}/${e.targetId || ""}`}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
                           <Table.Cell className="text-text-muted text-2xs whitespace-nowrap">{e.actorId ? (String(e.actorId).includes("@") || String(e.actorId) === "system" ? e.actorId : shortHash(String(e.actorId), 8)) : "system"}</Table.Cell>
                           <Table.Cell className="mono text-2xs text-text-muted">
                             <Tooltip>
-                              <Tooltip.Trigger><span className="block truncate max-w-[140px]">{shortHash(e.hashChain)}</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label={`Chain hash ${shortHash(e.hashChain)} — the full hash is in the tooltip`}><span className="block truncate max-w-[140px]">{shortHash(e.hashChain)}</span></Tooltip.Trigger>
                               <Tooltip.Content>{e.hashChain || ""}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
@@ -579,7 +586,7 @@ export default function AuditPage() {
                                       <ScrollShadow className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 max-h-[240px] space-y-0.5">
                                         {humanPayload(before).map((line, i) => (
                                           <Tooltip key={i}>
-                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Trigger aria-label={`Previous state: ${line}`}><div className="truncate">{line}</div></Tooltip.Trigger>
                                             <Tooltip.Content>{line}</Tooltip.Content>
                                           </Tooltip>
                                         ))}
@@ -594,7 +601,7 @@ export default function AuditPage() {
                                       <ScrollShadow className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 max-h-[240px] space-y-0.5">
                                         {humanPayload(after).map((line, i) => (
                                           <Tooltip key={i}>
-                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Trigger aria-label={`Resulting state: ${line}`}><div className="truncate">{line}</div></Tooltip.Trigger>
                                             <Tooltip.Content>{line}</Tooltip.Content>
                                           </Tooltip>
                                         ))}

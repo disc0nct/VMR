@@ -7,7 +7,7 @@ import type { SortDescriptor } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Button, Card, EmptyState, ErrorState, Meter, Stat, RefreshButton } from "../../components/ui";
 import { useAuth } from "../../components/auth";
-import { useRole } from "../../components/rbac";
+import { useRole, capabilityFor } from "../../components/rbac";
 import { timeAgo, prettyOs } from "../../components/format";
 import { countOrDash, pctOrDash, readLifecycleSummary } from "../../lib/lifecycle-summary";
 import { unavailableAction } from "../../lib/unavailable-action";
@@ -267,8 +267,13 @@ function readFeedHealth(value: unknown, now: number): FeedLine[] {
 
 export default function EolPage() {
   const auth = useAuth();
-  const { can } = useRole();
+  const { can, role } = useRole();
   const canApprove = can("approve"); // Operator+ — matches backend WRITE_ROLES for exceptions
+  /* FE-010: a refusal that names only a ROLE. This page had two — the
+     exception Approve button and the request-an-exception row control — and an
+     operator who could press neither learned the same two words twice and
+     nothing about what either would have done to the fleet. */
+  const refused = (does: string) => capabilityFor(role, "approve", does);
 
   const [summary, setSummary] = useState<any>(null);
   const [devices, setDevices] = useState<any[]>([]);
@@ -690,7 +695,7 @@ export default function EolPage() {
                   {canApprove ? (
                     <Button variant="primary" loading={approvePendingId === e.id} disabled={approvePendingId !== null} onClick={() => handleApprove(e)}>Approve</Button>
                   ) : (
-                    unavailableAction({ label: "Approve", subject: e.deviceId, reason: "Requires Operator+ to approve", variant: "ghost" })
+                    unavailableAction({ label: "Approve exception for", subject: hostById[e.deviceId] || e.deviceId, reason: refused(`records the exception against ${hostById[e.deviceId] || e.deviceId} and stops the fleet report counting it as an unapproved end-of-life host`), variant: "ghost" })
                   )}
                 </div>
               ))}
@@ -735,10 +740,30 @@ export default function EolPage() {
                 </ListBox>
               </Select.Popover>
             </Select>
-            <Tooltip>
-              <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0}><Download size={14} className="shrink-0" />Export CSV</Button>
-              <Tooltip.Content>Download the inventory table as CSV</Tooltip.Content>
-            </Tooltip>
+            {/* FE-010, the shape a props scan cannot catch. This Button is the
+                Tooltip's own trigger, which is the correct composition for an
+                ENABLED control — but HeroUI opens the tooltip from the
+                trigger's pointer/focus events, and a DISABLED <button>
+                fires neither. So the explanation existed in the tree and was
+                unreachable at exactly the moment it was needed: a read-only
+                operator on a filtered-to-empty EOL view was told nothing about
+                why the export was greyed out. While it is disabled it now
+                gets a real disabled control plus ONE named sibling target,
+                which is what `unavailableAction` draws. */}
+            {loading || rows.length === 0 ? (
+              unavailableAction({
+                label: "Export CSV",
+                reason: loading
+                  ? "Export CSV: still reading the lifecycle inventory, so there is nothing to download yet"
+                  : "Export CSV: the current view has no end-of-life rows, so the file would be empty — clear the filters to export the fleet",
+                icon: <Download size={14} className="shrink-0" />,
+              })
+            ) : (
+              <Tooltip>
+                <Button variant="secondary" size="sm" onClick={exportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
+                <Tooltip.Content>Download the inventory table as CSV</Tooltip.Content>
+              </Tooltip>
+            )}
             <RefreshButton loading={refreshing} onClick={() => loadAll(true)} />
             </>
           }
@@ -858,7 +883,7 @@ export default function EolPage() {
                               unavailableAction({
                                 label: "Request an exception for",
                                 subject: d.hostname,
-                                reason: "Requires Operator+ to request an exception",
+                                reason: refused(`records a time-boxed exception to ${d.hostname}'s end-of-life date, so the fleet report stops counting it as an unapproved risk`),
                                 variant: "ghost",
                                 iconOnly: true,
                                 icon: <FilePlus2 size={14} className="shrink-0" />,

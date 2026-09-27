@@ -278,7 +278,7 @@ describe("FE-017 — 'Requires X' copy is derived from the one permission table"
     const host = createHookHost(PoliciesPage, {});
     await pump(host);
     expect(roleCan("Analyst", "delete_policy")).toBe(false);
-    expect(treeHasText(host.tree(), /Requires Operator role/)).toBe(true);
+    expect(treeHasText(host.tree(), /Requires the Operator role/)).toBe(true);
   });
 });
 

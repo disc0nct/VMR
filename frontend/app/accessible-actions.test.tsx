@@ -630,10 +630,16 @@ describe("FE-010 — the Settings switches are one stop each, and stay explained
     const root = findNode(host.tree(), (el) => el.type === Tooltip)!;
     const content = findNode(root, (el) => el.type === Tooltip.Content);
     expect(content, "the explanation target has no reason behind it").toBeTruthy();
-    expect(nodeText(content!).trim(), "the reason behind the explanation is not the page's own").toMatch(/Requires SuperAdmin/);
+    // FE-010: the sentence is now "<Action>: <consequence>. Requires the
+    // <Role> role — you are signed in as <role>.", so the role clause carries
+    // the article. The claim here is unchanged and still the point: the reason
+    // behind the explanation target is the page's own, drawn from the shared
+    // permission table rather than composed by this page.
+    expect(nodeText(content!).trim(), "the reason behind the explanation is not the page's own").toMatch(/Requires the SuperAdmin role/);
     // The same words are on screen, so a sighted operator is not told something
-    // the explanation target does not say.
-    expect(treeHasText(host.tree(), /Requires SuperAdmin/)).toBe(true);
+    // the explanation target does not say. (FE-010 added the article, so this
+    // matches the composed sentence rather than a bare role name.)
+    expect(treeHasText(host.tree(), /Requires the SuperAdmin role/)).toBe(true);
   });
 });
 

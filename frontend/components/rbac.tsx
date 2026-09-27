@@ -34,6 +34,15 @@ const PERM_MAP: Record<string, string[]> = {
   dispatch: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   create_policy: ["Operator", "TenantAdmin", "SuperAdmin"],
   delete_policy: ["Operator", "TenantAdmin", "SuperAdmin"],
+  // Reopening a finding is the OTHER half of the triage RoleGate
+  // (vuln/routes.ts triageFindingById): a dismissed finding goes back to
+  // `open` and resumes counting against its SLA. The findings queue gates the
+  // Reopen button on the same `canTriage` as Triage, and its copy already
+  // said "Requires Analyst role" - this entry is what makes that copy
+  // DERIVED instead of hand-written. The role array is identical to
+  // `triage`, so no role's permissions change: this is a table that finally
+  // describes what the page was already doing.
+  reopen: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   create_user: ["SuperAdmin"],
   rollback: ["Operator", "TenantAdmin", "SuperAdmin"],
   delete_device: ["Operator", "TenantAdmin", "SuperAdmin"],
@@ -88,6 +97,108 @@ const PERM_MAP: Record<string, string[]> = {
   trigger_scan: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
 };
 
+/**
+ * What each action is CALLED on screen, and what it WOULD DO.
+ *
+ * FE-010. The refusal sentence this file used to compose was
+ * `Requires <Role> role — you are <role>`, which names a ROLE and nothing
+ * else. Ten controls across the console said it, so a screen-reader user
+ * focusing a Verify button, a Roll back button and a Dispatch button learned
+ * three identical things, and none of them was what the button would have
+ * done. A role is a fact about the READER; a reason is a fact about the
+ * ACTION, and the thing an operator needs in order to know whether to ask
+ * someone for a role elevation is what the action would change.
+ *
+ * Two tables rather than one free-text string per call site, for the same
+ * reason PERM_MAP exists: a copy that is restated at each call site is a copy
+ * that drifts. `does` may still be supplied by a call site when the
+ * consequence is about a SPECIFIC row ("installs build 7601 on WIN-EOL-01"),
+ * and then it must replace the table entry rather than be appended to it.
+ *
+ * `ACTION_DOES` is REQUIRED to cover every key of PERM_MAP: `rbac.test.ts`'s
+ * coverage assertion is what stops an action from shipping with a reason that
+ * says nothing. The fallback below still names the action, so a gap degrades
+ * to a thin sentence rather than to the role-only one it replaced.
+ */
+export const ACTION_LABEL: Record<string, string> = {
+  triage: "Triage finding",
+  reopen: "Reopen finding",
+  approve: "Approve remediation",
+  dispatch: "Dispatch remediation",
+  dismiss_finding: "Dismiss finding",
+  create_policy: "Create policy",
+  delete_policy: "Delete policy",
+  create_user: "Create user",
+  rollback: "Roll back remediation",
+  delete_device: "Delete device",
+  view_audit: "View the audit trail",
+  export_reports: "Export reports",
+  bundle_evidence_all_tenants: "Export every tenant's evidence bundle",
+  manage_settings: "Change platform settings",
+  preview_auto_remediation: "Preview auto-remediation",
+  trigger_scan: "Trigger a fleet scan",
+};
+
+export const ACTION_DOES: Record<string, string> = {
+  triage: "records your triage decision against the finding and starts its remediation clock",
+  reopen: "clears the dismissal and returns the finding to the open queue, where it counts against its SLA again",
+  approve: "authorises the queued task so the agent may run it on the host",
+  dispatch: "sends the queued task to the host's agent, which applies the change",
+  dismiss_finding: "closes the finding and writes a dismissal with your justification to the audit trail",
+  create_policy: "adds a policy that starts applying to every host in the fleet on the next evaluation",
+  delete_policy: "removes the policy, so the fleet stops obeying it",
+  create_user: "adds an account that can sign in to this console",
+  rollback: "orders the host to reinstall the version it was patched away from",
+  delete_device: "removes the device and every finding recorded against it",
+  view_audit: "reads the audit trail, which every role may already do",
+  export_reports: "writes a findings CSV to your download folder",
+  bundle_evidence_all_tenants: "writes an evidence bundle containing EVERY tenant's hosts and findings to one file",
+  manage_settings: "rewrites the platform settings this console owns, fleet-wide",
+  preview_auto_remediation: "lists the remediation tasks auto-remediation WOULD create, without creating them",
+  trigger_scan: "makes every enrolled host run a vulnerability scan now",
+};
+
+/**
+ * The consequence sentence for an action, in the operator's words.
+ *
+ * A call site that names a SPECIFIC consequence (a build number, a hostname)
+ * supplies `override`; otherwise the table's clause is used. The fallback for
+ * an action with no table entry names the action and says it changes the
+ * fleet — thin, but never the role-only sentence this replaced.
+ */
+export function actionDoes(action: string, override?: string): string {
+  if (override && override.trim()) return override.trim();
+  return ACTION_DOES[action] ?? `changes the fleet — see the ${action.replace(/_/g, " ")} action`;
+}
+
+/** The sentence an unavailable control must show, composed ONCE, here. */
+function refusalSentence(action: string, needs: string, role: string, does?: string): string {
+  const label = ACTION_LABEL[action] ?? action.replace(/_/g, " ");
+  return `${label}: ${actionDoes(action, does)}. Requires the ${needs} role — you are signed in as ${role}.`;
+}
+
+/**
+ * A refusal whose ONLY subject is a role — the FE-010 defect as a decidable
+ * predicate, so a test can assert its absence across every page instead of a
+ * human re-reading every tooltip.
+ *
+ * The head of the sentence is everything before its first `:`, `.`, `,` or
+ * em dash. A reason is role-shaped when that head is a "requires/needs <Role>"
+ * clause and nothing else, which is exactly the shape the console used to
+ * draw beside Verify, Roll back and Dispatch. A sentence that names the
+ * ACTION first ("Dismiss finding: … Requires the Operator role — …") is never
+ * role-shaped, whatever it says about roles afterwards.
+ *
+ * Two spellings existed in the console and this catches both:
+ * `Requires Operator role` and the terser `Requires Operator+`.
+ */
+export function isRoleOnlyRefusal(reason: string): boolean {
+  const t = String(reason ?? "").trim();
+  if (!t) return false;
+  const head = t.split(/[:.,\u2014]/)[0].trim();
+  return /^(requires|needs)\b/i.test(head);
+}
+
 /** Pure (hook-free) permission check shared by useRole() and AuthProvider. */
 export function roleCan(role: string | null | undefined, action: string): boolean {
   if (!role) return false;
@@ -127,9 +238,18 @@ export function minRoleFor(action: string): string {
  * nothing to fail.
  *
  * `reason` is EMPTY when the action is allowed, so a caller cannot accidentally
- * render "Requires Operator role" beside a control the current role may use.
+ * render a refusal beside a control the current role may use. That invariant is
+ * asserted by `app/settings/settings-permissions.test.tsx` and
+ * `app/policies/policy-permissions.test.tsx` and is deliberately preserved here.
  * The minimum role comes from `minRoleFor`, which is derived from PERM_MAP, so
  * the copy and the gate cannot drift without the table changing.
+ *
+ * FE-010: `reason` also names the ACTION and its CONSEQUENCE, composed by
+ * `refusalSentence` from `ACTION_LABEL` + `actionDoes`. A role alone is a fact
+ * about the reader, not a reason — ten controls said the same two words, and a
+ * screen-reader user focusing three different buttons learned three identical
+ * things. `does` is the optional call-site override for a consequence that is
+ * about one specific row.
  */
 export type Capability = {
   action: string;
@@ -138,22 +258,37 @@ export type Capability = {
   allowed: boolean;
   /** The minimum role PERM_MAP names. The ONLY source of "Requires X". */
   needs: string;
+  /** The consequence sentence this refusal draws, with no role clause. */
+  does: string;
   /** "" when allowed; otherwise the one sentence a disabled control must show. */
   reason: string;
 };
 
 /** The pure form: no hooks, so it is directly testable and reusable. */
-export function capabilityFor(role: string | null | undefined, action: string): Capability {
+export function capabilityFor(role: string | null | undefined, action: string, does?: string): Capability {
   const label = role && String(role).trim() ? String(role) : "not signed in";
   const allowed = roleCan(role, action);
   const needs = minRoleFor(action);
-  return { action, role: label, allowed, needs, reason: allowed ? "" : `Requires ${needs} role — you are ${label}` };
+  const consequence = actionDoes(action, does);
+  return {
+    action,
+    role: label,
+    allowed,
+    needs,
+    does: consequence,
+    reason: allowed ? "" : refusalSentence(action, needs, label, consequence),
+  };
 }
 
-/** The hook form, for a control that wants its own capability in the tree. */
-export function useCapability(action: string): Capability {
+/**
+ * The hook form, for a control that wants its own capability in the tree.
+ *
+ * `does` is a string literal at every call site, so it is a stable useMemo
+ * dependency and cannot cause a re-fire loop.
+ */
+export function useCapability(action: string, does?: string): Capability {
   const { role } = useRole();
-  return useMemo(() => capabilityFor(role, action), [role, action]);
+  return useMemo(() => capabilityFor(role, action, does), [role, action, does]);
 }
 
 /**
@@ -178,13 +313,16 @@ export function RoleGate({ action, roles, children, fallback }: { action?: strin
 }
 
 export function DisabledWithReason({ action, children }: { action: string; children: React.ReactNode }) {
-  const { can, role } = useRole();
-  if (can(action)) return <>{children}</>;
-  // From PERM_MAP, not a hand-maintained copy: the two had already drifted
-  // (delete_policy is Operator+ but the old local table said SuperAdmin).
-  const need = minRoleFor(action);
+  const { role } = useRole();
+  // The ONE composed sentence, not a fourth hand-written spelling of it.
+  // Before this the component built `Requires ${minRoleFor(action)} role — you
+  // are ${role}` itself, which is the role-only sentence FE-010 is about: it
+  // named a role and not the action, so the operator was told who could press
+  // the button and nothing about what pressing it would have done.
+  const cap = capabilityFor(role, action);
+  if (cap.allowed) return <>{children}</>;
   return (
-    <span title={`Requires ${need} role — you are ${role || "not signed in"}`} className="inline-flex">
+    <span title={cap.reason} className="inline-flex">
       <span className="opacity-50 pointer-events-none">{children}</span>
     </span>
   );

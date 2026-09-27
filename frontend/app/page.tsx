@@ -14,6 +14,38 @@ import { fetchApi } from "../components/api";
 import { submitRemediationTask } from "../components/remediation-actions";
 import { RemediateKbModal } from "../components/remediate-kb-modal";
 import { pkgCell } from "../lib/finding-package";
+import { unavailableAction } from "../lib/unavailable-action";
+import { capabilityFor } from "../components/rbac";
+
+/* ── FE-010 vocabulary for this page's row actions ────────────────────────────
+ *
+ * One name per row action, and one refusal per row action, so the control's
+ * accessible name and the sentence that explains it cannot describe different
+ * things. The dashboard's two Remediate buttons used to announce "Remediate
+ * KB…", "OS upgrade" and "Remediate" for what is the same click, and refused
+ * with "Requires Operator+" — a ROLE, while the gate beside it is
+ * `can("approve")`, which PERM_MAP puts at ANALYST+. The copy was not merely
+ * uninformative, it was wrong about who the button was for.
+ *
+ * The gate is now `can("dispatch")`, whose role array is IDENTICAL to
+ * `approve`'s (Analyst, Operator, TenantAdmin, SuperAdmin) so no permission
+ * changes for anyone — but the sentence the operator reads is derived from the
+ * same key, which is the whole point of deriving it.
+ */
+function hostName(f: any): string {
+  return f?.hostname || f?.device?.hostname || String(f?.deviceId || "the host");
+}
+function cveOf(f: any): string {
+  return f?.vulnerability?.cveId || "this finding";
+}
+/** What the row action acts on — the queue is 60 rows of the same icon. */
+function actionSubject(f: any): string {
+  return `${cveOf(f)} on ${hostName(f)}`;
+}
+/** The derived refusal: names the action, the consequence, the role, the reader. */
+function dispatchRefusal(role: string | null | undefined, does: string) {
+  return capabilityFor(role, "dispatch", does);
+}
 
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
 // from react-aria-components via ComponentPropsWithRef; under the repo's
@@ -310,65 +342,66 @@ export default function Dashboard() {
                                     EOL), package rows remediate directly. */}
                                 {f?.evidenceJson?.os ? (
                                   f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                                    auth.can("approve") ? (
+                                    auth.can("dispatch") ? (
+                                      /* FE-010, rule 1: an ENABLED action puts its
+                                         real control STRAIGHT under <Tooltip>.
+                                         HeroUI publishes the trigger props through
+                                         FocusableProvider and the RAC button
+                                         consumes them via useFocusable, so the
+                                         explanation still opens on focus and
+                                         there is ONE focus stop. The old
+                                         `Tooltip.Trigger > span > Button` put a
+                                         HeroUI role="button" div around a real
+                                         button: a phantom stop that announced
+                                         a button and activated nothing. */
                                       <Tooltip delay={0}>
-                                        <Tooltip.Trigger aria-label="Remediate KB…"><span className="inline-flex">
-                                          <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => setKbPrompt(f)}>
-                                            <Package size={14} className="shrink-0" />
-                                          </HButton>
-                                        </span></Tooltip.Trigger>
+                                        <HButton isIconOnly variant="ghost" size="sm" aria-label={`Remediate KB… ${actionSubject(f)}`} onPress={() => setKbPrompt(f)}>
+                                          <Package size={14} className="shrink-0" />
+                                        </HButton>
                                         <Tooltip.Content>
-                                          <p>Remediate KB…</p>
+                                          <p>{`Installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostName(f)}, fixing ${cveOf(f)}.`}</p>
                                         </Tooltip.Content>
                                       </Tooltip>
                                     ) : (
-                                      <Tooltip delay={0}>
-                                        <Tooltip.Trigger aria-label="Requires Operator+"><span className="inline-flex" tabIndex={0}>
-                                          <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade">
-                                            <ArrowUpCircle size={14} className="shrink-0" />
-                                          </HButton>
-                                        </span></Tooltip.Trigger>
-                                        <Tooltip.Content>
-                                          <p>Requires Operator+</p>
-                                        </Tooltip.Content>
-                                      </Tooltip>
+                                      unavailableAction({
+                                        label: "Remediate KB…",
+                                        subject: actionSubject(f),
+                                        reason: dispatchRefusal(auth?.user?.role, `installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostName(f)}, fixing ${cveOf(f)}`),
+                                        variant: "ghost",
+                                        iconOnly: true,
+                                        icon: <ArrowUpCircle size={14} className="shrink-0" />,
+                                      })
                                     )
                                   ) : (
-                                    <Tooltip delay={0}>
-                                      <Tooltip.Trigger aria-label="OS Upgrade"><span className="inline-flex" tabIndex={0}>
-                                        <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade">
-                                          <ArrowUpCircle size={14} className="shrink-0" />
-                                        </HButton>
-                                      </span></Tooltip.Trigger>
-                                      <Tooltip.Content>
-                                        <p>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</p>
-                                      </Tooltip.Content>
-                                    </Tooltip>
+                                    unavailableAction({
+                                      label: "OS upgrade",
+                                      subject: actionSubject(f),
+                                      reason: `OS upgrade: no patch exists for ${cveOf(f)} — this host runs ${f.device?.os || "an OS"} build ${f.device?.osBuild || "?"}, which is end of life, so Windows Update cannot deliver the fix. Replace the OS or apply a compensating control.`,
+                                      variant: "ghost",
+                                      iconOnly: true,
+                                      icon: <ArrowUpCircle size={14} className="shrink-0" />,
+                                    })
                                   )
-                                ) : auth.can("approve") ? (
+                                ) : auth.can("dispatch") ? (
                                   <Tooltip delay={0}>
-                                    <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                      <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
-                                        {({ isPending }: any) => (
-                                          isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
-                                        )}
-                                      </HButton>
-                                    </span></Tooltip.Trigger>
+                                    <HButton isIconOnly variant="ghost" size="sm" aria-label={`Remediate ${actionSubject(f)}`} onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
+                                      {({ isPending }: any) => (
+                                        isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
+                                      )}
+                                    </HButton>
                                     <Tooltip.Content>
-                                      <p>Remediate</p>
+                                      <p>{`Dispatches a ${humanAction(f.evidenceKind || "package_update")} task to ${hostName(f)} so its agent applies the fix for ${cveOf(f)}.`}</p>
                                     </Tooltip.Content>
                                   </Tooltip>
                                 ) : (
-                                  <Tooltip delay={0}>
-                                    <Tooltip.Trigger aria-label="Requires Operator+"><span className="inline-flex" tabIndex={0}>
-                                      <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate">
-                                        <Wrench size={14} className="shrink-0" />
-                                      </HButton>
-                                    </span></Tooltip.Trigger>
-                                    <Tooltip.Content>
-                                      <p>Requires Operator+</p>
-                                    </Tooltip.Content>
-                                  </Tooltip>
+                                  unavailableAction({
+                                    label: "Remediate",
+                                    subject: actionSubject(f),
+                                    reason: dispatchRefusal(auth?.user?.role, `dispatches a ${humanAction(f.evidenceKind || "package_update")} task to ${hostName(f)} so its agent applies the fix for ${cveOf(f)}`),
+                                    variant: "ghost",
+                                    iconOnly: true,
+                                    icon: <Wrench size={14} className="shrink-0" />,
+                                  })
                                 )}
                               </HTable.Cell>
                             </HTable.Row>

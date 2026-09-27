@@ -271,7 +271,19 @@ describe("FE-024 — the posture audit request is role-gated like every sibling 
     // The control is still visible, disabled, with the reason — same pattern as
     // Remediate/Rollback/Reboot on this page and as app/posture/page.tsx.
     expect(inertControl(host, "Run audit now")).toBeTruthy();
-    expect(treeHasText(host.tree(), /Requires Operator\+ to request a posture audit/)).toBe(true);
+    // FE-010: this sentence used to be the hand-written "Requires Operator+ to
+    // request a posture audit" — a ROLE, and the same two words beside six
+    // sibling buttons on this page. It now names the action, says what
+    // requesting an audit WOULD do, and carries a role clause read out of the
+    // permission table.
+    //
+    // Note the role CHANGED, and the old copy was the wrong one: this control
+    // is gated on `can("approve")`, which PERM_MAP puts at ANALYST+, so the old
+    // "Requires Operator+" told an Analyst they could not press a button the
+    // server permits. Asserting the table's minimum is what makes that class of
+    // drift impossible to reintroduce.
+    expect(treeHasText(host.tree(), /Run audit now: asks the agent to run a [\w/]+ posture audit and files the result against this host\./)).toBe(true);
+    expect(treeHasText(host.tree(), /Requires the Analyst role/)).toBe(true);
   });
 
   it("an Auditor is gated too — view_audit is not a write permission", async () => {

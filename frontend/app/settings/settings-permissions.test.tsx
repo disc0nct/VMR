@@ -43,7 +43,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHookHost, findNode, installDomStub, nodeText, treeHasText } from "../../lib/hook-host";
-import { capabilityFor, roleCan } from "../../components/rbac";
+import { capabilityFor, roleCan, ACTION_DOES } from "../../components/rbac";
 
 const USER = vi.hoisted(() => ({ current: { email: "admin@vmr.local", role: "SuperAdmin" } }));
 vi.mock("../../components/auth", () => ({
@@ -100,26 +100,37 @@ function toggle(host: any, label: string): any {
 }
 
 /**
- * A control by its visible label, addressing whichever handler it actually
- * carries. The page mixes both: the wrappers in `components/ui.tsx` forward
- * `onClick`, while the raw HeroUI `Button`s use `onPress`. Accepting only one
- * would make "the control is not in the tree" a statement about my predicate
- * instead of about the page.
+ * A control by its visible label.
+ *
+ * FE-010: it is found by TEXT, with or without a handler. The page mixes both
+ * handler styles — the wrappers in `components/ui.tsx` forward `onClick`, the
+ * raw HeroUI `Button`s use `onPress` — and a REFUSED control is drawn by
+ * `unavailableAction`, which draws a real disabled button with NO handler at
+ * all. Requiring a handler made this helper unable to find the very control
+ * the "a refused control fires nothing" tests are about, so the absence of the
+ * handler (which is the stronger claim, and is asserted separately) turned the
+ * positive control into a throw.
  */
 function byText(host: any, text: string): any {
-  const el = findNode(
-    host.tree(),
-    (e) => (typeof e.props.onClick === "function" || typeof e.props.onPress === "function") && nodeText(e).trim() === text,
-  );
-  if (!el) throw new Error(`settings page: no activatable control reading "${text}" is in the tree`);
+  const el = findNode(host.tree(), (e) => nodeText(e).trim() === text);
+  if (!el) throw new Error(`settings page: no control reading "${text}" is in the tree`);
   return el;
 }
 
-/** Press whichever handler this control carries. */
-function press(el: any): void {
+/**
+ * Press whichever handler this control carries.
+ *
+ * Returns false when there is none, which is the honest answer rather than a
+ * throw: a refused control is drawn with no handler, and "this button cannot
+ * fire because nothing is attached to it" is a STRONGER statement than
+ * "driving its handler fires no request". Callers assert on the return value so
+ * neither claim can be made by accident.
+ */
+function press(el: any): boolean {
   const fn = typeof el?.props?.onClick === "function" ? el.props.onClick : el?.props?.onPress;
-  if (typeof fn !== "function") throw new Error("control carries no onClick/onPress");
+  if (typeof fn !== "function") return false;
   fn();
+  return true;
 }
 
 function input(host: any, ariaLabel: string): any {
@@ -218,10 +229,17 @@ describe("one permission table, asked the same way for every control", () => {
       const cap = capabilityFor(role, "manage_settings");
       expect(cap.allowed, `${role} must not hold manage_settings`).toBe(false);
       expect(cap.needs).toBe("SuperAdmin");
-      expect(cap.reason).toBe(`Requires SuperAdmin role — you are ${role}`);
+      // FE-010: this sentence used to be `Requires SuperAdmin role — you are
+      // <role>`, which named a ROLE and nothing about the action — and this
+      // page alone has eight switches plus two reset buttons drawing it. It now
+      // leads with the action and its consequence, and the role clause is still
+      // derived from PERM_MAP so it cannot name the wrong role.
+      expect(cap.reason).toBe(`Change platform settings: ${ACTION_DOES.manage_settings}. Requires the SuperAdmin role — you are signed in as ${role}.`);
     }
+    // The invariant FE-010 must not break: a permitted role gets NO sentence,
+    // so a refusal can never be drawn beside a control that works.
     expect(capabilityFor("SuperAdmin", "manage_settings").reason).toBe("");
-    expect(capabilityFor(null, "manage_settings").reason).toBe("Requires SuperAdmin role — you are not signed in");
+    expect(capabilityFor(null, "manage_settings").reason).toBe(`Change platform settings: ${ACTION_DOES.manage_settings}. Requires the SuperAdmin role — you are signed in as not signed in.`);
     // Unknown action still fails closed, SuperAdmin included.
     expect(roleCan("SuperAdmin", "not_a_real_action")).toBe(false);
   });
@@ -229,7 +247,10 @@ describe("one permission table, asked the same way for every control", () => {
   it("the page's own reason agrees with the table for a refused role", async () => {
     const host = await mountAs("TenantAdmin");
     expectThePageIsLive(host, "TenantAdmin");
-    // Observable: the reason the control DRAWS, not the source text.
+    // Observable: the reason the control DRAWS, not the source text. The page
+    // passes the table's default consequence for its switches, so the two
+    // sentences must be the same string — a page that composed its own here is
+    // exactly the drift this file was written to catch.
     expect(toggle(host, "Maintenance windows").props.reason).toBe(capabilityFor("TenantAdmin", "manage_settings").reason);
   });
 });
@@ -308,14 +329,27 @@ describe("a refused control states the real minimum role", () => {
     const host = await mountAs("TenantAdmin");
     expectThePageIsLive(host, "TenantAdmin reason");
     // Observable: the reason DRAWN under the control, and the tooltip content.
-    expect(toggle(host, "Maintenance windows").props.reason).toBe("Requires SuperAdmin role — you are TenantAdmin");
-    expect(treeHasText(host.tree(), /Requires SuperAdmin role — you are TenantAdmin/)).toBe(true);
+    //
+    // FE-010: the sentence is now `<Action>: <consequence>. Requires the
+    // <minimum> role — you are signed in as <role>.`, so all four clauses are
+    // asserted rather than the old two-word role clause. Nothing is weakened:
+    // a copy that dropped the action, the consequence, the real minimum or the
+    // reader fails here, and a copy that named the WRONG minimum fails too.
+    const why = toggle(host, "Maintenance windows").props.reason as string;
+    expect(why, "the reason names no action").toMatch(/^Change platform settings:/);
+    expect(why, "the reason says nothing about what a change would do").toContain(ACTION_DOES.manage_settings);
+    expect(why, "the reason does not carry the real minimum PUT /settings demands").toContain("Requires the SuperAdmin role");
+    expect(why, "the reason does not name the reader").toContain("you are signed in as TenantAdmin");
+    expect(treeHasText(host.tree(), /Requires the SuperAdmin role/)).toBe(true);
   });
 
   it("a Viewer is told the same thing, and names the role it is", async () => {
     const host = await mountAs("Viewer");
     expectThePageIsLive(host, "Viewer reason");
-    expect(toggle(host, "Maintenance windows").props.reason).toBe("Requires SuperAdmin role — you are Viewer");
+    const why = toggle(host, "Maintenance windows").props.reason as string;
+    expect(why, "a Viewer is not told the action").toMatch(/^Change platform settings:/);
+    expect(why, "a Viewer is not told the real minimum").toContain("Requires the SuperAdmin role");
+    expect(why, "a Viewer is not named").toContain("you are signed in as Viewer");
   });
 });
 
@@ -334,7 +368,7 @@ describe("preview and fleet-scan are gated to what the server actually allows", 
     expectThePageIsLive(analyst, "Analyst preview");
     const refused = byText(analyst, "Preview what would be created");
     expect(refused.props.disabled, "an Analyst must not be offered a preview the server 403s").toBe(true);
-    expect(treeHasText(analyst.tree(), /Requires Operator role — you are Analyst/)).toBe(true);
+    expect(treeHasText(analyst.tree(), /Requires the Operator role — you are signed in as Analyst/)).toBe(true);
 
     // And the permitted twin: the SAME control, enabled, for the SAME reason
     // "disabled" would otherwise hold for.
@@ -350,8 +384,11 @@ describe("preview and fleet-scan are gated to what the server actually allows", 
   it("a refused preview fires no request even when its handler is driven directly", async () => {
     const host = await mountAs("Analyst");
     expectThePageIsLive(host, "Analyst preview (handler)");
-    byText(host, "Preview what would be created");
-    press(byText(host, "Preview what would be created"));
+    const previewBtn = byText(host, "Preview what would be created");
+    expect(previewBtn.props.disabled, "a refused preview must be drawn disabled").toBe(true);
+    // FE-010: the refused control is drawn with NO handler at all, so the
+    // STRONGER claim holds - there is nothing to drive. Asserted, not assumed.
+    expect(press(previewBtn), "a refused preview still carries a handler that could fire").toBe(false);
     await pump(host);
     expect(calls().filter((c) => c.endsWith("/remediations/preview")), "a refused-by-role control must fire no request").toEqual([]);
   });
@@ -377,7 +414,7 @@ describe("preview and fleet-scan are gated to what the server actually allows", 
     expectThePageIsLive(host, "Viewer fleet scan");
     const btn = byText(host, "Trigger all");
     expect(btn.props.disabled, "a Viewer must not be offered a fleet scan").toBe(true);
-    expect(treeHasText(host.tree(), /Requires Analyst role — you are Viewer/)).toBe(true);
+    expect(treeHasText(host.tree(), /Requires the Analyst role — you are signed in as Viewer/)).toBe(true);
 
     press(btn);
     await pump(host);

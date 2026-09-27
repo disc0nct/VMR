@@ -13,7 +13,7 @@ import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
-import { useRole } from "../../../components/rbac";
+import { useRole, capabilityFor } from "../../../components/rbac";
 import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { fetchApi } from "../../../components/api";
 import { pkgCell } from "../../../lib/finding-package";
@@ -80,9 +80,19 @@ export default function DevicePage() {
   const [evFor, setEvFor] = useState<string>("");
   const [evError, setEvError] = useState("");
   const [msg, setMsg] = useState("");
-  const { can } = useRole();
+  const { can, role } = useRole();
   const canApprove = can("approve");
   const canDeleteDevice = can("delete_device");
+
+  /* FE-010. Six header buttons on this page refused with the two words
+     "Requires Operator+" - a ROLE, not a reason. A screen-reader user tabbing
+     Rescan, Remediate, Roll back, Refresh, Snapshot and Reboot heard six
+     variations of one non-answer and learned nothing about what any of them
+     would have done to the host. Each now carries its own consequence, and
+     the role clause is still derived from PERM_MAP so it cannot name the wrong
+     role when the table changes. `approve` is the key because that is what
+     gates them; the CONSEQUENCE is what varies between them. */
+  const refused = (does: string) => capabilityFor(role, "approve", does);
   const evidenceRef = useRef<HTMLDivElement | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -599,7 +609,7 @@ export default function DevicePage() {
                 <Radar size={14} className="shrink-0" />Rescan now
               </Button>
             ) : (
-              unavailableAction({ label: "Rescan now", reason: "Requires Operator+", icon: <Radar size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Rescan now", reason: refused("asks this host's agent to run a vulnerability scan now, and applies the result to the findings queue"), icon: <Radar size={14} className="shrink-0" /> })
             )}
             {canApprove && remList.length > 0 && (
               <Select
@@ -629,35 +639,35 @@ export default function DevicePage() {
                 <Wrench size={14} className="shrink-0" />Remediate
               </Button>
             ) : (
-              unavailableAction({ label: "Remediate", reason: "Requires Operator+", variant: "primary", icon: <Wrench size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Remediate", reason: refused("creates a remediation task for the selected finding and dispatches it to this host's agent"), variant: "primary", icon: <Wrench size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => { setRollbackTaskId(""); setRollbackOpen(true); }} disabled={!rollback.options.length || !!actionBusy}>
                 <Undo2 size={14} className="shrink-0" />Rollback
               </Button>
             ) : (
-              unavailableAction({ label: "Rollback", reason: "Requires Operator+", variant: "ghost", icon: <Undo2 size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Rollback", reason: refused("orders this host to reinstall the package version it was patched away from"), variant: "ghost", icon: <Undo2 size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={handleRefreshInventory}>
                 <RefreshCw size={14} className="shrink-0" />Refresh
               </Button>
             ) : (
-              unavailableAction({ label: "Refresh", reason: "Requires Operator+", variant: "ghost", icon: <RefreshCw size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Refresh", reason: refused("asks the agent for a fresh package inventory and replaces what the console shows"), variant: "ghost", icon: <RefreshCw size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="secondary" onClick={handleSnapshot} disabled={!!actionBusy}>
                 <Camera size={14} className="shrink-0" />Snapshot
               </Button>
             ) : (
-              unavailableAction({ label: "Snapshot", reason: "Requires Operator+", icon: <Camera size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Snapshot", reason: refused("captures the installed package list as evidence that can be attached to a finding"), icon: <Camera size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => setRebootOpen(true)} disabled={!!actionBusy}>
                 <Power size={14} className="shrink-0" />Reboot
               </Button>
             ) : (
-              unavailableAction({ label: "Reboot", reason: "Requires Operator+", variant: "ghost", icon: <Power size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Reboot", reason: refused("restarts this host so a pending remediation takes effect, which drops every session on it"), variant: "ghost", icon: <Power size={14} className="shrink-0" /> })
             )}
           </div>
         }
@@ -800,7 +810,7 @@ export default function DevicePage() {
             {canApprove ? (
               <Button variant="secondary" onClick={() => setExcModalOpen(true)}><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
             ) : (
-              unavailableAction({ label: "Request exception", reason: "Requires Operator+ to request an EOL exception", icon: <FilePlus2 size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Request exception", reason: refused("records a time-boxed exception to this host's end-of-life date, so the fleet report stops counting it as an unapproved risk"), icon: <FilePlus2 size={14} className="shrink-0" /> })
             )}
             {/* Link moved to the card corner (actions) — see above. */}
           </div>
@@ -825,7 +835,7 @@ export default function DevicePage() {
                   <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
                 </Button>
               ) : (
-                unavailableAction({ label: "Run audit now", reason: "Requires Operator+ to request a posture audit", icon: <Radar size={14} className="shrink-0" /> })
+                unavailableAction({ label: "Run audit now", reason: refused("asks the agent to run a Lynis/Apotrope posture audit and files the result against this host"), icon: <Radar size={14} className="shrink-0" /> })
               )}
             </div>
           }
@@ -1281,7 +1291,7 @@ export default function DevicePage() {
                                   </Tooltip>
                                 )
                               ) : (
-                                unavailableAction({ label: "Remediate", reason: "Requires Operator+", variant: "ghost", iconOnly: true, icon: <Wrench size={14} className="shrink-0" /> })
+                                unavailableAction({ label: "Remediate", reason: refused(`dispatches a remediation task to ${f.hostname || d.hostname} so its agent applies the fix`), variant: "ghost", iconOnly: true, icon: <Wrench size={14} className="shrink-0" /> })
                               )}
                               <Tooltip>
                                 <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>

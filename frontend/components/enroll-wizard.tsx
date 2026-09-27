@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Eye, EyeOff, KeyRound } from "lucide-react";
 import { Chip, Form, Input, ListBox, Select, Tabs, TextField, Tooltip } from "@heroui/react";
 import { Button, CopyButton } from "./ui";
-import { useRole } from "./rbac";
+import { useRole, capabilityFor } from "./rbac";
+import { unavailableAction } from "../lib/unavailable-action";
 import { API, fetchApi } from "./api";
 
 const TOKEN_TTL_S = 15 * 60; // installer tokens are valid 15 min server-side
@@ -25,6 +26,11 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   // Minting installer tokens is privileged — Operator or above.
   const canGenerate = can("dispatch");
   const roleLabel = role || "not signed in";
+  /* FE-010: this page minted its own refusal sentence in TWO places, and both
+     named only a role. `capabilityFor` composes one sentence from PERM_MAP
+     plus a consequence, so the role cannot be wrong and the reason says what
+     minting a token would actually do. */
+  const tokenRefusal = capabilityFor(role, "dispatch", "mints an enrollment token that lets a new host join this console for the next 15 minutes");
   const [enrollToken, setEnrollToken] = useState("");
   const [serverUrls, setServerUrls] = useState<{ url: string; ip: string; iface: string }[]>([]);
   const [serverUrl, setServerUrl] = useState(API.replace("/api/v1", ""));
@@ -268,19 +274,21 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
           <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-default)]">
             <span className="font-mono text-2xs text-text-muted truncate">{deckFile}</span>
             <div className="flex items-center gap-1 shrink-0">
+              {/* FE-010, rule 1: an ENABLED control goes STRAIGHT under the
+                 Tooltip root. This was a Tooltip.Trigger wrapping a Button, and
+                 HeroUI renders its own div role=button with a tabIndex - a phantom
+                 stop announcing a button that pressed Enter on nothing. */}
               <Tooltip>
-                <Tooltip.Trigger>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-auto px-1.5 py-1"
-                    onPress={() => setShowToken(v => !v)}
-                    aria-label={showToken ? "Mask enrollment token" : "Reveal enrollment token"}
-                    aria-pressed={showToken}
-                  >
-                    {showToken ? <EyeOff size={14} className="shrink-0" /> : <Eye size={14} className="shrink-0" />}
-                  </Button>
-                </Tooltip.Trigger>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-auto px-1.5 py-1"
+                  onPress={() => setShowToken(v => !v)}
+                  aria-label={showToken ? "Mask enrollment token" : "Reveal enrollment token"}
+                  aria-pressed={showToken}
+                >
+                  {showToken ? <EyeOff size={14} className="shrink-0" /> : <Eye size={14} className="shrink-0" />}
+                </Button>
                 <Tooltip.Content>{showToken ? "Mask the token (safer for screenshots)" : "Reveal the token"}</Tooltip.Content>
               </Tooltip>
               <CopyButton text={fullCmd} label="Copy command" />
@@ -303,17 +311,24 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
         </div>
       )}
       <div className="flex items-center gap-3 flex-wrap">
-        <Tooltip>
-          <Tooltip.Trigger>
-            <span className="inline-flex">
-              <Button variant="primary" size="sm" loading={tokenBusy} disabled={!canGenerate} onPress={() => requestToken(false)}>
-                <KeyRound size={14} className="shrink-0" />New token
-              </Button>
-            </span>
-          </Tooltip.Trigger>
-          <Tooltip.Content>{canGenerate ? "Mint a fresh 15-minute installer token" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
-        </Tooltip>
-        {!canGenerate && <span className="text-2xs text-text-muted">Requires Operator role to mint installer tokens — you are {roleLabel}.</span>}
+        {/* A DISABLED control leaves the tab order, and a
+           Tooltip.Trigger wrapping it fires on neither focus nor
+           pointer, so the legacy shape left the reason unreachable
+           exactly when it was needed. `unavailableAction` is the ONE
+           composition: a real disabled control beside a named
+           sibling target. And the reason now says what minting a token
+           WOULD DO, not just which role may do it. */}
+        {canGenerate ? (
+          <Tooltip>
+            <Button variant="primary" size="sm" loading={tokenBusy} onPress={() => requestToken(false)}>
+              <KeyRound size={14} className="shrink-0" />New token
+            </Button>
+            <Tooltip.Content>Mint a fresh 15-minute installer token</Tooltip.Content>
+          </Tooltip>
+        ) : (
+          unavailableAction({ label: "New token", reason: tokenRefusal, icon: <KeyRound size={14} className="shrink-0" />, variant: "primary" })
+        )}
+        {!canGenerate && <span className="text-2xs text-text-muted">{tokenRefusal.reason}</span>}
         {tokenChip}
         {tokenMsg && (
           <span className={`text-2xs mono ${tokenMsg.includes("expired") || tokenMsg.includes("Failed") || tokenMsg.includes("unreachable") ? "text-vermilion" : "text-teal-600 dark:text-teal-400"}`}>

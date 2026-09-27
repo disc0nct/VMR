@@ -250,12 +250,17 @@ describe("FE-004 — default_scan_group is gated like every other SuperAdmin wri
     expect(input.props.disabled).toBe(true);
     // And the reason is on screen, not just in a title attribute.
     // P2 Task 11 re-based this string, it did not weaken the assertion: the page
-    // now builds the sentence from the shared permission table
-    // (`Requires <minimum> role — you are <role>`), which is the same wording
-    // the Policies page has always used. The assertion is still exact-copy and
-    // still proves the page names BOTH the real minimum role and the reader's
-    // own role; a copy that dropped either half still fails here.
-    expect(treeHasText(host.tree(), /Requires SuperAdmin role — you are TenantAdmin/)).toBe(true);
+    // now builds the sentence from the shared permission table, which is the
+    // same wording the Policies page has always used.
+    //
+    // FE-010 re-based it a second time, and did not weaken it either. The
+    // sentence is now `<Action>: <consequence>. Requires the <minimum> role —
+    // you are signed in as <role>.` — it names what the control would change,
+    // not just who may change it. All four clauses are still asserted, so a
+    // copy that dropped the action, the consequence, the real minimum or the
+    // reader still fails here.
+    const why = treeHasText(host.tree(), new RegExp(`Change platform settings: .*Requires the SuperAdmin role — you are signed in as TenantAdmin\\.`));
+    expect(why, "the page must name the action, its consequence, the real minimum AND the reader").toBe(true);
     // Blurring it must not fire a PUT either.
     if (typeof input.props.onBlur === "function") {
       host.act(() => (input.props.onBlur as (e: any) => void)({ target: { value: "servers" } }));
