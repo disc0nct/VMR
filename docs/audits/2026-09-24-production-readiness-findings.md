@@ -2195,4 +2195,3 @@ The earlier root regression/timeout runs are retained as intermittent historical
 - Canonical ledger: `docs/audits/2026-09-24-production-readiness-findings.md`
 - Lane evidence: `docs/audits/2026-09-24-baseline.md`, `2026-09-24-frontend.md`, `2026-09-24-backend.md`, `2026-09-24-workers.md`, `2026-09-24-agent.md`, `2026-09-24-operations.md`, `2026-09-24-runtime.md`
 - Task report: `.superpowers/sdd/2026-09-24-production-readiness-audit/task-11-report.md`
-
