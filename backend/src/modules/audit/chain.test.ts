@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import crypto from 'node:crypto';
 import request from 'supertest';
 import { app } from '../../main.js';
-import { appendAudit, verifyChain, verifyChainDetailed, CHAIN_VERIFY_BUDGET_MS, CHAIN_VERIFY_MAX_WORK_FACTOR } from './routes.js';
+import { appendAudit, verifyChain, verifyChainDetailed, CHAIN_VERIFY_BUDGET_MS, CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT, CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT } from './routes.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { isSqliteUrl } from '../../lib/db.js';
 import { testBearer } from '../../../tests/jwt-test-helper.js';
@@ -127,16 +127,32 @@ describe('audit full-chain verify endpoint', () => {
   });
 
   it('the verification budget is the documented constant, not a local one', () => {
-    // The absolute ceiling and the machine-independent work factor are two
-    // forms of ONE budget, exported from the ONE verifier. A suite that
+    // The wall-clock ceiling and the deterministic per-event op budget are two
+    // DIFFERENT kinds of budget, exported from the ONE verifier. A suite that
     // re-declared either number would be asserting against a private copy of
-    // the rule, which is the failure mode this whole finding is about.
+    // the rule, which is the failure mode this whole finding is about — so this
+    // reads them through the route's re-export, the way a consumer sees them.
     expect(CHAIN_VERIFY_BUDGET_MS).toBeGreaterThan(0);
-    // A factor of 1.0 would be "the verifier may not do anything beyond the
-    // hashing it owes the chain", which is the intent: >1 leaves room for the
-    // link check and the ordering, and a value large enough to never fail
-    // would be a comment rather than a budget.
-    expect(CHAIN_VERIFY_MAX_WORK_FACTOR).toBeGreaterThan(1);
-    expect(CHAIN_VERIFY_MAX_WORK_FACTOR).toBeLessThan(3);
+    // The op budget is a product requirement too, not a tolerance: an intact
+    // event owes exactly one canonical payload serialization, one sha256 and
+    // one timestamp materialization. These are asserted as EXACT values, so
+    // raising a constant to buy headroom on an op count fails here — and
+    // because an exact constant CANNOT be given headroom without a
+    // deterministic cost to match, the trivy-flake move is not available here.
+    expect(CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT).toBe(1);
+    expect(CHAIN_VERIFY_SHA256_PER_EVENT).toBe(1);
+    expect(CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT).toBe(1);
+    // Positive control, in the same test: the ceiling is a real ceiling that a
+    // real chain comes in under, not a placeholder. A chain-shaped row built
+    // here rather than borrowed from another test, so this cannot pass because
+    // the verifier was never called.
+    const createdAt = new Date().toISOString();
+    const payload = JSON.stringify({ id: 'a_budgetctl', tenantId: 't_default', actorId: 'system', action: 'probe.budget', targetType: 'test', targetId: 'ctl', beforeJson: null, afterJson: { i: 1 }, createdAt, prevHash: 'genesis' });
+    const v = verifyChainDetailed([{ id: 'a_budgetctl', tenantId: 't_default', actorId: 'system', action: 'probe.budget', targetType: 'test', targetId: 'ctl', beforeJson: null, afterJson: { i: 1 }, createdAt, prevHash: 'genesis', hashChain: crypto.createHash('sha256').update(payload).digest('hex') }]);
+    expect(v.valid).toBe(true);
+    expect(v.events).toBe(1);
+    expect(v.durationMs).toBeGreaterThan(0);
+    expect(v.budgetMs).toBe(CHAIN_VERIFY_BUDGET_MS);
+    expect(v.withinBudget).toBe(true);
   });
 });
