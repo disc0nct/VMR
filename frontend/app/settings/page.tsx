@@ -9,6 +9,7 @@ import { useAuth } from "../../components/auth";
 import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
 import { fetchApi, fetchRaw, getApiBase } from "../../components/api";
 import { actionResultFromError, actionResultFromResponse, type ActionResult } from "../../lib/action-result";
+import { unavailableAction, unavailableReason } from "../../lib/unavailable-action";
 import { API_CONTRACT_ERROR_CODE } from "../../components/api";
 
 /**
@@ -113,8 +114,23 @@ function settingSuccessMessage(key: string, serverValue: string): string {
 // every render). `k` is the platform-setting key — kept for readability, not
 // used in the render body. `on === null` is the third state: UNKNOWN, meaning
 // the server never answered, which must not be drawn as a value.
-function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string; label: string; desc: string; on: boolean | null; onToggle: () => void; disabled?: boolean; reason?: string }) {
+//
+// EXPORTED, deliberately: the app's React-hooks host runs the page under test
+// and exactly one declared "seam" component, because it cannot mount child
+// components. Without this export the eight switches on this page are opaque
+// elements in the page's output and nothing can observe whether a keyboard
+// reaches them (app/accessible-actions.test.tsx passes it as the seam). The
+// same reason lib/filter-query.ts exports QueryParamsReader.
+export function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string; label: string; desc: string; on: boolean | null; onToggle: () => void; disabled?: boolean; reason?: string }) {
   const unknown = on === null;
+  /* FE-010: the switch used to sit inside a `Tooltip.Trigger`, which HeroUI
+     renders as its own `div role="button"` with a tabIndex - so eight settings
+     switches were sixteen Tab stops, and half of them announced a button that
+     activates nothing. The switch is now the only control while it is usable,
+     and while it is NOT usable it is out of the tab order, so the explanation
+     gets its own single named focusable target (a SIBLING, never a wrapper)
+     and the visible reason line above keeps saying the same words. */
+  const explained = Boolean(disabled && reason);
   return (
     <div className="flex items-start justify-between gap-4 py-3 border-b border-[var(--border-default)] last:border-0">
       <div className="flex-1 min-w-0">
@@ -124,20 +140,14 @@ function Toggle({ k, label, desc, on, onToggle, disabled, reason }: { k: string;
       </div>
       <div className="flex items-center gap-2 shrink-0 pt-0.5">
         <Chip color={unknown ? "warning" : on ? "success" : "default"} variant="soft" size="sm">{unknown ? "unknown" : on ? "ON" : "OFF"}</Chip>
-        <Tooltip>
-          <Tooltip.Trigger>
-            <span>
-              <Switch isSelected={on === true} onChange={() => onToggle()} isDisabled={disabled || unknown} aria-label={label} size="sm">
-                <Switch.Content>
-                  <Switch.Control>
-                    <Switch.Thumb />
-                  </Switch.Control>
-                </Switch.Content>
-              </Switch>
-            </span>
-          </Tooltip.Trigger>
-          <Tooltip.Content>{disabled ? reason : `Toggle ${label}`}</Tooltip.Content>
-        </Tooltip>
+        <Switch isSelected={on === true} onChange={() => onToggle()} isDisabled={disabled || unknown} aria-label={label} size="sm">
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+          </Switch.Content>
+        </Switch>
+        {explained ? unavailableReason(label, String(reason)) : null}
       </div>
     </div>
   );
@@ -977,14 +987,16 @@ export default function SettingsPage() {
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets the keys this page manages (<span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>) — other settings keys are untouched. Requires SuperAdmin.</div>
                     {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <Tooltip>
-                    <Tooltip.Trigger>
-                      <span>
-                        <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}><RotateCcw size={14} className="shrink-0" />Reset settings</Button>
-                      </span>
-                    </Tooltip.Trigger>
-                    <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
-                  </Tooltip>
+                  {canManageSettings ? (
+                    /* FE-010: the usable button goes straight under Tooltip -
+                       one control, one focus stop, explanation intact. */
+                    <Tooltip>
+                      <Button variant="secondary" onPress={() => openDanger("settings")}><RotateCcw size={14} className="shrink-0" />Reset settings</Button>
+                      <Tooltip.Content>Reset auto_remediation_enabled to false</Tooltip.Content>
+                    </Tooltip>
+                  ) : (
+                    unavailableAction({ label: "Reset settings", reason: `Requires SuperAdmin — you are ${roleLabel}`, icon: <RotateCcw size={14} className="shrink-0" /> })
+                  )}
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
@@ -992,14 +1004,14 @@ export default function SettingsPage() {
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
                     {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
                   </div>
-                  <Tooltip>
-                    <Tooltip.Trigger>
-                      <span>
-                        <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}><Trash2 size={14} className="shrink-0" />Reset fleet data</Button>
-                      </span>
-                    </Tooltip.Trigger>
-                    <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
-                  </Tooltip>
+                  {canManageSettings ? (
+                    <Tooltip>
+                      <Button variant="danger" onPress={() => openDanger("fleet")}><Trash2 size={14} className="shrink-0" />Reset fleet data</Button>
+                      <Tooltip.Content>Permanently delete all fleet data</Tooltip.Content>
+                    </Tooltip>
+                  ) : (
+                    unavailableAction({ label: "Reset fleet data", reason: `Requires SuperAdmin — you are ${roleLabel}`, variant: "danger", icon: <Trash2 size={14} className="shrink-0" /> })
+                  )}
                 </div>
               </div>
             </Card>

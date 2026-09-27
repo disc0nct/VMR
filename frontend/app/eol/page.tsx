@@ -10,6 +10,7 @@ import { useAuth } from "../../components/auth";
 import { useRole } from "../../components/rbac";
 import { timeAgo, prettyOs } from "../../components/format";
 import { countOrDash, pctOrDash, readLifecycleSummary } from "../../lib/lifecycle-summary";
+import { unavailableAction } from "../../lib/unavailable-action";
 import {
   EolExceptionModal,
   EOL_STATES,
@@ -689,12 +690,7 @@ export default function EolPage() {
                   {canApprove ? (
                     <Button variant="primary" loading={approvePendingId === e.id} disabled={approvePendingId !== null} onClick={() => handleApprove(e)}>Approve</Button>
                   ) : (
-                    <Tooltip>
-                      <Tooltip.Trigger>
-                        <span><Button variant="ghost" disabled>Approve</Button></span>
-                      </Tooltip.Trigger>
-                      <Tooltip.Content>Requires Operator+ to approve</Tooltip.Content>
-                    </Tooltip>
+                    unavailableAction({ label: "Approve", subject: e.deviceId, reason: "Requires Operator+ to approve", variant: "ghost" })
                   )}
                 </div>
               ))}
@@ -740,11 +736,7 @@ export default function EolPage() {
               </Select.Popover>
             </Select>
             <Tooltip>
-              <Tooltip.Trigger>
-                <span>
-                  <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0}><Download size={14} className="shrink-0" />Export CSV</Button>
-                </span>
-              </Tooltip.Trigger>
+              <Button variant="secondary" size="sm" onClick={exportCsv} disabled={loading || rows.length === 0}><Download size={14} className="shrink-0" />Export CSV</Button>
               <Tooltip.Content>Download the inventory table as CSV</Tooltip.Content>
             </Tooltip>
             <RefreshButton loading={refreshing} onClick={() => loadAll(true)} />
@@ -802,7 +794,15 @@ export default function EolPage() {
                       Exception
                       <Table.ColumnResizer />
                     </Table.Column>
-                    <Table.Column>Actions</Table.Column>
+                    {/* FE-007: this column was headed "Actions" and held ONE
+                        action — the findings link — so the header announced a
+                        category the cell never delivered, and the real action
+                        in the table (requesting an exception) had no header of
+                        its own because it sat inside the Exception cell. A
+                        column header is the only thing that tells a screen
+                        reader which column a control belongs to, so it now
+                        names exactly what the cell holds. */}
+                    <Table.Column id="findings">Findings</Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {sortedRows.map((d: any) => {
@@ -826,12 +826,20 @@ export default function EolPage() {
                             {typeof lc.daysSinceEol === "number" && EOL_DATE_STATES.includes(lc.state) ? lc.daysSinceEol : "—"}
                           </Table.Cell>
                           <Table.Cell>
+                            {/* FE-010: the real Link goes STRAIGHT under
+                                <Tooltip> (HeroUI's documented contract for an
+                                interactive trigger) instead of being nested in a
+                                role="button" Tooltip.Trigger, which put a second
+                                focusable button around every row's link. */}
                             <Tooltip>
-                              <Tooltip.Trigger>
-                                <Link href={`/findings?deviceId=${d.id}&kev=true`} className="text-xs text-accent hover:underline whitespace-nowrap">
-                                  View KEV findings
-                                </Link>
-                              </Tooltip.Trigger>
+                              <Link
+                                href={`/findings?deviceId=${d.id}&kev=true`}
+                                className="text-xs text-accent hover:underline whitespace-nowrap"
+                                aria-label={`View known-exploited findings for ${d.hostname}`}
+                                title="View known-exploited findings"
+                              >
+                                View KEV findings
+                              </Link>
                               <Tooltip.Content>Open this host&apos;s known-exploited findings</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
@@ -842,17 +850,30 @@ export default function EolPage() {
                                 <span className="mono text-2xs text-text-muted">{exc.daysLeft}d left</span>
                               </span>
                             ) : canApprove ? (
-                              <Button variant="ghost" aria-label="Request" onClick={() => setModalDevice(d)}><FilePlus2 size={14} className="shrink-0" /></Button>
+                              /* Host-specific name: the fleet is 60 rows of the
+                                 same icon, and a bare "Request, button" cannot
+                                 be told from any other row's. */
+                              <Button variant="ghost" aria-label={`Request an exception for ${d.hostname}`} onClick={() => setModalDevice(d)}><FilePlus2 size={14} className="shrink-0" /></Button>
                             ) : (
-                              <Tooltip>
-                                <Tooltip.Trigger>
-                                  <span><Button variant="ghost" aria-label="Request" disabled><FilePlus2 size={14} className="shrink-0" /></Button></span>
-                                </Tooltip.Trigger>
-                                <Tooltip.Content>Requires Operator+ to request an exception</Tooltip.Content>
-                              </Tooltip>
+                              unavailableAction({
+                                label: "Request an exception for",
+                                subject: d.hostname,
+                                reason: "Requires Operator+ to request an exception",
+                                variant: "ghost",
+                                iconOnly: true,
+                                icon: <FilePlus2 size={14} className="shrink-0" />,
+                              })
                             )}
                           </Table.Cell>
-                          <Table.Cell><Link href={`/findings?deviceId=${d.id}`} className="text-xs text-accent hover:underline whitespace-nowrap">Findings</Link></Table.Cell>
+                          <Table.Cell>
+                            <Link
+                              href={`/findings?deviceId=${d.id}`}
+                              className="text-xs text-accent hover:underline whitespace-nowrap"
+                              aria-label={`View all findings for ${d.hostname}`}
+                            >
+                              Findings
+                            </Link>
+                          </Table.Cell>
                         </Table.Row>
                       );
                     })}

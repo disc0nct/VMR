@@ -60,6 +60,36 @@ const DEFERRED: Record<string, string> = {
     "does not include it, and widening the list needs a browser this box cannot " +
     "install. Its selectors are UNPROVEN - treat any claim that it passes as " +
     "unverified until it is run against a live stack.",
+  // Authored in P2 Task 6 to cover the FE-007 table header/cell contract and the
+  // FE-010 tooltip-trigger composition in a real browser (real DOM, real
+  // document.activeElement, real ARIA tree) - the three things the hook-host
+  // suite can only model.
+  //
+  // Deferred for TWO independent reasons, either of which alone is enough:
+  //
+  //  (a) Its selectors are UNPROVEN. This machine's Playwright wants
+  //      chromium_headless_shell-1243, only -1237 is on disk, and
+  //      `npx playwright install chromium-headless-shell` fails on egress
+  //      ("Download failure, code=1"). The two specs ALREADY in testMatch fail
+  //      identically here, so this is the machine, not the file.
+  //  (b) Even in CI's `e2e` job, which does install a browser, it would go
+  //      RED on the fixture: `npm run seed` seeds ZERO CVEs and demo hosts only
+  //      under DEMO_SEED=1, so the lifecycle table and the findings queue are
+  //      both empty. Every assertion in the spec is about a rendered row, and
+  //      the spec's own non-vacuity guards are the first thing to fail - which
+  //      is the guards working. Wiring it in now would add a permanently red
+  //      job to the release gate.
+  //
+  // To make it real: name it in playwright.config.ts testMatch AND give it a
+  // fixture (enroll a host, feed an inventory, create a finding) so the rows
+  // exist in the e2e job. Then delete this entry - spec-collection.test.ts will
+  // fail while it is still here, which is the point of the entry.
+  "accessibility-actions.spec.ts":
+    "authored in P2 Task 6, never executed. Its selectors are UNPROVEN: this " +
+    "box cannot install chromium_headless_shell-1243 (egress-blocked), and the " +
+    "e2e job's seed has no findings and no EOL host, so every row-level " +
+    "assertion in it would fail there until it gets a fixture. It needs both a " +
+    "testMatch entry and a seeded row before it can be trusted.",
 };
 
 function specFiles(): string[] {
