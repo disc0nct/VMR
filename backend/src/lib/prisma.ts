@@ -1,5 +1,6 @@
 import { PrismaClient } from '@prisma/client';
 import pino from 'pino';
+import { installAuditChainAppendOnlyGuard } from './audit-chain-append-only.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -29,6 +30,15 @@ try {
   prisma = new PrismaClient();
   dbAvailable = false;
 }
+
+// BE-055: the audit ledger is append-only, so `auditEvent.delete`/`deleteMany`
+// are refused in a TEST environment only — a suite that removed a row from the
+// middle of the hash chain broke `/api/v1/audit/verify` for every suite that ran
+// after it, with no evidence of which one did it. This is a NO-OP outside a test
+// environment (same rule as VMR_TEST_AGENT_MIRROR / VMR_TEST_MSU_ROOT), so a
+// production process keeps the real ledger semantics. Installed on the
+// MODULE-LEVEL client, which is the one every suite writes through.
+installAuditChainAppendOnlyGuard(prisma);
 
 export { prisma, dbAvailable };
 

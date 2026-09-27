@@ -123,7 +123,13 @@ describe('policy trigger: a store outage is not a policy that does not exist', (
     delete process.env.AWX_URL;
     delete process.env.AWX_TOKEN;
     await prisma.policy.deleteMany({ where: { id: policy } }).catch(() => {});
-    await prisma.auditEvent.deleteMany({ where: { targetId: policy } }).catch(() => {});
+    // BE-055: the audit events for this policy STAY. `policy` is a fresh random
+    // id per test, so the `findMany({targetId: policy})` above already only ever
+    // sees this test's own events and the delete bought nothing — while removing
+    // rows from the middle of a hash chain, which is the tamper
+    // `GET /audit/verify` reports. (Verified by running the file alone and
+    // reading the chain: it leaves it intact either way, so this is removing a
+    // latent version of the BE-055 break, not fixing an observed one.)
     await prisma.user.deleteMany({ where: { id: user } }).catch(() => {});
     await prisma.tenant.deleteMany({ where: { id: tenant } }).catch(() => {});
   });
@@ -219,7 +225,12 @@ describe("policy trigger: another tenant's policy is indistinguishable from a mi
     delete process.env.AWX_URL;
     delete process.env.AWX_TOKEN;
     await prisma.policy.deleteMany({ where: { id: { in: [mine, theirs] } } }).catch(() => {});
-    await prisma.auditEvent.deleteMany({ where: { targetId: { in: [mine, theirs] } } }).catch(() => {});
+    // BE-055: the audit events for these policies STAY — see the note on the
+    // same delete in the other `afterEach` above. This one was missed by the
+    // first pass of this fix and is caught by the guard, not by reading: it
+    // refused the delete and failed the file. `mine`/`theirs` are fresh random
+    // ids per test, so every assertion in this block scopes by them and the
+    // delete bought nothing while removing rows from the middle of the chain.
     await prisma.user.deleteMany({ where: { id: caller } }).catch(() => {});
     await prisma.tenant.deleteMany({ where: { id: otherTenant } }).catch(() => {});
   });
