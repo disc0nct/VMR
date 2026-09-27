@@ -69,8 +69,21 @@ describe("tactical adapter", () => {
     expect(sw).toEqual([]);
 
     const run: any = await tactical.runScript("agent-1", "Write-Host hi");
+    // BE-047: this arm made NO request, so nothing was queued. It used to answer
+    // `ok: true, status: 200, jobId: 'tactical-stub-<epoch>'` — a script that
+    // never left the box, reported as launched, with an id to poll. A script
+    // submission is a submission only when Tactical issued a task id, and the
+    // type is `string | null` so a minted one cannot be returned.
+    expect(run.ok).toBe(false);
+    expect(run.delivered).toBe(false);
     expect(run.stub).toBe(true);
-    expect(typeof run.jobId).toBe("string");
+    expect(run.notConfigured).toBe(true);
+    expect(run.status).toBeNull();
+    expect(run.id).toBeNull();
+    // And it is honest under the shared classifier, not merely differently shaped.
+    const { classifyProviderDelivery } = await import("./provider-receipt.js");
+    const classified = classifyProviderDelivery(run, "tactical");
+    expect(classified).toMatchObject({ outcome: "not-delivered", delivered: false, reason: "not-configured", requestSent: false, providerId: null });
 
     const d: any = await tactical.dispatch("finding.created", { cve: "CVE-2024-3094" });
     // BE-045: this arm made NO request, so `delivered: true` was the
@@ -166,7 +179,7 @@ describe("tactical adapter", () => {
     });
     const r: any = await tactical.runScript("srv-01", "Get-Process", { shell: "powershell" });
     expect(r.ok).toBe(true);
-    expect(r.jobId).toBe("job-99");
+    expect(r.id).toBe("job-99");
     expect(r.stub).toBe(false);
     const post = calls.find((c) => c.url.includes("/runscript/"));
     expect(post).toBeDefined();
@@ -175,6 +188,130 @@ describe("tactical adapter", () => {
     const body = JSON.parse(post.opts.body);
     expect(body.script).toBe("Get-Process");
     expect(body.shell).toBe("powershell");
+  });
+
+  /* ------------------------------------------------------------------ *
+   * BE-047 — "did anything arrive" for a script submission.             *
+   *                                                                   *
+   * The task id is the ONLY evidence a script was queued: it is what a  *
+   * caller polls. The pre-fix code minted one (`tactical-<epoch>`) when- *
+   * ever the body had none, inside a `res.ok` branch, and reported       *
+   * `ok: true` — so a 202 with an empty body, and a 202 whose body said  *
+   * `ok: false`, were both "queued, here is your task". Every refusal    *
+   * test below runs the ACCEPTING 202 first, on the same fetch seam, and  *
+   * asserts a real job id, so a refusal line cannot pass because the seam *
+   * is dead or the arm was never reached.                                *
+   * ------------------------------------------------------------------ */
+  describe("runScript reports a submission only when Tactical issued a task id", () => {
+    const agents = () => mockRes(200, [{ id: "42", hostname: "srv-01", operating_system: "Windows", status: "online", version: "1" }]);
+    /** Accepting 202 with a real id: the positive control for the arms below. */
+    const accepts = () => {
+      setLiveEnv();
+      (globalThis as any).fetch = vi.fn(async (url: any) =>
+        String(url).endsWith("/api/v3/agents/") ? agents() : mockRes(202, { id: "job-99" }));
+    };
+    /** 404 on runscript so the call falls through to /cmd/, then the given answer. */
+    const onlyVia = (answer: () => any) => {
+      setLiveEnv();
+      (globalThis as any).fetch = vi.fn(async (url: any) => {
+        if (String(url).endsWith("/api/v3/agents/")) return agents();
+        if (String(url).includes("/runscript/")) return mockRes(404, { detail: "not found" });
+        return answer();
+      });
+    };
+
+    it("CONTROL: a 202 carrying a task id is a submission", async () => {
+      accepts();
+      const r: any = await tactical.runScript("srv-01", "Get-Process");
+      expect(r.ok).toBe(true);
+      expect(r.delivered).toBe(true);
+      expect(r.id).toBe("job-99");
+      expect(r.endpoint).toBe("runscript");
+      const { classifyProviderDelivery } = await import("./provider-receipt.js");
+      expect(classifyProviderDelivery(r, "tactical")).toMatchObject({ outcome: "delivered", delivered: true, providerId: "job-99" });
+    });
+
+    it("a 202 with an EMPTY body is not a submission and mints no id", async () => {
+      accepts();
+      expect((await tactical.runScript("srv-01", "Get-Process")).id).toBe("job-99");
+
+      onlyVia(() => mockRes(202, {}));
+      const r: any = await tactical.runScript("srv-01", "Get-Process");
+      // Pre-fix: `?? 'tactical-<epoch>'` inside `res.ok`, with `ok: true`.
+      expect(r.ok).toBe(false);
+      expect(r.delivered).toBe(false);
+      expect(r.id).toBeNull();
+      expect(r.endpoint).toBe("cmd");
+      const { classifyProviderDelivery } = await import("./provider-receipt.js");
+      expect(classifyProviderDelivery(r, "tactical")).toMatchObject({
+        outcome: "not-delivered", delivered: false, reason: "error-shaped-response", requestSent: true, providerId: null,
+      });
+    });
+
+    it("a 2xx whose body says ok:false is not a submission, even with an id in it", async () => {
+      accepts();
+      expect((await tactical.runScript("srv-01", "Get-Process")).ok).toBe(true);
+
+      onlyVia(() => mockRes(202, { ok: false, id: "job-99", error: "agent offline" }));
+      const r: any = await tactical.runScript("srv-01", "Get-Process");
+      // BE-045 gave `dispatch()` this body check; `runScript` never had it.
+      expect(r.ok).toBe(false);
+      expect(r.id).toBeNull();
+      expect(r.bodyOk).toBe(false);
+      expect(String(r.error)).toContain("ok:false");
+    });
+
+    it("a 401 from Tactical is a credential refusal, reported with the status it sent", async () => {
+      accepts();
+      expect((await tactical.runScript("srv-01", "Get-Process")).ok).toBe(true);
+
+      onlyVia(() => mockRes(401, { detail: "bad token" }));
+      const r: any = await tactical.runScript("srv-01", "Get-Process");
+      expect(r.ok).toBe(false);
+      expect(r.id).toBeNull();
+      expect(r.status).toBe(401);
+      const { classifyProviderDelivery } = await import("./provider-receipt.js");
+      expect(classifyProviderDelivery(r, "tactical")).toMatchObject({
+        outcome: "not-delivered", delivered: false, reason: "rejected-unauthorized", retryable: false, requestSent: true, providerStatus: 401,
+      });
+    });
+
+    it("a 404 on BOTH endpoints is reported as a 404, not as an unreachable Tactical", async () => {
+      accepts();
+      expect((await tactical.runScript("srv-01", "Get-Process")).ok).toBe(true);
+
+      setLiveEnv();
+      (globalThis as any).fetch = vi.fn(async (url: any) =>
+        String(url).endsWith("/api/v3/agents/") ? agents() : mockRes(404, { detail: "no such endpoint" }));
+      const r: any = await tactical.runScript("srv-01", "Get-Process");
+      // "This Tactical has no runscript API" is a reportable fact about a
+      // misconfigured server, not an outage and not a queued script — and the
+      // fallback endpoint's 404 must not be laundered into `status: 0`.
+      expect(r.ok).toBe(false);
+      expect(r.id).toBeNull();
+      expect(r.status).toBe(404);
+      expect(r.endpoint).toBe("cmd");
+    });
+
+    it("a Tactical that never answers is `unreachable`, with status 0 and no id", async () => {
+      accepts();
+      expect((await tactical.runScript("srv-01", "Get-Process")).ok).toBe(true);
+
+      setLiveEnv();
+      (globalThis as any).fetch = vi.fn(async (url: any) => {
+        if (String(url).endsWith("/api/v3/agents/")) return agents();
+        throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+      });
+      const r: any = await tactical.runScript("srv-01", "Get-Process");
+      expect(r.ok).toBe(false);
+      expect(r.delivered).toBe(false);
+      expect(r.id).toBeNull();
+      expect(r.status).toBe(0);
+      const { classifyProviderDelivery } = await import("./provider-receipt.js");
+      expect(classifyProviderDelivery(r, "tactical")).toMatchObject({
+        outcome: "not-delivered", delivered: false, reason: "unreachable", retryable: true, requestSent: true, providerStatus: null,
+      });
+    });
   });
 
   it("dispatch routes stub vs live", async () => {
