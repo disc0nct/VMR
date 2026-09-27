@@ -4,6 +4,8 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { fleetResetRunId, runFleetReset } from './routes.js';
+import { runIsComplete } from '../../lib/operation-run.js';
 import {
   createDestructiveRegistry,
   resolveDestructiveTarget,
@@ -245,6 +247,178 @@ describe('settings fleet reset', () => {
       }
     }
   }, 20000);
+});
+
+describe('P1 Task 13: the fleet wipe is one resumable run, not five statements', () => {
+  // DESTRUCTIVE, like the wipe it exercises: registered through `itDestructive`,
+  // so the snapshot is taken before the body runs and the executed count is
+  // recorded. A second route to the wipe would be a second way to reach a
+  // destructive operation, which is the thing the ONE gate exists to prevent.
+  itDestructive('an interrupted wipe leaves the fleet WHOLE and a failed run that names it', async () => {
+    const dbOk = await isDbAvailable();
+    expect(dbOk, 'this case is about the durable run and needs a real database').toBe(true);
+    const tag = rand();
+    const runId = fleetResetRunId(`p1t13-press-${tag}`);
+    const auth = bearer('SuperAdmin');
+    let deviceId = '';
+    try {
+      // A canary device, so "the fleet is untouched" is a claim about a row that
+      // demonstrably existed rather than an empty-table tautology. The id comes
+      // from the response, never from a name this test picked.
+      const created = await request(app).post('/api/v1/devices').set('Authorization', auth).send({ hostname: `p1t13-reset-${tag}`, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2 });
+      expect(created.status).toBe(201);
+      deviceId = created.body.device.id;
+
+      // THE POSITIVE CONTROL, and it is the whole point of the shape: a complete
+      // wipe of a fleet that contains our canary removes it and records a
+      // `succeeded` run. Without this, "the canary survived the failed wipe"
+      // below could be satisfied by the canary never having been written.
+      const good = await request(app).post('/api/v1/settings/reset').set('Authorization', auth).send({ scope: 'fleet', confirm: 'RESET' });
+      expect(good.status).toBe(200);
+      expect(good.body.durable).toBe(true);
+      expect(good.body.run.state).toBe('succeeded');
+      expect(good.body.run.attempt).toBe(1);
+      expect(good.body.deleted.devices).toBeGreaterThanOrEqual(1);
+      expect(await prisma.device.findUnique({ where: { id: deviceId } })).toBeNull();
+      const goodRun: any = await prisma.operationRun.findUnique({ where: { id: good.body.run.id } });
+      expect(goodRun.state).toBe('succeeded');
+      expect(goodRun.step, 'the wipe did not record the last stage that committed').toBe('audit-appended');
+      // The success audit committed WITH the wipe, and the run's post-commit
+      // effect is queued rather than fired.
+      expect(await prisma.auditEvent.count({ where: { action: 'system.reset' } })).toBeGreaterThanOrEqual(1);
+      const queued = await prisma.operationOutbox.findMany({ where: { runId: goodRun.id, kind: 'fleet-reset-complete' } });
+      expect(queued.length).toBe(1);
+
+      // Re-seed the canary for the interrupted half.
+      const again = await request(app).post('/api/v1/devices').set('Authorization', auth).send({ hostname: `p1t13-reset-${tag}`, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2 });
+      expect(again.status).toBe(201);
+      deviceId = again.body.device.id;
+
+      // THE INTERRUPTION, injected at the call the production code really makes.
+      //
+      // Why `prisma.$transaction` and not `prisma.device`: the wipe runs inside
+      // an interactive transaction, and Prisma hands the callback a client that
+      // is a DIFFERENT object from the module-level one - patching
+      // `prisma.device.deleteMany` is not reaching the code under test, and a
+      // patch that does not reach it is a test that cannot fail. Wrapping the
+      // transaction entry point and proxying the delegate the work resolves is
+      // the honest seam: the production code asks Prisma for a transaction and
+      // uses whatever client it is given.
+      let injected = false;
+      const realTransaction = prisma.$transaction.bind(prisma);
+      (prisma as any).$transaction = (work: any, opts: any) => realTransaction(async (tx: any) => {
+        const delegate = (model: string) => new Proxy(tx[model], {
+          get(inner: any, prop: any) {
+            if (model === 'device' && prop === 'deleteMany') {
+              return async (args: any) => {
+                // The fleet wipe issues exactly one `device.deleteMany({})` - a
+                // whole-table delete, no predicate - so the first call IS the
+                // last step. Injecting here is "the process died immediately
+                // before the final statement", which is the point at which the
+                // pre-fix code had already committed four other deletes.
+                if (!injected) {
+                  injected = true;
+                  throw new Error('fixture:interrupted-mid-wipe');
+                }
+                return inner.deleteMany(args);
+              };
+            }
+            const value = inner[prop];
+            return typeof value === 'function' ? value.bind(inner) : value;
+          },
+        });
+        return work(new Proxy(tx, {
+          get(inner: any, prop: any) {
+            if (prop === 'device') return delegate('device');
+            const value = inner[prop];
+            return typeof value === 'function' ? value.bind(inner) : value;
+          },
+        }));
+      }, opts);
+      let failure: any = null;
+      try {
+        await runFleetReset(runId, { scope: 'fleet', confirm: 'RESET' }, 'test-superadmin');
+      } catch (e) {
+        failure = e;
+      } finally {
+        (prisma as any).$transaction = realTransaction;
+      }
+      expect(injected, 'the interruption was never reached, so nothing was interrupted').toBe(true);
+      expect(failure, 'the interrupted wipe reported success').toBeTruthy();
+      expect(String(failure?.details ?? failure?.message ?? '')).toContain('fixture:interrupted-mid-wipe');
+
+      // COHERENCE: the canary is still there. Before this change the four
+      // earlier deletes had each committed on their own.
+      expect(await prisma.device.findUnique({ where: { id: deviceId } })).not.toBeNull();
+
+      // DETECTABILITY, with the row read back rather than assumed: an
+      // interrupted wipe is a durable `failed` run, and it is NOT complete.
+      const failedRun: any = await prisma.operationRun.findUnique({ where: { id: runId } });
+      expect(failedRun, 'an interrupted wipe left no record that it ever started').not.toBeNull();
+      expect(failedRun.kind).toBe('fleet_reset');
+      expect(failedRun.state).toBe('failed');
+      expect(runIsComplete(failedRun.state)).toBe(false);
+      expect(failedRun.errorCode).toBeTruthy();
+      // And the wipe's post-commit effect was NOT enqueued, because the
+      // transaction rolled back with it.
+      expect(await prisma.operationOutbox.count({ where: { runId } })).toBe(0);
+      // The run record itself survived the deletion it describes - the whole
+      // reason tenantId/targetId carry no foreign key.
+      expect(failedRun.targetId).toBe('fleet');
+
+      // RESUMABLE: the same run id continues the same run and converges.
+      // The EXPLICIT resume path: a body naming the interrupted run continues it
+      // instead of starting a second wipe, and that is what the operator (or an
+      // operator's tooling) must be able to ask for.
+      const resumedRunId = fleetResetRunId('p1t13-press-2', runId);
+      expect(resumedRunId, 'resumeOf did not select the run to continue').toBe(runId);
+      const resumed = await runFleetReset(resumedRunId, { scope: 'fleet', confirm: 'RESET', resumeOf: runId }, 'test-superadmin');
+      expect(resumed.state).toBe('succeeded');
+      expect(resumed.attempt).toBe(2);
+      expect(resumed.resumed).toBe(true);
+      expect(await prisma.device.findUnique({ where: { id: deviceId } })).toBeNull();
+      const after: any = await prisma.operationRun.findUnique({ where: { id: runId } });
+      expect(after.state).toBe('succeeded');
+      expect(runIsComplete(after.state)).toBe(true);
+    } finally {
+      // The wipe above removed the fleet this database holds; the gate's
+      // afterAll snapshot/restore puts it back for every later file.
+      try { await prisma.operationOutbox.deleteMany({ where: { runId: { startsWith: 'fleet_reset:' } } }); } catch {}
+      try { await prisma.operationRun.deleteMany({ where: { id: { startsWith: 'fleet_reset:' } } }); } catch {}
+    }
+  }, 60000);
+
+  // Not destructive: no wipe happens. The demo-mode answer must be labelled, or
+  // an operator running the air-gapped demo reads a memory wipe as a recorded
+  // one.
+  it('the memory arm reports durable:false and no run, instead of looking like a recorded wipe', async () => {
+    const hadUrl = 'DATABASE_URL' in process.env;
+    const savedUrl = process.env.DATABASE_URL;
+    let fbId: string | null = null;
+    try {
+      delete process.env.DATABASE_URL;
+      // Seed the fallback device store through the API, then wipe it.
+      const created = await request(app).post('/api/v1/devices').set('Authorization', bearer('SuperAdmin')).send({ hostname: `p1t13-memreset-${rand()}`, os: 'Linux', osVersion: '22.04' });
+      expect(created.status).toBe(201);
+      expect(created.body.source).toBe('fallback');
+      fbId = created.body.device.id;
+      const reset = await request(app).post('/api/v1/settings/reset').set('Authorization', bearer('SuperAdmin')).send({ scope: 'fleet', confirm: 'RESET' });
+      expect(reset.status).toBe(200);
+      // POSITIVE CONTROL: the response DOES carry the durability marker, so
+      // `durable === false` below is the marker being read and not a field that
+      // is simply absent.
+      expect(Object.prototype.hasOwnProperty.call(reset.body, 'durable')).toBe(true);
+      expect(reset.body.durable).toBe(false);
+      expect(reset.body.run, 'a memory wipe reported a run').toBeNull();
+    } finally {
+      if (hadUrl) process.env.DATABASE_URL = savedUrl;
+      else delete process.env.DATABASE_URL;
+      if (fbId) {
+        const { deleteFallbackDevice } = await import('../inventory/routes.js');
+        await deleteFallbackDevice(fbId).catch(() => {});
+      }
+    }
+  });
 });
 
 describe('settings destructive-run bookkeeping', () => {
