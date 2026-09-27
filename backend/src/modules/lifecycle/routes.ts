@@ -2,7 +2,8 @@ import { Router } from 'express';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, parseJsonField } from '../../lib/db.js';
+import { withDb, withDurableWrite, parseJsonField } from '../../lib/db.js';
+import { VmrError } from '../../lib/errors.js';
 import { appendAudit } from '../audit/routes.js';
 import { resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
 import { resolveIdentity, evaluateWindowsOs, DETECTOR_ALIAS } from '../../lib/lifecycle-sync.js';
@@ -394,39 +395,61 @@ lifecycleRouter.post(
       if (new Date(existing.expiresAt).getTime() > now) {
         return res.status(409).json({ error: 'Device already has an active exception' });
       }
-      await prisma.eolException.delete({ where: { id: existing.id } });
     }
 
     // Creator auto-recorded as the first approval (sub/role/at)
     const approvals: ApprovalEntry[] = [{ sub: user.id, role: user.role, at: new Date(now).toISOString() }];
-    let created;
-    try {
-      created = await prisma.eolException.create({
-        data: {
-          tenantId,
-          deviceId,
-          state,
-          reason,
-          owner,
-          expiresAt: expiresAt!,
-          approvalsJson: JSON.stringify(approvals),
-          createdBy: user.id,
-        },
-      });
-    } catch (e) {
-      // F2: the existing-check → delete → create sequence is not atomic; the loser
-      // of a concurrent create hits the @unique violation here → 409, never 500.
-      if (isUniqueViolation(e)) return res.status(409).json({ error: 'Device already has an active exception' });
-      throw e;
-    }
+    // BE-013: the REPLACEMENT of the expired row, the new row, and the
+    // `lifecycle.exception_created` event are ONE transaction. This is the
+    // accept-risk family - the row that says "this device is past end of life and
+    // somebody signed for it" - and the previous shape deleted the old row,
+    // created the new one, and only then appended the audit, unwrapped. A failure
+    // there left an unbacked risk acceptance AND a gap where neither row existed.
+    // The read above stays OUTSIDE the transaction on purpose: it is a decision
+    // input, and `async-handler.test.ts` pins the generic-500 contract for a
+    // failed `eolException.findUnique`. The read-modify-write race between two
+    // concurrent creators is BE-016's subject, not this one.
+    const created = await withDurableWrite<any>(
+      async (tx: any) => {
+        if (existing) await tx.eolException.delete({ where: { id: existing.id } });
+        try {
+          return await tx.eolException.create({
+            data: {
+              tenantId,
+              deviceId,
+              state,
+              reason,
+              owner,
+              expiresAt: expiresAt!,
+              approvalsJson: JSON.stringify(approvals),
+              createdBy: user.id,
+            },
+          });
+        } catch (e) {
+          // F2: the existing-check -> delete -> create sequence is not atomic; the
+          // loser of a concurrent create hits the @unique violation here -> 409,
+          // never 500. Inside the boundary the raw Prisma error would be reported
+          // as an outage, so the violation is re-stated as the typed refusal it
+          // is: `withDurableWrite` passes a VmrError through with its own status,
+          // which is exactly the escape hatch a deliberate refusal needs.
+          if (isUniqueViolation(e)) throw new VmrError('CONFLICT', 'Device already has an active exception');
+          throw e;
+        }
+      },
+      (_tx: any, row: any) => ({
+        action: 'lifecycle.exception_created',
+        targetType: 'eol_exception',
+        targetId: row.id,
+        actorId: user.id,
+        afterJson: { deviceId, state, owner, expiresAt: row.expiresAt, active: exceptionView(row).active },
+      }),
+      // No DATABASE_URL: the create below could never have reached a database,
+      // so the honest answer is the typed retryable refusal, not a 500 and not an
+      // invented exception.
+      async () => { throw new VmrError('DB_UNAVAILABLE', 'End-of-life exceptions require a database - retry the request'); },
+      { op: 'lifecycle:create-exception' },
+    );
     const view = exceptionView(created);
-    await appendAudit({
-      action: 'lifecycle.exception_created',
-      targetType: 'eol_exception',
-      targetId: created.id,
-      actorId: user.id,
-      afterJson: { deviceId, state, owner, expiresAt: created.expiresAt, active: view.active },
-    });
     // Sole-writer contract: only the ingest detector writes Device lifecycle fields.
     res.status(201).json({ exception: view });
   })
@@ -461,18 +484,31 @@ lifecycleRouter.post(
       return res.status(403).json({ error: 'quorum_self_approval' });
     }
     approvals.push({ sub: user.id, role: user.role, at: new Date(now).toISOString() });
-    const updated = await prisma.eolException.update({
-      where: { id: row.id },
-      data: { approvalsJson: JSON.stringify(approvals) },
-    });
+    // BE-013: the approval write and the `lifecycle.exception_approved` event are
+    // ONE transaction. This is a two-person quorum on an accepted-risk decision,
+    // and the event is the only durable record of WHICH identity cast the
+    // deciding vote - the previous shape wrote the array and then appended the
+    // audit, so a live exception could carry an approval no one could attribute.
+    // The read above stays outside the transaction on purpose: it is the quorum
+    // decision input, and `async-handler.test.ts` pins the generic-500 contract
+    // for a failed `eolException.findUnique`. The read-modify-write race between
+    // two concurrent approvers is BE-016's subject, not this one.
+    const updated = await withDurableWrite<any>(
+      (tx: any) => tx.eolException.update({
+        where: { id: row.id },
+        data: { approvalsJson: JSON.stringify(approvals) },
+      }),
+      (_tx: any, next: any) => ({
+        action: 'lifecycle.exception_approved',
+        targetType: 'eol_exception',
+        targetId: row.id,
+        actorId: user.id,
+        afterJson: { approvals, active: exceptionView(next).active },
+      }),
+      async () => { throw new VmrError('DB_UNAVAILABLE', 'End-of-life exceptions require a database - retry the request'); },
+      { op: 'lifecycle:approve-exception' },
+    );
     const view = exceptionView(updated);
-    await appendAudit({
-      action: 'lifecycle.exception_approved',
-      targetType: 'eol_exception',
-      targetId: row.id,
-      actorId: user.id,
-      afterJson: { approvals, active: view.active },
-    });
     res.json({ exception: view });
   })
 );
@@ -641,21 +677,30 @@ lifecycleRouter.post('/msu-upload', asyncHandler(authRequired), requireRole(...W
     if (err) return res.status(400).json({ error: String(err.message || err).slice(0, 300) });
     const f = (req as any).file;
     if (!f) return res.status(400).json({ error: "field 'msu' required" });
+    let kb = '';
+    let out: any;
     try {
-      const kb = String((req as any).body?.kb || f.originalname || '').replace(/^kb/i, '').replace(/\D/g, '');
+      kb = String((req as any).body?.kb || f.originalname || '').replace(/^kb/i, '').replace(/\D/g, '');
       if (!kb) { fs.unlinkSync(f.path); return res.status(400).json({ error: 'KB number required (kb field or filename)' }); }
       const sha256 = await new Promise<string>((resolve, reject) => {
         const h = crypto.createHash('sha256');
         fs.createReadStream(f.path).on('data', (c) => h.update(c as Buffer)).on('end', () => resolve(h.digest('hex'))).on('error', reject);
       });
-      const out = await ingestMsu({ kb, tmpFile: f.path, sha256, filename: String(f.originalname || '') });
-      await appendAudit({ action: 'lifecycle.msu_uploaded', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: out });
-      res.status(201).json({ kb, ...out });
+      out = await ingestMsu({ kb, tmpFile: f.path, sha256, filename: String(f.originalname || '') });
     } catch (e: any) {
       try { fs.unlinkSync(f.path); } catch { /* already moved/indexed or gone */ }
       const msg = String(e?.message || e);
       if (/verif/i.test(msg)) return res.status(422).json({ error: msg.slice(0, 500) });
       res.status(400).json({ error: msg.slice(0, 500) });
     }
+    // BE-013: OUTSIDE the mapper above, on purpose. Inside it, a durable-append
+    // failure was reported as 400/422 "…could not be made durable", which reads
+    // as a bad upload rather than a retryable outage — and the bytes ARE ingested
+    // at that point, so the operator would re-upload 1.5 GB for a record that
+    // could not be written. Now a `VmrError` from the boundary reaches the
+    // global funnel with its own 503 DB_UNAVAILABLE. The upload itself is
+    // idempotent per (kb, sha256), so the retry converges.
+    await appendAudit({ action: 'lifecycle.msu_uploaded', targetType: 'msu', targetId: kb, actorId: user.id, afterJson: out });
+    res.status(201).json({ kb, ...out });
   });
 });

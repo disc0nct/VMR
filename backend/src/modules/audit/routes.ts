@@ -200,6 +200,38 @@ export async function appendAuditDurable(client: any, event: AuditEventInput): P
   const e: any = { ...event };
   // actorId has FK to User — only real cuid user ids stored (else null)
   if (e.actorId && !String(e.actorId).startsWith('cmt')) e.actorId = null;
+  // BE-013: normalise the OPTIONAL field to an explicit `null` before it is
+  // hashed, and for the same reason `targetId` and the JSON columns already are.
+  //
+  // THE DEFECT THIS FIXES, found by the suite this lane added and not by reading.
+  // A caller that OMITS `actorId` left `e.actorId === undefined`. The hash is
+  // taken over the in-memory object, and `JSON.stringify` DROPS a key whose value
+  // is `undefined`; the INSERT omits the column too, so the STORED row has
+  // `actorId: NULL`. The verifier then reads `null`, `chainPayload` emits
+  // `"actorId":null`, and the recomputed hash does not match the stored one. So
+  // every event written without an explicit actorId — which is most of them:
+  // `user.created`/`user.updated`/`user.deleted`, `device.created`, the whole
+  // system/telemetry vocabulary — made `GET /audit/verify` report
+  // `chainValid: false` on a platform nobody had tampered with. The chain was
+  // not forked and nothing was forged; the hash simply covered a payload shape
+  // the row did not have. Stale `device.created` rows in a reused test database
+  // reproduced it, and `write-durability.test.ts` now pins it: 20 interleaved
+  // appends with no actorId, 10 of them through the durable boundary, and the
+  // gate must report the chain intact.
+  //
+  // WHAT THIS IS NOT, because the first theory was wrong and the wrong theory
+  // nearly shipped a locking change to the core boundary. It looked like a chain
+  // FORK: `withDurableWrite` calls `appendAuditDurable` on its own transaction
+  // client rather than through `appendQueue`, so a durable-write transaction and
+  // a standalone append could in principle both read one head. Serializing the
+  // two paths (in `withDurableWrite`, outside the transaction, so it cannot
+  // deadlock on the write lock) changed the measurement by ZERO rows, and the
+  // "forks" that first appeared were an artifact of the test walking a whole
+  // table from a mid-chain seed. 20 interleaved appends produce 20 distinct
+  // prevHash values. That change was therefore REVERTED and `lib/db.ts` is
+  // untouched by this lane. The cross-process guarantee remains what it always
+  // was: the transaction-scoped advisory lock above, for Postgres.
+  if (e.actorId === undefined) e.actorId = null;
   if (!isSqliteUrl()) {
     // W3: two backend processes on Postgres could read the same chain head
     // and commit two rows with identical prevHash (fork). Serialize

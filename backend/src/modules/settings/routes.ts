@@ -292,10 +292,18 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   meta.apps[app] = { version, file: fileName };
   meta.syncedAt = new Date().toISOString();
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
-  try {
-    const a: any = await import('../audit/routes.js');
-    await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: installerBytes.length, sha256 } });
-  } catch {}
+  // BE-013: NOT swallowed any more. There is no transaction to put this in —
+  // the bytes and `packages-meta.json` are FILESYSTEM state, and a database
+  // transaction cannot share a fate with `fs.writeFileSync`. `withDurableWrite`
+  // here would be a ceremonial transaction holding no state, which is worse than
+  // no transaction because it reads like coverage. So the fail-closed shape is
+  // the message instead: the bytes ARE staged (they are what remediation pushes
+  // to the fleet), and the operator is told the RECORD of who staged them could
+  // not be made durable, so they retry. The retry is idempotent — same app and
+  // version resolve to the same file name and the same digest — so a 503 here
+  // converges instead of double-staging.
+  const a: any = await import('../audit/routes.js');
+  await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: installerBytes.length, sha256 } });
   res.json({ ok: true, app, version, file: fileName, sizeBytes: installerBytes.length, sha256 });
 }));
 
@@ -445,10 +453,16 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), asyncHandler(async (req
       }
       return res.status(401).json({ error: 'Fresh login required for fleet reset', code: 'AUTH_REQUIRED' });
     }
-    try {
-      const aPre: any = await import('../audit/routes.js');
-      await aPre.appendAudit({ action: 'system.reset_requested', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', confirm: 'RESET' } });
-    } catch {}
+    // BE-013: NOT swallowed. This is the INTENT record, and it is written before
+    // any delete runs, so refusing it refuses the WIPE — which is the fail-closed
+    // direction. Previously a failed append left a fleet reset that destroyed
+    // every device, finding, task and scan with nothing in the chain naming who
+    // asked for it, while the `system.reset` completion row (which IS inside the
+    // run's transaction) still reported a clean, attributable-looking wipe. The
+    // durable run below is unaffected: it still commits its own `system.reset`
+    // with the deletes.
+    const aPre: any = await import('../audit/routes.js');
+    await aPre.appendAudit({ action: 'system.reset_requested', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', confirm: 'RESET' } });
     let deleted: { devices: number; findings: number; tasks: number; scans: number };
     // P1 Task 13: the run is what the response reports, and it is durable. The
     // demo arm is unchanged in what it DOES and different only in what it
@@ -481,10 +495,14 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), asyncHandler(async (req
         deleted = { devices: devicesN, findings: findingsN, tasks: tasksN, scans: scansN };
       } catch (e) { return next(e); }
     }
-    try {
-      const a: any = await import('../audit/routes.js');
-      await a.appendAudit({ action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', deleted, durable: false } });
-    } catch {}
+    // DEMO MODE ONLY (reached only when `hasConfiguredDatabase()` is false, which
+    // is the condition `appendAudit` itself branches on). There is no durable
+    // chain to append to, so this cannot fail and the old `catch {}` was
+    // unreachable code rather than a swallowed loss. Left explicit so a reader
+    // does not have to re-derive that: on this arm the memory chain IS the chain,
+    // and the response already says `durable: false`.
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', deleted, durable: false } });
     res.json({ deleted, run: null, durable: false });
   } catch (e) { next(e); }
 }));
