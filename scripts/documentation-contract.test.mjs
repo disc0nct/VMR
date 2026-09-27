@@ -863,7 +863,19 @@ test('the findings ledger summary is derived from its per-row Status column', ()
     seen.set(r.id, r);
   }
 
-  const fixed = rows.filter((r) => /fixed/.test(r.status)).length;
+// A row counts as FIXED only when it claims to be. The negative lookbehind is
+// load-bearing, not decoration: `BE-036`'s status cell reads
+// `**ratcheted, not fixed** (ratchet `.` shipped; 372 sites remain)`, and a bare
+// `/fixed/` matches the substring INSIDE "not fixed" - so the row the ledger
+// itself says is not fixed was counted as fixed, and the whole P1 line was
+// derived from it. This check shipped that bug and a review pass caught it.
+//
+// The predicate must also accept the BARE `fixed` spelling (some cells are not
+// bolded), so anchoring on `**fixed**` is not the fix - it would silently drop
+// real rows instead, which is the same class of error pointing the other way.
+const CLAIMS_FIXED = /(?<!not )fixed/;
+
+  const fixed = rows.filter((r) => CLAIMS_FIXED.test(r.status)).length;
   const open = rows.length - fixed;
 
   // 1. The prose line. Its own wording is quoted so a reword cannot silently skip it.
@@ -905,7 +917,7 @@ test('the findings ledger summary is derived from its per-row Status column', ()
         `${sev}: the cell under the "${headCells[i]}" column is ${JSON.stringify(v)}, not a count`);
       return Number(v);
     };
-    const actualFixed = rows.filter((r) => r.sev === sev && /fixed/.test(r.status)).length;
+    const actualFixed = rows.filter((r) => r.sev === sev && CLAIMS_FIXED.test(r.status)).length;
     assert.equal(numAt(idxConfirmed), total, `${sev}: summary says ${numAt(idxConfirmed)} confirmed, rows contain ${total}`);
     assert.equal(numAt(idxOpen), total - actualFixed, `${sev}: summary says ${numAt(idxOpen)} open, rows contain ${total - actualFixed}`);
     assert.equal(numAt(idxFixed), actualFixed, `${sev}: summary says ${numAt(idxFixed)} fixed, rows contain ${actualFixed}`);
