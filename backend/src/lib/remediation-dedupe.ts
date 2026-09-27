@@ -1,5 +1,6 @@
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from './statuses.js';
 import { VmrError } from './errors.js';
+import { OPEN_TASK_STATUSES, isOpenTaskStatus } from './remediation-contract.js';
 
 /**
  * FE-002 - ONE rule for "may this finding get another remediation task?".
@@ -38,8 +39,22 @@ import { VmrError } from './errors.js';
  * closing the door on a genuine retry.
  */
 
-/** Task states that mean work is queued or running for this finding. */
-export const OPEN_TASK_STATUSES: readonly string[] = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
+/**
+ * Task states that mean work is queued or running for this finding.
+ *
+ * NOT declared here any more. This used to be a hand-typed
+ * `['pending_approval','scheduled','dispatched','executing']` in this file, and
+ * the console could not reach it (this module imports `VmrError`, i.e. server
+ * code), so the only way for the console to answer "does this finding already
+ * have work in flight?" was to spell the four literals out AGAIN - a fifth copy
+ * of a list the server owns. It is now declared once in
+ * `shared/remediation-contract.ts` (the console imports that directly) and
+ * MIRRORED into `lib/remediation-contract.ts` (the backend cannot import
+ * `shared/`), with the two set-compared by
+ * `frontend/lib/remediation-contract.contract.test.ts`. Re-exported here so
+ * every existing importer of this module is unchanged.
+ */
+export { OPEN_TASK_STATUSES, isOpenTaskStatus };
 
 /** Machine codes the refusals answer with (registered in lib/errors.ts). */
 export const DUPLICATE_OPEN_TASK_CODE = 'DUPLICATE_OPEN_TASK' as const;

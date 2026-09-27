@@ -27,6 +27,7 @@ import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js
 import {
   createTaskGuarded,
   duplicateTaskRefusal,
+  isOpenTaskStatus,
   OPEN_TASK_STATUSES,
   DUPLICATE_OPEN_TASK_CODE,
   type DuplicateRefusal,
@@ -894,8 +895,33 @@ remediationRouter.post('/bulk-create', asyncHandler(async (req: any, res) => {
       // Tenant guard (QA pass HIGH-1, TN2 class): queueing against another
       // tenant's device must not be possible through the bulk door.
       if (callerTenant && String(f.tenantId) !== String(callerTenant)) { skipped.push({ findingId: fid, reason: 'not in your tenant' }); continue; }
-      if ([...FINDING_OPERATOR_CLOSED].includes(String(f.status))) { skipped.push({ findingId: fid, reason: 'operator-closed finding' }); continue; }
-      if (!['open', 'triaged', 'in_progress', 'failed'].includes(String(f.status))) { skipped.push({ findingId: fid, reason: `status ${f.status}` }); continue; }
+      // ONE status gate for the bulk door, derived from the two classes the
+      // server declares: the operator's terminal decisions
+      // (`FINDING_OPERATOR_CLOSED`) and the already-proven-fixed class
+      // (`FINDING_VERIFIED`). That is exactly the pair
+      // `lib/remediation-dedupe.ts`'s `duplicateTaskRefusal` refuses on, so
+      // the two doors now agree.
+      //
+      // What this replaced, and why it mattered: a hand-typed
+      // `['open','triaged','in_progress','failed']` allowlist that sat ONE LINE
+      // below a `FINDING_OPERATOR_CLOSED` check it fully subsumed (all three
+      // operator-closed statuses are absent from that list), so the specific
+      // "operator-closed finding" reason could never fire and the specific
+      // check was dead code. The allowlist was also WRONG against the rest of
+      // the server: it refused `remediation_approved` — the status a finding
+      // sits in precisely when it has been approved and still needs the patch —
+      // while `POST /remediations` accepted it. The same finding, bulk vs
+      // single, produced opposite answers.
+      //
+      // No status weakens: `in_progress` and `failed` stay eligible (a failed
+      // patch is the legitimate re-run `remediation-dedupe.ts` documents, and
+      // `in_progress` still meets the open-task check below), and the only
+      // behaviour that changes is that `remediation_approved` is no longer
+      // refused — which is what "keep bulk behaviour consistent with the single
+      // create" means. The refusal keeps naming the operator decision, because
+      // the closed check runs first and returns its own text.
+      if (FINDING_OPERATOR_CLOSED.includes(String(f.status))) { skipped.push({ findingId: fid, reason: 'operator-closed finding' }); continue; }
+      if (FINDING_VERIFIED.includes(String(f.status))) { skipped.push({ findingId: fid, reason: `already ${String(f.status)}` }); continue; }
       let ev: any = {};
       try { ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson || '{}') : (f.evidenceJson || {}); } catch { ev = {}; }
       if (ev?.os || ev?.lifecycle) { skipped.push({ findingId: fid, reason: 'OS-level finding - use the KB remediation flow (findings detail)' }); continue; }
@@ -1278,7 +1304,7 @@ remediationRouter.post('/', asyncHandler(async (req, res) => {
     // response: this branch RETURNS to the route, which sends the answer.
     if (findingId) {
       const openMem = ((remediationRouter as any).memoryTasks as any[]).find(
-        (t) => t?.findingId === findingId && OPEN_TASK_STATUSES.includes(String(t?.status)),
+        (t) => t?.findingId === findingId && isOpenTaskStatus(t?.status),
       );
       if (openMem) {
         outcomeState.refused = memoryDuplicateRefusal(String(findingId), openMem);
@@ -2422,7 +2448,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // H1 race: unconditional update here let a concurrent cancel lose — the
   // write below would stomp status back to 'dispatched'. CAS on non-terminal
   // only (re-dispatch of dispatched stays allowed; terminal/cancelled do not).
-  const DISPATCH_NON_TERMINAL = [...OPEN_TASK_STATUSES];
+  const DISPATCH_NON_TERMINAL: string[] = [...OPEN_TASK_STATUSES];
   // AG-001: a task still in a dispatchable state goes through the FULL store
   // sequence (reserve a nonce attempt, sign, persist the redacted projection,
   // CAS the claim). A re-dispatch of an already-`dispatched`/`executing` row
@@ -2464,7 +2490,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   } else if (where === 'memory') {
     const mem: any[] = (remediationRouter as any).memoryTasks || [];
     const m = mem.find((x: any) => x.id === task.id);
-    if (m && DISPATCH_NON_TERMINAL.includes(String(m.status))) {
+    if (m && isOpenTaskStatus(m.status)) {
       Object.assign(m, { windowId: effectiveWindowId, status: 'dispatched', rollbackJson, updatedAt: new Date().toISOString() });
       updated = m;
     }
@@ -3036,7 +3062,7 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   // intent back to success/failed. A lost claim re-reads for an honest 409
   // with the late result kept for forensics; the winner's side effects
   // (finding promotion, breaker feed) already ran, so this path returns.
-  const RESULT_LIVE = [...OPEN_TASK_STATUSES];
+  const RESULT_LIVE: string[] = [...OPEN_TASK_STATUSES];
   let updated: any = null;
   if (where === 'db' && await isDbAvailable()) {
     try {
@@ -3050,7 +3076,7 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   } else if (where === 'memory') {
     const mem: any[] = (remediationRouter as any).memoryTasks || [];
     const m = mem.find((x: any) => x.id === task.id);
-    if (m && RESULT_LIVE.includes(String(m.status))) {
+    if (m && isOpenTaskStatus(m.status)) {
       Object.assign(m, { resultJson, status, updatedAt: new Date().toISOString() });
       updated = m;
     }

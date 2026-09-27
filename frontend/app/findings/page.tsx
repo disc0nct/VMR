@@ -72,6 +72,11 @@ import {
   isOperatorClosedFindingStatus,
   isSettledFindingStatus,
 } from "../../lib/finding-status";
+import {
+  canCreateRemediationForFinding,
+  remediationTaskSource,
+  type RemediationTaskSource,
+} from "../../lib/remediation-eligibility";
 
 
 type Filters = {
@@ -408,7 +413,14 @@ export default function FindingsPage() {
   const [fetchError, setFetchError] = useState("");
 
   const canTriage = can("triage");
-  const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
+  // The ROLE half only. Whether a given ROW may be remediated is the predicate's
+  // question, and the old `canRemediate` was used as the whole answer, so every
+  // row in the queue offered an enabled Remediate regardless of its status —
+  // including `verified_fixed` and `in_progress`, which the server refuses by
+  // name (`FINDING_NOT_REMEDIABLE`). Kept for the two surfaces that genuinely
+  // have no single finding in hand (the BULK toolbar and the KB modal), never
+  // for a row.
+  const canRemediate = can("approve");
   const [remMsg, setRemMsg] = useState("");
   // Single-flight remediate (dashboard remPendingId / remediations busyId
   // pattern): double-clicks must not queue duplicate tasks.
@@ -727,6 +739,132 @@ export default function FindingsPage() {
     return cve ? `${cve} on ${hostOf(f)}` : hostOf(f);
   };
 
+  // ── Remediation eligibility ────────────────────────────────────────────
+  //
+  // The queue asks ONE predicate for every row action, so a row, the detail
+  // drawer and the dashboard cannot answer "may this be remediated?" three
+  // different ways (lib/remediation-eligibility.ts).
+  //
+  // The queue itself holds NO task list, so it passes no source and the
+  // predicate reports the live-task question as `unknown` — which is the truth
+  // and is deliberately NOT a clearance: `GET /findings` carries no task state
+  // at all, so "no open task" is not a fact this page could read. The server
+  // answers it authoritatively and names the task in its refusal.
+  //
+  // The DRAWER is different, and honestly so: `GET /findings/:id` returns
+  // `linkedTasks` from an UNBOUNCED read of that one finding's tasks — no
+  // limit, no offset — so the list it returns is the finding's whole task
+  // history, and `total === length` is a fact rather than an assumption. That
+  // is the one place on this page where the open-task rule can actually be
+  // evaluated, and it is built from what the server sent. The memo itself lives
+  // next to the `linkedTasks` state it reads, below.
+  const eligibilityFor = (f: any, source: RemediationTaskSource | null = null) =>
+    canCreateRemediationForFinding(f, role, source);
+
+  /**
+   * The drawer's Remediate control for the SELECTED finding.
+   *
+   * Same predicate as the row, and the ONE place on this page that can also ask
+   * the live-task question: `linkedTaskSource` is built from the per-finding
+   * read (unbounded, so complete) rather than from the queue's own paginated
+   * list. That is why a finding with a task already waiting for approval is
+   * refused HERE with the task named, while the same finding's queue row — which
+   * has no task list to read — offers the control and lets the server refuse.
+   * Both are honest; only one of them had the evidence.
+   */
+  const selectedDrawerRemediationAction = () => {
+    const f = selected;
+    if (!f) return null;
+    const osRow = !!f?.evidenceJson?.os;
+    const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
+    if (osRow && !osPatchable) {
+      return unavailableAction({
+        label: "OS upgrade",
+        reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+        icon: <ArrowUpCircle size={14} className="shrink-0" />,
+      });
+    }
+    const elig = eligibilityFor(f, linkedTaskSource);
+    if (!elig.allowed) {
+      return unavailableAction({
+        label: osRow ? "OS upgrade" : "Remediate",
+        reason: elig.reason,
+        icon: osRow ? <ArrowUpCircle size={14} className="shrink-0" /> : <Wrench size={14} className="shrink-0" />,
+      });
+    }
+    if (osRow) {
+      return (
+        <Tooltip>
+          <Button variant="secondary" size="sm" onPress={() => { setKbPrompt(f); }}><Package size={14} className="shrink-0" />Remediate KB…</Button>
+          <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${f?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${f?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
+        </Tooltip>
+      );
+    }
+    return (
+      <Button variant="secondary" size="sm" onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
+        <Wrench size={14} className="shrink-0" />Remediate
+      </Button>
+    );
+  };
+
+  /**
+   * The row's Remediate cell, in one renderer.
+   *
+   * It used to be an inline four-way ternary whose gate was `canRemediate` for
+   * the whole thing, which is why an `in_progress` or `verified_fixed` row in a
+   * 400-row queue carried a live Remediate button: the gate only ever asked
+   * whether the READER was allowed, never whether the ROW could be worked.
+   *
+   * Order inside the cell, and it is not arbitrary: an end-of-life OS is
+   * unpatchable by any Windows update, which is a fact about the CVE's fix and
+   * the most useful thing to tell an operator, so it is stated before the
+   * eligibility gate rather than after it. Everything else asks the predicate.
+   */
+  const remediationRowAction = (f: any) => {
+    const subject = actionSubject(f);
+    const osRow = !!f?.evidenceJson?.os;
+    const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
+    if (osRow && !osPatchable) {
+      return unavailableAction({
+        label: "OS upgrade for",
+        subject,
+        reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+        variant: "ghost",
+        iconOnly: true,
+        icon: <ArrowUpCircle size={14} />,
+      });
+    }
+    const elig = eligibilityFor(f);
+    if (!elig.allowed) {
+      return unavailableAction({
+        label: osRow ? "Remediate knowledge base for" : "Remediate",
+        subject,
+        reason: elig.reason,
+        variant: "ghost",
+        iconOnly: true,
+        icon: osRow ? <ArrowUpCircle size={14} /> : <Wrench size={14} />,
+      });
+    }
+    if (osRow) {
+      return (
+        <Tooltip>
+          <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate knowledge base for ${subject}`} onPress={() => { setKbPrompt(f); }}>
+            <Package size={14} />
+          </Button>
+          <Tooltip.Content>Remediate KB…</Tooltip.Content>
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip>
+        <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate ${subject}`} onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
+          <Wrench size={14} />
+        </Button>
+        <Tooltip.Content>Remediate</Tooltip.Content>
+      </Tooltip>
+    );
+  };
+
   // Grouping runs over the WHOLE accumulation (not one server page), so a
   // package split across fetch boundaries still collapses into one group.
   // Flat view skips grouping entirely (tree still built — countCollapsedRows
@@ -841,6 +979,32 @@ export default function FindingsPage() {
   // instead of breaking.
   const [linkedTasks, setLinkedTasks] = useState<any[] | null>(null);
   const [linkedLoading, setLinkedLoading] = useState(false);
+  // The selected finding's id, as a plain value.
+  const selectedId: string | null = selected?.id ? String(selected.id) : null;
+  // The drawer's task source. `total` is this list's OWN length because the
+  // server read every task for this one finding with no limit — so the coverage
+  // check the predicate applies is satisfied by a fact, not by an assumption.
+  // `null` while the read is in flight or failed, which the predicate reports
+  // as `openTask: "unknown"` rather than as a clearance.
+  //
+  // Deliberately NOT wrapped in `useMemo`. It is a map over ONE finding's task
+  // history (a handful of rows) and it is read once, inside the drawer's
+  // render; a manual memo here drew a `react-hooks/preserve-manual-memoization`
+  // ERROR from the React Compiler lint ("existing memoization could not be
+  // preserved") because the value is a conditional. The compiler memoizes it
+  // on its own, so the manual wrapper was cost without benefit.
+  const linkedTaskSource = remediationTaskSource(
+    linkedTasks === null || !selectedId
+      ? null
+      : {
+          // Rows carry {id,status,action,updatedAt}; the predicate matches on
+          // findingId, which this per-finding read already scopes for us, so it
+          // is stamped from the request that fetched them rather than restated
+          // from each row.
+          tasks: linkedTasks.map((t: any) => ({ id: t?.id, status: t?.status, findingId: selectedId })),
+          total: linkedTasks.length,
+        },
+  );
   useEffect(() => {
     if (!selected?.id) { setLinkedTasks(null); return; }
     const embedded = (selected as any).linkedTasks;
@@ -1396,6 +1560,20 @@ export default function FindingsPage() {
                   <ButtonGroup>
                     {can("approve") ? (
                       <>
+                        {/* BULK is deliberately NOT pre-filtered by the
+                            eligibility predicate, and the reason is the one
+                            this whole task is about: `checked` is a set of ids
+                            that can span server pages, so the rows this page
+                            holds are not a source that CONTAINS the
+                            selection. Filtering it would compute eligibility
+                            over a subset and present the answer as if it were
+                            about the selection - the defect a sibling lane hit
+                            exporting KEV from `GET /findings` capped at 500.
+                            The server is the authority per row:
+                            `/remediations/bulk-create` applies the same
+                            canonical closed-status rule per finding and
+                            returns each refusal in `skipped[]`, which
+                            `bulkRemediate` already prints with its reason. */}
                         <Button variant="secondary" size="sm" isPending={bulkBusy} onPress={bulkRemediate}><Wrench size={14} className="shrink-0" />Remediate</Button>
                         <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}><EyeOff size={14} className="shrink-0" />Dismiss</Button>
                       </>
@@ -1656,31 +1834,7 @@ export default function FindingsPage() {
                                 ) : (
                                   unavailableAction({ label: "Triage", subject: actionSubject(f), reason: "Requires Analyst+", variant: "ghost", iconOnly: true, icon: <Tag size={14} /> })
                                 )}
-                                  {f?.evidenceJson?.os ? (
-                                    f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                                      canRemediate ? (
-                                        <Tooltip>
-                                          <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate knowledge base for ${actionSubject(f)}`} onPress={() => { setKbPrompt(f); }}>
-                                            <Package size={14} />
-                                          </Button>
-                                          <Tooltip.Content>Remediate KB…</Tooltip.Content>
-                                        </Tooltip>
-                                      ) : (
-                                        unavailableAction({ label: "Remediate knowledge base for", subject: actionSubject(f), reason: "Requires Operator+", variant: "ghost", iconOnly: true, icon: <ArrowUpCircle size={14} /> })
-                                      )
-                                    ) : (
-                                      unavailableAction({ label: "OS upgrade for", subject: actionSubject(f), reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.", variant: "ghost", iconOnly: true, icon: <ArrowUpCircle size={14} /> })
-                                    )
-                                   ) : canRemediate ? (
-                                   <Tooltip>
-                                     <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate ${actionSubject(f)}`} onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
-                                       <Wrench size={14} />
-                                     </Button>
-                                     <Tooltip.Content>Remediate</Tooltip.Content>
-                                   </Tooltip>
-                                 ) : (
-                                   unavailableAction({ label: "Remediate", subject: actionSubject(f), reason: "Requires Operator+", variant: "ghost", iconOnly: true, icon: <Wrench size={14} /> })
-                                 )}
+                                  {remediationRowAction(f)}
                                  <Tooltip>
                                    <Button isIconOnly variant="ghost" size="sm" aria-label={`Evidence for ${actionSubject(f)}`} onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button>
                                    <Tooltip.Content>Evidence</Tooltip.Content>
@@ -1870,24 +2024,7 @@ export default function FindingsPage() {
                 ) : (
                   unavailableAction({ label: "Triage", reason: "Requires Analyst+", variant: "primary", icon: <Tag size={14} className="shrink-0" /> })
                 )}
-                  {selected?.evidenceJson?.os ? (
-                    selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                      canRemediate ? (
-                        <Tooltip>
-                          <Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); } }}><Package size={14} className="shrink-0" />Remediate KB…</Button>
-                          <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
-                        </Tooltip>
-                      ) : (
-                        unavailableAction({ label: "OS upgrade", reason: "Requires Operator+", icon: <ArrowUpCircle size={14} className="shrink-0" /> })
-                      )
-                    ) : (
-                      unavailableAction({ label: "OS upgrade", reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.", icon: <ArrowUpCircle size={14} className="shrink-0" /> })
-                    )
-                  ) : canRemediate ? (
-                    <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)} isPending={!!selected && remBusyId === selected.id} isDisabled={remBusyId !== null}><Wrench size={14} className="shrink-0" />Remediate</Button>
-                 ) : (
-                   unavailableAction({ label: "Remediate", reason: "Requires Operator+", icon: <Wrench size={14} className="shrink-0" /> })
-                 )}
+                  {selectedDrawerRemediationAction()}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>}
                 {/* Detector findings track OS end of life, not a patchable CVE —
                     route the operator to the Lifecycle page for an exception. */}

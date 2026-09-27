@@ -37,6 +37,8 @@ import {
   ATTESTATION_DEVICE,
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
+  isOpenTaskStatus,
+  OPEN_TASK_STATUSES,
   RESULT_ATTESTATIONS,
   RESULT_PROOF_EVIDENCE_FIELDS,
   asResultAttestation,
@@ -60,6 +62,35 @@ describe("contract: the server mirror and the shared declaration agree", () => {
   it("RESULT_ATTESTATIONS is the same closed vocabulary on both sides", () => {
     expect([...server.RESULT_ATTESTATIONS]).toEqual([...shared.RESULT_ATTESTATIONS]);
     expect([...RESULT_ATTESTATIONS]).toEqual([...shared.RESULT_ATTESTATIONS]);
+  });
+
+  it("OPEN_TASK_STATUSES is the same open-task class on all three sides", () => {
+    // The console's remediation-eligibility rule asks "is there already work in
+    // flight for this finding?" by asking this list. If the server mirror and
+    // the shared declaration drift, the console starts answering the server's
+    // DUPLICATE_OPEN_TASK question with a DIFFERENT set of states - silently,
+    // because both lists are four plausible-looking status strings.
+    expect([...server.OPEN_TASK_STATUSES]).toEqual([...shared.OPEN_TASK_STATUSES]);
+    expect([...OPEN_TASK_STATUSES]).toEqual([...shared.OPEN_TASK_STATUSES]);
+    // A non-vacuity floor: an emptied list would satisfy the three
+    // set-comparisons above.
+    expect(OPEN_TASK_STATUSES.length).toBeGreaterThan(0);
+  });
+
+  it("the open-task predicate agrees on both sides, for every task status there is", () => {
+    // Every status the server can put on a task, plus a junk value: the two
+    // implementations must classify identically, not merely hold equal arrays.
+    const everyStatus = [
+      "pending_approval", "scheduled", "dispatched", "executing",
+      "success", "failed", "rejected", "cancelled", "rolled_back", "verified", "", "nonsense",
+    ];
+    for (const status of everyStatus) {
+      expect(server.isOpenTaskStatus(status), `server classification of ${status}`).toBe(isOpenTaskStatus(status));
+    }
+    // And the class is what the server's own guard means by "open".
+    expect(isOpenTaskStatus("pending_approval")).toBe(true);
+    expect(isOpenTaskStatus("success")).toBe(false);
+    expect(isOpenTaskStatus(undefined)).toBe(false);
   });
 
   it("the dry-run refusal code, message and status agree", () => {
