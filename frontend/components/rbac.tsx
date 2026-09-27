@@ -26,8 +26,22 @@ export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Audi
 // - EVERY role array is written ASCENDING by privilege
 //   (Viewer < Auditor < Analyst < Operator < TenantAdmin < SuperAdmin), so
 //   entries[0] is the minimum role. That ordering is what MIN_ROLE_FOR reads,
-//   and rbac.test.ts asserts it, so a descending entry cannot quietly make a
+//   and app/p2-batch.test.tsx asserts it (every row must ALLOW the role it
+//   names as its minimum), so a descending entry cannot quietly make a
 //   "Requires X" string name the wrong role again.
+//
+// PAGE READ GATES are rows of this same table, not a second mechanism: the nav
+// used to carry a `roles: [...]` array per entry — ten of them, two of them
+// spelled out as copies of the same four-role array, and a third copy inside
+// the Posture page — so "may this role see this page" had three answers and
+// nothing that could catch them disagreeing. Every row below is either a
+// MIRROR of a backend read gate (the comment names the route and the gate it
+// carries) or a stated CONSOLE POLICY that is deliberately NARROWER than the
+// backend. The distinction is load-bearing: a mirror row that drifts from the
+// route is a bug, a policy row that "drifts" is a decision somebody changed on
+// purpose. `nav-backend-contract.test.ts` reads the route files and checks each
+// row in the direction that matters (the console is never WIDER than the
+// server), and set-compares the two mirror rows in both directions.
 const PERM_MAP: Record<string, string[]> = {
   triage: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   approve: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
@@ -86,6 +100,68 @@ const PERM_MAP: Record<string, string[]> = {
   // allowed. `settings-permissions.test.tsx` carries the test that names this
   // reason, so a later reader does not "fix" it into a denial.
   trigger_scan: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+
+  // ── Page read gates ───────────────────────────────────────────────────
+  // `view_lifecycle` is a MIRROR. lifecycle/routes.ts: every lifecycle-DATA GET
+  // on lifecycleRouter — `/` (:29), `/releases` (:57), `/feed` (:92),
+  // `/summary` (:111), `/horizons` (:187), `/kb-lookup/:cveId` (:242) and
+  // `/exceptions` (:483) — carries `requireRole('SuperAdmin','TenantAdmin',
+  // 'Operator','Analyst')`, four of them spelled out and three through
+  // `READ_ROLES` (:74) which is that same four-role set. So a GET from an
+  // Auditor or a Viewer 403s, and this is the one nav page whose gate is a
+  // real mirror of a backend read gate rather than a console policy. (The
+  // nav comment that used to sit above the role arrays made exactly this
+  // claim; the contract test now CHECKS it instead of repeating it.)
+  //
+  // NOT "every GET on the router": the MSU transfer's `/kb-fetch/job/:jobId`
+  // and `/kb-fetch/:kb` (:609, :624) are `requireRole(...WRITE_ROLES)` against
+  // lifecycle's OWN WRITE_ROLES (:286 — SuperAdmin/TenantAdmin/Operator, no
+  // Analyst), because they report air-gap job progress rather than lifecycle
+  // data. They are NARROWER, so showing the page to an Analyst is not a hole;
+  // nav-backend-contract.test.ts asserts that direction and names them.
+  view_lifecycle: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+
+  // The three rows below are CONSOLE POLICY, not mirrors, and they are
+  // DELIBERATELY NARROWER than the server. Verified: none of the three reads
+  // carries a role gate at all — `GET /policies` (policy/routes.ts:21),
+  // every GET on integrationRouter (integration/routes.ts, first at :73), and
+  // settingsRouter's reads (settings/routes.ts:73 `use('/', authRequired)`
+  // then `GET /` at :75 with no requireRole) all answer ANY authenticated
+  // role, so the server would have served an Auditor all three.
+  //
+  // They stay hidden because each is a CONFIGURATION CONSOLE whose every
+  // control is a write — create/edit/delete/trigger on a policy, dispatch /
+  // webhook / provider-test on an integration, `PUT /settings`
+  // (`manage_settings`, SuperAdmin) on settings — and a read-only role would
+  // get a page of values it cannot change and no action to take. The
+  // read-only console is the pages that carry read VALUE: Dashboard,
+  // Findings, Remediations, Posture, Devices, Scans, Reports, Audit.
+  //
+  // So these rows are a decision, and a reader who disagrees changes THEM —
+  // one row each — instead of re-inventing a role array at the call site,
+  // which is the defect that produced ten `roles:` entries in the nav and a
+  // second copy of this four-role array in the Posture page. The test
+  // "a read-only page the server would serve is a stated policy, and the
+  // stated policy names the narrower console" in shell-nav-gates.test.tsx
+  // exists so this is not later "corrected" into a claim about the backend.
+  view_policies: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  view_integrations: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  view_settings: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+
+  // The four POSTs the Posture page makes — `/posture/devices/:id/
+  // audit-request` (:166), `/posture/devices/:id/remediations` (:311),
+  // `/posture/remediations/:id/approve` (:385) and `/reject` (:460) —
+  // carry NO route-level requireRole (posture/routes.ts imports no
+  // requireRole at all), so the gate is main.ts's WRITE_ROLES global write
+  // gate: Analyst+, the same answer `trigger_scan` records for the same
+  // reason. The page used to compute this as `is(...["SuperAdmin",
+  // "TenantAdmin","Analyst","Operator"])` — a hand-written second copy of
+  // the backend's own WRITE_ROLES list — and its read-only copy then read
+  // "requires Operator+", naming the WRONG minimum for the only two roles
+  // that could ever see it (an Analyst may act; the page just never said so).
+  // Analyst is the minimum, so that is what minRoleFor returns and what the
+  // explanation beside the refused control is now built from.
+  posture_remediate: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
 };
 
 /** Pure (hook-free) permission check shared by useRole() and AuthProvider. */
@@ -94,6 +170,29 @@ export function roleCan(role: string | null | undefined, action: string): boolea
   const allowed = PERM_MAP[action];
   if (!allowed) return false; // fail closed: unknown actions are denied
   return allowed.includes(role);
+}
+
+/**
+ * The ONE answer to "may this role have the page behind `action`".
+ *
+ * `action === null` is a REAL answer, not a missing one: it says the backend
+ * puts no route-level role gate on that page's reads, so every authenticated
+ * role may have it. An UNKNOWN action name is the opposite case and falls
+ * through to roleCan, which fails closed — so a typo in a nav entry HIDES a
+ * page rather than exposing it, and `roleCan` alone cannot tell the two cases
+ * apart, which is exactly why the nav needs this name for the first one.
+ *
+ * It exists because the question had three answers: a `roles: [...]` array per
+ * nav entry (ten of them, two of them spelled out as copies of the same
+ * four-role array), a third copy of that array inside the Posture page, and
+ * `can("create_user")` on the Users entry. Nothing compared them, so a
+ * permission change in PERM_MAP moved the Users entry and left the other ten
+ * exactly where they were.
+ */
+export function canViewPage(role: string | null | undefined, action?: string | null): boolean {
+  if (!role) return false; // not signed in: no page is anybody's
+  if (action === null || action === undefined) return true; // ungated read
+  return roleCan(role, action); // unknown action => fail closed
 }
 
 /**
@@ -161,12 +260,13 @@ export function useCapability(action: string): Capability {
  * IMPORTANT: all hooks here are unconditional — a conditional early return
  * between hooks crashes React ("Rendered fewer hooks than expected").
  */
-export function useRole(): { role: Role; can: (action: string) => boolean; is: (...roles: string[]) => boolean; loaded: boolean } {
+export function useRole(): { role: Role; can: (action: string) => boolean; canPage: (action?: string | null) => boolean; is: (...roles: string[]) => boolean; loaded: boolean } {
   const { user, loaded } = useAuth();
   const role = (user?.role as Role) ?? null;
   const can = useCallback((action: string): boolean => roleCan(role, action), [role]);
+  const canPage = useCallback((action?: string | null): boolean => canViewPage(role, action), [role]);
   const is = useCallback((...roles: string[]) => !!role && roles.includes(role), [role]);
-  return { role, can, is, loaded } as any;
+  return { role, can, canPage, is, loaded } as any;
 }
 
 export function RoleGate({ action, roles, children, fallback }: { action?: string; roles?: string[]; children: React.ReactNode; fallback?: React.ReactNode }) {

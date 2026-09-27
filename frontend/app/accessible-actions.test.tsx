@@ -48,6 +48,7 @@ import { Button as HeroButton, Switch, Table, Tooltip } from "@heroui/react";
 import * as a11y from "../lib/a11y-model";
 import { createHookHost, childrenOf, findNode, installDomStub, nodeText, treeHasText, walk } from "../lib/hook-host";
 import { QueryParamsReader } from "../lib/filter-query";
+import { minRoleFor } from "../components/rbac";
 import { Button as UiButton } from "../components/ui";
 
 /* ------------------------------------------------------------------ *
@@ -714,6 +715,11 @@ describe("FE-010 — the posture page names the check and host behind each row a
     // The bare "read-only" span it used to paint was the same word in every
     // row's Actions cell and named neither the row nor the way out.
     expect(treeHasText(host.tree(), /read-only SSH-1234 on WIN-EOL-01/)).toBe(true);
-    expect(treeHasText(host.tree(), /requires Operator\+/)).toBe(true);
+    // The minimum is read from the table rather than spelled out here, because
+    // the hand-written "requires Operator+" this used to assert was FALSE:
+    // every POST the posture page makes is a plain write-gated POST, so the
+    // server's minimum is an ANALYST (see PERM_MAP.posture_remediate). A
+    // literal here is a fourth copy of the same fact; `minRoleFor` cannot drift.
+    expect(treeHasText(host.tree(), new RegExp(`Requires ${minRoleFor("posture_remediate")} role`))).toBe(true);
   });
 });

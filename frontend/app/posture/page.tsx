@@ -13,11 +13,9 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { fmtDateTime, timeAgo } from "../../components/format";
-import { useRole } from "../../components/rbac";
+import { useCapability } from "../../components/rbac";
 import { fetchApi, fetchRaw } from "../../components/api";
 
-
-const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
 
 /**
  * FE-010 / FE-007: the name a screen reader announces for a row action.
@@ -99,8 +97,18 @@ type ActionResult = { status: "success" | "warning" | "danger"; message: string 
 const LOAD_FAILED_MSG = "Failed to load posture data. Check the API and retry.";
 
 export default function PosturePage() {
-  const { is } = useRole();
-  const canAct = is(...OPS);
+  // The one gate, and the one sentence, from PERM_MAP. This used to be
+  // `is(...["SuperAdmin","TenantAdmin","Analyst","Operator"])` — a hand-written
+  // second copy of the backend's own WRITE_ROLES list, the same four-role
+  // array the nav carried — plus a hand-written "requires Operator+" beside
+  // every refused control, which named the WRONG minimum for the only two
+  // roles that could ever read it: an Analyst may act here (every POST this
+  // page makes is a plain write-gated POST), so the copy would have told an
+  // Auditor that an Operator is needed when an Analyst is enough. `reason` is
+  // "" while the action is allowed, so the refusal sentence can never be
+  // drawn beside a control the current role may actually use.
+  const postureRemediate = useCapability("posture_remediate");
+  const canAct = postureRemediate.allowed;
   const [devices, setDevices] = useState<any[]>([]);
   const [skippedHosts, setSkippedHosts] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
@@ -449,7 +457,7 @@ export default function PosturePage() {
                         {busy === `audit:${d.deviceId}` ? "Requested..." : "Run audit now"}
                       </Button>
                     ) : (
-                      <span className="text-2xs text-text-muted">{rowActionLabel("read-only", d.hostname)} — requires Operator+</span>
+                      <span className="text-2xs text-text-muted">{rowActionLabel("read-only", d.hostname)} — {postureRemediate.reason}</span>
                     )}
                   </div>
                 </div>
@@ -678,7 +686,7 @@ export default function PosturePage() {
                                  screen-reader user nothing: not which row, and
                                  not what would unlock it. */
                               <span className="text-2xs text-text-muted">
-                                {rowActionLabel("read-only", `${f.checkId} on ${f.hostname}`)} — requires Operator+
+                                {rowActionLabel("read-only", `${f.checkId} on ${f.hostname}`)} — {postureRemediate.reason}
                               </span>
                             )}
                           </Table.Cell>
