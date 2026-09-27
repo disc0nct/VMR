@@ -42,6 +42,45 @@ export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Audi
 // purpose. `nav-backend-contract.test.ts` reads the route files and checks each
 // row in the direction that matters (the console is never WIDER than the
 // server), and set-compares the two mirror rows in both directions.
+//
+// ── The two user-management rows, and the one array they share ──────────────
+//
+// User management (backend/src/modules/users/routes.ts). The WHOLE router is
+// ONE `requireRole('SuperAdmin')` — read the roster, create an account, change a
+// role, disable one, delete one — so all five are the same question today and
+// get the same answer. TWO NAMES on one array, on purpose: they must not be
+// able to drift apart, and they must be able to DIVERGE later, because a READ
+// is not a CREATE.
+//
+//   manage_users  — the console gate: may this role open user management at all
+//   create_user   — may this role mint an account (also the /users nav item,
+//                   via action="create_user" in components/shell.tsx)
+//
+// P0 / BE-052: `create_user` was declared here and consulted by NOTHING. The
+// users page gated on `auth.isSuperAdmin` — a hand-written
+// `user?.role === "SuperAdmin"` literal in components/auth.tsx — in four
+// places. That is the restated-expression defect from the other direction: not
+// a duplicated rule but an UNUSED one, which is harder to notice than a copy,
+// because a grep for the rule finds it and reads as coverage. `manage_users`
+// exists because "may this role read the directory" and "may this role mint an
+// account" are the two questions the console actually asks, and the server
+// answers both the same way today.
+//
+// Why the backend's single gate does not mean ONE key here: if `GET /users`
+// were ever relaxed so a tenant admin could read their own directory while only
+// a SuperAdmin could create, `create_user` is the entry that has to move and
+// `manage_users` is the entry that has to stay. Collapsing them under the word
+// "create" would make that split inexpressible, and an inexpressible split
+// becomes a hidden control the server would have allowed — the mirror image of
+// the defect this file exists to remove.
+//
+// Nothing here mutates a role list: `roleCan` only reads and `MIN_ROLE_FOR` is
+// derived from it, so both keys sharing one instance is safe by construction.
+// `nav-backend-contract.test.ts` set-compares BOTH rows against the real
+// `usersRouter.use('/', …, requireRole(…))` registration in both directions, so
+// a divergence here is a named failure rather than a silent drift.
+const USERS_ROLES: string[] = ["SuperAdmin"];
+
 const PERM_MAP: Record<string, string[]> = {
   triage: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   approve: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
@@ -57,7 +96,13 @@ const PERM_MAP: Record<string, string[]> = {
   // `triage`, so no role's permissions change: this is a table that finally
   // describes what the page was already doing.
   reopen: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
-  create_user: ["SuperAdmin"],
+  // P0 / BE-052 — see USERS_ROLES above. `manage_users` is the page gate the
+  // users console asks (may this role open user management at all), and
+  // `create_user` is the Create form's gate AND the /users nav item. Both rows
+  // are MIRRORS of the one `requireRole('SuperAdmin')` the whole users router
+  // carries, and nav-backend-contract.test.ts set-compares both against it.
+  manage_users: USERS_ROLES,
+  create_user: USERS_ROLES,
   rollback: ["Operator", "TenantAdmin", "SuperAdmin"],
   delete_device: ["Operator", "TenantAdmin", "SuperAdmin"],
   view_audit: ["Auditor", "Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
@@ -210,6 +255,7 @@ export const ACTION_LABEL: Record<string, string> = {
   create_policy: "Create policy",
   delete_policy: "Delete policy",
   create_user: "Create user",
+  manage_users: "Manage user accounts",
   rollback: "Roll back remediation",
   delete_device: "Delete device",
   view_audit: "View the audit trail",
@@ -229,6 +275,7 @@ export const ACTION_DOES: Record<string, string> = {
   create_policy: "adds a policy that starts applying to every host in the fleet on the next evaluation",
   delete_policy: "removes the policy, so the fleet stops obeying it",
   create_user: "adds an account that can sign in to this console",
+  manage_users: "reads every account in this console, and can change a role, disable one or delete it",
   rollback: "orders the host to reinstall the version it was patched away from",
   delete_device: "removes the device and every finding recorded against it",
   view_audit: "reads the audit trail, which every role may already do",
