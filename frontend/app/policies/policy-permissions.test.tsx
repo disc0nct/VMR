@@ -34,7 +34,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../../lib/hook-host";
-import { capabilityFor, roleCan } from "../../components/rbac";
+import { capabilityFor, roleCan, ACTION_DOES } from "../../components/rbac";
 
 const USER = vi.hoisted(() => ({ current: { email: "operator@vmr.local", role: "Operator" } }));
 vi.mock("../../components/auth", () => ({
@@ -80,9 +80,20 @@ function writes(): string[] {
     .map((c) => `${(c[1] as any).method} ${String(c[0])}`);
 }
 
-/** The per-row delete control. Absent for a permitted role, present-but-inert otherwise. */
+/**
+ * The per-row delete control. Absent for a permitted role, present-but-inert
+ * otherwise.
+ *
+ * FE-010: it is addressed by a PREFIX, because the control's accessible name
+ * changed. It used to be `aria-label="Delete"` — one announcement repeated once
+ * per policy, which for a screen-reader user is a list of identical buttons
+ * naming nothing — and the refused branch went through `unavailableAction`,
+ * whose whole point is to put the subject in the name. Both branches now say
+ * `Delete policy <name>`; the exact string is asserted from the page's own row
+ * name below, so this is a prefix match and not a second copy of it.
+ */
 function deleteControl(host: any): any {
-  return findNode(host.tree(), (e) => e.props["aria-label"] === "Delete");
+  return findNode(host.tree(), (e) => typeof e.props["aria-label"] === "string" && e.props["aria-label"] === `Delete policy ${ROW.name}`);
 }
 
 /** The per-row enable/disable switch. */
@@ -91,12 +102,20 @@ function toggleControl(host: any): any {
 }
 
 /**
- * The create submit button. It carries NO `onClick` — the surrounding `Form`'s
- * `onSubmit` is the handler — so it is addressed by `type="submit"` and its own
- * text, and its `disabled` prop is the capability observable.
+ * The create submit button. It carries NO `onClick` - the surrounding `Form`'s
+ * `onSubmit` is the handler - so it is addressed by its own text, and its
+ * `disabled` prop is the capability observable.
+ *
+ * FE-010: it is addressed by TEXT alone, not by `type="submit"` AND text. A
+ * permitted role's button is a real submit button inside the Form; a REFUSED
+ * role's is drawn by `unavailableAction`, which is a plain disabled Button with
+ * no `type` — and it does not need one, because a disabled submit button does
+ * not submit. Addressing it by `type` made this helper unable to find the
+ * control it is here to judge, which is how a "the control is present" positive
+ * control turns into a test that cannot run.
  */
 function createButton(host: any): any {
-  const el = findNode(host.tree(), (e) => e.props.type === "submit" && nodeText(e).includes("Create policy"));
+  const el = findNode(host.tree(), (e) => nodeText(e).trim() === "Create policy");
   if (!el) throw new Error("policies page: the Create policy control is not in the tree");
   return el;
 }
@@ -249,8 +268,17 @@ describe("one permission table, asked the same way for create and delete", () =>
     for (const role of ["Analyst", "Auditor", "Viewer"]) {
       expect(capabilityFor(role, "delete_policy").allowed).toBe(false);
       expect(capabilityFor(role, "delete_policy").needs).toBe("Operator");
-      expect(capabilityFor(role, "delete_policy").reason).toBe(`Requires Operator role — you are ${role}`);
+      // FE-010: the sentence was `Requires Operator role — you are <role>`,
+      // which named a ROLE and nothing else — a screen reader reached Delete on
+      // a policy and was told who could press it, never what pressing it would
+      // do. It now leads with the action and its consequence, and the role
+      // clause is still derived from PERM_MAP.
+      const reason = capabilityFor(role, "delete_policy").reason;
+      expect(reason).toContain(`Delete policy: ${ACTION_DOES.delete_policy}.`);
+      expect(reason).toContain(`Requires the Operator role — you are signed in as ${role}.`);
     }
+    // The invariant FE-010 must not break: a permitted role gets NO sentence,
+    // so a refusal can never be drawn beside a control that works.
     expect(capabilityFor("Operator", "delete_policy").reason).toBe("");
   });
 });
@@ -284,7 +312,7 @@ describe("a role the server permits is never blocked, and never told it is", () 
       //  2. Page-wide: nothing anywhere tells a permitted role it lacks the role.
       expect(treeHasText(host.tree(), /Requires SuperAdmin role/), `${role} CAN delete; the page must not say it needs SuperAdmin`).toBe(false);
       //  3. And the permitted role is not shown its OWN minimum as a denial.
-      expect(treeHasText(host.tree(), new RegExp(`Requires ${capabilityFor(role, "delete_policy").needs} role — you are ${role}`)), `${role} must not be shown its OWN denial copy`).toBe(false);
+      expect(treeHasText(host.tree(), new RegExp(`Requires the ${capabilityFor(role, "delete_policy").needs} role \\(you are signed in as ${role}\\)`)), `${role} must not be shown its OWN denial copy`).toBe(false);
     });
   }
 });
@@ -324,9 +352,19 @@ describe("a role the server refuses is shown the control and told why", () => {
       // for the same role: a page-wide "the page names Operator somewhere" was
       // satisfied by the FE-017 build, whose DELETE branch alone said
       // SuperAdmin. This is the assertion that distinguishes them.
-      expect(deleteReasonOnControl(host), `${role} must be told the real minimum ON the delete control`).toBe(`Requires Operator role — you are ${role}`);
+      // FE-010: the sentence is asserted in STRUCTURE here and pinned exactly
+      // one level down, in the `capabilityFor` unit test above. What this page
+      // must show is: it names the ACTION, it says what the action WOULD DO,
+      // it names the real minimum role, and it names the reader. Four claims,
+      // each of which fails loudly if that clause is removed — and none of
+      // which passes for a bare "Requires Operator role".
+      const why = deleteReasonOnControl(host);
+      expect(why, `${role}: the delete control's explanation names no action`).toMatch(new RegExp(`^Delete policy ${ROW.name}: `));
+      expect(why, `${role}: the delete control's explanation says nothing about what deleting would do`).toMatch(/removes/);
+      expect(why, `${role}: the delete control's explanation must carry the table's REAL minimum`).toContain(`Requires the ${capabilityFor(role, "delete_policy").needs} role`);
+      expect(why, `${role}: the delete control's explanation must name the reader`).toContain(`you are signed in as ${role}`);
       // And nothing on the page may claim the stricter role the route never had.
-      expect(treeHasText(host.tree(), /Requires SuperAdmin role/), `${role} must not be told it needs SuperAdmin; PATCH/POST/DELETE are Operator+`).toBe(false);
+      expect(treeHasText(host.tree(), /Requires the SuperAdmin role/), `${role} must not be told it needs SuperAdmin; PATCH/POST/DELETE are Operator+`).toBe(false);
 
       // The consequence. The enable switch's `onChange` and the form's
       // `onSubmit` are BOTH still attached when the control is disabled, so

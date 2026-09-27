@@ -49,13 +49,23 @@ export function DeleteDeviceButton({
 
   return (
     <>
+      {/* FE-010, rule 1: an ENABLED control goes STRAIGHT under <Tooltip>.
+          HeroUI publishes the trigger props through FocusableProvider and the
+          RAC button consumes them via useFocusable, so the explanation still
+          opens on focus with ONE stop. This was `Tooltip.Trigger > Button`, and
+          HeroUI's Trigger renders its OWN div role="button" with a tabIndex —
+          a phantom stop wrapped around the real button, announced as a button,
+          activating nothing. It also restated the name the control already
+          carried, so the reason is now the CONSEQUENCE: what removing the
+          device does, which is the thing a confirm dialog is about to explain
+          in full. */}
       <Tooltip>
-        <Tooltip.Trigger>
-          <Button variant="ghost" isIconOnly={compact} aria-label={compact ? `Remove ${hostname}` : undefined} onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
-            {compact ? <Trash2 size={14} className="shrink-0" /> : <><Trash2 size={14} className="shrink-0" />Remove device</>}
-          </Button>
-        </Tooltip.Trigger>
-        <Tooltip.Content>Remove {hostname}</Tooltip.Content>
+        <Button variant="ghost" isIconOnly={compact} aria-label={compact ? `Remove ${hostname}` : undefined} onClick={() => { setOpen(true); setMsg(""); setDone(null); }}>
+          {compact ? <Trash2 size={14} className="shrink-0" /> : <><Trash2 size={14} className="shrink-0" />Remove device</>}
+        </Button>
+        <Tooltip.Content>{online
+          ? `Orders ${hostname}'s agent to uninstall itself, then deletes the device${findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""}`
+          : `Deletes ${hostname} now${findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} — an offline agent that returns re-enrolls as a new device`}</Tooltip.Content>
       </Tooltip>
       <AlertDialog.Backdrop isOpen={open} onOpenChange={(o) => { if (!busy) setOpen(o); }} isDismissable={!busy}>
         <AlertDialog.Container>
@@ -96,13 +106,17 @@ export function DeleteDeviceButton({
                 </AlertDialog.Body>
                 <AlertDialog.Footer>
                   {online && (
+                    /* Same composition as the trigger above: the real control
+                       straight under <Tooltip>, one focus stop. The name is
+                       explicit because this is the DESTRUCTIVE sibling of a
+                       button that says the same words — "Delete now without
+                       waiting for the agent" said WHAT it does but not WHAT it
+                       costs, and the two sit next to each other in a dialog. */
                     <Tooltip>
-                      <Tooltip.Trigger>
-                        <Button variant="secondary" loading={busy} onPress={() => doDelete(true)}>
-                          <Trash2 size={14} className="shrink-0" />Force delete now
-                        </Button>
-                      </Tooltip.Trigger>
-                      <Tooltip.Content>Delete now without waiting for the agent</Tooltip.Content>
+                      <Button variant="secondary" loading={busy} aria-label={`Force delete ${hostname} now without waiting for its agent`} onPress={() => doDelete(true)}>
+                        <Trash2 size={14} className="shrink-0" />Force delete now
+                      </Button>
+                      <Tooltip.Content>{`Deletes ${hostname}${findingCount ? ` and its ${findingCount} finding${findingCount === 1 ? "" : "s"}` : ""} immediately, while its agent is still installed — the agent's own uninstall never runs, so it will re-enroll on its next check-in`}</Tooltip.Content>
                     </Tooltip>
                   )}
                   <Button variant="secondary" onPress={() => setOpen(false)} disabled={busy}>Cancel</Button>

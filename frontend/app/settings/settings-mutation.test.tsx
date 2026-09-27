@@ -652,7 +652,7 @@ describe("every settings write is gated and single-flight", () => {
     const el = toggle(host, "Maintenance windows");
     expect(toggle(host, "Maintenance windows").props.label).toBe("Maintenance windows");
     expect(el.props.disabled, "an Auditor must not be offered a SuperAdmin write").toBe(true);
-    expect(treeHasText(host.tree(), /Requires SuperAdmin/)).toBe(true);
+    expect(treeHasText(host.tree(), /Requires the SuperAdmin role/)).toBe(true);
 
     host.act(() => toggle(host, "Maintenance windows").props.onToggle());
     await pump(host);

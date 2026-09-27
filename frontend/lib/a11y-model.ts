@@ -38,9 +38,23 @@ const OVERLAY_ROOTS = new Set<unknown>([
   Modal.Backdrop, Modal, Drawer.Backdrop, Drawer, AlertDialog, AlertDialog.Dialog,
 ]);
 
-/** A subtree under a closed overlay is not in the document. */
+/**
+ * A subtree under a closed overlay is not in the document.
+ *
+ * Only a root that CARRIES `isOpen` can be judged, and that qualification is
+ * load-bearing. Every overlay in this console is composed
+ * `<X.Backdrop isOpen={…}><X.Container><X.Dialog>…`, so the open state lives
+ * on the Backdrop and the inner `X.Dialog` has no `isOpen` prop at all. Pruning
+ * on "isOpen is not literally true" therefore pruned the Dialog even when the
+ * Backdrop above it was open — a dialog nobody opened and a dialog that IS open
+ * became indistinguishable, and every control inside an open dialog was
+ * invisible to `controlsIn` and `tabOrder`. A closed dialog is still pruned,
+ * by the Backdrop that actually knows.
+ */
 export function isClosedOverlay(el: any): boolean {
-  return OVERLAY_ROOTS.has(el.type) && el.props.isOpen !== true;
+  if (!OVERLAY_ROOTS.has(el.type)) return false;
+  if (!("isOpen" in el.props)) return false;
+  return el.props.isOpen !== true;
 }
 
 export function isDisabledElement(el: any): boolean {
@@ -131,17 +145,27 @@ export function nestedControlOffenders(
  * Legacy:         <Tooltip> <Tooltip.Trigger> <span> <Button disabled/> </span> </Tooltip.Trigger> …
  *                 (the explanation's trigger is an ANCESTOR of the control)
  *
- * Walking ancestors alone finds only the legacy shape, so each level is also
- * searched for a Tooltip in its own subtree — otherwise the current shape reads
- * as "this disabled control has no explanation at all".
+ * Walking ancestors alone finds only the legacy shape, so the control's
+ * IMMEDIATE PARENT's subtree is searched too — otherwise the current shape
+ * reads as "this disabled control has no explanation at all".
+ *
+ * ONE level, and that bound is load-bearing rather than incidental. An
+ * unbounded climb reaches a Card that holds several actions, so a control with
+ * no explanation of its own gets credited with a SIBLING ACTION's tooltip:
+ * the settings console's "Trigger all" reason was being reported as the
+ * reason for an unrelated switch in the same card, which silently weakens
+ * every "nothing is unexplained" claim built on this function.
  */
 export function owningTooltip(tree: unknown, el: any): any | null {
   const parents = new Map<any, any>();
   walk(tree, (node, parent) => { parents.set(node, parent); return undefined; });
-  for (let cur = parents.get(el) ?? null; cur; cur = parents.get(cur) ?? null) {
+  const parent = parents.get(el) ?? null;
+  if (parent) {
+    const sibling = findNode(parent, (node) => node.type === Tooltip);
+    if (sibling) return sibling;
+  }
+  for (let cur = parent; cur; cur = parents.get(cur) ?? null) {
     if (cur.type === Tooltip) return cur;
-    const inner = findNode(cur, (node) => node.type === Tooltip);
-    if (inner) return inner;
   }
   return null;
 }
@@ -150,4 +174,96 @@ export function owningTooltip(tree: unknown, el: any): any | null {
 export function tooltipReason(tooltip: any): string {
   const content = findNode(tooltip, (el) => el.type === Tooltip.Content);
   return content ? nodeText(content).trim() : "";
+}
+
+/**
+ * Every focusable thing on the page that is NOT a control, with its name.
+ *
+ * A `Tooltip.Trigger` is the only focusable non-control this console draws, and
+ * HeroUI gives it `role="button"` and a tabIndex whether or not anyone named
+ * it. So the shape a keyboard meets is "a button" announcing nothing — a blank
+ * stop. The rules above count tab stops and check they are NAMESD, but a page
+ * can pass both of those with every informational tooltip unnamed, which is
+ * what the audit log, the evidence diff and the fleet-status chips did.
+ *
+ * `named: false` is the finding. `page` is the reason that target can be
+ * reached, so an operator reading this list knows WHICH of them the tooltip
+ * text belongs to.
+ */
+export function informationalTargets(
+  tree: unknown,
+  controlTypes: ReadonlySet<unknown>,
+): { name: string; named: boolean; page: string }[] {
+  const out: { name: string; named: boolean; page: string }[] = [];
+  walk(tree, (el) => {
+    if (isClosedOverlay(el)) return false;
+    if (isDisabledElement(el)) return undefined;
+    if (!isFocusableElement(el, controlTypes)) return undefined;
+    if (controlTypes.has(el.type)) return undefined;
+    // A `Tooltip.Trigger`, and nothing else. This is the shape that CARRIES an
+    // explanation, so it is the shape that has to announce one. Two other
+    // focusable things exist on these pages and are correctly excluded: a RAC
+    // `Select.Trigger` (a real control this model does not know about) and a
+    // deliberately focusable scroll region, which a page marks `tabIndex={0}`
+    // so a scrolled-out tab can be scrolled TO and which explains nothing
+    // because it is not an explanation. `nestedControlOffenders` is where a
+    // hand-added `tabIndex` IS a defect — wrapped around a control.
+    if (el.type !== Tooltip.Trigger) return undefined;
+    const page = owningTooltip(tree, el);
+    out.push({
+      name: accessibleName(el),
+      named: !!accessibleName(el),
+      page: page ? tooltipReason(page) : "",
+    });
+    return undefined;
+  });
+  return out;
+}
+
+/**
+ * Every control the page drew that a keyboard canNOT reach, and whether
+ * something explains it.
+ *
+ * `explains` is the three-part check the finding is actually about, so it is
+ * written once here rather than restated per suite:
+ *
+ *   - an explanation EXISTS (a Tooltip owns it, by composition), and
+ *   - it says something (`tooltipReason` is non-empty), and
+ *   - something FOCUSABLE can open it.
+ *
+ * A Tooltip whose `Tooltip.Content` is empty satisfies none of the interesting
+ * half: the control is drawn, something appears to explain it, and nothing is
+ * said. That is the "an absence, not wrong code" class — it is only visible in
+ * the rendered tree, which is why this reads the tree.
+ *
+ * A DISABLED control is out of the tab order, so a control that is not in the
+ * tab order AND is not in the page is not a candidate; callers pass a tree and
+ * a control-type set and get the list of offenders back.
+ */
+export function unexplainedControls(
+  tree: unknown,
+  controlTypes: ReadonlySet<unknown>,
+): string[] {
+  const out: string[] = [];
+  for (const el of controlsIn(tree, controlTypes)) {
+    if (!isDisabledElement(el)) continue;
+    const name = accessibleName(el) || "<unnamed action>";
+    const tooltip = owningTooltip(tree, el);
+    if (!tooltip) {
+      out.push(`${name}: nothing on the page explains why it is unavailable`);
+      continue;
+    }
+    if (!tooltipReason(tooltip)) {
+      out.push(`${name}: its explanation says nothing`);
+      continue;
+    }
+    let reachable = false;
+    walk(tooltip, (node) => {
+      if (reachable) return false;
+      if (node.type === Tooltip.Trigger && isFocusableElement(node, new Set())) { reachable = true; return false; }
+      return undefined;
+    });
+    if (!reachable) out.push(`${name}: the reason sits somewhere a keyboard cannot reach`);
+  }
+  return out;
 }

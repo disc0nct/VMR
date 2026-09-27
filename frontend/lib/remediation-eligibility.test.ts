@@ -43,6 +43,7 @@ import {
   FINDING_VERIFIED,
 } from "./finding-status";
 import { OPEN_TASK_STATUSES } from "./remediation-contract";
+import { ACTION_DOES, ACTION_LABEL, capabilityFor, isRoleOnlyRefusal, minRoleFor } from "../components/rbac";
 
 /** A write role, so the matrix below is about STATE and not about the role. */
 const WRITE_ROLE = "Operator";
@@ -136,16 +137,57 @@ describe("the status matrix is derived from FINDING_STATUSES, not hand-typed", (
  * ──────────────────────────────────────────────────────────────────────── */
 
 describe("eligibility is also a permission question", () => {
-  it("a read-only role is refused, and told the minimum PERM_MAP actually names", () => {
+  it("a read-only role is refused, and the sentence is the DERIVED one, not a literal", () => {
     // The console's Remediate copy used to say "Requires Operator+" while
     // `approve` has been Analyst+ - a sentence that contradicted the table it
     // sat beside. The reason now comes from the table.
+    //
+    // MERGED (FE-038 x FE-010): asserting the sentence EQUALS the composition
+    // rather than repeating it as a literal is strictly stronger than the
+    // literal it replaces, and it is what makes the two lanes' contributions
+    // meet in one assertion: `capabilityFor` is FE-010's ONE composition site
+    // (`refusalSentence` over ACTION_LABEL + ACTION_DOES + PERM_MAP), and this
+    // predicate is FE-038's ONE gate. A hand-written string at either end — a
+    // page passing a literal, or this module formatting its own sentence — makes
+    // this go red, which is precisely the drift class the merge had to avoid.
     for (const role of ["Auditor", "Viewer"]) {
       const out = canCreateRemediationForFinding(finding("open"), role, null);
       expect(out.allowed, role).toBe(false);
       expect(out.code).toBe("NO_PERMISSION");
-      expect(out.reason).toBe(`Requires Analyst role — you are ${role}`);
+      expect(out.reason).toBe(capabilityFor(role, "dispatch").reason);
     }
+  });
+
+  it("the refusal names the ACTION and its consequence, so it is not role-only", () => {
+    // The FE-010 defect as a predicate: a sentence whose whole subject is a
+    // role teaches a screen-reader user nothing about the control it is filed
+    // under. Asserted here, at the module that every Remediate surface asks.
+    for (const role of ["Auditor", "Viewer"]) {
+      const out = canCreateRemediationForFinding(finding("open"), role, null);
+      expect(isRoleOnlyRefusal(out.reason), `${role}'s refusal is role-only: ${out.reason}`).toBe(false);
+      expect(out.reason, `${role}'s refusal names no action`).toContain(ACTION_LABEL.dispatch);
+      expect(out.reason, `${role}'s refusal says nothing about what it would do`).toContain(ACTION_DOES.dispatch);
+    }
+  });
+
+  it("a per-row consequence REPLACES the table clause, so the sentence names THIS row", () => {
+    // The `does` seam the merge introduced: a surface knows which build and
+    // which host, the shared table does not, and the composition happens in
+    // rbac.tsx either way. Asserted as behaviour — the override must REPLACE,
+    // not append, or the sentence would read both clauses and name nothing.
+    const does = "installs Windows build 7601 on WIN-EOL-01, fixing CVE-2026-0001";
+    const out = canCreateRemediationForFinding(finding("open"), "Viewer", null, does);
+    expect(out.code).toBe("NO_PERMISSION");
+    expect(out.reason).toBe(capabilityFor("Viewer", "dispatch", does).reason);
+    expect(out.reason).toContain(does);
+    expect(out.reason).toContain("7601");
+    expect(out.reason).toContain("WIN-EOL-01");
+    // The table's generic clause is gone, not stacked on top of the row's.
+    expect(out.reason).not.toContain(ACTION_DOES.dispatch);
+    // …and the role clause survives, because both are true at once: a Viewer
+    // is refused for who they are AND told what the control would have done.
+    expect(out.reason).toContain(`Requires the ${minRoleFor("dispatch")} role`);
+    expect(out.reason).toContain("you are signed in as Viewer");
   });
 
   it("a write role is not refused for permission, whatever the finding's state", () => {

@@ -72,7 +72,8 @@ vi.mock("next/navigation", () => ({
 }));
 
 import { fetchApi } from "../components/api";
-import { roleCan } from "../components/rbac";
+import { owningTooltip, tooltipReason } from "../lib/a11y-model";
+import { ACTION_DOES, ACTION_LABEL, isRoleOnlyRefusal, minRoleFor, roleCan } from "../components/rbac";
 import Dashboard from "../app/page";
 import FindingsPage from "../app/findings/page";
 import DevicePage from "../app/devices/[id]/page";
@@ -155,6 +156,24 @@ function deadRemediateReasonFor(host: any, needle: string): string {
   const dead = remediateControls(host).find((c) => !c.live && String(c.el.props["aria-label"]).includes(needle));
   if (!dead) throw new Error(`no disabled Remediate control naming ${needle}; controls: ${JSON.stringify(remediateControls(host).map((c) => [c.live, c.el.props["aria-label"]]))}`);
   return String(dead.el.props.title ?? "");
+}
+
+/**
+ * The device page's dead ROW control for one finding, found by its subject.
+ *
+ * MERGED (FE-038 x FE-010): the resolved device-row name carries the subject —
+ * "Remediate CVE-… on HOST-…" — because Side B's sweep requires a refusal to
+ * share a word with the control it is filed under, and a bare "Remediate" shares
+ * nothing with "Dispatch remediation: installs Windows build 7601 on …". The
+ * dashboard and the queue already did this; the device page now matches them, so
+ * the lookup is by SUBJECT rather than by a bare label and names which row it
+ * means.
+ */
+function deadDeviceRow(host: any, cve: string): any {
+  return findNode(
+    host.tree(),
+    (el) => el.props.disabled === true && String(el.props["aria-label"] ?? "").includes(`Remediate ${cve} on `),
+  );
 }
 
 /** The reason on the FIRST dead control, when the test only cares about one. */
@@ -258,14 +277,75 @@ describe("dashboard: a finding's own state decides the Remediate it is offered",
     expect(deadRemediateReasonFor(host, PKG_OP)).toMatch(/already verified fixed/i);
   });
 
-  it("a read-only role is told the minimum PERM_MAP names, not the restated 'Requires Operator+'", async () => {
+  it("a read-only role is refused with the DERIVED sentence, naming the action and this row", async () => {
     USER.current = { email: "viewer@vmr.local", role: "Viewer" };
     const host = await mountDashboard();
-    // Both rows dead, and the sentence names ANALYST (the real floor for
-    // `approve`) plus the reader's own role.
+    // Both rows dead, and the sentence the controls carry is byte-identical to
+    // the one composition site produces — NOT a literal, and not the role-only
+    // "Requires Analyst role" this file used to assert. Comparing against
+    // `capabilityFor` rather than a string is what makes it a merge assertion:
+    // it fails if the page hand-writes a sentence, and it fails if the
+    // eligibility gate stops routing the role half through rbac.tsx.
     expect(remediateControls(host).filter((c) => c.live)).toHaveLength(0);
     expect(deadRemediateCount(host)).toBe(2);
-    expect(deadRemediateReason(host)).toBe("Requires Analyst role — you are Viewer");
+
+    for (const cve of [OP, PKG_OP]) {
+      const reason = deadRemediateReasonFor(host, cve);
+      // FE-038: still eligibility-gated — the gate is not a role question, so
+      // the sentence is DERIVED from the table and names the real floor.
+      expect(reason, `${cve} names no action`).toContain(ACTION_LABEL.dispatch);
+      expect(reason, `${cve} names the wrong minimum role`).toContain(`Requires the ${minRoleFor("dispatch")} role`);
+      expect(reason, `${cve} does not name the reader`).toContain("you are signed in as Viewer");
+      // FE-010: the sentence carries a CONSEQUENCE clause about THIS row, not the
+      // table's generic one — the override REPLACES, so a 60-row table does not
+      // paint the same sentence 60 times. Asserted on the row's own facts.
+      expect(reason, `${cve} names no host`).toContain("HOST-1");
+      expect(reason, `${cve} names no finding`).toContain(cve);
+      expect(reason, `${cve} states no consequence`).toMatch(/task to HOST-1|build \S* on HOST-1/);
+      // FE-010: the defect as a predicate, on the page's real output.
+      expect(isRoleOnlyRefusal(reason), `${cve} refusal is role-only: ${reason}`).toBe(false);
+    }
+
+    // The two rows are refused for DIFFERENT reasons about their own state only
+    // if their states differ; here both are `open`, so the two sentences differ
+    // only by the consequence clause each row contributes — which is the
+    // per-row half of FE-010 and the reason one shared string cannot serve a
+    // 60-row table.
+    const reasons = [OP, PKG_OP].map((cve) => deadRemediateReasonFor(host, cve));
+    expect(reasons[0]).not.toBe(reasons[1]);
+    expect(reasons[0]).toContain(OP);
+    expect(reasons[1]).toContain(PKG_OP);
+  });
+
+  it("a WRITE role's twin is armed — so the refusal above is the role, not a dead page", async () => {
+    // The control for the control. Without it, "both rows are dead with a
+    // derived sentence" is also what a page that disabled everything and
+    // explained everything would produce. Same fixtures, only the role differs.
+    USER.current = { email: "analyst@vmr.local", role: "Analyst" };
+    const host = await mountDashboard();
+    expect(treeHasText(host.tree(), OP), "the dashboard painted no findings rows").toBe(true);
+    expect(treeHasText(host.tree(), PKG_OP)).toBe(true);
+    // Exactly one dead control, and it is the VERIFIED-FIXED row — refused for
+    // its own state, not for the role. An Analyst is not told anything about
+    // permissions anywhere on this page.
+    expect(deadRemediateCount(host)).toBe(1);
+    expect(deadRemediateReason(host)).toMatch(/already verified fixed/i);
+    expect(deadRemediateReason(host), "a write role was shown a permission refusal").not.toContain("Requires the");
+    expect(remediateControls(host).filter((c) => c.live)).toHaveLength(1);
+    const live = liveRemediateFor(host, OP);
+    expect(live.props.disabled).not.toBe(true);
+    // An ENABLED control carries the consequence too (FE-010 rule 2), so the
+    // explanation is useful when the control works and not only when refused.
+    // Read it off the control's OWN tooltip, which is where an operator meets
+    // it — not off a literal in this file. It is a full sentence here ("Dispatches
+    // a …"), where the REFUSAL clause is a noun phrase the one composed sentence
+    // wraps ("Dispatch remediation: dispatches a …") — two registers on purpose.
+    const why = tooltipReason(owningTooltip(host.tree(), live) ?? {});
+    expect(why, "the enabled Remediate explains nothing").toBeTruthy();
+    expect(why).toContain(OP);
+    expect(why).toMatch(/Dispatches a .* task to HOST-1/i);
+    // …and it is NOT the two-word placeholder this used to be.
+    expect(why.trim(), "the enabled Remediate still says only 'Remediate'").not.toBe("Remediate");
   });
 });
 
@@ -382,6 +462,43 @@ describe("findings queue: a row's state decides its Remediate", () => {
   // a 41% overrun, which is a load coincidence rather than a slow assertion.
   // Declared so the test fails on its own terms instead of on machine load.
   }, 30000);
+
+  it("a read-only role gets the DERIVED refusal on the row AND on the drawer's control", async () => {
+    // Both queue Remediate surfaces, one assertion each, because the merge had
+    // two renderers here and a resolution that fixed one and dropped the other
+    // would still have been green.
+    USER.current = { email: "viewer@vmr.local", role: "Viewer" };
+    const host = await mountQueue();
+    // POSITIVE CONTROL: the page painted. A queue that threw in its first
+    // effect would render no rows and every claim below would be vacuous.
+    expect(treeHasText(host.tree(), OP), "the queue did not paint its rows").toBe(true);
+    expect(treeHasText(host.tree(), PKG_OP)).toBe(true);
+    // (1) the ROW. Same composition the dashboard and the device page use.
+    const row = deadRemediateReasonFor(host, PKG_OP);
+    expect(row, "the row refusal names no action").toContain(ACTION_LABEL.dispatch);
+    expect(row, "the row refusal states no consequence").toMatch(/task to HOST-1|build \S* on HOST-1/);
+    expect(isRoleOnlyRefusal(row), `the row refusal is role-only: ${row}`).toBe(false);
+    expect(row).toContain(PKG_OP);
+    expect(row).toContain("you are signed in as Viewer");
+
+    // (2) the DRAWER, opened the way the page opens it. This is the surface
+    // that can also read the live-task state, so it is the one that would
+    // silently lose the derived sentence if the merge had kept only one side.
+    const opener = findNode(host.tree(), (el) => typeof el.props.onAction === "function");
+    expect(opener, "the queue rendered no row action to open the drawer with").toBeTruthy();
+    if (!opener) return;
+    host.act(() => (opener.props.onAction as () => void)());
+    await settle(host);
+    const drawerDead = findNode(
+      host.tree(),
+      (el) => el.props.disabled === true && String(el.props["aria-label"] ?? "").includes(`Remediate ${PKG_OP}`),
+    );
+    expect(drawerDead, "the drawer's Remediate stayed live for a read-only role").toBeTruthy();
+    const drawer = String(drawerDead?.props.title ?? "");
+    expect(drawer, "the drawer refusal names no action").toContain(ACTION_LABEL.dispatch);
+    expect(isRoleOnlyRefusal(drawer), `the drawer refusal is role-only: ${drawer}`).toBe(false);
+    expect(drawer).toContain("you are signed in as Viewer");
+  }, 30000); // queue + drawer open + 2 full-tree walks: measured 2.4 s idle.
 });
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -418,7 +535,7 @@ describe("device detail: the row action and the page-level button read the same 
     expect(pageLevel, "the page-level Remediate is not armed for an actionable finding").toBeTruthy();
     // (3) The false-positive ROW is dead, with the terminal-decision reason.
     //     The dropdown filtered it out; the row action beside it did not.
-    const rowDead = findNode(host.tree(), (el) => el.props.disabled === true && String(el.props["aria-label"] ?? "") === "Remediate");
+    const rowDead = findNode(host.tree(), (el) => el.props.disabled === true && deadDeviceRow(host, PKG_OP));
     expect(rowDead, "the false-positive row still offered a live Remediate").toBeTruthy();
     expect(treeHasText(host.tree(), /false positive/)).toBe(true);
   }, 30000); // device page + 2 findings: measured 1.6 s idle.
@@ -433,7 +550,7 @@ describe("device detail: the row action and the page-level button read the same 
     expect(findNode(host.tree(), (el) => el.type === Button && nodeText(el).includes("Rollback"))).toBeTruthy();
     expect(treeHasText(host.tree(), /task_live_1/)).toBe(true);
     // The open row's control is dead, and the page-level button is too.
-    const rowDead = findNode(host.tree(), (el) => el.props.disabled === true && String(el.props["aria-label"] ?? "") === "Remediate");
+    const rowDead = findNode(host.tree(), (el) => el.props.disabled === true && deadDeviceRow(host, PKG_OP));
     expect(rowDead, "a finding with an open task was still offered a live Remediate").toBeTruthy();
     const pageLevel = findNode(host.tree(), (el) => el.type === Button && nodeText(el).trim() === "Remediate" && typeof el.props.onClick === "function");
     expect(pageLevel, "the page-level Remediate stayed armed for a finding with an open task").toBeFalsy();
@@ -453,7 +570,7 @@ describe("device detail: the row action and the page-level button read the same 
     expect(pageLevel?.props.disabled).not.toBe(true);
     // And "live" here is a DECISION, not a page that disabled everything: the
     // false-positive row beside it is still dead, from the finding's own status.
-    const rowDead = findNode(host.tree(), (el) => el.props.disabled === true && String(el.props["aria-label"] ?? "") === "Remediate");
+    const rowDead = findNode(host.tree(), (el) => el.props.disabled === true && deadDeviceRow(host, PKG_OP));
     expect(rowDead, "the false-positive row went live too — this test is measuring nothing").toBeTruthy();
   }, 30000); // 500 task rows rendered: measured 1.2 s idle.
 
@@ -467,4 +584,70 @@ describe("device detail: the row action and the page-level button read the same 
     expect(pageLevel, "a complete task list disabled a control for an open finding with no task").toBeTruthy();
     expect(pageLevel?.props.disabled).not.toBe(true);
   }, 30000); // 500 task rows rendered: measured 1.1 s idle.
+
+  it("a read-only role gets the DERIVED refusal on BOTH device Remediate controls", async () => {
+    // The device page has TWO Remediate controls with two different `does`
+    // clauses (the row's is per-finding, the page-level one's is about the
+    // dropdown's target), so this asserts each separately — a single shared
+    // sentence would pass a "names the action" check twice and prove nothing.
+    USER.current = { email: "viewer@vmr.local", role: "Viewer" };
+    const host = await mountDevice();
+    // POSITIVE CONTROL: the page painted its rows AND a non-Remediate control
+    // exists, so "nothing is disabled" cannot be the explanation below.
+    expect(treeHasText(host.tree(), OP), "the device page did not paint its rows").toBe(true);
+    expect(treeHasText(host.tree(), PKG_OP)).toBe(true);
+    expect(findNode(host.tree(), (el) => el.type === Button && nodeText(el).includes("Rollback"))).toBeTruthy();
+
+    const dead = findNode(host.tree(), (el) => el.props.disabled === true && String(el.props["aria-label"] ?? "").startsWith("Remediate"));
+    expect(dead, "no Remediate control was refused for a read-only role").toBeTruthy();
+    const reason = String(dead?.props.title ?? "");
+    expect(reason, "the device row refusal names no action").toContain(ACTION_LABEL.dispatch);
+    expect(reason, "the device row refusal states no consequence").toMatch(/task to HOST-1|build \S* on this host/);
+    expect(isRoleOnlyRefusal(reason), `the device row refusal is role-only: ${reason}`).toBe(false);
+    expect(reason).toContain("you are signed in as Viewer");
+
+    // The page-level control is the OTHER eligibility call on this page: it
+    // gates on the dropdown's target, not on the row, so it carries its OWN
+    // consequence clause and its own derived sentence. It is addressed
+    // PRECISELY, because a sweep of "every disabled control whose title looks
+    // like a dispatch sentence" is satisfied by the ROW's title and would leave
+    // this assertion vacuous — which is exactly what the revert proof caught
+    // when it replaced this control's sentence with a hand-written one and the
+    // test stayed green.
+    //
+    // How it is told apart: the row cells are `iconOnly`, so `unavailableAction`
+    // puts their subject on an `aria-label`; the page-level control is not
+    // icon-only, so it carries its name as TEXT and no aria-label.
+    const pageLevelRefusal = findNode(
+      host.tree(),
+      (el) =>
+        el.props.disabled === true &&
+        typeof el.props.title === "string" &&
+        el.props["aria-label"] === undefined &&
+        /Remediate/.test(nodeText(el)),
+    );
+    expect(pageLevelRefusal, "the page-level Remediate was not refused for a read-only role").toBeTruthy();
+    const pageLevel = String(pageLevelRefusal?.props.title ?? "");
+    expect(pageLevel, "the page-level refusal names no action").toContain(ACTION_LABEL.dispatch);
+    expect(isRoleOnlyRefusal(pageLevel), `the page-level refusal is role-only: ${pageLevel}`).toBe(false);
+    expect(pageLevel, "the page-level refusal does not name the reader").toContain("you are signed in as Viewer");
+    // Its clause is the dropdown's TARGET, not the row's, so it names that
+    // finding — a clause copied from the row would pass every assertion above
+    // and still be the wrong sentence on this control.
+    expect(pageLevel, "the page-level refusal names no finding").toContain(OP);
+  }, 30000); // measured 1.5 s idle.
+
+  it("a WRITE role's twin is armed on both device controls — the refusals above are the role", async () => {
+    // The control for the control, on this page: a page that disabled
+    // everything and explained everything would otherwise satisfy the test
+    // above. Same fixtures, only the role differs.
+    USER.current = { email: "operator@vmr.local", role: "Operator" };
+    const host = await mountDevice();
+    expect(treeHasText(host.tree(), OP)).toBe(true);
+    const pageLevel = findNode(host.tree(), (el) => el.type === Button && nodeText(el).trim() === "Remediate" && typeof el.props.onClick === "function");
+    expect(pageLevel, "the page-level Remediate is not armed for a write role").toBeTruthy();
+    expect(pageLevel?.props.disabled).not.toBe(true);
+    const rowDead = findNode(host.tree(), (el) => el.props.disabled === true && deadDeviceRow(host, PKG_OP));
+    expect(rowDead, "the false-positive row went live for a write role — this test is measuring nothing").toBeTruthy();
+  }, 30000); // measured 1.2 s idle.
 });
