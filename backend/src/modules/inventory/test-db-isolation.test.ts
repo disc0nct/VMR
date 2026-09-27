@@ -2,13 +2,14 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { defaultTenantId } from "../../../tests/jwt-test-helper.js";
 
 /**
  * Proves TEST-DB ISOLATION: this suite writes fixtures (a CVE-2099-*
  * vulnerability — the exact class that polluted live aggregates in the
  * 2026-09-09 E2E) and they must exist HERE while the live dev.db stays
  * untouched. Runs last alphabetically within its directory for clarity,
- * but the guarantee holds for any suite.
+ * and the guarantee holds for any suite.
  */
 describe("test-DB isolation (fixtures never reach dev.db)", () => {
   it("writes a synthetic CVE-2099 fixture into the ISOLATED test DB", async () => {
@@ -21,7 +22,23 @@ describe("test-DB isolation (fixtures never reach dev.db)", () => {
         kev: false,
       } as any,
     });
-    const device = await prisma.device.findFirst();
+    // The device is created HERE, not borrowed, and it is filed under the
+    // SEEDED tenant — the `t_default` literal is not a row, so it fails the FK.
+    //
+    // This used to be `prisma.device.findFirst()` with no filter and a comment
+    // claiming "the guarantee holds for any suite" — which was false, and the
+    // falseness was load-bearing: the assertion only passed while some EARLIER
+    // suite had happened to leave a device behind. `settings/reset.test.ts` (the
+    // destructive fleet wipe) removes every device in the process, so this test
+    // passed or failed purely as a function of the order vitest happened to run
+    // the files in. Growing an unrelated suite changed that order and turned it
+    // red, which is the only reason the order dependence was ever visible. A
+    // test that needs a row another test might delete is not isolated, and this
+    // one is the suite whose entire job is to prove isolation.
+    const tenantId = (await defaultTenantId()) || "t_default";
+    const device = await prisma.device.create({
+      data: { tenantId, hostname: `be013-isolation-canary-${Date.now()}`, os: "Linux", osVersion: "0", arch: "x64", criticality: 1, group: "canary" } as any,
+    });
     expect(device).not.toBeNull();
     await prisma.finding.create({
       data: { tenantId: (device as any).tenantId, deviceId: (device as any).id, vulnerabilityId: vuln.id, status: "open", riskScore: 1 } as any,

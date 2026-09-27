@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, withDbWrite } from '../../lib/db.js';
+import { withDb, withDbWrite, withDurableWrite } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { capArray } from '../../lib/cap.js';
 import { hashPayloadShort } from '../../lib/hash.js';
@@ -110,15 +110,28 @@ scanRouter.post('/trigger', asyncHandler(async (req, res) => {
     for (const did of targets) {
       const dev: any = await prisma.device.findUnique({ where: { id: did }, select: { tenantId: true } });
       targetTenants.set(did, dev?.tenantId ? String(dev.tenantId) : null);
-      const scan: any = await prisma.scan.create({
-        data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
-      });
+      // BE-013: the scan row and its `scan.requested` event are ONE transaction.
+      // A scan row the scheduler and the console can both see, with no record of
+      // who asked for it, is an unbacked claim: the previous shape was a
+      // `try { appendAudit } catch {}` immediately after the create. The event's
+      // actorId is resolved BEFORE the transaction so a dynamic import cannot sit
+      // inside it.
+      const requestedBy = (req as any).user?.id ?? null;
+      const scan: any = await withDurableWrite<any>(
+        (tx: any) => tx.scan.create({
+          data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
+        }),
+        (_tx: any, row: any) => ({
+          action: 'scan.requested',
+          targetType: 'scan',
+          targetId: row.id,
+          actorId: requestedBy,
+          afterJson: { deviceId: did, full: !!full },
+        }),
+        async () => { throw new (await import('../../lib/errors.js')).VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request'); },
+        { op: 'scan:trigger' },
+      );
       created.push({ ...scan, startedAt: scan.startedAt.toISOString(), finishedAt: null, note: 'Agent will run scan on next heartbeat (60s) and mark completed' });
-      // Scan lifecycle audit (field-test round 3: zero scan.* events existed).
-      try {
-        const a: any = await import('../audit/routes.js');
-        await a.appendAudit({ action: 'scan.requested', targetType: 'scan', targetId: scan.id, actorId: (req as any).user?.id ?? null, afterJson: { deviceId: did, full: !!full } });
-      } catch {}
       // Targeted rescan: push run_scan so agent re-collects collectInventory then doInventory posting full payload (server correlates and returns diff)
       // (P2 Task 22: publishCommand is local-first with an additive NATS fan-out;
       // `delivered` is the long-poll hand-off, never the transport's opinion.)

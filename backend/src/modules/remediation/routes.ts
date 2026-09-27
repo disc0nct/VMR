@@ -10,7 +10,7 @@ import {
   DRY_RUN_UNAVAILABLE_STATUS,
   signedDryRunDispatchResponse,
 } from '../../lib/remediation-contract.js';
-import { withDb, withDbWrite, isSqliteUrl, parseJsonField } from '../../lib/db.js';
+import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
 import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
@@ -1018,20 +1018,38 @@ remediationRouter.post('/bulk-create', asyncHandler(async (req: any, res) => {
         }
       }
       const seedHash = hashPayloadShort(params);
-      const task: any = await prisma.remediationTask.create({
-        data: {
-          tenantId: f.tenantId || tenantId,
-          deviceId: f.deviceId,
-          findingId: fid,
-          action,
-          paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
-          ...taskIndexFields(params),
-          payloadHash: seedHash,
-          signature: signCommand(seedHash),
-          status: 'pending_approval',
-          dryRun: false,
-        } as any,
-      });
+      // BE-013: the queued task and its `remediation.created` event are ONE
+      // transaction. The route used to emit a single `remediation.bulk_created`
+      // SUMMARY after the loop, inside a swallowed `try {}` — so a failure there
+      // left N queued patches (each of which an approver can then approve and a
+      // dispatcher will push to a host) with no event naming who queued them. The
+      // per-task event is what `POST /remediations` already emits, so bulk and
+      // single now record the same claim; the summary below stays as the roll-up.
+      const task: any = await withDurableWrite<any>(
+        (tx: any) => tx.remediationTask.create({
+          data: {
+            tenantId: f.tenantId || tenantId,
+            deviceId: f.deviceId,
+            findingId: fid,
+            action,
+            paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
+            ...taskIndexFields(params),
+            payloadHash: seedHash,
+            signature: signCommand(seedHash),
+            status: 'pending_approval',
+            dryRun: false,
+          } as any,
+        }),
+        (_tx: any, row: any) => ({
+          action: 'remediation.created',
+          targetType: 'remediation',
+          targetId: row.id,
+          actorId: (req as any).user?.sub || null,
+          afterJson: { action, deviceId: f.deviceId, findingId: fid, signed: true, via: 'bulk-create' },
+        }),
+        async () => { throw new VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request'); },
+        { op: 'remediation:bulk-create' },
+      );
       // AG-001: stamp the canonical envelope on the freshly queued task. This one
       // is bookkeeping - it is NOT delivered, so it records no attempt (AG-003).
       try {
@@ -1040,9 +1058,23 @@ remediationRouter.post('/bulk-create', asyncHandler(async (req: any, res) => {
       } catch { /* the queued row keeps its seed stamp; dispatch re-signs */ }
       created.push({ id: task.id, findingId: fid, action, pkg: String(params.pkg || ''), targetVersion, cve, status: 'pending_approval' });
     } catch (e: any) {
+      // A BOUNDARY failure is not a per-finding skip. `withDurableWrite` throws
+      // when the task could not be committed WITH its event, and recording that
+      // as `{reason: 'Database temporarily unavailable'}` under `skipped` would
+      // be a fabricated outcome: the operator reads `created: []` and concludes
+      // the finding was ineligible, when in fact the store refused the write. It
+      // escapes to the route, which answers a retryable 503.
+      if (e instanceof VmrError && (e.code === 'DB_UNAVAILABLE' || e.code === 'CONFLICT')) throw e;
       skipped.push({ findingId: fid, reason: String(e?.message || e).slice(0, 120) });
     }
   }
+  // The ROLL-UP, not the claim. Every queued task already committed with its own
+  // `remediation.created` event above, so a lost summary cannot hide a patch
+  // that exists — and the loss is still counted by `appendAudit` into
+  // `auditDegradedState()`, which `GET /audit/verify` exposes. Swallowing is
+  // therefore correct HERE and only here: the alternative is a 503 that tells an
+  // operator to retry a bulk create whose tasks already exist (the retry would
+  // report every one of them as "task already queued", i.e. a false zero).
   try {
     const a: any = await import('../audit/routes.js');
     await a.appendAudit({ action: 'remediation.bulk_created', targetType: 'remediation', targetId: 'bulk', actorId: (req as any).user?.sub || null, afterJson: { created: created.length, skipped: skipped.length, createdIds: created.map((c) => c.id).slice(0, 50) } });
@@ -1063,12 +1095,19 @@ remediationRouter.post('/breaker/reset', asyncHandler(async (req: any, res) => {
   }
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const before = getRemediationBreaker().snapshot();
-  getRemediationBreaker().reset();
   const actor = req.user?.email || req.user?.sub || 'operator';
-  try {
-    const a: any = await import('../audit/routes.js');
-    await a.appendAudit({ action: 'remediation.breaker_reset', targetType: 'system', targetId: 'auto-remediation', afterJson: { actor, wasTripped: before.tripped, reason: before.reason, detail: before.detail } });
-  } catch {}
+  // BE-013: the record is made BEFORE the interlock is released, and a failure
+  // to make it durable REFUSES the reset. There is no transaction to put this in
+  // — the breaker is a process-local circuit breaker, not a row — so wrapping the
+  // reset in `withDurableWrite` would be a ceremonial transaction holding no
+  // state. The honest fail-closed shape is the ordering: "who re-enabled
+  // auto-remediation after the breaker tripped, and why" must be answerable from
+  // the hash chain before the platform is allowed to act on it again. The
+  // residual torn state is the SAFE direction: a crash between the append and the
+  // reset leaves the breaker tripped, never a silently re-armed platform.
+  const a: any = await import('../audit/routes.js');
+  await a.appendAudit({ action: 'remediation.breaker_reset', targetType: 'system', targetId: 'auto-remediation', afterJson: { actor, wasTripped: before.tripped, reason: before.reason, detail: before.detail } });
+  getRemediationBreaker().reset();
   res.json({ ok: true, breaker: getRemediationBreaker().snapshot() });
 }));
 

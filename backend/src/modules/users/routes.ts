@@ -2,9 +2,23 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { withDurableWrite } from '../../lib/db.js';
+import { VmrError } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const usersRouter = Router();
+
+/**
+ * User management has NO demo mode: every handler below already refuses with a
+ * 503 when `isDbAvailable()` is false, so the `withDurableWrite` fallback arm is
+ * unreachable in practice. It is still declared, and it is declared as the SAME
+ * refusal, because an unreachable arm that invented a success would be the same
+ * lie the boundary exists to prevent (cf. BE-053, where a fallback-on-throw form
+ * answered 201 with `source: "fallback"` where 503 was required).
+ */
+function usersRequireDb(): never {
+  throw new VmrError('DB_UNAVAILABLE', 'Users management requires DB');
+}
 
 const ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator', 'Auditor', 'Viewer'];
 const createSchema = z.object({
@@ -39,11 +53,24 @@ usersRouter.post('/', asyncHandler(async (req, res, next) => {
     const existing = await prisma.user.findUnique({ where: { email } });
     if (existing) return res.status(409).json({ error: 'Email already exists' });
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    const user = await prisma.user.create({
-      data: { email, passwordHash: bcrypt.hashSync(password, 10), role, tenantId: tenant?.id || 't_default' },
-      select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
-    });
-    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.created', targetType: 'user', targetId: user.id, afterJson: { email, role } }); } catch {}
+    // Hashed BEFORE the transaction: bcrypt is deliberately slow, and a slow
+    // hash must not be holding a write lock while the audit chain reads its head.
+    const passwordHash = bcrypt.hashSync(password, 10);
+    // BE-013: the account and its `user.created` event are ONE transaction.
+    // A credential that exists with no record of who minted it is the unbacked
+    // claim the durable boundary exists to remove — and this is the highest-
+    // consequence member of that family, because the row IS an authentication
+    // credential. The previous `try { appendAudit } catch {}` committed the user
+    // whether or not the event landed.
+    const user = await withDurableWrite<any>(
+      (tx: any) => tx.user.create({
+        data: { email, passwordHash, role, tenantId: tenant?.id || 't_default' },
+        select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
+      }),
+      (_tx: any, created: any) => ({ action: 'user.created', targetType: 'user', targetId: created.id, afterJson: { email, role } }),
+      usersRequireDb,
+      { op: 'users:create' },
+    );
     res.status(201).json({ user });
   } catch (e) { next(e); }
 }));
@@ -82,12 +109,38 @@ usersRouter.patch('/:id', asyncHandler(async (req, res, next) => {
       !!parsed.data.password ||
       (parsed.data.disabled !== undefined && parsed.data.disabled !== (existing.enabled === false));
     if (identityChanged) data.sessionVersion = (existing.sessionVersion ?? 1) + 1;
-    const user = await prisma.user.update({
-      where: { id: req.params.id }, data,
-      select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
-    });
-    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.updated', targetType: 'user', targetId: user.id, afterJson: { ...parsed.data, sessionsRevoked: !!identityChanged } }); } catch {}
-    res.json({ user });
+    // BE-013: a role change, a password reset, a disable and the session
+    // revocation that rides them, plus the `user.updated` event, share ONE fate.
+    // Before, the update committed and the event was a swallowed `try {}` — so a
+    // SuperAdmin could demote the last SuperAdmin, or reset an admin's password,
+    // with nothing in the hash chain saying who did it. The read of the prior row
+    // is repeated INSIDE the transaction so `beforeJson` cannot describe a state
+    // that a concurrent writer moved underneath us.
+    const user = await withDurableWrite<any>(
+      async (tx: any) => {
+        const current: any = await tx.user.findUnique({ where: { id: req.params.id } });
+        if (!current) return null;
+        const updated = await tx.user.update({
+          where: { id: req.params.id }, data,
+          select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
+        });
+        return { updated, before: { role: current.role, enabled: current.enabled !== false, sessionVersion: current.sessionVersion ?? 1 } };
+      },
+      (_tx: any, value: any) => {
+        if (!value?.updated) return null;
+        return {
+          action: 'user.updated',
+          targetType: 'user',
+          targetId: value.updated.id,
+          beforeJson: value.before,
+          afterJson: { ...parsed.data, sessionsRevoked: !!identityChanged },
+        };
+      },
+      usersRequireDb,
+      { op: 'users:update' },
+    );
+    if (!user) return res.status(404).json({ error: 'Not found' });
+    res.json({ user: user.updated });
   } catch (e) { next(e); }
 }));
 
@@ -99,13 +152,35 @@ usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
     // prevent self-delete and deleting last SuperAdmin
     const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
     if (existing.role === 'SuperAdmin' && supers <= 1) return res.status(409).json({ error: 'Cannot delete the last SuperAdmin' });
-    await prisma.auditEvent.updateMany({ where: { actorId: existing.id }, data: {} }); // keep FK happy (nullable)
+    // BE-013: the removal, the FK touch-up and the `user.deleted` event are ONE
+    // transaction. The event names the identity that was destroyed, so it is the
+    // ONLY durable answer to "who removed this account" once the row is gone —
+    // which is exactly why it may not be a swallowed `try {}` afterwards.
     // P1 Task 3 / BE-005: the delete IS the revocation. Every live token for
     // this subject carried the old sessionVersion against a row that no longer
     // exists, so resolveSessionUser answers 401 from the next request on —
     // no separate blacklist entry is needed or wanted here.
-    await prisma.user.delete({ where: { id: req.params.id } });
-    try { const a: any = await import('../audit/routes.js'); await a.appendAudit({ action: 'user.deleted', targetType: 'user', targetId: existing.id, beforeJson: { email: existing.email, role: existing.role, sessionsRevoked: true } }); } catch {}
+    const deleted = await withDurableWrite<any>(
+      async (tx: any) => {
+        const current: any = await tx.user.findUnique({ where: { id: req.params.id } });
+        if (!current) return null;
+        await tx.auditEvent.updateMany({ where: { actorId: current.id }, data: {} }); // keep FK happy (nullable)
+        await tx.user.delete({ where: { id: req.params.id } });
+        return { id: current.id, email: current.email, role: current.role };
+      },
+      (_tx: any, value: any) => {
+        if (!value) return null;
+        return {
+          action: 'user.deleted',
+          targetType: 'user',
+          targetId: value.id,
+          beforeJson: { email: value.email, role: value.role, sessionsRevoked: true },
+        };
+      },
+      usersRequireDb,
+      { op: 'users:delete' },
+    );
+    if (!deleted) return res.status(404).json({ error: 'Not found' });
     res.json({ ok: true });
   } catch (e) { next(e); }
 }));
