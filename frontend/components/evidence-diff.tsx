@@ -328,7 +328,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
           <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Checked</dt>
             <dd className="text-text-secondary">
               <Tooltip>
-                <Tooltip.Trigger><span>{checkedAt ? timeAgo(checkedAt) : "—"}</span></Tooltip.Trigger>
+                <Tooltip.Trigger aria-label={`Checked ${checkedAt ? fmtDateTime(checkedAt) : "never"} — the relative time is in the tooltip`}><span>{checkedAt ? timeAgo(checkedAt) : "—"}</span></Tooltip.Trigger>
                 <Tooltip.Content>{checkedAt ? fmtDateTime(checkedAt) : "—"}</Tooltip.Content>
               </Tooltip>
             </dd>
@@ -336,7 +336,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
           <div className="flex gap-2"><dt className="text-text-muted w-20 shrink-0">Method</dt>
             <dd className="text-text-secondary">
               <Tooltip>
-                <Tooltip.Trigger><span>{method ? humanMethod(method) : "—"}</span></Tooltip.Trigger>
+                <Tooltip.Trigger aria-label={`Detection method ${method ? String(method) : "unknown"} — the raw value is in the tooltip`}><span>{method ? humanMethod(method) : "—"}</span></Tooltip.Trigger>
                 <Tooltip.Content>{method ? String(method) : "—"}</Tooltip.Content>
               </Tooltip>
             </dd>
@@ -350,20 +350,20 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
         <div className="rounded bg-bg-app border border-[var(--border-default)] p-2">
           <div className="text-text-muted text-2xs">BEFORE</div>
           <Tooltip>
-            <Tooltip.Trigger><span className="mt-1 break-all text-text-primary block">{prePath ? shortHash(String(prePath)) : "—"}</span></Tooltip.Trigger>
+            <Tooltip.Trigger aria-label={`Previous package path ${prePath ? String(prePath) : "none"} — the full value is in the tooltip`}><span className="mt-1 break-all text-text-primary block">{prePath ? shortHash(String(prePath)) : "—"}</span></Tooltip.Trigger>
             <Tooltip.Content>{prePath ? String(prePath) : "—"}</Tooltip.Content>
           </Tooltip>
         </div>
         <div className={`rounded bg-bg-app border p-2 ${verdict === "fixed" ? "border-accent/30" : verdict === "not-fixed" ? "border-vermilion/30" : "border-[var(--border-default)]"}`}>
           <div className={`text-2xs ${verdict === "fixed" ? "text-accent" : verdict === "not-fixed" ? "text-vermilion" : "text-text-muted"}`}>AFTER</div>
           <Tooltip>
-            <Tooltip.Trigger><span className="mt-1 break-all text-text-primary block">{postPath ? shortHash(String(postPath)) : "—"}</span></Tooltip.Trigger>
+            <Tooltip.Trigger aria-label={`Post-remediation package path ${postPath ? String(postPath) : "none"} — the full value is in the tooltip`}><span className="mt-1 break-all text-text-primary block">{postPath ? shortHash(String(postPath)) : "—"}</span></Tooltip.Trigger>
             <Tooltip.Content>{postPath ? String(postPath) : "—"}</Tooltip.Content>
           </Tooltip>
         </div>
       </div>
       <Tooltip>
-        <Tooltip.Trigger><span className="mono text-[11px] text-text-muted mt-2 break-all block">Attestation: {attestationLabel(sigStr)}{sigStr ? <span className="text-text-muted"> {shortHash(sigStr, 24)}</span> : null}</span></Tooltip.Trigger>
+        <Tooltip.Trigger aria-label={`Attestation ${attestationLabel(sigStr)} — the full signature is in the tooltip`}><span className="mono text-[11px] text-text-muted mt-2 break-all block">Attestation: {attestationLabel(sigStr)}{sigStr ? <span className="text-text-muted"> {shortHash(sigStr, 24)}</span> : null}</span></Tooltip.Trigger>
         <Tooltip.Content>{attestationSig ? String(attestationSig) : "—"}</Tooltip.Content>
       </Tooltip>
 

@@ -10,6 +10,7 @@ import { hasEvidenceRecord } from "../../lib/evidence-view";
 import { PopupToast } from "../../components/toast";
 import { humanAction, humanStatus, isKbQuery, kbHintMessage, formatDeviceLifecycle, shouldShowVerifiedOpenNote, findingChipColor } from "../../components/format";
 import { useRole } from "../../components/rbac";
+import { capabilityFor } from "../../components/rbac";
 import {
   Alert,
   Button,
@@ -413,14 +414,25 @@ export default function FindingsPage() {
   const [fetchError, setFetchError] = useState("");
 
   const canTriage = can("triage");
-  // The ROLE half only. Whether a given ROW may be remediated is the predicate's
-  // question, and the old `canRemediate` was used as the whole answer, so every
-  // row in the queue offered an enabled Remediate regardless of its status —
-  // including `verified_fixed` and `in_progress`, which the server refuses by
-  // name (`FINDING_NOT_REMEDIABLE`). Kept for the two surfaces that genuinely
-  // have no single finding in hand (the BULK toolbar and the KB modal), never
-  // for a row.
-  const canRemediate = can("approve");
+  /* MERGED (FE-038 x FE-010). Two facts about the same line:
+   *
+   *   1. FE-038: this is the ROLE half ONLY. Whether a given ROW may be
+   *      remediated is the predicate's question (`eligibilityFor` below), and
+   *      the old `canRemediate` was used as the whole answer, so every row in
+   *      the queue offered an enabled Remediate regardless of its status —
+   *      including `verified_fixed` and `in_progress`, which the server refuses
+   *      by name (`FINDING_NOT_REMEDIABLE`). It is kept for the two surfaces
+   *      that genuinely have no single finding in hand (the BULK toolbar and
+   *      the KB modal), never for a row.
+   *
+   *   2. FE-010: the key is `dispatch`, not `approve`. The refusal sentence is
+   *      derived from the same key the gate is (`refusalSentence` in
+   *      components/rbac.tsx), and the button creates a task and hands it to
+   *      the agent, which is what `dispatch` names. `PERM_MAP.dispatch` and
+   *      `PERM_MAP.approve` hold the IDENTICAL role array, so not one role's
+   *      permissions change; only the words moved, and the old words were wrong
+   *      (they said "Operator+" for a gate that has been Analyst+ for a while). */
+  const canRemediate = can("dispatch");
   const [remMsg, setRemMsg] = useState("");
   // Single-flight remediate (dashboard remPendingId / remediations busyId
   // pattern): double-clicks must not queue duplicate tasks.
@@ -739,6 +751,29 @@ export default function FindingsPage() {
     return cve ? `${cve} on ${hostOf(f)}` : hostOf(f);
   };
 
+  /* ── FE-010: the OTHER kind of refusal, and the one this helper keeps
+     separate from the role refusal above. The reader's role is irrelevant here
+     — the SUBJECT is the cause — so there is no role clause at all. It still
+     has to name the action, because the sentence beside a greyed-out "OS
+     upgrade" icon is the only thing that says WHY the greyed-out icon is there
+     at all. Written once, because it was written three times (dashboard, row,
+     drawer) and the three had drifted apart. */
+  const noPatchFor = (f: any): string =>
+    `OS upgrade: no patch exists for ${f?.vulnerability?.cveId || "this CVE"} — this host runs ${f?.device?.os || "an OS"} build ${f?.device?.osBuild || "?"}, which is end of life, so Windows Update cannot deliver the fix. Replace the OS or apply a compensating control.`;
+
+  /* ── FE-010: the role-shaped refusals this page still owns directly. Only
+     the Remediate actions go through the eligibility predicate; Triage, Reopen
+     and Bulk-dismiss have no finding-state half, so they stay on `capabilityFor`
+     with a per-subject consequence clause. The SENTENCE is still composed in
+     exactly one place (`refusalSentence` in components/rbac.tsx) — these pass a
+     CLAUSE, never a hand-written sentence. */
+  const triageRefusal = (subject: string) =>
+    capabilityFor(role, "triage", `records your triage decision on ${subject}, which is what starts its remediation clock and its SLA`);
+  const reopenRefusal = (subject: string) =>
+    capabilityFor(role, "reopen", `clears the dismissal on ${subject} and returns it to the open queue, where it counts against its SLA again`);
+  const dismissRefusal = (n: number) =>
+    capabilityFor(role, "dismiss_finding", `closes ${n} selected finding${n === 1 ? "" : "s"} and writes ${n === 1 ? "the dismissal" : "each dismissal"} with your justification to the audit trail`);
+
   // ── Remediation eligibility ────────────────────────────────────────────
   //
   // The queue asks ONE predicate for every row action, so a row, the detail
@@ -758,8 +793,20 @@ export default function FindingsPage() {
   // is the one place on this page where the open-task rule can actually be
   // evaluated, and it is built from what the server sent. The memo itself lives
   // next to the `linkedTasks` state it reads, below.
-  const eligibilityFor = (f: any, source: RemediationTaskSource | null = null) =>
-    canCreateRemediationForFinding(f, role, source);
+  //
+  // MERGED (FE-038 x FE-010): `does` is the per-row consequence — which build,
+  // which host — folded into the ONE composed sentence by the predicate, so the
+  // role half of every refusal below is DERIVED and still names this row.
+  const eligibilityFor = (f: any, source: RemediationTaskSource | null = null, does?: string) =>
+    canCreateRemediationForFinding(f, role, source, does);
+  /** The consequence clause for a row: the build it would install, here. */
+  const kbConsequence = (f: any) =>
+    `queues a Windows update to install build ${f?.evidenceJson?.os?.fixedBuild} on ${hostOf(f)}, fixing ${f?.vulnerability?.cveId || "this finding"}`;
+  /** The consequence clause for a row: the task it would queue, here. */
+  const packageConsequence = (f: any) =>
+    `dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostOf(f)} so its agent applies the fix for ${f?.vulnerability?.cveId || "this finding"}`;
+  /** Whichever of the two applies to this row. */
+  const consequenceFor = (f: any) => (f?.evidenceJson?.os ? kbConsequence(f) : packageConsequence(f));
 
   /**
    * The drawer's Remediate control for the SELECTED finding.
@@ -779,15 +826,17 @@ export default function FindingsPage() {
     const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
     if (osRow && !osPatchable) {
       return unavailableAction({
-        label: "OS upgrade",
-        reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+        label: "OS upgrade for",
+        subject: actionSubject(f),
+        reason: noPatchFor(f),
         icon: <ArrowUpCircle size={14} className="shrink-0" />,
       });
     }
-    const elig = eligibilityFor(f, linkedTaskSource);
+    const elig = eligibilityFor(f, linkedTaskSource, consequenceFor(f));
     if (!elig.allowed) {
       return unavailableAction({
-        label: osRow ? "OS upgrade" : "Remediate",
+        label: osRow ? "Remediate knowledge base for" : "Remediate",
+        subject: actionSubject(f),
         reason: elig.reason,
         icon: osRow ? <ArrowUpCircle size={14} className="shrink-0" /> : <Wrench size={14} className="shrink-0" />,
       });
@@ -828,13 +877,13 @@ export default function FindingsPage() {
       return unavailableAction({
         label: "OS upgrade for",
         subject,
-        reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+        reason: noPatchFor(f),
         variant: "ghost",
         iconOnly: true,
         icon: <ArrowUpCircle size={14} />,
       });
     }
-    const elig = eligibilityFor(f);
+    const elig = eligibilityFor(f, null, consequenceFor(f));
     if (!elig.allowed) {
       return unavailableAction({
         label: osRow ? "Remediate knowledge base for" : "Remediate",
@@ -851,7 +900,7 @@ export default function FindingsPage() {
           <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate knowledge base for ${subject}`} onPress={() => { setKbPrompt(f); }}>
             <Package size={14} />
           </Button>
-          <Tooltip.Content>Remediate KB…</Tooltip.Content>
+          <Tooltip.Content>{`Installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostOf(f)}, fixing ${f?.vulnerability?.cveId || "this finding"}.`}</Tooltip.Content>
         </Tooltip>
       );
     }
@@ -860,7 +909,7 @@ export default function FindingsPage() {
         <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate ${subject}`} onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
           <Wrench size={14} />
         </Button>
-        <Tooltip.Content>Remediate</Tooltip.Content>
+        <Tooltip.Content>{`Dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostOf(f)} so its agent applies the fix for ${f?.vulnerability?.cveId || "this finding"}.`}</Tooltip.Content>
       </Tooltip>
     );
   };
@@ -1584,14 +1633,14 @@ export default function FindingsPage() {
                          wrapping a span tabIndex={0} wrapping the button — three
                          focus stops for one action, and an outer "button" with
                          no handler on it. */
-                      unavailableAction({ label: "Bulk dismiss", reason: "Requires Operator role to dismiss", icon: <EyeOff size={14} className="shrink-0" /> })
+                      unavailableAction({ label: "Bulk dismiss", reason: dismissRefusal(checked.size), icon: <EyeOff size={14} className="shrink-0" /> })
                     )}
                     {canTriage ? (
                       <Button variant="ghost" size="sm" isPending={bulkBusy} onPress={() => bulkTriage("reopen")}>
                         {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Reopen</span> : <><RotateCcw size={14} className="shrink-0" />Reopen</>}
                       </Button>
                     ) : (
-                      unavailableAction({ label: "Reopen", reason: "Requires Analyst role to reopen", variant: "ghost", icon: <RotateCcw size={14} className="shrink-0" /> })
+                      unavailableAction({ label: "Reopen", reason: reopenRefusal(`${checked.size} selected finding${checked.size === 1 ? "" : "s"}`), variant: "ghost", icon: <RotateCcw size={14} className="shrink-0" /> })
                     )}
                   </ButtonGroup>
                   <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
@@ -1832,7 +1881,7 @@ export default function FindingsPage() {
                                     <Tooltip.Content>Triage</Tooltip.Content>
                                   </Tooltip>
                                 ) : (
-                                  unavailableAction({ label: "Triage", subject: actionSubject(f), reason: "Requires Analyst+", variant: "ghost", iconOnly: true, icon: <Tag size={14} /> })
+                                  unavailableAction({ label: "Triage", subject: actionSubject(f), reason: triageRefusal(actionSubject(f)), variant: "ghost", iconOnly: true, icon: <Tag size={14} /> })
                                 )}
                                   {remediationRowAction(f)}
                                  <Tooltip>
@@ -2022,9 +2071,9 @@ export default function FindingsPage() {
                 {canTriage ? (
                   <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : (
-                  unavailableAction({ label: "Triage", reason: "Requires Analyst+", variant: "primary", icon: <Tag size={14} className="shrink-0" /> })
+                  unavailableAction({ label: "Triage", reason: triageRefusal(selected ? actionSubject(selected) : "the selected finding"), variant: "primary", icon: <Tag size={14} className="shrink-0" /> })
                 )}
-                  {selectedDrawerRemediationAction()}
+                                  {selectedDrawerRemediationAction()}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>}
                 {/* Detector findings track OS end of life, not a patchable CVE —
                     route the operator to the Lifecycle page for an exception. */}

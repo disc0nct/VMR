@@ -38,11 +38,34 @@
  * declared seam component, so a component boundary here would hide the button
  * and the trigger from every structural assertion. Same idiom as the `sevChip`
  * / `remChip` helpers already in app/posture/page.tsx.
+ *
+ * ── Why `reason` accepts a Capability, not only a string ────────────────
+ *
+ * FE-010. Ten controls across the console refused with the two words
+ * "Requires Operator role". A role is a fact about the READER, not a reason:
+ * a screen-reader user focusing a Verify button, a Roll back button and a
+ * Dispatch button heard three identical sentences and learned nothing about
+ * what any of them would have done. The fix is not a longer string at each of
+ * the ten call sites — a string restated ten times is a string that drifts,
+ * which is why components/rbac.tsx exists at all. `capabilityFor` now composes
+ * ONE refusal sentence that names the action, its consequence, the minimum
+ * role and the reader, and this helper takes that `Capability` directly.
+ *
+ * So the two kinds of refusal are now distinguishable BY TYPE:
+ *   - a `Capability` — the reader's role is the cause, and the sentence is
+ *     derived from PERM_MAP so it cannot name the wrong role;
+ *   - a `string` — the SUBJECT is the cause ("no patch exists for this build"),
+ *     and the sentence must still name the action.
+ *
+ * `app/unavailable-action-reasons.test.tsx` asserts both: no reason anywhere in
+ * the console is empty, and none is a role-shaped sentence
+ * (`isRoleOnlyRefusal`).
  */
 import type React from "react";
 import { Tooltip } from "@heroui/react";
 import { Button } from "../components/ui";
 import { CircleHelp } from "lucide-react";
+import type { Capability } from "../components/rbac";
 
 export type UnavailableActionProps = {
   /** What the control does, in the operator's words. */
@@ -54,8 +77,13 @@ export type UnavailableActionProps = {
    * explanation's.
    */
   subject?: string;
-  /** Why it cannot be taken. Must be a real sentence, not a status code. */
-  reason: string;
+  /**
+   * Why it cannot be taken. A `Capability` when the reader's role is the
+   * cause (the sentence is then derived, never hand-written); a string when
+   * the subject is. Either way it must be a real sentence naming the action,
+   * never a status code and never a role on its own.
+   */
+  reason: string | Capability;
   icon?: React.ReactNode;
   variant?: "primary" | "secondary" | "danger" | "ghost";
   /** Dense table rows stay icon-only: the name lives on the aria-label. */
@@ -65,6 +93,30 @@ export type UnavailableActionProps = {
 /** "Remediate" + "HOST-1" -> "Remediate HOST-1". */
 function named(label: string, subject?: string): string {
   return subject ? `${label} ${subject}` : label;
+}
+
+/**
+ * The sentence a control shows, given the control's OWN accessible name.
+ *
+ * This is the composition that closes FE-010 for good. The head of a refusal is
+ * the name of the button it belongs to — which is already correct, already
+ * per-row, and already carries the subject — so a refusal can no longer be a
+ * sentence about a role that does not say which button it was filed under. The
+ * consequence and the role clause come from the `Capability`, so neither the
+ * role nor the wording can drift.
+ *
+ * A `string` reason is taken verbatim: that is the non-permission case, where
+ * the cause is the SUBJECT, and the author has already written the action in.
+ */
+export function reasonText(name: string, reason: string | Capability): string {
+  if (typeof reason === "string") return reason;
+  // `allowed` is asserted by the caller before it gets here (this helper only
+  // ever renders a DISABLED control), but a permitted capability must not be
+  // able to smuggle a role clause in either way — so the clause is conditional
+  // on `allowed`, not on the caller having checked.
+  return reason.allowed
+    ? `${name}: ${reason.does}.`
+    : `${name}: ${reason.does}. Requires the ${reason.needs} role — you are signed in as ${reason.role}.`;
 }
 
 /**
@@ -95,18 +147,19 @@ export function unavailableAction({
   iconOnly = false,
 }: UnavailableActionProps) {
   const name = named(label, subject);
+  const why = reasonText(name, reason);
   return (
     <span className="inline-flex items-center gap-1.5">
       <Button
         variant={variant}
         disabled
-        title={reason}
+        title={why}
         aria-label={iconOnly ? name : undefined}
       >
         {icon}
         {iconOnly ? null : label}
       </Button>
-      {reasonTrigger(name, reason)}
+      {reasonTrigger(name, why)}
     </span>
   );
 }

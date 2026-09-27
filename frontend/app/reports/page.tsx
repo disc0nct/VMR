@@ -9,7 +9,8 @@ import type { SortDescriptor } from "@heroui/react";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, Legend } from "recharts";
 import { describeApiFailure, fetchApi, fetchRaw, requireArrayField } from "../../components/api";
 import { bundleTruncationNotice, bundleZipRequest, canExportFindingsCsv, downloadContractRefusal, evidenceBundleFilename, findingsCsvFilename } from "../../lib/report-exports";
-import { minRoleFor, useRole } from "../../components/rbac";
+import { capabilityFor, useRole } from "../../components/rbac";
+import { reasonText } from "../../lib/unavailable-action";
 
 /**
  * P2 Task 14 / FE-022 — the report-period contract, client half.
@@ -106,6 +107,11 @@ export default function ReportsPage() {
   // device for everyone except SuperAdmin — an unscoped bundle is every
   // tenant's evidence and the server answers a hard 400.
   const canExport = canExportFindingsCsv(role);
+  // ONE sentence, in ONE place, for BOTH places this page states the refusal:
+  // the visible span beside the replaced control and the error a press sets.
+  // They were two hand-written strings around `minRoleFor(...)` and had already
+  // drifted in wording; now neither can be written at all.
+  const csvExportRefusal = reasonText("Export CSV", capabilityFor(role, "export_reports"));
   const bundleUnscopedAllowed = is("SuperAdmin");
   const [bundleDevices, setBundleDevices] = useState<{ id: string; hostname: string }[]>([]);
   const [bundleDeviceId, setBundleDeviceId] = useState("");
@@ -204,7 +210,7 @@ export default function ReportsPage() {
   async function handleExportCsv() {
     setExportError("");
     if (!canExport) {
-      setExportError(`Your role cannot export findings — the CSV export is ${minRoleFor("export_reports")}+ (read-only Auditor/Viewer accounts are refused by the API).`);
+      setExportError(csvExportRefusal);
       return;
     }
     try {
@@ -653,11 +659,20 @@ export default function ReportsPage() {
                   <Button onClick={handleExportCsv}><Download size={14} className="shrink-0" />Export CSV</Button>
                 ) : (
                   /* The control is REPLACED BY ITS REASON, not merely hidden: an
-                     Auditor reading this page should learn that the export needs
-                     the Analyst role and that the API refuses them, rather than
-                     wonder where the button went. The gate itself is
-                     CLIENT-side; `requireRole` on the route is the real one. */
-                  <span className="text-2xs mono text-text-muted self-center">CSV export needs the {minRoleFor("export_reports")} role — your account is read-only for exports.</span>
+                     Auditor reading this page should learn what the export would
+                     do, that the API refuses them, and which role would unlock
+                     it — rather than wonder where the button went. The gate
+                     itself is CLIENT-side; `requireRole` on the route is the
+                     real one.
+                     FE-010, and the instance the FE-010 sweep could not see
+                     because this is a visible <span> rather than a `reason`
+                     passed to `unavailableAction`: the sentence used to be
+                     hand-written around `minRoleFor(...)`, naming a role and
+                     nothing else. It is now `reasonText` over
+                     `capabilityFor` — the SAME composition every other refusal
+                     in the console uses — so the action, its consequence, the
+                     minimum and the reader all come from the table. */
+                  <span className="text-2xs mono text-text-muted self-center">{csvExportRefusal}</span>
                 )}
                 <Button loading={loadingPdf} onClick={loadPdf}><FileText size={14} className="shrink-0" />Generate compliance PDF</Button>
               </div>

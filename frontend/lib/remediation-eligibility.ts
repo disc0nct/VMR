@@ -289,7 +289,7 @@ function humanClosedState(status: string): string {
  * The gates in the order they are worth anything, and every one of them is
  * derived - no status literal and no role list appears here:
  *
- *   1. role, from `PERM_MAP` (`approve`). A read-only role is refused, and the
+ *   1. role, from `PERM_MAP` (`dispatch`). A read-only role is refused, and the
  *      reason names the minimum the TABLE names.
  *   2. the finding's own status, from the server's two terminal classes plus
  *      the one status a dispatch writes. These are the states
@@ -300,13 +300,38 @@ function humanClosedState(status: string): string {
  * The order matters for the reason: a Viewer pressing a disabled control needs
  * to hear about the ROLE, because that is the thing they could change, and a
  * dismissal is not an explanation of why their click did nothing.
+ *
+ * ── WHY `does` IS A PARAMETER AND NOT A CALL-SITE SENTENCE ──────────────
+ *
+ * FE-010 (merged): a role refusal that names only a role is a non-answer, and
+ * the fix for that is NOT a longer literal at each of the four surfaces. The
+ * sentence is composed once, in `refusalSentence` inside components/rbac.tsx,
+ * from `ACTION_LABEL` + `ACTION_DOES` + PERM_MAP. What a surface legitimately
+ * knows and the shared table cannot is the CONSEQUENCE **for this row** — which
+ * build it would install, on which host, for which CVE. That is a *clause*, not
+ * a sentence, and it is passed here as `does` so it lands inside the ONE
+ * composition instead of replacing it.
+ *
+ * So the ROLE half of a refusal is always derived, on every surface, and the
+ * row's consequence reaches it through this one parameter. The STATUS halves
+ * below are a different kind of refusal entirely — the cause is the FINDING,
+ * not the reader — so they stay plain sentences and `does` does not apply to
+ * them; see the call-site composition note in `unavailable-action.tsx`.
+ *
+ * The key is `dispatch`, not `approve`, and it is worth saying why that is not
+ * a permission change: `POST /remediations` creates a task AND the dispatch
+ * core is what sends it to the agent, so `dispatch` names what the control
+ * actually does; `PERM_MAP.dispatch` and `PERM_MAP.approve` hold the IDENTICAL
+ * role array (Analyst, Operator, TenantAdmin, SuperAdmin), so not one role's
+ * permissions move and `minRoleFor` still answers "Analyst".
  */
 export function canCreateRemediationForFinding(
   finding: { id?: unknown; status?: unknown } | null | undefined,
   role: string | null | undefined,
   taskSource?: RemediationTaskSource | null,
+  does?: string,
 ): RemediationEligibility {
-  const capability = capabilityFor(role, "approve");
+  const capability = capabilityFor(role, "dispatch", does);
   if (!capability.allowed) {
     return { allowed: false, code: "NO_PERMISSION", reason: capability.reason, openTask: "unknown", openTaskId: null };
   }

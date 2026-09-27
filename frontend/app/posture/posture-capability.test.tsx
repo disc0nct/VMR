@@ -151,7 +151,11 @@ describe("a read-only role gets the data, the explanation, and no live control",
       const expected = capabilityFor(role, "posture_remediate").reason;
       expect(expected, "the table produced no refusal sentence to look for").not.toBe("");
       expect(treeHasText(tree, expected), `${role} was not shown the table's refusal sentence`).toBe(true);
-      expect(treeHasText(tree, /Requires Analyst role/), `${role} was not told the minimum is an Analyst`).toBe(true);
+      // The role clause, read off the TABLE rather than typed here: the composed
+      // sentence is "Requires the <Role> role - you are signed in as <role>", and
+      // a literal missing the article is a fourth copy of the same fact that
+      // fails the moment the composition gains a word.
+      expect(treeHasText(tree, new RegExp(`Requires the ${capabilityFor(role, "posture_remediate").needs} role`)), `${role} was not told the minimum is an Analyst`).toBe(true);
       expect(treeHasText(tree, /requires Operator/i), `${role} was told Operator is needed; the server needs Analyst`).toBe(false);
     } finally {
       host.unmount();

@@ -13,7 +13,7 @@ import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
-import { useRole } from "../../../components/rbac";
+import { useRole, capabilityFor } from "../../../components/rbac";
 import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { fetchApi } from "../../../components/api";
 import { pkgCell } from "../../../lib/finding-package";
@@ -95,6 +95,16 @@ export default function DevicePage() {
   const { can, role } = useRole();
   const canApprove = can("approve");
   const canDeleteDevice = can("delete_device");
+
+  /* FE-010. Six header buttons on this page refused with the two words
+     "Requires Operator+" - a ROLE, not a reason. A screen-reader user tabbing
+     Rescan, Remediate, Roll back, Refresh, Snapshot and Reboot heard six
+     variations of one non-answer and learned nothing about what any of them
+     would have done to the host. Each now carries its own consequence, and
+     the role clause is still derived from PERM_MAP so it cannot name the wrong
+     role when the table changes. `approve` is the key because that is what
+     gates them; the CONSEQUENCE is what varies between them. */
+  const refused = (does: string) => capabilityFor(role, "approve", does);
   const evidenceRef = useRef<HTMLDivElement | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -440,8 +450,44 @@ export default function DevicePage() {
   const taskSource = remediationTaskSource(
     tasksTotal === null ? null : { tasks, total: tasksTotal },
   );
-  const eligibilityFor = (f: any) => canCreateRemediationForFinding(f, role, taskSource);
-  const remEligibility = remTarget ? eligibilityFor(remTarget) : null;
+  // MERGED (FE-038 x FE-010): `does` is the per-control consequence clause —
+  // the only fact the shared ACTION_DOES table cannot know. The predicate folds
+  // it into the ONE composed sentence, so the role half of every Remediate
+  // refusal on this page is still DERIVED and still names this host, while the
+  // gate also knows the finding's own state and the device's live task state.
+  const kbConsequence = (f: any) =>
+    `installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${f?.hostname || d?.hostname || "this host"}, fixing ${f?.vulnerability?.cveId || "this finding"}`;
+  const packageConsequence = (f: any) =>
+    `dispatches a remediation task to ${f?.hostname || d?.hostname || "this host"} so its agent applies the fix for ${f?.vulnerability?.cveId || "this finding"}`;
+  const consequenceFor = (f: any) => (f?.evidenceJson?.os ? kbConsequence(f) : packageConsequence(f));
+  // MERGED: the device row's refusals carried NO `subject`, so their accessible
+  // name was the bare string "Remediate KB…" / "Remediate" while the sentence
+  // beside them named a build, a host and a CVE — a refusal that shares no word
+  // with its own control's name explains nothing, which is the same defect
+  // FE-010 fixes everywhere else. The dashboard and the queue already pass the
+  // subject (`actionSubject`); this page now answers to the same convention, so
+  // one reader-facing rule holds across all three Remediate surfaces.
+  const rowSubject = (f: any) => {
+    const cve = f?.vulnerability?.cveId;
+    const host = String(f?.hostname || d?.hostname || "this host");
+    return cve ? `${cve} on ${host}` : host;
+  };
+  const eligibilityFor = (f: any, does?: string) =>
+    canCreateRemediationForFinding(f, role, taskSource, does);
+  // The page-level button acts on whatever the dropdown holds, so its
+  // consequence is the one the dropdown's target implies — and it names the
+  // SELECTED finding, because this control carries no `subject` of its own and
+  // `unavailable-action.tsx` requires the subject in the explanation as well as
+  // in the control's name. It says "this host" rather than reading `d`, which is
+  // not declared until below.
+  const remEligibility = remTarget
+    ? eligibilityFor(
+        remTarget,
+        remTarget?.evidenceJson?.os
+          ? `installs Windows build ${remTarget?.evidenceJson?.os?.fixedBuild} on this host, fixing ${remTarget?.vulnerability?.cveId || "the selected finding"}`
+          : `creates a remediation task for ${remTarget?.vulnerability?.cveId || "the selected finding"} and dispatches it to this host's agent`,
+      )
+    : null;
 
   /**
    * One row's Remediate cell.
@@ -456,21 +502,24 @@ export default function DevicePage() {
    * page small enough for the coverage check to usually succeed.
    */
   const deviceRowRemediation = (f: any) => {
+    const subject = rowSubject(f);
     const osRow = !!f?.evidenceJson?.os;
     const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
     if (osRow && !osPatchable) {
       return unavailableAction({
         label: "OS Upgrade",
-        reason: "No patch available - this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+        subject,
+        reason: `OS Upgrade: no patch exists for ${f?.vulnerability?.cveId || "this CVE"} — this host runs ${f?.device?.os || d?.os || "an OS"} build ${f?.device?.osBuild || d?.osBuild || "?"}, which is end of life, so Windows Update cannot deliver the fix. Replace the OS or apply a compensating control.`,
         variant: "ghost",
         iconOnly: true,
         icon: <ArrowUpCircle size={14} className="shrink-0" />,
       });
     }
-    const elig = eligibilityFor(f);
+    const elig = eligibilityFor(f, consequenceFor(f));
     if (!elig.allowed) {
       return unavailableAction({
         label: osRow ? "Remediate KB…" : "Remediate",
+        subject,
         reason: elig.reason,
         variant: "ghost",
         iconOnly: true,
@@ -675,7 +724,7 @@ export default function DevicePage() {
                 <Radar size={14} className="shrink-0" />Rescan now
               </Button>
             ) : (
-              unavailableAction({ label: "Rescan now", reason: "Requires Operator+", icon: <Radar size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Rescan now", reason: refused("asks this host's agent to run a vulnerability scan now, and applies the result to the findings queue"), icon: <Radar size={14} className="shrink-0" /> })
             )}
             {canApprove && remList.length > 0 && (
               <Select
@@ -719,13 +768,25 @@ export default function DevicePage() {
             ) : !remTarget ? (
               unavailableAction({
                 label: "Remediate",
-                reason: "No finding on this host can take a package task — every finding here is an OS one, and a package update cannot fix an OS build. Use the KB remediation flow for those.",
+                // Names the ACTION it is refusing, which a subject-shaped reason
+                // must: the sentence sits on a control announced as "Remediate",
+                // and a refusal sharing no word with its own control's name
+                // explains nothing (`unavailable-action.tsx`).
+                reason: "Remediate: no finding on this host can take a package task — every finding here is an OS one, and a package update cannot fix an OS build. Use the KB remediation flow for those.",
                 variant: "primary",
                 icon: <Wrench size={14} className="shrink-0" />,
               })
             ) : (
               unavailableAction({
                 label: "Remediate",
+                // MERGED (FE-038 x FE-010): the GATE is the eligibility
+                // predicate over the SELECTED finding, not the role — this page
+                // used to answer "may this be remediated?" from `canApprove`
+                // alone, so a host whose every finding was `verified_fixed` or
+                // `in_progress` still handed the operator an enabled Remediate
+                // and a 409. The SENTENCE is still derived: the predicate
+                // composes it through `refusalSentence` from PERM_MAP plus the
+                // per-control consequence clause passed at the call site below.
                 reason: remEligibility!.reason,
                 variant: "primary",
                 icon: <Wrench size={14} className="shrink-0" />,
@@ -736,28 +797,28 @@ export default function DevicePage() {
                 <Undo2 size={14} className="shrink-0" />Rollback
               </Button>
             ) : (
-              unavailableAction({ label: "Rollback", reason: "Requires Operator+", variant: "ghost", icon: <Undo2 size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Rollback", reason: refused("orders this host to reinstall the package version it was patched away from"), variant: "ghost", icon: <Undo2 size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={handleRefreshInventory}>
                 <RefreshCw size={14} className="shrink-0" />Refresh
               </Button>
             ) : (
-              unavailableAction({ label: "Refresh", reason: "Requires Operator+", variant: "ghost", icon: <RefreshCw size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Refresh", reason: refused("asks the agent for a fresh package inventory and replaces what the console shows"), variant: "ghost", icon: <RefreshCw size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="secondary" onClick={handleSnapshot} disabled={!!actionBusy}>
                 <Camera size={14} className="shrink-0" />Snapshot
               </Button>
             ) : (
-              unavailableAction({ label: "Snapshot", reason: "Requires Operator+", icon: <Camera size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Snapshot", reason: refused("captures the installed package list as evidence that can be attached to a finding"), icon: <Camera size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={() => setRebootOpen(true)} disabled={!!actionBusy}>
                 <Power size={14} className="shrink-0" />Reboot
               </Button>
             ) : (
-              unavailableAction({ label: "Reboot", reason: "Requires Operator+", variant: "ghost", icon: <Power size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Reboot", reason: refused("restarts this host so a pending remediation takes effect, which drops every session on it"), variant: "ghost", icon: <Power size={14} className="shrink-0" /> })
             )}
           </div>
         }
@@ -900,7 +961,7 @@ export default function DevicePage() {
             {canApprove ? (
               <Button variant="secondary" onClick={() => setExcModalOpen(true)}><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
             ) : (
-              unavailableAction({ label: "Request exception", reason: "Requires Operator+ to request an EOL exception", icon: <FilePlus2 size={14} className="shrink-0" /> })
+              unavailableAction({ label: "Request exception", reason: refused("records a time-boxed exception to this host's end-of-life date, so the fleet report stops counting it as an unapproved risk"), icon: <FilePlus2 size={14} className="shrink-0" /> })
             )}
             {/* Link moved to the card corner (actions) — see above. */}
           </div>
@@ -925,7 +986,7 @@ export default function DevicePage() {
                   <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
                 </Button>
               ) : (
-                unavailableAction({ label: "Run audit now", reason: "Requires Operator+ to request a posture audit", icon: <Radar size={14} className="shrink-0" /> })
+                unavailableAction({ label: "Run audit now", reason: refused("asks the agent to run a Lynis/Apotrope posture audit and files the result against this host"), icon: <Radar size={14} className="shrink-0" /> })
               )}
             </div>
           }

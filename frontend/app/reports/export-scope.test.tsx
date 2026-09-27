@@ -283,8 +283,15 @@ describe("the findings CSV export — the gate matches the route's requireRole",
 
     // The claim under test, now that the card is known to be rendered.
     expect(maybeControl(host, "Export CSV"), `${role} was handed a CSV export control`).toBeNull();
-    // ...and the reason names the role the API demands, not a guess.
-    expect(treeHasText(host.tree(), /CSV export needs the Analyst role/i)).toBe(true);
+    // ...and the reason is the DERIVED one: it names the action, what the action
+    // would do, the role the API demands, and the reader. FE-010 moved this span
+    // off a hand-written `minRoleFor(...)` sentence, so the assertion is made
+    // against the same composition the page uses rather than against a spelling.
+    const { capabilityFor } = await import("../../components/rbac");
+    const { reasonText } = await import("../../lib/unavailable-action");
+    const derived = reasonText("Export CSV", capabilityFor(role, "export_reports"));
+    expect(treeHasText(host.tree(), derived), `${role} was not shown the derived refusal`).toBe(true);
+    expect(treeHasText(host.tree(), /Requires the Analyst role/i), `${role} was not told the minimum is an Analyst`).toBe(true);
   });
 
   it("states the requirement from the canonical table, not a second copy of it", async () => {
@@ -292,9 +299,15 @@ describe("the findings CSV export — the gate matches the route's requireRole",
     // `PERM_MAP.export_reports` in components/rbac both answered "who may
     // export". This asserts the console and the table cannot disagree — if the
     // minimum role in PERM_MAP changes, the copy on screen changes with it.
-    const { minRoleFor } = await import("../../components/rbac");
+    const { capabilityFor, minRoleFor } = await import("../../components/rbac");
+    const { reasonText } = await import("../../lib/unavailable-action");
     const host = await mountAs("Viewer");
-    expect(treeHasText(host.tree(), new RegExp(`CSV export needs the ${minRoleFor("export_reports")} role`, "i"))).toBe(true);
+    // The WHOLE sentence is the table's now, so the role clause is a
+    // consequence of the composition rather than the thing being asserted: a
+    // change to ACTION_LABEL, to ACTION_DOES, or to the reader clause fails
+    // here too, which is the point of deriving it.
+    expect(treeHasText(host.tree(), reasonText("Export CSV", capabilityFor("Viewer", "export_reports")))).toBe(true);
+    expect(treeHasText(host.tree(), new RegExp(`Requires the ${minRoleFor("export_reports")} role`, "i"))).toBe(true);
   });
 });
 

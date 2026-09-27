@@ -33,6 +33,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 import { fetchApi, fetchRaw } from "../components/api";
+import { isRoleOnlyRefusal } from "../components/rbac";
 import { MaintenanceCalendar } from "../components/maintenance-calendar";
 import ReportsPage from "./reports/page";
 
@@ -195,8 +196,16 @@ describe("FE-030 — the export controls the routes can actually serve", () => {
       const host = createHookHost(ReportsPage, {});
       await pump(host);
       expect(hasButton(host, "Export CSV"), `${role} was offered the CSV export`).toBe(false);
-      // And the reason is on screen, not just implied.
-      expect(treeHasText(host.tree(), /read-only for exports/)).toBe(true);
+      // And the reason is on screen, not just implied. FE-010 replaced this
+      // page's hand-written "CSV export needs the <Role> role" span with the
+      // console's ONE derived composition, so the assertion is made against that
+      // composition: it must name the ACTION, what it would do, the minimum
+      // role, and the reader. A role alone is no longer a passing answer.
+      const { capabilityFor } = await import("../components/rbac");
+      const { reasonText } = await import("../lib/unavailable-action");
+      const derived = reasonText("Export CSV", capabilityFor(role, "export_reports"));
+      expect(treeHasText(host.tree(), derived), `${role} was shown no derived refusal`).toBe(true);
+      expect(isRoleOnlyRefusal(derived), `the derived refusal is role-only: ${derived}`).toBe(false);
     }
   });
 

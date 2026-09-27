@@ -227,17 +227,28 @@ describe("fix #17 — every disabled action is still reachable AND named", () =>
     // target does not.
     expect(v.unreachable, "a disabled remediation action has no keyboard-reachable reason").toEqual([]);
 
-    // NOT ASSERTED HERE, deliberately: `v.unnamed` is NOT empty on this page.
-    // Every role-gated trigger on app/remediations/page.tsx is an UNNAMED
-    // focusable div, so a screen-reader user focuses "a button" and is told
-    // nothing about which action it belongs to — FE-010's second half. That
-    // file is outside this task's list and is owned by the lane working on it,
-    // so asserting the fix here would mean editing it, and asserting the BUG
-    // here would mean shipping an inverted test that goes red when the page
-    // gets better. The same requirement, for the five pages this task owns, is
-    // app/accessible-actions.test.tsx's "every tab stop announces something".
-    // When remediations is remediated, add `expect(v.unnamed).toEqual([])`
-    // here and delete this paragraph.
+    // NOT ASSERTED HERE, and the paragraph is deliberately KEPT rather than
+    // deleted. `v.unnamed` is NOT empty on app/remediations/page.tsx: every
+    // role-gated trigger there is an UNNAMED focusable div, so a screen-reader
+    // user focuses "a button" and is told nothing about which action it belongs
+    // to — FE-010's second half. That page is owned by a DIFFERENT lane and is
+    // still on the legacy `Tooltip.Trigger > span > Button` shape.
+    //
+    // Re-checked during the FE-038 x FE-010 merge on 2026-09-27: still unnamed,
+    // still owned elsewhere, still correctly left alone here. It could NOT be
+    // tightened into an assertion without shipping exactly the inverted test
+    // this paragraph warns about — asserting `v.unnamed` is NON-empty goes red
+    // the moment the owning lane fixes the page, which punishes the fix, and
+    // asserting it is empty goes red today. So the honest tightening is to name
+    // the owner, the owed assertion and the date of the check, and that is what
+    // this paragraph now is.
+    //
+    // OWED, by the lane that remediates app/remediations/page.tsx: insert
+    //   expect(v.unnamed, "a disabled remediation action has a reachable but unnamed explanation").toEqual([]);
+    // immediately above this comment, and delete the paragraph. The same
+    // requirement, for the pages that already satisfy it, is
+    // app/accessible-actions.test.tsx's "every tab stop announces something" and
+    // app/unavailable-action-reasons.test.tsx's `informationalTargets` sweep.
   });
 
   it("a WRITE role disables the row actions, so the sweep has nothing to prove about them", async () => {

@@ -17,6 +17,45 @@ import { pkgCell } from "../lib/finding-package";
 import { canCreateRemediationForFinding, remediationTaskSource, type RemediationTaskSource } from "../lib/remediation-eligibility";
 import { unavailableAction } from "../lib/unavailable-action";
 
+/* ── FE-010 vocabulary for this page's row actions ────────────────────────────
+ *
+ * One name per row action, and one refusal per row action, so the control's
+ * accessible name and the sentence that explains it cannot describe different
+ * things. The dashboard's two Remediate buttons used to announce "Remediate
+ * KB…", "OS upgrade" and "Remediate" for what is the same click, and refused
+ * with "Requires Operator+" — a ROLE, while the gate beside it is
+ * `can("approve")`, which PERM_MAP puts at ANALYST+. The copy was not merely
+ * uninformative, it was wrong about who the button was for.
+ *
+ * MERGED WITH FE-038 (eligibility): the gate is no longer this page's business
+ * — `remediationActionCell` below asks `canCreateRemediationForFinding`, which
+ * also knows the finding's own state and the live task state. What survives
+ * from this file's vocabulary is the *subject* (which row a control acts on)
+ * and the *consequence clause* each row would carry if the reader were allowed:
+ * the build it would install, the host it would patch. Those are the two facts
+ * the shared ACTION_DOES table cannot know, and they are passed to the
+ * predicate as `does`, so the refusal sentence is still composed in exactly one
+ * place — `refusalSentence` in components/rbac.tsx.
+ */
+function hostName(f: any): string {
+  return f?.hostname || f?.device?.hostname || String(f?.deviceId || "the host");
+}
+function cveOf(f: any): string {
+  return f?.vulnerability?.cveId || "this finding";
+}
+/** What the row action acts on — the queue is 60 rows of the same icon. */
+function actionSubject(f: any): string {
+  return `${cveOf(f)} on ${hostName(f)}`;
+}
+/** The consequence clause for an OS row: the build it would install, here. */
+function kbConsequence(f: any): string {
+  return `installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostName(f)}, fixing ${cveOf(f)}`;
+}
+/** The consequence clause for a package row: the task it would queue, here. */
+function packageConsequence(f: any): string {
+  return `dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostName(f)} so its agent applies the fix for ${cveOf(f)}`;
+}
+
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
 // from react-aria-components via ComponentPropsWithRef; under the repo's
 // TS 5.9.3 those resolve without `children` (the same failure already exists
@@ -211,22 +250,25 @@ export default function Dashboard() {
   const taskSource: RemediationTaskSource | null = remediationTaskSource(
     taskTotal === null ? null : { tasks, total: taskTotal },
   );
-  const eligibilityFor = (f: any) => canCreateRemediationForFinding(f, auth.user?.role ?? null, taskSource);
-  // The subject a row action acts ON. The host alone is not enough here
-  // either: a host routinely carries dozens of findings, so two rows on HOST-1
-  // would announce the same "Remediate HOST-1" and a screen-reader user could
-  // not tell them apart. Same shape as the queue's `actionSubject`.
-  const subjectOf = (f: any) => {
-    const cve = f?.vulnerability?.cveId;
-    const host = String(f?.hostname || f?.device?.hostname || f?.deviceId || "this host");
-    return cve ? `${cve} on ${host}` : host;
-  };
+  // MERGED (FE-038 eligibility x FE-010 derived refusals): the gate and the
+  // sentence are now ONE call, not two. `elig` decides WHETHER the control is
+  // dead and WHY; `does` supplies the only fact the shared ACTION_DOES table
+  // cannot know — which build, on which host — and the predicate folds it into
+  // the one composed sentence. So the role half is still DERIVED on this page
+  // (there is no literal refusal string anywhere below), and it names the row.
+  const eligibilityFor = (f: any, does?: string) =>
+    canCreateRemediationForFinding(f, auth.user?.role ?? null, taskSource, does);
 
   // One renderer for the cell, so the three branches (OS+patchable, OS+EOL,
   // package) cannot each grow their own gate - which is how the same page
   // ended up offering Remediate on one shape of row and refusing it on another.
   const remediationActionCell = (f: any, elig: ReturnType<typeof eligibilityFor>) => {
-    const subject = subjectOf(f);
+    // Side B's vocabulary (hostName/cveOf/actionSubject above) is the ONE
+    // subject answer for this page: Side A had a second, near-identical
+    // `subjectOf` here that fell back to "this host" where the module-level one
+    // says "the host", so two rows could announce different names for the same
+    // host. One answer, from the module-level one.
+    const subject = actionSubject(f);
     const osRow = !!f?.evidenceJson?.os;
     const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
     // An unpatchable OS is not remediable by a Windows update at all - that is
@@ -237,7 +279,13 @@ export default function Dashboard() {
       return unavailableAction({
         label: "OS upgrade for",
         subject,
-        reason: "No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.",
+        // Side B's sentence, kept verbatim in substance: it names the ACTION
+        // first (the control is "OS upgrade for …", and a refusal that shares
+        // no word with its own control's name explains nothing), then the CVE,
+        // then the host's build, then what to do instead. Side A's version said
+        // only "this OS is end of life" and named neither the CVE nor the
+        // action, which is the FE-010 defect in a different costume.
+        reason: `OS upgrade: no patch exists for ${cveOf(f)} — this host runs ${f?.device?.os || "an OS"} build ${f?.device?.osBuild || "?"}, which is end of life, so Windows Update cannot deliver the fix. Replace the OS or apply a compensating control.`,
         variant: "ghost",
         iconOnly: true,
         icon: <ArrowUpCircle size={14} className="shrink-0" />,
@@ -260,7 +308,10 @@ export default function Dashboard() {
             <Package size={14} className="shrink-0" />
           </HButton>
           <Tooltip.Content>
-            <p>Remediate KB…</p>
+            {/* FE-010: an ENABLED action explains itself too. "Remediate KB…" is
+                the same three words on all 60 rows and names nothing; the build
+                and the host are what the operator needs before pressing it. */}
+            <p>{`Installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostName(f)}, fixing ${cveOf(f)}.`}</p>
           </Tooltip.Content>
         </Tooltip>
       );
@@ -273,7 +324,7 @@ export default function Dashboard() {
           )}
         </HButton>
         <Tooltip.Content>
-          <p>Remediate</p>
+          <p>{`Dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostName(f)} so its agent applies the fix for ${cveOf(f)}.`}</p>
         </Tooltip.Content>
       </Tooltip>
     );
@@ -357,7 +408,10 @@ export default function Dashboard() {
                               : <Chip color="default" size="sm" variant="soft">{f.riskScore >= 50 ? "MED" : "LOW"}</Chip>;
                           const statusColor = statusChipColor(f.status);
                           const riskClass = f.riskScore >= 90 ? "text-danger" : f.riskScore >= 70 ? "text-warning" : "text-text-muted";
-                          const elig = eligibilityFor(f);
+                          const elig = eligibilityFor(
+                            f,
+                            f?.evidenceJson?.os ? kbConsequence(f) : packageConsequence(f),
+                          );
                           return (
                             <HTable.Row key={f.id}>
                               <HTable.Cell>{sev}</HTable.Cell>
@@ -409,7 +463,10 @@ export default function Dashboard() {
                                     FINDING_NOT_REMEDIABLE. The predicate reads
                                     the finding's own status plus the live task
                                     state, and says which one it is refusing for;
-                                    see lib/remediation-eligibility.ts. */}
+                                    see lib/remediation-eligibility.ts. The
+                                    REFUSAL SENTENCE that predicate composes is
+                                    the FE-010 one: derived from PERM_MAP plus
+                                    this row's own consequence, never a literal. */}
                                 {remediationActionCell(f, elig)}
                               </HTable.Cell>
                             </HTable.Row>

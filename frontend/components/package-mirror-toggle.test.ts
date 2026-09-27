@@ -166,7 +166,7 @@ describe("settings package-mirror retention toggle (v2)", () => {
     await pump(readOnly);
     const el = toggle(readOnly, "Keep packages on server");
     expect(el.props.disabled).toBe(true);
-    expect(String(el.props.reason)).toMatch(/Requires SuperAdmin/);
+    expect(String(el.props.reason)).toMatch(/Requires the SuperAdmin role/);
     readOnly.act(() => el.props.onToggle());
     await pump(readOnly);
     expect(puts, "a refused-by-role control must fire no request").toEqual([]);

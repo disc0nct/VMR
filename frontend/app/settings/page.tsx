@@ -6,11 +6,11 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth } from "../../components/auth";
-import { useCapability } from "../../components/rbac";
+import { useCapability, capabilityFor } from "../../components/rbac";
 import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
 import { fetchApi, fetchRaw, getApiBase } from "../../components/api";
 import { actionResultFromError, actionResultFromResponse, type ActionResult } from "../../lib/action-result";
-import { unavailableAction, unavailableReason } from "../../lib/unavailable-action";
+import { unavailableAction, unavailableReason, reasonText } from "../../lib/unavailable-action";
 import { API_CONTRACT_ERROR_CODE } from "../../components/api";
 
 /**
@@ -192,14 +192,23 @@ export default function SettingsPage() {
   // minimum role in a dozen hand-written strings. `manageSettings` is ONE
   // capability from `components/rbac.tsx`: the decision and the sentence that
   // states it both come from PERM_MAP, so they cannot disagree.
-  const manageSettings = useCapability("manage_settings");
+  /* FE-010: the consequence clause is what makes this a REASON. `capabilityFor`
+     used to compose "Requires SuperAdmin role — you are Viewer", which named a
+     role and nothing about the action: this page has two such buttons (Reset
+     settings, Reset fleet data) and a screen-reader user heard the same two
+     words twice, learning nothing about what either would have destroyed. The
+     clause below says what would change. The role itself is still derived from
+     PERM_MAP, so the sentence cannot name the wrong role if the table moves. */
+  const manageSettings = useCapability("manage_settings", "rewrites the platform settings this console owns, fleet-wide");
   // The two remaining writes on this page that PUT/POST a route the platform
   // gates MORE loosely than a settings write — and which were offered to every
   // role, so an Analyst and an Auditor each pressed them and ate a 403.
-  const previewAutoRemediation = useCapability("preview_auto_remediation");
-  const triggerScan = useCapability("trigger_scan");
+  const previewAutoRemediation = useCapability("preview_auto_remediation", "lists the remediation tasks auto-remediation WOULD create, without creating them");
+  const triggerScan = useCapability("trigger_scan", "makes every enrolled host run a vulnerability scan now");
   const canManageSettings = manageSettings.allowed;
   const roleLabel = manageSettings.role;
+  /** The same capability, with THIS control's own consequence. */
+  const refuses = (does: string) => capabilityFor(roleLabel, "manage_settings", does);
   const known = readState === "ok";
 
   useEffect(() => { auth.load(); load(); loadTrivy(); loadMirrors(); }, []);
@@ -679,8 +688,20 @@ export default function SettingsPage() {
                   Analyst and an Auditor each pressed it and ate a server
                   refusal; the reason beside it is the shared table's. */}
               <div className="pt-2 flex items-center gap-2 flex-wrap">
-                <Button variant="secondary" size="sm" loading={previewLoading} disabled={!previewAutoRemediation.allowed} title={previewAutoRemediation.reason || undefined} onClick={loadPreview}>Preview what would be created</Button>
-                {!previewAutoRemediation.allowed && <span className="text-2xs text-text-muted">{previewAutoRemediation.reason}.</span>}
+                {/* FE-010. This button drew its refusal two ways, and NEITHER
+                    reached a keyboard: a `title` attribute, which a disabled
+                    <button> never shows, and a visible <span>, which a screen
+                    reader reads only if it happens to be reading that region
+                    rather than the control it belongs to. A disabled control
+                    leaves the tab order, so the explanation needs a focusable
+                    target of its own — which is what `unavailableAction` draws
+                    beside the button. */}
+                {previewAutoRemediation.allowed ? (
+                  <Button variant="secondary" size="sm" loading={previewLoading} onClick={loadPreview}>Preview what would be created</Button>
+                ) : (
+                  unavailableAction({ label: "Preview what would be created", reason: previewAutoRemediation, icon: <Radar size={14} className="shrink-0" /> })
+                )}
+                {!previewAutoRemediation.allowed && <span className="text-2xs text-text-muted">{previewAutoRemediation.reason}</span>}
                 {preview && (
                   <span className="text-xs text-text-muted">
                     {preview.breaker?.tripped ? "Circuit breaker is OPEN — nothing will be created." : preview.globalEnabled ? "Simulated — nothing was created." : "Auto-remediation is currently OFF."}
@@ -785,8 +806,29 @@ export default function SettingsPage() {
                     </div>
                   </div>
                   <div className="flex gap-1 shrink-0">
+                    {/* FE-010. Three disabled chips with NO explanation at all —
+                        not even a `title`. A refused role tabbed onto "Off",
+                        "Daily" and "Weekly" and heard three controls that said
+                        nothing, in a card whose other control beside them DID
+                        explain itself. Each now carries its own consequence, so
+                        "Daily" says what choosing it changes. The visible
+                        sentence below the input stays: a sighted operator must
+                        not be told something the chips do not say. */}
                     {[["Off", "0"], ["Daily", "24"], ["Weekly", "168"]].map(([label, v]) => (
-                      <HeroButton key={v} size="sm" variant={known && (settings.scan_frequency_hours || "0") === v ? "primary" : "secondary"} isDisabled={!known || !canManageSettings || !!savingKey} onPress={() => mutateSetting("scan_frequency_hours", v, writerFor("scan_frequency_hours"))}>{label}</HeroButton>
+                      <span key={v} className="inline-flex items-center">
+                        <HeroButton
+                          size="sm"
+                          aria-label={`Scan frequency: ${label}`}
+                          variant={known && (settings.scan_frequency_hours || "0") === v ? "primary" : "secondary"}
+                          isDisabled={!known || !canManageSettings || !!savingKey}
+                          onPress={() => mutateSetting("scan_frequency_hours", v, writerFor("scan_frequency_hours"))}
+                        >
+                          {label}
+                        </HeroButton>
+                        {!canManageSettings
+                          ? unavailableReason(`Scan frequency: ${label}`, reasonText(`Scan frequency: ${label}`, refuses(`sets how often every enrolled host runs a vulnerability scan — ${label === "Off" ? "never" : label === "Daily" ? "once a day" : "once a week"}`)))
+                          : null}
+                      </span>
                     ))}
                   </div>
                 </div>
@@ -796,7 +838,15 @@ export default function SettingsPage() {
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
                     {!triggerScan.allowed && <div className="text-2xs text-text-muted mt-1">{triggerScan.reason}.</div>}
                   </div>
-                  <Button variant="secondary" disabled={!triggerScan.allowed} title={triggerScan.reason || undefined} onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
+                  {triggerScan.allowed ? (
+                    <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
+                  ) : (
+                    /* Same reason as the preview button above: a disabled
+                       control's `title` is never shown and a visible sentence is
+                       not reachable, so the refusal gets a focusable target of
+                       its own beside the control. */
+                    unavailableAction({ label: "Trigger all", reason: triggerScan, icon: <Radar size={14} className="shrink-0" /> })
+                  )}
                 </div>
               </div>
             </Card>
@@ -858,11 +908,24 @@ export default function SettingsPage() {
 
                 {/* Unified check button */}
                 <div className="flex items-center gap-3 flex-wrap">
-                  <Button variant="secondary" onClick={checkTrivyUpdates} disabled={trivyChecking || !canManageSettings}>
-                    <RefreshCw size={14} className={`shrink-0 ${trivyChecking ? "animate-spin" : ""}`} />
-                    {trivyChecking ? "Checking…" : "Check for Updates"}
-                  </Button>
-                  {!canManageSettings && <span className="text-2xs text-text-muted">{manageSettings.reason}.</span>}
+                  {/* FE-010: a THIRD disabled-with-no-reachable-reason control
+                      this page had. The visible sentence beside it is not
+                      reachable, so a refused role saw a greyed-out button and
+                      nothing else. While it is unavailable it now gets the one
+                      named, focusable explanation target beside the control. */}
+                  {!canManageSettings ? (
+                    unavailableAction({
+                      label: "Check for Updates",
+                      reason: refuses("asks the Trivy mirror for a newer engine release and stages it on this server"),
+                      icon: <RefreshCw size={14} className="shrink-0" />,
+                    })
+                  ) : (
+                    <Button variant="secondary" onClick={checkTrivyUpdates} disabled={trivyChecking}>
+                      <RefreshCw size={14} className={`shrink-0 ${trivyChecking ? "animate-spin" : ""}`} />
+                      {trivyChecking ? "Checking…" : "Check for Updates"}
+                    </Button>
+                  )}
+                  {!canManageSettings && <span className="text-2xs text-text-muted">{manageSettings.reason}</span>}
                   {trivyCheckResult && (
                     <span className={`text-xs ${/error|fail|Cannot|Network/i.test(trivyCheckResult) ? "text-vermilion" : "text-text-secondary"}`}>{trivyCheckResult}</span>
                   )}
@@ -1050,7 +1113,7 @@ export default function SettingsPage() {
                        fourteen of them in favour of one derived sentence. The
                        refusal text now comes from manageSettings.reason, so the
                        gate AND the sentence still come from one call. */
-                    unavailableAction({ label: "Reset settings", reason: manageSettings.reason, icon: <RotateCcw size={14} className="shrink-0" /> })
+                    unavailableAction({ label: "Reset settings", reason: refuses("turns auto-remediation and auto-verify back to their defaults on every host"), icon: <RotateCcw size={14} className="shrink-0" /> })
                   )}
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
@@ -1067,7 +1130,7 @@ export default function SettingsPage() {
                   ) : (
                     /* Same resolution as the reset above: T6's accessible shape,
                        T11's derived refusal text. See the note there. */
-                    unavailableAction({ label: "Reset fleet data", reason: manageSettings.reason, variant: "danger", icon: <Trash2 size={14} className="shrink-0" /> })
+                    unavailableAction({ label: "Reset fleet data", reason: refuses("permanently deletes every device, finding, task and scan in the console"), variant: "danger", icon: <Trash2 size={14} className="shrink-0" /> })
                   )}
                 </div>
               </div>
