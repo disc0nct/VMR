@@ -2,6 +2,7 @@ import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { provisionIsolatedTestDb } from './provision-isolated-db.mjs';
+import { reapMsuMirrors, describeMirrorReap } from './msu-mirror-reaper.mjs';
 import { snapshotAgentDist, diffAgentDist, describeSnapshot } from './agent-dist-guard.mjs';
 
 // Isolated test DB — the vitest suite must never write to the live dev.db.
@@ -36,6 +37,15 @@ import { snapshotAgentDist, diffAgentDist, describeSnapshot } from './agent-dist
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let agentDistBefore = null;
 
+/**
+ * The shape agent-dist-guard.mjs's snapshotAgentDist() returns. Named here so
+ * the teardown's parameter has a real type: without it TypeScript infers the
+ * `agentDistBefore = null` default as `null`, and a caller that passes a
+ * genuine snapshot is rejected. A test that cannot compile is not a test.
+ *
+ * @typedef {{root: string, present: boolean, files: Record<string, string>, dirs: string[], bytes: number}} AgentDistSnapshot
+ */
+
 export default async function setupIsolatedTestDb() {
   const result = await provisionIsolatedTestDb({
     mode: process.env.CI ? 'ci' : 'local',
@@ -52,6 +62,14 @@ export default async function setupIsolatedTestDb() {
   // The mirror is a per-run copy of ~12 MB of signed MSU bytes; drop it when the
   // runner exits so repeated runs do not fill the temp directory. Best-effort:
   // a failed cleanup must never fail a green run.
+  //
+  // This covers only THIS run's own mirror, and only if the runner exits
+  // normally. The mirrors that actually accumulated were made elsewhere and
+  // outlived it: five per run inside vitest WORKERS (provisioning.integration
+  // .test.ts provisions five times) where this handler does not reach, plus
+  // whatever a killed run left behind. Those are the reaper's problem, and the
+  // reaper runs twice - once before staging (to bound the backlog) and once
+  // here, at teardown, when the workers that owned them are provably gone.
   if (result.msuDir) {
     const mirror = result.msuDir;
     process.on('exit', () => { try { rmSync(mirror, { recursive: true, force: true }); } catch { /* temp will do */ } });
@@ -80,7 +98,48 @@ export default async function setupIsolatedTestDb() {
   // nothing called it. A guard that cannot run is the vacuous-guard shape this
   // campaign keeps shipping, so the hook is now the documented one AND there is a
   // test that calls the same function directly.
-  return () => verifyAgentDistUnchanged(agentDistBefore, repoRoot);
+  return () => teardownIsolatedRun({
+    agentDistBefore,
+    agentDistRoot: repoRoot,
+    protect: result.msuDir ? [result.msuDir] : [],
+  });
+}
+
+/**
+ * What the run teardown does, as a plain function so a test can drive it.
+ *
+ * Two jobs, in this order.
+ *
+ *   1. REAP the MSU mirrors this run abandoned. By teardown the vitest workers
+ *      that staged mirrors inside themselves (provisioning.integration.test.ts
+ *      provisions five times) have exited, so their mirrors are PROVABLY dead
+ *      and this is the cheapest moment to reclaim tens of MB a run. The reaper
+ *      still asks each mirror's owner pid and never guesses - a concurrent
+ *      lane's mirror is retained, because that lane's pid is alive.
+ *   2. VERIFY agent/dist is unchanged, which is the part that can fail the run.
+ *
+ * The order is the point. The guard throws; if it ran first, a drift would skip
+ * the reap, and a cleanup that gets skipped on the runs that need it is not a
+ * cleanup. Equally, the reap must not be able to swallow the guard's verdict -
+ * agent/dist is operator-owned, and a mirror reaper is never what decides
+ * whether a run passes.
+ *
+ * `protect` carries the mirror this run is still using, so the teardown can
+ * never be the thing that deletes the fixtures the suite reads.
+ *
+ * @param {{
+ *   agentDistBefore?: AgentDistSnapshot|null,
+ *   agentDistRoot?: string,
+ *   protect?: string[],
+ * }} [opts]
+ * @returns {import('./msu-mirror-reaper.mjs').ReapResult} the reap result, so a
+ *   caller can see what was reclaimed rather than take a log line on trust
+ */
+export function teardownIsolatedRun({ agentDistBefore = null, agentDistRoot = repoRoot, protect = [] } = {}) {
+  const reap = reapMsuMirrors({ protect });
+  if (reap.removed.length || reap.retained.length) console.log(`[isolated-db] ${describeMirrorReap(reap)}`);
+  verifyAgentDistUnchanged(agentDistBefore, agentDistRoot);
+  return reap;
 }
 
 /**
