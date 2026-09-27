@@ -39,16 +39,12 @@ export async function withDb<T>(fn: () => Promise<T>, fallback: () => T | Promis
 // `write-durability.test.ts` drives every classified write route through a
 // genuinely failing primary and requires a retryable failure instead.
 export async function withDbWrite<T>(fn: () => Promise<T>, fallback: () => T | Promise<T>): Promise<T> {
-  const dbOk = await isDbAvailable();
-  if (dbOk) {
-    try {
-      return await fn();
-    } catch (e) {
-      console.warn('[db] query failed, using fallback', String(e).slice(0, 120));
-      return await fallback();
-    }
+  if (!hasConfiguredDatabase()) return await fallback();
+  try {
+    return await fn();
+  } catch (e) {
+    throw new VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request', String(e).slice(0, 200));
   }
-  return await fallback();
 }
 
 /**
