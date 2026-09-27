@@ -145,20 +145,46 @@ describe("signed dry run: AWX launch", () => {
     expect(capturedBody.extra_vars.dryRun).toBe(false);
   });
 
-  it("honors the same signed value through the integration dispatcher", async () => {
+  // BE-047: this case used to drive `dispatchToAWX`, the SECOND AWX launch path
+  // in `integration/dispatcher.ts`, to show the signed dry run survived "every
+  // hop". That function was deleted, so the hop it exercised is gone — and with
+  // it the possibility of a launch that ignores the signed value. What is left
+  // is asserted instead, on the module's real runtime surface rather than on its
+  // text: the integration dispatcher still exports the functions its callers
+  // use (so the assertions below cannot pass because the module failed to load),
+  // the ONE launch path is still exported and still honours the signed value
+  // (the control immediately below re-asserts the dry-run arm of the same
+  // function), and the dispatcher no longer offers a launch of its own.
+  it("keeps exactly ONE AWX launch path, and the integration dispatcher is not it", async () => {
     process.env.AWX_URL = "https://awx.example";
     process.env.AWX_TOKEN = "test-token";
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ job: 77 }), { status: 201 }));
     vi.stubGlobal("fetch", fetchMock);
-    const { dispatchToAWX } = await import("../integration/dispatcher.js");
-    const dry: any = await dispatchToAWX({ playbook: "linux_patch.yml", limit: "host-a", extraVars: { pkg: "fixture-package" }, templateId: 42, dryRun: true });
+
+    // POSITIVE CONTROL 1 — the dispatcher's live surface is intact. Without these
+    // three the absence assertion at the end would be satisfied by a module that
+    // simply did not load.
+    const mod = (await import("../integration/dispatcher.js")) as Record<string, unknown>;
+    expect(typeof mod.dispatch).toBe("function");
+    expect(typeof mod.createJiraTicket).toBe("function");
+    expect(typeof mod.getDispatchLogs).toBe("function");
+
+    // POSITIVE CONTROL 2 — the surviving launch path still launches, and still
+    // refuses to launch for a signed dry run. This is the same function the
+    // three AWX doors call, so the capability is not lost with the duplicate.
+    const dry: any = await triggerAwxJob({ playbook: "linux_patch.yml", limit: "host-a", extraVars: { pkg: "fixture-package" }, templateId: 42, dryRun: true });
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(dry).toMatchObject({ simulated: true, dryRun: true, resultKind: "dry_run", exitCode: 0, jobId: "", jobIdNumber: null, provider: "awx-dry-run" });
-    // The real path still reaches AWX through the same dispatcher.
-    const real: any = await dispatchToAWX({ playbook: "linux_patch.yml", limit: "host-a", extraVars: {}, templateId: 42 });
+    expect(dry).toMatchObject({ simulated: true, dryRun: true, resultKind: "dry_run", jobId: "", jobIdNumber: null });
+    const real: any = await triggerAwxJob({ playbook: "linux_patch.yml", limit: "host-a", extraVars: {}, templateId: 42, dryRun: false });
     expect(fetchMock).toHaveBeenCalled();
     expect(real.jobIdNumber).toBe(77);
     expect(real.simulated).toBe(false);
+
+    // The claim. A dispatcher export whose name mentions AWX is a second launch
+    // path by definition, and it was the one that answered a not-configured or
+    // unreachable launch with a hub log row, a `remediation.awx_dispatched`
+    // event and an `awx-error-<timestamp>` job id. There must be none.
+    expect(Object.keys(mod).filter((name) => /awx/i.test(name))).toEqual([]);
   });
 });
 

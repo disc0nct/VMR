@@ -14,8 +14,15 @@
  *   - deliverSIEM(event, data): CEF via dispatcher.dispatch. Provider env
  *     unset (WAZUH_URL/SIEM_CEF_URL) → stub-deliver {stub:true}, no network.
  *   - deliverTicket(finding): Jira when JIRA_* set, ServiceNow when SNOW_*
- *     set (Jira preferred when both), else the Jira stub. Unset → {stub:true}.
- * Both never throw into schedulers (errors become {stub:true, error}).
+ *     set (Jira preferred when both), else the Jira arm. Unset -> `real:false`
+ *     with `key: null` and the reason.
+ * Both never throw into schedulers (errors become `real:false` with a reason).
+ *
+ * BE-047: both façade functions used to hand their caller a TICKET — a minted
+ * `VMR-<random>` / `INC<random>` key, a `*.local` URL, or the literal
+ * `VMR-STUB` — for a ticket that did not exist. This module is the shape a
+ * scheduler calls, so a fabricated key here is a fabricated key in a background
+ * job nobody is watching. It now reports the provider receipt and a null id.
  */
 import pino from 'pino';
 
@@ -67,28 +74,69 @@ function snowConfigured(): boolean {
 export interface TicketResult {
   provider: 'jira' | 'servicenow';
   stub: boolean;
-  key?: string;
-  number?: string;
-  url: string;
+  /**
+   * The key/number the UPSTREAM issued, or `null`.
+   *
+   * BE-047: this was `string | undefined` fed by a value that could be a
+   * locally minted `VMR-<random>` / `INC<random>`, so a caller of this façade —
+   * a scheduler, a report — could store a pointer to a ticket that does not
+   * exist. `null` is now the only non-delivery answer, and `url` is null with
+   * it: there is nowhere to send an operator who has no ticket.
+   */
+  key?: string | null;
+  number?: string | null;
+  url: string | null;
   real: boolean;
+  /**
+   * Why no ticket exists, in the shared closed set
+   * (`provider-receipt.PROVIDER_NOT_DELIVERED_REASONS`). This is the operator's
+   * next action, and it is no longer derivable from a single `stub` boolean:
+   * "Jira is not configured" and "Jira rejected the token" both used to arrive
+   * as `stub: true`.
+   */
+  reason: string | null;
 }
 
-/** Create a ticket via the configured provider; stub when none configured. */
+/** Create a ticket via the configured provider. Never fabricates a ticket. */
 export async function deliverTicket(finding: any): Promise<TicketResult> {
   try {
     const { createJiraTicket, createServiceNowTicket } = await import('../modules/integration/dispatcher.js');
+    const { classifyProviderDelivery } = await import('../modules/integration/provider-receipt.js');
+    // The classifier is imported HERE rather than in each branch, so the fact bag
+    // is judged by the same function the routes judge it by and `reason` is one
+    // of the shared reasons, not a word this file invented.
+    //
+    // Only the field the provider OWNS is populated. Setting both would let a
+    // ServiceNow caller read `key` and get an incident number, or a Jira caller
+    // read `number` and get a `JIRA-n` key — the same "one answer, two names"
+    // drift this campaign keeps paying for.
+    const shape = (
+      provider: 'jira' | 'servicenow',
+      fact: any,
+      id: string | null,
+      url: string | null,
+      real: boolean,
+    ) => {
+      const receipt = classifyProviderDelivery(fact, provider);
+      return provider === 'jira'
+        ? { provider, stub: !real, key: id, url, real, reason: receipt.reason }
+        : { provider, stub: !real, number: id, url, real, reason: receipt.reason };
+    };
     if (jiraConfigured()) {
       const t = await createJiraTicket(finding);
-      return { provider: 'jira', stub: !t.real, key: t.key, url: t.url, real: t.real };
+      return shape('jira', t.fact, t.key, t.url, t.real);
     }
     if (snowConfigured()) {
       const t = await createServiceNowTicket(finding);
-      return { provider: 'servicenow', stub: !t.real, number: t.number, url: t.url, real: t.real };
+      return shape('servicenow', t.fact, t.key, t.url, t.real);
     }
-    const t = await createJiraTicket(finding); // stub path (no network when unset)
-    return { provider: 'jira', stub: true, key: t.key, url: t.url, real: false };
+    const t = await createJiraTicket(finding); // no network when unset
+    return shape('jira', t.fact, t.key, t.url, t.real);
   } catch (e: any) {
-    logger.warn({ err: String(e).slice(0, 120) }, '[connectors] ticket dispatch failed — stub result');
-    return { provider: 'jira', stub: true, key: 'VMR-STUB', url: 'stub://ticketing', real: false };
+    // A throw out of the ticketing path is a failed ATTEMPT, not a not-configured
+    // answer, and it is not `VMR-STUB` either: the old literal was a fabricated
+    // key that a caller could store, for a ticket that was never attempted.
+    logger.warn({ err: String(e).slice(0, 120) }, '[connectors] ticket dispatch attempt failed — nothing was created');
+    return { provider: 'jira', stub: true, key: null, number: null, url: null, real: false, reason: 'dispatch-attempt-threw' };
   }
 }

@@ -243,14 +243,33 @@ integrationRouter.post('/ticketing/jira', asyncHandler(async (req, res) => {
     // a place it can be checked. 201 is now reserved for a ticket JIRA really
     // created; the air-gapped answer is the same closed-set `integration`
     // shape the dispatch routes use, and it never presents the minted key.
+    //
+    // BE-047: the `real: false` arm no longer means one thing, so this route may
+    // no longer collapse it into one. It used to hand the receipt a hardcoded
+    // `{ notConfigured: true }`, which told an operator whose JIRA_API_TOKEN had
+    // expired — or whose Jira answered 500 — that "Jira is not configured on
+    // this server, set the environment variables". That is a wrong next action
+    // on a server that is configured, and `not-configured` is a 200 here, so
+    // the wrong advice also came with a success status. The fact bag the
+    // dispatcher now produces carries the real reason (not-configured /
+    // unreachable / rejected-* / error-shaped-response), is judged by the SAME
+    // `classifyProviderDelivery` every other integration door uses, and decides
+    // the status through the shared ladder.
     if (ticket?.real === true) {
-      return res.status(201).json({ ticket: { ...ticket, delivered: true }, delivered: true });
+      const { classifyProviderDelivery, notDeliveredResponse, deliveredBlock } = await import('./provider-receipt.js');
+      const receipt = classifyProviderDelivery(ticket.fact, 'jira');
+      // 201 is reserved for a ticket JIRA really issued, and the answer names
+      // only that ticket. The internal fact bag is NOT spread onto the wire: it
+      // is the classifier's input, not a client contract.
+      return res.status(201).json({
+        ticket: { key: ticket.key, url: ticket.url, real: true, delivered: true },
+        delivered: true,
+        integration: deliveredBlock(receipt),
+      });
     }
     const { classifyProviderDelivery, notDeliveredResponse } = await import('./provider-receipt.js');
-    const out = notDeliveredResponse(
-      classifyProviderDelivery({ delivered: false, notConfigured: true, stub: true, status: null }, 'jira'),
-      { delivered: false },
-    );
+    const receipt = classifyProviderDelivery(ticket?.fact, 'jira');
+    const out = notDeliveredResponse(receipt, { delivered: false });
     return res.status(out.status).json(out.body);
   } catch (e: any) {
     // Adapter throw (JIRA unreachable etc.) must not become an unhandled rejection
