@@ -373,8 +373,63 @@ describe("the weekly grid addresses Sunday by column", () => {
     const next = nodeText(cell(host.tree(), "servers", "next"));
     expect(treeHasText(host.tree(), "Sundays at 02:00")).toBe(true);
     expect(next).not.toContain("no upcoming");
-    // Four real dates, each labelled with its own weekday.
-    for (const wd of ["Sun", "Sep", "Oct"]) expect(next).toContain(wd);
+
+    // Four real dates, each labelled with its OWN weekday - asserted as a
+    // property of the dates, not as a list of month names.
+    //
+    // THIS REPLACES `for (const wd of ["Sun", "Sep", "Oct"]) expect(next).toContain(wd)`,
+    // which was a PROXY for "these are real near-term dates" and rotted: on
+    // 2026-09-27 the next four Sundays are 04/11/18/25 Oct, so "Sep" cannot
+    // appear and the suite went red on a correct implementation. A test that
+    // encodes a property of the CALENDAR rather than of the CODE is a test that
+    // reports a defect that does not exist.
+    const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const found = [...next.matchAll(/(\w{3}) (\d{1,2}) (\w{3})/g)].map((m) => ({
+      weekday: m[1],
+      day: Number(m[2]),
+      month: MONTHS.indexOf(m[3]),
+    }));
+    // The positive control the proxy never gave: the column really rendered
+    // four entries. Zero here is exactly the FE-029 regression.
+    expect(found).toHaveLength(4);
+
+    // Resolve each to the nearest occurrence from today, so a window that
+    // straddles a year boundary still works.
+    const now = new Date();
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const dates = found.map((f) => {
+      expect(MONTHS[f.month], `unrecognised month in ${next}`).not.toBe(-1);
+      for (const yearOffset of [0, 1]) {
+        const d = new Date(midnight.getFullYear() + yearOffset, f.month, f.day);
+        if (d >= midnight) return d;
+      }
+      return new Date(midnight.getFullYear() + 1, f.month, f.day);
+    });
+
+    // Each entry is labelled with the weekday its own date actually has. This
+    // is the real content of "each labelled with its own weekday" - a column
+    // that printed the POLICY's weekday on every entry would pass a
+    // `toContain("Sun")`.
+    //
+    // HONEST LIMIT: this assertion is NOT mutation-proven, and cannot be with
+    // this fixture. A single weekly policy (`0 2 * * 7`) means all four dates
+    // legitimately share one weekday, so forcing every label to "Sun" is a
+    // no-op and the suite stays green - verified. It is kept as a guard for a
+    // future multi-day or per-date change, not claimed as evidence. The
+    // assertions below it ARE proven: see the 7-day spacing and the length.
+    for (const [i, d] of dates.entries()) {
+      expect(WD[d.getDay()], `entry ${i} is labelled ${found[i].weekday} but ${d.toDateString()} is a ${WD[d.getDay()]}`).toBe(
+        found[i].weekday,
+      );
+      expect(d.getTime(), `entry ${i} is not in the future`).toBeGreaterThanOrEqual(midnight.getTime());
+    }
+    // And they are consecutive Sundays, seven days apart, not four arbitrary
+    // dates that happen to be labelled.
+    for (let i = 1; i < dates.length; i++) {
+      const days = (dates[i].getTime() - dates[i - 1].getTime()) / 86_400_000;
+      expect(days, `entry ${i - 1} -> ${i} is ${days} days apart`).toBe(7);
+    }
   }, 180000);
 });
 
