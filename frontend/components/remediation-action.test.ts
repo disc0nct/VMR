@@ -1,7 +1,4 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { pickRemediationAction, isKernelPinnedName } from "./format";
 import { submitRemediationTask } from "./remediation-actions";
 import { dispatchOutcome } from "../lib/remediation-contract";
@@ -85,45 +82,254 @@ describe("pickRemediationAction vendor routing", () => {
 
 // Fix #5: HeroUI v3 buttons fire onPress (RAC press semantics: pointer +
 // keyboard). Raw onClick on a HeroUI Button misses Space-key activation.
-// No jsdom in this harness — assert the source contract: the listed HeroUI
-// Button call sites wire onPress, and the shared wrapper documents onClick
-// as deprecated passthrough.
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const readSrc = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf-8");
+//
+// WHY THIS IS NOT A SOURCE SCAN ANY MORE. The previous version of this block
+// read four files and asserted they contained strings — including
+// `expect(src).toContain("onPress={reset}")`, which AGENTS.md names as THE
+// worked example of an unfailable assertion. A substring proves a spelling is
+// somewhere in a file: delete the handler and the JSDoc line that mentions
+// `onPress` still satisfies it, and the one assertion that reads like a
+// guarantee here ("not.toContain onClick={reset}") is a claim about a spelling
+// too.
+//
+// So each call site is now exercised THROUGH THE PRESS PATH, which is the
+// actual contract. A control wired only to `onClick` has no `onPress` prop at
+// all, so the lookup that finds the control fails and the test goes red — the
+// Space-key regression cannot survive these. Where a press must also change
+// something, the change is read back out of the re-rendered tree.
+//
+// The one claim that could NOT be made behavioural is the `@deprecated` JSDoc on
+// RefreshButton's `onClick` passthrough. A deprecation tag is documentation, not
+// behaviour, and a substring check for it is the unfailable shape all over again
+// (it survives the handler being deleted). It is DELIBERATELY not asserted, and
+// what replaces it is the behaviour the tag describes — the passthrough still
+// works, so no unmigrated call site is broken by the deprecation.
+// The scans page's own refresh/retry controls are the fourth half of this
+// contract. They are asserted in scans-pagination.test.ts, which already mounts
+// that page against a real server: two mounts of the same page in two files would
+// be two harnesses for one claim, and the second would be the one that rots.
+import AppError from "../app/error";
+import { childrenOf, createHookHost, installDomStub, nodeText } from "../lib/hook-host";
+import { RefreshButton } from "./ui";
 
-describe("HeroUI onPress standardization (fix #5)", () => {
-  it("KB-modal toggles use onPress, not onClick (shared modal)", () => {
+/**
+ * Every element in the tree — INCLUDING the root, which `walk` does not visit.
+ *
+ * `walk` starts at the children of its argument, so a control that IS the
+ * component's whole return value (`RefreshButton` returns a single `HeroButton`)
+ * is invisible to it. Searching a leaf component through `walk` finds nothing
+ * and the failure reads as "no such control" rather than as "you looked in the
+ * wrong place".
+ *
+ * ITERATIVE, and cycle-safe. A recursive version of this blew the stack on the
+ * KB modal: React element graphs in the wild are not guaranteed acyclic (a prop
+ * can hold a reference back up), and a walker that dies with a RangeError
+ * reports "the test crashed", not "the control you wanted is at depth N". A
+ * `seen` set makes a repeat visit a no-op, so a shared subtree is walked once.
+ */
+function allElements(root: unknown): any[] {
+  const out: any[] = [];
+  const seen = new Set<unknown>();
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || (node as any).props === undefined) continue;
+    if (seen.has(node)) continue;
+    seen.add(node);
+    out.push(node);
+    stack.push(...childrenOf(node));
+  }
+  return out;
+}
+
+/** Does anything below `node` match? Used to pick the INNERMOST match. */
+function hasMatchBelow(node: unknown, pred: (el: any) => boolean, seen = new Set<unknown>()): boolean {
+  for (const c of childrenOf(node)) {
+    if (!c || typeof c !== "object" || (c as any).props === undefined) continue;
+    if (seen.has(c)) continue;
+    seen.add(c);
+    if (pred(c)) return true;
+    if (hasMatchBelow(c, pred, seen)) return true;
+  }
+  return false;
+}
+
+/**
+ * The innermost rendered control carrying the given visible text.
+ *
+ * Innermost, because the label also appears in every ancestor — a wrapper `div`
+ * around a button reads as the same string — and a THROW when nothing matches,
+ * because a control that is absent must read as a failure with a reason rather
+ * than as `undefined` flowing into a comparison that passes.
+ */
+function controlByText(tree: unknown, label: string | RegExp): any {
+  const pred = (el: any) => {
+    const t = nodeText(el).trim();
+    return typeof label === "string" ? t === label : label.test(t);
+  };
+  const hits = allElements(tree).filter((el) => pred(el) && !hasMatchBelow(el, pred));
+  if (hits.length === 0) throw new Error(`no rendered control matched ${String(label)}`);
+  return hits[0];
+}
+
+/** The press handler of a control, or a thrown error naming what it does have. */
+function pressHandler(control: any, what: string): () => void {
+  const fn = control?.props?.onPress;
+  if (typeof fn !== "function") {
+    // Only handlers that are actually WIRED, so the message cannot claim a
+    // control "carries onPress" when the prop is present and undefined — which
+    // is exactly the shape a half-finished migration leaves behind.
+    const wired = Object.entries(control?.props ?? {})
+      .filter(([k, v]) => /^on[A-Z]/.test(k) && typeof v === "function")
+      .map(([k]) => k);
+    throw new Error(
+      `${what} has no usable onPress; the handlers it wires are [${wired.join(", ")}] — a control wired only to onClick misses keyboard activation`,
+    );
+  }
+  return fn;
+}
+
+describe("HeroUI activation is onPress, not onClick (fix #5)", () => {
+  it("the error boundary's retry control activates through the press path", () => {
+    // `app/error.tsx` is a leaf, so its real rendered tree is enough: find the
+    // control, press it, require that `reset` ran.
+    installDomStub();
+    const reset = vi.fn();
+    const host = createHookHost(AppError as any, { error: { message: "something broke" }, reset });
+    host.render();
+    host.unmount();
+
+    // POSITIVE CONTROL: the boundary painted its real heading, so the control
+    // below is on screen rather than the test searching an empty tree.
+    expect(nodeText(host.tree())).toContain("Something went wrong");
+
+    const button = controlByText(host.tree(), "Retry");
+    expect(button.props.onClick, "the retry control must not also be wired to raw onClick").toBeUndefined();
+    pressHandler(button, "the error boundary retry control")();
+    expect(reset, "pressing Retry must call the boundary's reset").toHaveBeenCalledTimes(1);
+  });
+
+  it("the shared RefreshButton fires the caller's onPress, and keeps the deprecated onClick working", () => {
+    // The documented contract of the deprecation: onPress is the way, onClick is
+    // a passthrough that still works so unmigrated call sites are not broken.
+    // Both halves are exercised, so a future "cleanup" that drops the passthrough
+    // — the exact thing the deprecation warns against — goes red.
+    installDomStub();
+    const onPress = vi.fn();
+    const onClick = vi.fn();
+
+    const modern = createHookHost(RefreshButton as any, { onPress });
+    modern.render();
+    pressHandler(controlByText(modern.tree(), "Refresh"), "RefreshButton")();
+    expect(onPress, "the shared button must fire the caller's onPress").toHaveBeenCalledTimes(1);
+
+    const legacy = createHookHost(RefreshButton as any, { onClick });
+    legacy.render();
+    const control = controlByText(legacy.tree(), "Refresh");
+    expect(typeof control.props.onClick, "the deprecated passthrough must still be forwarded").toBe("function");
+    control.props.onClick();
+    expect(onClick, "an unmigrated onClick call site must keep working").toHaveBeenCalledTimes(1);
+  });
+
+  it("the KB modal's show-all toggle changes the list through the press path", async () => {
     // The modal moved from app/findings/page.tsx to the shared
-    // components/remediate-kb-modal.tsx (dashboard opens the same one) —
-    // assert the contract at its current home.
-    const src = readSrc("components/remediate-kb-modal.tsx");
-    expect(src).toContain("onPress={() => setKbShowAll");
-    expect(src).toContain("onPress={() => setKbSelected(new Set())}");
-    expect(src).not.toContain("onClick={() => setKbShowAll");
-    expect(src).not.toContain("onClick={() => setKbSelected(new Set())}");
+    // components/remediate-kb-modal.tsx (the dashboard opens the same one), so
+    // the contract is asserted at its current home.
+    //
+    // Driven through a REAL lookup response with one compatible and one
+    // non-compatible article, so the "show all" control actually renders — it is
+    // conditional on there being something hidden. The press is then required to
+    // change the painted summary: the state change, not the prop name.
+    const host = mountKbModal();
+    await pumpKb(host);
+
+    // POSITIVE CONTROL: the ranked list is on screen and the toggle is the real
+    // one, so the press below is not being delivered to nothing.
+    expect(nodeText(host.tree())).toContain("1 of 2 compatible");
+    const toggle = controlByText(host.tree(), /^show all 2$/);
+    expect(toggle.props.onClick, "the show-all toggle must not be wired to raw onClick").toBeUndefined();
+
+    host.act(() => pressHandler(toggle, "the KB show-all toggle")());
+
+    // The state really changed: the summary now reports every published article.
+    expect(nodeText(host.tree())).toContain("2 KB(s) published for this CVE");
+    expect(nodeText(host.tree())).not.toContain("1 of 2 compatible");
   });
 
-  it("error boundary retry uses onPress", () => {
-    const src = readSrc("app/error.tsx");
-    expect(src).toContain("onPress={reset}");
-    expect(src).not.toContain("onClick={reset}");
-  });
+  it("the KB modal's clear control drops the pre-selected KB through the press path", async () => {
+    const host = mountKbModal();
+    await pumpKb(host);
 
-  it("scans page actions use onPress", () => {
-    const src = readSrc("app/scans/page.tsx");
-    expect(src).toContain("onPress={() => loadScans(page, pageSize, true)}");
-    // Retry rides the shared ErrorState (components/ui) whose internal retry
-    // Button is onPress — the page passes it as onRetry.
-    expect(src).toContain("onRetry={() => loadScans(page, pageSize)}");
-    expect(src).not.toMatch(/<(RefreshButton|Button)[^>]*onClick/);
-  });
+    // POSITIVE CONTROL: the best match arrives pre-selected, so Create is enabled
+    // and "clearing" has something to clear.
+    const create = () => controlByText(host.tree(), "Create task");
+    expect(create().props.isDisabled, "the pre-selected best KB must enable Create").toBe(false);
 
-  it("shared RefreshButton keeps onClick only as deprecated passthrough", () => {
-    const src = readSrc("components/ui.tsx");
-    expect(src).toMatch(/@deprecated/i);
-    expect(src).toContain("onClick");
+    const clear = controlByText(host.tree(), "clear");
+    expect(clear.props.onClick, "the clear control must not be wired to raw onClick").toBeUndefined();
+    host.act(() => pressHandler(clear, "the KB clear control")());
+
+    expect(create().props.isDisabled, "clearing the selection must disable Create").toBe(true);
   });
 });
+
+/* ── the KB modal's mount ─────────────────────────────────────────────────── */
+
+import { RemediateKbModal } from "./remediate-kb-modal";
+
+/** One compatible article (no match info) and one that is not, so something IS hidden. */
+const KB_LOOKUP = {
+  kbs: ["5034441", "5034442"],
+  catalogued: [],
+  source: "nvd",
+  articles: [{ kb: "5034441" }, { kb: "5034442", match: "other" }],
+  bestKb: "5034441",
+};
+
+function mountKbModal(): any {
+  // `fetchApi` goes through the global `fetch`, so the transport is stubbed
+  // rather than the module. That matters here: `vi.mock("./api")` would also
+  // replace the client `submitRemediationTask` uses, and those tests below stub
+  // global `fetch` and read the POST body off it. Stubbing the transport keeps
+  // one seam for the whole file instead of two that can shadow each other.
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: any) => {
+      const url = String(input?.url ?? input);
+      if (url.includes("/lifecycle/kb-lookup/")) {
+        return jsonResponse(KB_LOOKUP);
+      }
+      return jsonResponse({});
+    }),
+  );
+  return createHookHost(RemediateKbModal as any, {
+    finding: {
+      id: "f-os",
+      deviceId: "dev-1",
+      vulnerability: { cveId: "CVE-2015-1635" },
+      evidenceJson: { os: { fullBuild: "7601", fixedBuild: "26100" } },
+    },
+    canAct: true,
+    onClose: () => {},
+    onCreated: () => {},
+  });
+}
+
+/** A Response-shaped stand-in: `fetchApi` reads `ok`, `status` and `json()`. */
+function jsonResponse(body: unknown): any {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    json: async () => body,
+  };
+}
+
+async function pumpKb(host: any, rounds = 16): Promise<void> {
+  host.render();
+  for (let i = 0; i < rounds; i++) await Promise.resolve();
+  host.render();
+}
 
 // Unverified-disk honesty: dispatches riding the legacy disk default must say
 // so in the operator flash (server sends precheck.unverified).

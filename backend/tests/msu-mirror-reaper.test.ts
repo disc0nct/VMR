@@ -52,11 +52,24 @@
  *      by asserting the reap's effect ON THE DISK, which survives the throw.
  *
  * A fifth defect was found while fixing them and was NOT in the tests: the
- * `protect` list is compared with `path.resolve`, which does not expand a
- * Windows 8.3 short name, so on a box where `os.tmpdir()` returns
+ * `protect` list is compared with `path.resolve`, which expands neither a
+ * Windows 8.3 short name nor an alias, so on a box where `os.tmpdir()` returns
  * `C:\Users\DISC0N~1\...` the protection silently missed. The reaper would then
  * delete the live run's own mirror — the exact failure it exists to prevent, and
- * silent. See canonicalPath and the test named for it.
+ * silent. See canonicalPath and the three tests named for it.
+ *
+ * A sixth, in the TEST rather than the code, and it is the one this file's own
+ * history is now about: that first guard test found its spelling difference by
+ * LOOKING for one and asserted it was there. Two strings for one directory
+ * differ on Windows (8.3 short name) and case-folding applies on Windows only,
+ * so the precondition was a Windows-only fact asserted unconditionally — and
+ * the test was red on every ubuntu job, with two more failures queued behind
+ * it. The three tests that replaced it MANUFACTURE the difference from a
+ * property that holds on every platform (an alias), or — for the one dimension
+ * that genuinely cannot be manufactured — ASK the filesystem and assert the
+ * answer that filesystem's real behaviour implies. No `skip`: a declared skip
+ * is a silent skip, and "the guard did not run" prints the same green as
+ * "the guard ran and passed".
  */
 import { describe, it, expect } from "vitest";
 import { spawnSync } from "node:child_process";
@@ -79,6 +92,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 import { stageMsuFixtures, readMsuManifest } from "./provision-isolated-db.mjs";
 import {
+  MIRROR_PREFIX,
   OWNER_FILE,
   canonicalPath,
   describeMirrorReap,
@@ -243,7 +257,16 @@ describe("MSU mirror reaper", () => {
       const claim = readMirrorOwner(live.dir);
       expect(claim.ok, `the production staging path must claim the mirror it creates: ${JSON.stringify(claim)}`).toBe(true);
       expect(claim.ok && claim.owner.pid).toBe(process.pid);
-      expect(live.dir).toMatch(/vmr-msu-mirror-[A-Za-z0-9]{6,}$/);
+      // The name the production path actually produced, checked against the
+      // module's OWN predicate — not against a regex restated here. A literal
+      // copy in this file is a third answer to the same question, and it is the
+      // one that keeps a prefix change a coordinated edit of the module AND its
+      // test. Measured, with `MIRROR_PREFIX` changed to `vmr-msu-mirror2-`:
+      // restated literal in the module, 8 of 11 red; derived in the module but
+      // still spelled out here, 4 of 11 red; derived in both (the shipped state),
+      // 0 of 11 red.
+      expect(isMsuMirrorName(path.basename(live.dir)), `the production staging path must produce a name the reaper owns: ${live.dir}`).toBe(true);
+      expect(path.dirname(live.dir), "the production staging path must stage it under the root it was given").toBe(root);
       const before = fingerprint(live.dir);
       expect(Object.values(before)).toEqual(Object.values(expectedFingerprint()));
 
@@ -372,7 +395,7 @@ describe("MSU mirror reaper", () => {
       // Not a directory at all, under an eligible name. A link is never
       // followed and never unlinked through to its target — see plantLink for
       // why this is a junction on Windows and not a symlink.
-      const linkName = `vmr-msu-mirror-link${mirrorSuffix()}`;
+      const linkName = `${MIRROR_PREFIX}link${mirrorSuffix()}`;
       const linkPath = path.join(root, linkName);
       const target = path.join(root, "operator-target");
       rmSync(target, { recursive: true, force: true });
@@ -526,37 +549,204 @@ describe("MSU mirror reaper", () => {
   it("honours a `protect` entry spelled differently from the one it scans under", () => {
     // The protect list is the single check standing between this reaper and the
     // failure it exists to prevent. So it has to survive the one way two strings
-    // for the same directory differ on this platform: `os.tmpdir()` hands back
-    // `C:\Users\DISC0N~1\AppData\Local\Temp` here, while the same directory
-    // reached any other way is `C:\Users\disc0nect\AppData\Local\Temp`.
-    // `path.resolve` does not expand an 8.3 short name, so a protect list built
-    // from one spelling silently missed the other — and "silently" is the
-    // operative word, because a missed protection removes the live run's own
-    // fixtures and reports nothing.
+    // for the same directory can differ: the root is reached through two
+    // different names, and `path.resolve` normalises neither alias — it expands
+    // `.`/`..` and separators, nothing else.
+    //
+    // WHY THE DIFFERENCE IS MANUFACTURED, NOT FOUND. A previous version of this
+    // test went looking for one and asserted it existed:
+    //
+    //   const longForm = realpathSync.native(root);
+    //   expect(longForm, "this test needs a spelling of the root that differs …").not.toBe(root);
+    //
+    // That premise is a WINDOWS-ONLY FACT asserted unconditionally. It leans on
+    // `os.tmpdir()` handing back an 8.3 short name (`C:\Users\DISC0N~1\…`) that
+    // `realpath` expands — and on a POSIX runner `/tmp` is already canonical, so
+    // `realpath` is the identity and the line FAILED on every ubuntu job. The
+    // same test then built its second spelling with `.toUpperCase()` and claimed
+    // the two canonicalise together, which is only true where the filesystem is
+    // case-insensitive: `canonicalPath` folds case on win32 ONLY, and folding it
+    // on a case-sensitive filesystem would be a real bug (it would let a reaper
+    // treat `/tmp/x` and `/tmp/X` as one directory). So behind the first failure
+    // were two more, and the second would have been a false claim about the code
+    // under test.
+    //
+    // A `skip` was available and was NOT taken: a declared skip is a silent skip,
+    // and this repo has a ratchet against exactly that, because "the guard did
+    // not run" and "the guard ran and passed" are the same green. Instead the
+    // difference is MANUFACTURED from a property that holds on every platform —
+    // an alias — rather than looked up in a property that holds on one.
+    //
+    // The shape is also the FAITHFUL analogue of the defect it guards. The real
+    // report was: the reaper scans `os.tmpdir()` and the caller protects a path
+    // it obtained another way, so root and protect-name disagree. Here the reaper
+    // scans the ALIAS and the caller protects the REAL name, which is the same
+    // disagreement with the platform's unpredictability taken out.
+    const base = mirrorRoot();
+    const aliasParent = mkdtempSync(path.join(tmpdir(), "vmr-reapalias-"));
+    const alias = path.join(aliasParent, "root");
+    plantLink(aliasParent, "root", base);
+    try {
+      const dead = deadPid();
+      // Two identical abandoned mirrors under the REAL name, staged together:
+      // the abandoned CONTROL that is not protected, and the one that is. If the
+      // protect check were vacuous both would survive and the test would pass for
+      // the wrong reason.
+      const [gone, kept] = abandonAll(base, dead, 2);
+
+      // The reaper scans the ALIAS; the caller hands back the REAL name. These
+      // are the two strings the reaper actually has to reconcile.
+      const scanned = path.join(alias, path.basename(kept.dir));
+      const spelled = path.join(base, path.basename(kept.dir));
+      // POSITIVE CONTROLS on the FIXTURE, first: every assertion below is a claim
+      // about two DIFFERENT strings, and would be satisfied by one string.
+      expect(scanned, "the scan spelling must differ from the protect spelling, or this proves nothing").not.toBe(spelled);
+      expect(lstatSync(alias).isSymbolicLink(), `${alias} must be a link, or the two spellings are the same path`).toBe(true);
+
+      const result = reapMsuMirrors({ root: alias, protect: [spelled] });
+
+      // THE SUBSTANTIVE CLAIM, asserted before anything that merely explains it,
+      // so a revert of canonicalPath is reported as "the reaper deleted the live
+      // mirror" rather than as a failed precondition. The alias-spelled protect
+      // entry matched, so the LIVE mirror survived — while the unprotected one was
+      // removed by the same invocation, which is what makes the survival a
+      // decision rather than an accident of ordering.
+      const removedBases = result.removed.map((p) => path.basename(p));
+      expect(removedBases, "exactly the unprotected mirror is removed, and nothing else").toEqual([path.basename(gone.dir)]);
+      expect(existsSync(gone.dir), "the unprotected abandoned mirror must be removed").toBe(false);
+      expect(existsSync(kept.dir), "the mirror protected by a differently-spelled path must SURVIVE").toBe(true);
+      // ...and it survived because it was PROTECTED, not because the scan spelling
+      // happened to be its own name.
+      expect(result.removed.map(canonicalPath), "a removed path is the scan spelling, not the protect spelling").not.toContain(canonicalPath(kept.dir));
+      const held = result.retained.find((r) => canonicalPath(r.path) === canonicalPath(kept.dir));
+      expect(held?.reason, "the protected mirror must appear in `retained` with the protection as its reason").toMatch(/explicitly protected/);
+      expect(fingerprint(kept.dir)).toEqual(expectedFingerprint());
+
+      // WHY it worked, asserted last so it is never the thing that reports a
+      // regression. The reaper reports the path it BUILT, which is the alias
+      // spelling, so a report is compared by canonical form — the same
+      // reconciliation under test, applied to the report instead of the decision.
+      expect(canonicalPath(scanned), "the two spellings must canonicalise together").toBe(canonicalPath(spelled));
+      expect(realpathSync.native(base), "the real name is already canonical").toBe(realpathSync.native(alias));
+    } finally {
+      // Remove the ALIAS on its own first, so the recursive removes below can
+      // only ever reach directories this test created.
+      rmSync(alias, { force: true });
+      rmSync(aliasParent, { recursive: true, force: true });
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it("folds case in a protect entry exactly where two names are one directory", () => {
+    // The case half of the property above, on its own, because it is the half
+    // that CANNOT be manufactured from an alias: it is a property of the
+    // FILESYSTEM, and it is legitimately different on each.
+    //
+    // So the test asks the filesystem instead of assuming an answer, and then
+    // asserts the answer that filesystem's real behaviour implies. There is no
+    // `skip` and no platform branch that only runs on one OS: on a
+    // case-insensitive volume the differently-cased protect entry must protect
+    // the mirror, and on a case-sensitive one the two names are two paths, so
+    // `canonicalPath` must NOT conflate them — because conflating them would let
+    // a reaper delete a directory the caller named on purpose.
+    //
+    // WHAT THIS PINS, PRECISELY. It pins the PROPERTY, end to end through the
+    // reap. It does NOT pin the explicit `.toLowerCase()` in `canonicalPath`,
+    // and a revert-proof says so rather than implying otherwise: measured, with
+    // `realpathSync.native` in place, deleting that fold leaves this test GREEN,
+    // because on Windows `realpath` already returns the on-disk spelling of an
+    // upper-cased path. The fold is defence in depth for the branch where
+    // `realpath` cannot answer, and no filesystem fixture can reach that branch
+    // through the reap — every scan path exists by the time it is compared. What
+    // IS pinned, and goes red the moment `canonicalPath` stops reconciling
+    // spellings at all, is the whole function: against the pre-fix
+    // `path.resolve`-only spelling, both this test and the alias test above
+    // fail, because the reaper deletes the live mirror.
+    const base = mirrorRoot();
+    try {
+      const dead = deadPid();
+      const [gone, kept] = abandonAll(base, dead, 2);
+      const recased = path.join(base, path.basename(kept.dir)).toUpperCase();
+
+      // The probe, and the positive control: only the lower-case directory was
+      // created, so `existsSync` on the upper-case spelling answers the question
+      // the assertions below depend on, on the machine running them.
+      const caseInsensitive = existsSync(recased);
+      expect(recased, "the protect entry must not be the same string the scan finds").not.toBe(kept.dir);
+
+      const result = reapMsuMirrors({ root: base, protect: [recased] });
+
+      if (caseInsensitive) {
+        // One directory, two names: the protection must hold, and the control
+        // mirror in the same invocation must still be removed.
+        expect(result.removed.map((p) => path.basename(p)), "exactly the unprotected mirror is removed").toEqual([path.basename(gone.dir)]);
+        expect(existsSync(kept.dir), "a case-differing protect entry must protect the mirror on a case-insensitive volume").toBe(true);
+        expect(result.retained.find((r) => r.path === kept.dir)?.reason).toMatch(/explicitly protected/);
+        expect(fingerprint(kept.dir)).toEqual(expectedFingerprint());
+      } else {
+        // Two directories, and the recased name is a path that does not exist.
+        // `realpathSync` cannot answer for it, so `canonicalPath` falls back to
+        // the resolved spelling and the two stay distinct — which is the
+        // behaviour that keeps `/tmp/x` and `/tmp/X` apart.
+        expect(canonicalPath(recased), "a case-sensitive filesystem must not conflate the two names").not.toBe(canonicalPath(kept.dir));
+        // ...and that protection is therefore inert, while everything actually
+        // abandoned is still reclaimed. The control that stops the branch above
+        // from being the only one that could ever run.
+        expect(result.removed.map((p) => path.basename(p)).sort()).toEqual([path.basename(gone.dir), path.basename(kept.dir)].sort());
+        expect(existsSync(kept.dir), "an uppercased name is a different path here, so it protects nothing").toBe(false);
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  it("a `protect` entry never stands in for a DIFFERENT mirror whose name extends it", () => {
+    // The other half of "the protect check is the check", and the half a Set
+    // membership test can only get right if it really is membership. Two real
+    // mirrors whose names differ by one trailing character — `…-a1b2c3d4` and
+    // `…-a1b2c3d43` — are both eligible, both abandoned, and only the first is
+    // protected.
+    //
+    // A `protect` check written as a prefix comparison (`full.startsWith(spelled)`)
+    // would protect BOTH, and the abandoned one would survive every reap for
+    // ever. That is the same invisible failure the spelling tests are about, in
+    // the other direction: not a missing protection, a spurious one. It is also
+    // the shape `Set.has` exists to prevent, and nothing else in this file
+    // distinguishes the two.
+    //
+    // The case fold is NOT the subject here — on a case-insensitive volume an
+    // upper-cased name is not a distinct directory at all, so this test is built
+    // from a prefix relationship that holds on every filesystem.
     const root = mirrorRoot();
     try {
       const dead = deadPid();
-      // Two identical abandoned mirrors, staged together: the abandoned CONTROL
-      // that is not protected, and the one that is. If the protect check were
-      // vacuous both would survive and the test would pass for the wrong reason.
-      const [gone, kept] = abandonAll(root, dead, 2);
+      const shorter = path.join(root, `${MIRROR_PREFIX}${mirrorSuffix()}`);
+      const longer = `${shorter}3`;
+      // Both must really be eligible, or "the second was removed" could be
+      // satisfied by the name filter never having considered it.
+      expect(isMsuMirrorName(path.basename(shorter)), "the fixture must carry the mirror convention").toBe(true);
+      expect(isMsuMirrorName(path.basename(longer)), "the extending fixture must carry the mirror convention too").toBe(true);
+      expect(longer.startsWith(shorter), "the two names must be in a prefix relationship or this proves nothing").toBe(true);
 
-      const longForm = realpathSync.native(root);
-      expect(longForm, "this test needs a spelling of the root that differs from the one used to scan").not.toBe(root);
-      // A differently-spelled AND differently-cased path to the same directory:
-      // the long form (no 8.3 short name) and upper-cased, because NTFS is
-      // case-insensitive and a real caller can easily hand back either.
-      const recased = path.join(longForm, path.basename(kept.dir)).toUpperCase();
-      expect(recased, "the protect entry must not be the same string the scan finds").not.toBe(kept.dir);
-      expect(canonicalPath(recased), "the two spellings must canonicalise together").toBe(canonicalPath(kept.dir));
+      // Real mirrors, made by the real staging path, then abandoned through the
+      // real writer. `stageMsuFixtures` reaps the root, so both are staged
+      // before either is abandoned.
+      for (const dir of [shorter, longer]) {
+        stageMsuFixtures({ tempRoot: root, destDir: dir });
+        expect(existsSync(dir), `${dir} must exist before the reap`).toBe(true);
+        expect(bytesOnDisk(dir), `${dir} must hold real bytes before the reap`).toBeGreaterThan(0);
+      }
+      for (const dir of [shorter, longer]) {
+        expect(writeMirrorOwner(dir, { pid: dead }).claimed, `abandoning ${dir} must rewrite its claim`).toBe(true);
+      }
 
-      const result = reapMsuMirrors({ root, protect: [recased] });
+      const result = reapMsuMirrors({ root, protect: [shorter] });
 
-      expect(result.removed).toEqual([gone.dir]);
-      expect(existsSync(gone.dir), "the unprotected abandoned mirror must be removed").toBe(false);
-      expect(existsSync(kept.dir), "the mirror protected by a differently-spelled path must SURVIVE").toBe(true);
-      expect(result.retained.find((r) => r.path === kept.dir)?.reason).toMatch(/explicitly protected/);
-      expect(fingerprint(kept.dir)).toEqual(expectedFingerprint());
+      expect(result.removed, "the mirror that EXTENDS the protected name is still abandoned and must be removed").toEqual([longer]);
+      expect(existsSync(longer)).toBe(false);
+      expect(existsSync(shorter), "the named mirror must survive").toBe(true);
+      expect(result.retained.find((r) => r.path === shorter)?.reason).toMatch(/explicitly protected/);
+      expect(fingerprint(shorter)).toEqual(expectedFingerprint());
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -571,7 +761,7 @@ describe("MSU mirror reaper", () => {
     // that made it.
     const root = mirrorRoot();
     try {
-      const destDir = path.join(root, `vmr-msu-mirror-${mirrorSuffix()}`);
+      const destDir = path.join(root, `${MIRROR_PREFIX}${mirrorSuffix()}`);
       expect(isMsuMirrorName(path.basename(destDir)), "the fixture must carry the mirror convention or it proves nothing").toBe(true);
       const staged = stageMsuFixtures({ tempRoot: root, destDir });
       expect(staged.dir).toBe(destDir);

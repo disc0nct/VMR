@@ -81,7 +81,40 @@ import path from 'node:path';
  * and `my-vmr-msu-mirror-abc123` are both ineligible.
  */
 export const MIRROR_PREFIX = 'vmr-msu-mirror-';
-const MIRROR_NAME_RE = /^vmr-msu-mirror-[A-Za-z0-9]{6,}$/;
+
+/**
+ * Escape the regex metacharacters, so a prefix is always matched LITERALLY.
+ * `MIRROR_PREFIX` ends in `-`, which is not a metacharacter, but a prefix that
+ * did contain one would otherwise silently match something else.
+ */
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * The name pattern, DERIVED from the constant above rather than restated
+ * beside it.
+ *
+ * A regex literal repeating the prefix is a SECOND ANSWER to "which names does
+ * this reaper own", free to disagree with the producer. The audit that flagged
+ * this claimed the disagreement was SILENT — "no test fails, because the tests
+ * stage through the producer and reap through the consumer, so both sides move
+ * together". That is wrong about this wiring, and the correction is measured
+ * rather than asserted: `stageMsuFixtures` IMPORTS this constant, so the two
+ * sides do not move together. Restoring the literal and changing
+ * `MIRROR_PREFIX` to `vmr-msu-mirror2-` turns 8 of this file's 11 tests red,
+ * with the mirror name in the message.
+ *
+ * The derivation is still the right shape, for what a loud failure does not
+ * cover: the two answers become ONE value, so there is no second spelling left
+ * to drift. Measured, same prefix change: with the literal here, 8 of 11 red;
+ * with the pattern derived but three names still spelled out in the TEST file,
+ * 4 of 11 red; with both derived — the shipped state, since the suite builds
+ * its mirror names from `MIRROR_PREFIX` too — 0 of 11 red. The prefix becomes
+ * one edit rather than a hunt, and the cost of the hunt grows with every place
+ * that restates it.
+ */
+const MIRROR_NAME_RE = new RegExp(`^${escapeRegExp(MIRROR_PREFIX)}[A-Za-z0-9]{6,}$`);
 
 /** Written into every mirror this repo creates, the instant it creates it. */
 export const OWNER_FILE = '.vmr-mirror-owner.json';
@@ -115,8 +148,19 @@ export function isMsuMirrorName(name) {
  * live mirror in `protect`, and if the match misses, the reaper deletes the
  * fixtures the suite is still reading. A protection that fails silently is
  * worse than no protection, so the comparison is made spelling-insensitive:
- * resolve, expand to the real path when it exists, and fold case on Windows
- * (NTFS is case-insensitive and the two spellings of a temp root differ in it).
+ * resolve, expand to the real path when it exists (which is what collapses an
+ * 8.3 short name, and equally an ALIAS — see the test that manufactures one),
+ * and fold case only where the filesystem does.
+ *
+ * THE CASE FOLD IS CONDITIONAL AND THAT IS CORRECT, NOT A PLATFORM ACCIDENT.
+ * NTFS and APFS are case-insensitive, so two spellings differing only in case
+ * are one directory and must compare equal. On a case-sensitive filesystem
+ * `/tmp/x` and `/tmp/X` are two directories, and folding them would let a
+ * `protect` entry for one stand in for the other — the reaper would retain a
+ * directory the caller did not name and delete one it did. So the fold is
+ * claimed only where the property is true, and the test suite asserts the
+ * behaviour the machine it runs on actually has, rather than skipping on the
+ * platforms where the two are different.
  *
  * Falls back to the resolved path when `realpathSync` cannot answer, so a
  * protected path that does not exist yet still compares sanely instead of

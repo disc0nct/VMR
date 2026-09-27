@@ -553,7 +553,17 @@ describe('WK-023 F. the watcher is still registered, by name, with a positive co
 
 describe('WK-023 E. the decline reaches an operator through the real release check', () => {
   it('audits a declined engine update as a DECLINE, not as a failure', async () => {
+    // Both counts are DELTAS, never table-wide. `backend/vitest.config.js` says so
+    // outright: "never assert on table-wide counts without scoping to your own
+    // fixtures". The previous version asserted
+    // `count({ where: { action: 'trivy.engine_auto_update_failed' } }) === 0` over
+    // the WHOLE table, which is only true today because nothing else writes that
+    // action. The first test that drives a failing engine sync through the real
+    // `appendAudit` would then turn this one red for a reason that has nothing to
+    // do with the decline it is about — and the shared database makes that a
+    // matter of which files ran first, not of what this file did.
     const before = await prisma.auditEvent.count({ where: { action: { in: ['trivy.engine_update_declined', 'trivy.engine_auto_update_failed'] } } });
+    const failedBefore = await prisma.auditEvent.count({ where: { action: 'trivy.engine_auto_update_failed' } });
     const dir = tmp('check');
     const { cacheDir } = stageHost(dir);
     fs.writeFileSync(path.join(dir, 'trivy-meta.json'), JSON.stringify({ version: '0.74.0' }));
@@ -588,8 +598,10 @@ describe('WK-023 E. the decline reaches an operator through the real release che
     expect(declined.length).toBe(1);
     expect(String(declined[0].afterJson)).toMatch(/owned by db-seed#/);
     // A refusal must never be laundered into a failure, or an operator reads a
-    // scheduling decision as a dependency outage.
-    expect(failed).toBe(0);
+    // scheduling decision as a dependency outage. The DELTA, so the claim is
+    // about what this test caused and not about what the shared table happens to
+    // hold: zero NEW failure rows, whatever was there before.
+    expect(failed - failedBefore, 'this run must add no engine_auto_update_failed row').toBe(0);
     // Measured 7,182ms: this is the only test here that does real database work
     // (three audit reads plus the real appendAudit chain behind the release
     // check), so it declares its own budget. Nothing in the suite raises the

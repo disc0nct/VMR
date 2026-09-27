@@ -133,9 +133,19 @@ export const CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT = 1;
 
 /**
  * sha256 digests one event may cost. Exactly 1 for a canonical row; a pre-v2
- * row costs 3 (canonical miss, then both variants). Split from the
- * serialization budget deliberately: they are counted separately so a
- * regression that adds hashing without adding serialization is still visible.
+ * row costs 2, not 3. Split from the serialization budget deliberately: they
+ * are counted separately so a regression that adds hashing without adding
+ * serialization is still visible.
+ *
+ * WHY 2 AND NOT 3, since a pre-v2 row is hashed against three different payload
+ * shapes. `eventMatches` builds all three SHAPES for a row that misses the
+ * canonical one, but it hashes the canonical shape first (1 digest, a miss),
+ * then the two legacy shapes are built and hashed IN ORDER until one matches —
+ * so exactly one of the two is ever hashed. A pre-v2 row therefore adds +1
+ * digest, not +2. Writing +2 for both is the obvious guess and it is wrong: on
+ * `chain-budget.test.ts`'s own fixture (5,000 events, 7 legacy rows) that guess
+ * reads 5,014 digests where the true count is 5,007. `expectedOps` there is the
+ * executable form of this sentence, and it is asserted as an exact integer.
  */
 export const CHAIN_VERIFY_SHA256_PER_EVENT = 1;
 
@@ -283,7 +293,21 @@ export type ChainReport = {
   budgetMs: number;
   /** durationMs <= budgetMs — a false here is a reportable performance defect */
   withinBudget: boolean;
-  /** durationMs / events; the machine-independent cost of the verification */
+  /**
+   * durationMs / events, for THIS RUN on THIS MACHINE.
+   *
+   * NOT machine-independent, and deliberately not presented as one. It is a
+   * wall-clock quantity divided by a count, so it moves with load: the same
+   * chain verified on a quiet box and on a lane-loaded one reports different
+   * numbers for identical work. BE-050 removed exactly this class of
+   * load-sensitive per-event measurement, and the deterministic
+   * CHAIN_VERIFY_*_PER_EVENT constants are what replaced it. This field is
+   * RETAINED because `GET /api/v1/audit/verify` already reports it and callers
+   * read it as a trend across runs, which is a legitimate use of a
+   * same-machine comparison — but it is a measurement, never a budget, and
+   * nothing may be asserted against a fixed value of it. The budget is
+   * `withinBudget` against `budgetMs`; the cost guarantee is the op constants.
+   */
   msPerEvent: number;
 };
 

@@ -26,7 +26,13 @@ function normalizeTier(raw: string): string {
 // same-route query changes — the findings page ?deviceId= pattern. Must live
 // outside the page component — a nested component would remount every render
 // and stomp user edits.
-function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
+// Exported so the hook host can declare it as a SEAM and run it for real. It is
+// the only route by which the route's query set reaches this page, and this page
+// has no visible filter control — the "N of M hosts" count is reachable ONLY
+// through a deep link — so a test that cannot run this component cannot observe
+// the server total at all. Same pattern as lib/filter-query's QueryParamsReader,
+// which findings-pager.test.ts drives the same way.
+export function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   const sp = useSearchParams();
   useEffect(() => { onParams(sp); }, [sp, onParams]);
   return null;
