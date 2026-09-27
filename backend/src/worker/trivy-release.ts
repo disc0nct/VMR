@@ -313,13 +313,23 @@ async function persistState(store: TrivySyncStateStore): Promise<void> {
   try { await store.save({ db: memoryState.db, engine: memoryState.engine }); } catch { /* best effort */ }
 }
 
-/** Drop the single-flight guards and the negative caches. Test-only. */
+/** Drop the single-flight guards, the negative caches and the ownership claim. Test-only. */
 export function __resetTrivySyncState(): void {
   memoryState.db = { negativeUntil: 0, failures: 0 };
   memoryState.engine = { negativeUntil: 0, failures: 0 };
   durableStateLoaded = false;
   dbInFlight = null;
   mirrorInFlight = null;
+  // A claim left behind by a test would make the NEXT test's operation decline
+  // for a reason that has nothing to do with what it is testing.
+  activeClaim = null;
+  activeObserver = null;
+  refusals.length = 0;
+  attemptSeq = 0;
+  // The watcher's arm-once latch, so a suite can start the watcher per test.
+  // `shuttingDown` is deliberately NOT cleared: production has no way to clear
+  // it, and a reset that could would make the drain guarantee untestable.
+  started = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +362,13 @@ export interface TrivySyncEnv {
   /** Owns the backoff pair; supplying it also disables the durable store. */
   backoff?: { db: TrivyBackoff; engine: TrivyBackoff };
   store?: TrivySyncStateStore;
+  /**
+   * Test seam: EVERY write this worker makes into the mirror, as an absolute
+   * path, attributed to the operation that owned the mirror when it happened.
+   * Installed by the ownership claim for the duration of the claim, so the log
+   * is the two operations' real shared surface rather than a declared one.
+   */
+  onMirrorWrite?: (w: TrivyMirrorWrite) => void;
 }
 
 export interface TrivyFailure {
@@ -399,6 +416,165 @@ async function defaultAudit(e: TrivyAuditEvent): Promise<unknown> {
 }
 
 // ---------------------------------------------------------------------------
+// Mirror ownership — ONE owner at a time (WK-023)
+// ---------------------------------------------------------------------------
+
+/**
+ * WHY THIS EXISTS, MEASURED RATHER THAN ASSUMED.
+ *
+ * Two functions in this file write `trivy-db.tar.gz`, and they reach it by two
+ * DIFFERENT paths:
+ *
+ *   syncTrivyDbIfStale() -> runDbSync()     -> refreshDbSeed() -> the seed
+ *   syncTrivyMirror()    -> runMirrorSync() -> refreshDbSeed() -> the seed
+ *
+ * The engine sync does not merely update the engine: line ~770 of this file
+ * calls `refreshDbSeed` at the end of a successful run, so it writes the SAME
+ * `<dir>/.staging-db/` staging root and renames into the SAME
+ * `<dir>/trivy-db.tar.gz`. The two single-flight guards that used to exist —
+ * `dbInFlight` and `mirrorInFlight` — are per-ENTRYPOINT, so they do not
+ * exclude each other, and the tick fires both fire-and-forget on the same tick:
+ *
+ *   void checkTrivyRelease().catch(...)    // may reach syncTrivyMirror
+ *   void syncTrivyDbIfStale().catch(...)   // reaches syncTrivyDbIfStale
+ *
+ * `makeStagingDir` opens with `fs.rmSync(stage, { recursive: true, force: true })`
+ * and then `mkdirSync`. So the second run DELETES the first run's staging tree
+ * while the first run's archive child is still writing into it, and the first
+ * run's `finally` then deletes the second run's. On NTFS the second `rmSync`
+ * fails outright (EPERM, an open handle) and the whole attempt is lost; on
+ * POSIX it succeeds and the loser can rename the winner's half-written file
+ * into the published path. A scan then runs against that archive.
+ *
+ * WHY THE LOCK IS COARSE (one owner for the whole mirror, not per-file). It is
+ * tempting to allow an engine sync and a db sync to run at once because the
+ * engine's ARTIFACT writes are disjoint from the seed's. They are — and that is
+ * measured, not assumed, by `trivyMirrorWritesCollide` below. The reason a
+ * per-path comparison is still unsound is `makeStagingDir`: it does not write
+ * one file into the staging root, it REMOVES THE WHOLE ROOT first, so "the
+ * paths we both write are different" is not sufficient for "we cannot destroy
+ * each other". Excluding coarsely is the honest version of that admission.
+ *
+ * WHAT THIS DOES NOT COVER. The claim is per PROCESS. The evidence block for
+ * `WK-023` also mentions a second backend replica, and a cross-process lock
+ * would be needed for that. No deployment this repository ships runs two
+ * backends over one `agent/dist` (`docker-compose.yml` declares a single
+ * `backend` service and does not mount the mirror at all; `run-windows.ps1`
+ * starts one). The claim is therefore stated as what it is — a single-process
+ * ownership protocol — rather than being described as a distributed lock.
+ */
+
+/** The two operations that write the mirror. */
+export type TrivyMirrorOp = 'engine' | 'db-seed';
+
+export interface TrivyMirrorClaim {
+  op: TrivyMirrorOp;
+  /** Monotonic within a process, so two claims are never confusable. */
+  id: number;
+  startedAt: number;
+}
+
+export interface TrivyMirrorRefusal {
+  op: TrivyMirrorOp;
+  id: number;
+  at: number;
+  holderOp: TrivyMirrorOp;
+  holderId: number;
+  holderSince: number;
+}
+
+/** One write this worker made into the mirror tree, as an absolute path. */
+export interface TrivyMirrorWrite {
+  op: TrivyMirrorOp;
+  kind: 'stage' | 'stage-entry' | 'publish';
+  path: string;
+}
+
+let activeClaim: TrivyMirrorClaim | null = null;
+/**
+ * Counts every acquisition ATTEMPT, successful or refused, so a claim id and a
+ * refusal id are the same kind of thing: a number an operator can quote from a
+ * log line. A refused attempt consumes a number and never becomes a claim.
+ */
+let attemptSeq = 0;
+let activeObserver: ((w: TrivyMirrorWrite) => void) | null = null;
+/** Bounded, newest last. A decline that is not recorded is indistinguishable
+ *  from an operation that never ran. */
+const refusals: TrivyMirrorRefusal[] = [];
+const REFUSAL_LOG_MAX = 32;
+
+function acquireMirrorClaim(op: TrivyMirrorOp, now: number, observer?: (w: TrivyMirrorWrite) => void): TrivyMirrorClaim | null {
+  attemptSeq += 1;
+  if (activeClaim) return null;
+  activeClaim = { op, id: attemptSeq, startedAt: now };
+  activeObserver = observer ?? null;
+  return activeClaim;
+}
+
+/** Idempotent, and only ever releases the caller's OWN claim. */
+function releaseMirrorClaim(claim: TrivyMirrorClaim): void {
+  if (activeClaim !== claim) return;
+  activeClaim = null;
+  activeObserver = null;
+}
+
+/** True only for the claim that currently owns the mirror, matched by identity. */
+function holdsMirror(claim: TrivyMirrorClaim | undefined | null): boolean {
+  return !!claim && activeClaim === claim;
+}
+
+function recordWrite(kind: TrivyMirrorWrite['kind'], p: string): void {
+  if (!activeObserver || !activeClaim) return;
+  // `path.resolve`, not `realpathSync`: the latter throws on a path that does not
+  // exist yet, and every side of the comparison below is joined off the SAME
+  // `e.dir`, so the prefix is byte-identical and there is nothing to expand.
+  activeObserver({ op: activeClaim.op, kind, path: path.resolve(p) });
+}
+
+function noteRefusal(op: TrivyMirrorOp, at: number, holder: TrivyMirrorClaim): TrivyMirrorRefusal {
+  const r: TrivyMirrorRefusal = { op, id: attemptSeq, at, holderOp: holder.op, holderId: holder.id, holderSince: holder.startedAt };
+  refusals.push(r);
+  while (refusals.length > REFUSAL_LOG_MAX) refusals.shift();
+  return r;
+}
+
+/**
+ * The reader that makes a decline OBSERVABLE.
+ *
+ * `holder` is who owns the mirror right now, so a caller can tell "someone else
+ * is working on it" from "nothing is running". `refusals` is the log of
+ * operations that were DECLINED, which is the distinction that matters: an
+ * operation that was refused and one that was never attempted produce the same
+ * filesystem, and only the second fact is recoverable afterwards.
+ */
+export function trivyMirrorOwnership(): { holder: TrivyMirrorClaim | null; refusals: TrivyMirrorRefusal[] } {
+  return { holder: activeClaim ? { ...activeClaim } : null, refusals: refusals.map((r) => ({ ...r })) };
+}
+
+/** How a refusal reads to an operator, naming WHO holds it and since when. */
+function refusalText(r: TrivyMirrorRefusal): string {
+  return `trivy mirror is owned by ${r.holderOp}#${r.holderId} (since ${new Date(r.holderSince).toISOString()}) — ${r.op} declined rather than write over it`;
+}
+
+/**
+ * The shared-surface detector. Pure: it takes two OBSERVED write logs and
+ * returns the paths they both touched.
+ *
+ * It exists so the shared surface is a measurement rather than a claim in a
+ * comment — a hand-maintained list of paths is a restatement of the code and
+ * rots the moment a writer is added, which is the same defect this repo has
+ * shipped four times. Both directions are asserted by the test: the real pair
+ * overlaps, and two mirrors that genuinely share nothing do not, so a
+ * non-empty answer is a discrimination and not a blank cheque.
+ */
+export function trivyMirrorWritesCollide(a: TrivyMirrorWrite[], b: TrivyMirrorWrite[]): string[] {
+  const seen = new Set(a.map((w) => w.path));
+  const shared: string[] = [];
+  for (const w of b) if (seen.has(w.path) && !shared.includes(w.path)) shared.push(w.path);
+  return shared;
+}
+
+// ---------------------------------------------------------------------------
 // Staging + atomic publication
 // ---------------------------------------------------------------------------
 
@@ -413,6 +589,10 @@ function makeStagingDir(dir: string, run: string): string {
   const stage = path.join(dir, `${STAGING_DIR}-${run}`);
   fs.rmSync(stage, { recursive: true, force: true });
   fs.mkdirSync(stage, { recursive: true });
+  // Recorded AFTER the removal, because the removal is the destructive act:
+  // this is the step that destroys a concurrent run's staged bytes, and it is
+  // the reason a coarse claim exists rather than a per-path comparison.
+  recordWrite('stage', stage);
   return stage;
 }
 
@@ -435,6 +615,7 @@ function artifactSize(p: string): number | null {
  * caller reports the failure instead of claiming a publication.
  */
 function publish(staged: string, published: string): void {
+  recordWrite('publish', published);
   fs.renameSync(staged, published);
 }
 
@@ -499,9 +680,17 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
           const r = await syncTrivyMirror(latest);
           try {
             const { appendAudit } = await import('../modules/audit/routes.js');
-            await appendAudit(r.ok
-              ? { action: 'trivy.engine_auto_updated', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, db: r.db } }
-              : { action: 'trivy.engine_auto_update_failed', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, error: r.error, childCode: r.childCode, stage: r.stage } });
+            // A DECLINE is a third outcome, not a failure. Recording it as
+            // `engine_auto_update_failed` would put a scheduling decision in
+            // the audit chain wearing the costume of a dependency outage, and
+            // it is the one outcome the operator most needs to distinguish.
+            if (r.skipped) {
+              await appendAudit({ action: 'trivy.engine_update_declined', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, reason: r.skipped, holder: r.holder } });
+            } else {
+              await appendAudit(r.ok
+                ? { action: 'trivy.engine_auto_updated', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, db: r.db } }
+                : { action: 'trivy.engine_auto_update_failed', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, error: r.error, childCode: r.childCode, stage: r.stage } });
+            }
           } catch {}
         } catch {}
       }
@@ -520,6 +709,8 @@ export interface TrivyDbSyncResult {
   ok: boolean;
   /** Why nothing was attempted. Never set together with `error`. */
   skipped?: string;
+  /** Set only on a `skipped` that names a refusal by the ownership protocol. */
+  declinedBy?: { op: TrivyMirrorOp; id: number; since: number };
   error?: string;
   childCode?: number | string | null;
   stage?: string;
@@ -531,17 +722,52 @@ export interface TrivyDbSyncResult {
 
 let dbInFlight: Promise<TrivyDbSyncResult> | null = null;
 
-/** DB auto-sync: re-seed the mirrored trivy-db.tar.gz when older than maxAgeMs. */
+/**
+ * DB auto-sync: re-seed the mirrored trivy-db.tar.gz when older than maxAgeMs.
+ *
+ * Two guards, and they are not the same guard:
+ *
+ *   - `dbInFlight` collapses two callers of THIS entrypoint onto one run, so a
+ *     tick and the operator's button cost one attempt and both receive the same
+ *     real result. Nothing is declined, so nothing needs reporting.
+ *   - the ownership claim excludes a DIFFERENT operation. `syncTrivyMirror`
+ *     calls this same `refreshDbSeed` at the end of a successful engine run, so
+ *     a db sync starting while an engine sync owns the mirror would build a
+ *     second `.staging-db` over the first one's live child — and
+ *     `makeStagingDir` opens by removing that whole root. See the ownership
+ *     block above for the measurement.
+ *
+ * The second case DECLINES and says so, in three independent places: the
+ * returned `skipped`/`declinedBy` (which the Settings page and the CLI render),
+ * a `trivy.sync_declined` audit row, and `trivyMirrorOwnership().refusals`. A
+ * decline arms NO backoff — it is a scheduling decision, not a dependency
+ * outage, and backoff on it could hold the seed stale for hours because of it.
+ */
 export async function syncTrivyDbIfStale(maxAgeMs: number = 24 * 3600 * 1000, env?: TrivySyncEnv): Promise<TrivyDbSyncResult> {
   // Single-flight. The watcher tick and the operator's "check for updates"
   // button both land here, and two concurrent runs would tar to the same
   // published path concurrently — which is the torn-archive bug all over again.
   if (dbInFlight) return dbInFlight;
-  dbInFlight = runDbSync(maxAgeMs, env).finally(() => { dbInFlight = null; });
+  const now = env?.now ?? (() => Date.now());
+  // Synchronous, before any await: two callers racing on one tick cannot both
+  // pass this point.
+  const claim = acquireMirrorClaim('db-seed', now(), env?.onMirrorWrite);
+  if (!claim) {
+    const r = noteRefusal('db-seed', now(), activeClaim!);
+    try { await (env?.audit ?? defaultAudit)({ action: 'trivy.sync_declined', targetType: 'platform', targetId: 'trivy', afterJson: { op: r.op, attempt: r.id, holderOp: r.holderOp, holderId: r.holderId, holderSince: r.holderSince, at: new Date(r.at).toISOString() } }); } catch { /* a decline must not throw */ }
+    return { ok: false, skipped: refusalText(r), declinedBy: { op: r.holderOp, id: r.holderId, since: r.holderSince } };
+  }
+  dbInFlight = runDbSync(maxAgeMs, env, claim).finally(() => {
+    releaseMirrorClaim(claim);
+    dbInFlight = null;
+  });
   return dbInFlight;
 }
 
-async function runDbSync(maxAgeMs: number, env?: TrivySyncEnv): Promise<TrivyDbSyncResult> {
+async function runDbSync(maxAgeMs: number, env: TrivySyncEnv | undefined, claim: TrivyMirrorClaim): Promise<TrivyDbSyncResult> {
+  if (!holdsMirror(claim)) {
+    return { ok: false, error: 'refusing to sync the trivy db seed without holding the mirror', stage: 'ownership' };
+  }
   const e = resolveEnv(env);
   const state = e.backoff.db;
   if (!env?.backoff) await ensureDurableStateLoaded(e.store);
@@ -591,7 +817,7 @@ async function runDbSync(maxAgeMs: number, env?: TrivySyncEnv): Promise<TrivyDbS
       // not arm a backoff that would also suppress a later real attempt.
       return fail('engine', 'staged trivy binary missing — cannot refresh db');
     }
-    const r = await refreshDbSeed({ ...env, dir: e.dir, cacheDir: e.cacheDir, exec: e.exec, audit: e.audit, now: e.now, maxAssetBytes: e.maxAssetBytes });
+    const r = await refreshDbSeed({ ...env, dir: e.dir, cacheDir: e.cacheDir, exec: e.exec, audit: e.audit, now: e.now, maxAssetBytes: e.maxAssetBytes }, claim);
     if (r.ok) {
       // The success audit is emitted here, and ONLY here: every failure path
       // above returns before this line, so a killed, timed-out or truncated
@@ -630,8 +856,25 @@ const FUTURE_MTIME_TOLERANCE_MS = 60 * 1000;
  * place. A trivy child that fails is NOT rescued by the presence of a stale
  * `trivy.db` from an earlier run — that was the old "old cache counts as
  * success" behaviour.
+ *
+ * This is the SHARED WRITER (WK-023). Both `runDbSync` and `runMirrorSync`
+ * reach it, and the engine path reaches it at the END of a successful run, so it
+ * is the one function whose two callers can destroy each other's staged bytes.
+ * It therefore REFUSES unless the caller is the operation that currently owns
+ * the mirror, and the refusal is a value (`stage: 'ownership'`), not a throw: a
+ * caller that reaches this function without a claim must be able to learn that
+ * it did nothing, because otherwise the "declined" outcome and the "never ran"
+ * outcome are the same absence.
+ *
+ * Exported so that refusal is testable from outside the module. The only
+ * legitimate way to obtain a claim is `acquireMirrorClaim`, which is not
+ * exported — a caller outside this file therefore cannot construct a valid
+ * claim, and the only reachable use of this export is the refusal.
  */
-async function refreshDbSeed(env?: TrivySyncEnv): Promise<{ ok: true; publishedBytes: number } | TrivyFailure> {
+export async function refreshDbSeed(env?: TrivySyncEnv, claim?: TrivyMirrorClaim): Promise<{ ok: true; publishedBytes: number } | TrivyFailure> {
+  if (!holdsMirror(claim)) {
+    return fail('ownership', 'refusing to publish a trivy db seed without holding the mirror — the current owner is ' + (activeClaim ? `${activeClaim.op}#${activeClaim.id}` : 'none'));
+  }
   const e = resolveEnv(env);
   const published = path.join(e.dir, 'trivy-db.tar.gz');
   const trivyExe = path.join(e.dir, 'trivy-windows-amd64.exe');
@@ -644,6 +887,10 @@ async function refreshDbSeed(env?: TrivySyncEnv): Promise<{ ok: true; publishedB
     if (artifactSize(path.join(dbSrc, 'trivy.db')) === null) return fail('db-child', 'db download produced no trivy.db', dl.childCode);
 
     const staged = path.join(stage, 'trivy-db.tar.gz');
+    // The archive child CREATES this file inside the mirror tree, so it is a
+    // mirror write like any other and is recorded as one. A write log that
+    // omitted it would understate the shared surface.
+    recordWrite('stage-entry', staged);
     const tarred = await runChecked(e.exec, 'tar', ['-czf', staged, '-C', e.cacheDir, '.'], { timeout: ARCHIVE_TIMEOUT_MS });
     if (!tarred.ok) return fail('archive', `db archive failed: ${tarred.error}`, tarred.childCode);
 
@@ -677,10 +924,16 @@ export interface TrivyMirrorDbResult {
 
 export interface TrivyMirrorResult {
   ok: boolean;
+  /** Why nothing was attempted. Never set together with `error`. */
+  skipped?: string;
+  /** Set only on a `skipped` that names a refusal by the ownership protocol. */
+  declinedBy?: { op: TrivyMirrorOp; id: number; since: number };
   error?: string;
   childCode?: number | string | null;
   stage?: string;
   version?: string;
+  /** Who owned the mirror when this operation was declined, for the audit row. */
+  holder?: TrivyMirrorClaim;
   /**
    * The DB seed refresh that rides along with an engine sync. Reported
    * separately because an air-gapped host can legitimately update the engine
@@ -708,14 +961,37 @@ let mirrorInFlight: Promise<TrivyMirrorResult> | null = null;
  * A single-flight guard, a negative cache, a byte cap on every download and a
  * staged publication per artifact. Returns `{ok:false, childCode, stage}` on
  * any child failure and leaves the mirror as it was.
+ *
+ * And the ownership claim (WK-023). `runMirrorSync` ends by calling
+ * `refreshDbSeed` — the same function `syncTrivyDbIfStale` calls — so the two
+ * operations are not adjacent, they are the SAME WRITER, and a claim held by
+ * either of them must be respected by both. `dbInFlight`/`mirrorInFlight` never
+ * could: each guards its own entrypoint and they never see each other. A
+ * refused engine sync DECLINES (and is audited as
+ * `trivy.engine_update_declined`, not as a failure) so that the mirror simply
+ * stays on the previous version until the next tick, which is the correct
+ * outcome — a stale engine is recoverable and a torn seed is not.
  */
 export async function syncTrivyMirror(version: string, env?: TrivySyncEnv): Promise<TrivyMirrorResult> {
   if (mirrorInFlight) return mirrorInFlight;
-  mirrorInFlight = runMirrorSync(version, env).finally(() => { mirrorInFlight = null; });
+  const now = env?.now ?? (() => Date.now());
+  const claim = acquireMirrorClaim('engine', now(), env?.onMirrorWrite);
+  if (!claim) {
+    const r = noteRefusal('engine', now(), activeClaim!);
+    try { await (env?.audit ?? defaultAudit)({ action: 'trivy.sync_declined', targetType: 'platform', targetId: 'trivy', afterJson: { op: r.op, attempt: r.id, holderOp: r.holderOp, holderId: r.holderId, holderSince: r.holderSince, at: new Date(r.at).toISOString() } }); } catch { /* a decline must not throw */ }
+    return { ok: false, skipped: refusalText(r), declinedBy: { op: r.holderOp, id: r.holderId, since: r.holderSince }, holder: { op: r.holderOp, id: r.holderId, startedAt: r.holderSince }, stage: 'busy' };
+  }
+  mirrorInFlight = runMirrorSync(version, env, claim).finally(() => {
+    releaseMirrorClaim(claim);
+    mirrorInFlight = null;
+  });
   return mirrorInFlight;
 }
 
-async function runMirrorSync(version: string, env?: TrivySyncEnv): Promise<TrivyMirrorResult> {
+async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, claim: TrivyMirrorClaim): Promise<TrivyMirrorResult> {
+  if (!holdsMirror(claim)) {
+    return { ok: false, error: 'refusing to sync the trivy engine mirror without holding it', childCode: null, stage: 'ownership' };
+  }
   const e = resolveEnv(env);
   const state = e.backoff.engine;
   if (!env?.backoff) await ensureDurableStateLoaded(e.store);
@@ -767,7 +1043,7 @@ async function runMirrorSync(version: string, env?: TrivySyncEnv): Promise<Trivy
     const trivyExe = path.join(e.dir, 'trivy-windows-amd64.exe');
     let db: TrivyMirrorDbResult = { ok: false, error: 'staged trivy binary missing — db seed not refreshed', stage: 'engine' };
     if (artifactSize(trivyExe) !== null) {
-      const r = await refreshDbSeed({ ...env, dir: e.dir, cacheDir: e.cacheDir, exec: e.exec, audit: e.audit, now: e.now, maxAssetBytes: e.maxAssetBytes });
+      const r = await refreshDbSeed({ ...env, dir: e.dir, cacheDir: e.cacheDir, exec: e.exec, audit: e.audit, now: e.now, maxAssetBytes: e.maxAssetBytes }, claim);
       db = r.ok ? { ok: true } : { ok: false, error: r.error, childCode: r.childCode, stage: r.stage };
     }
     trivyNoteSuccess(state);
@@ -799,6 +1075,7 @@ async function runMirrorSync(version: string, env?: TrivySyncEnv): Promise<Trivy
  *  is published the same way as any other artifact: staged, then renamed. */
 function writeMetaAtomically(stage: string, published: string, meta: unknown): void {
   const staged = path.join(stage, 'trivy-meta.json');
+  recordWrite('stage-entry', staged);
   fs.writeFileSync(staged, JSON.stringify(meta, null, 2));
   publish(staged, published);
 }
@@ -902,7 +1179,17 @@ export function startTrivyReleaseWatcher(intervalMs: number = 12 * 3600 * 1000):
     void checkTrivyRelease().catch(() => {});
     // The DB sync is the expensive one (a child with a 900s budget). Its own
     // backoff collapses repeated attempts against a down dependency.
-    void syncTrivyDbIfStale().catch(() => {});
+    //
+    // Both are still fired unawaited, deliberately: a tick must not hold a
+    // 900s child open, and serialising them would make every tick pay the
+    // engine's whole download. The OWNERSHIP CLAIM is what makes that safe —
+    // the two of them share `refreshDbSeed`, so whichever starts second is
+    // declined instead of racing. The result is therefore no longer discarded:
+    // a decline is reported here as well as in the audit chain, so it is still
+    // visible on a host whose audit chain has degraded to 503.
+    void syncTrivyDbIfStale()
+      .then((r) => { if (r.skipped) console.warn(`[worker:trivy-release] ${r.skipped}`); })
+      .catch(() => {});
   };
   // P2 Task 24: armed through the worker registry. The handles used to be
   // created here and unref'd, and nothing anywhere could clear them.
