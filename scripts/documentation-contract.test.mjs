@@ -874,16 +874,40 @@ test('the findings ledger summary is derived from its per-row Status column', ()
   assert.equal(Number(prose[3]), fixed, `prose claims ${prose[3]} fixed; the rows contain ${fixed}`);
 
   // 2. The summary table, per severity. Column order is Total | Fixed | Open | ...
+  // THE HEADER IS ASSERTED, NOT ASSUMED, and that is a correction rather than
+  // belt-and-braces. The table's `Open` and `Fixed` header cells were transposed
+  // in all four severity rows while every NUMBER stayed correct - so this check,
+  // which compares numbers against the rows, passed the whole time. A reader saw
+  // "17 open P0s" where there is exactly 1. A numbers-only assertion is blind to
+  // that by construction, and the defect it missed is the one a human reads first.
+  const header = text.split(/\r?\n/).find((l) => /^\|\s*Severity\s*\|/.test(l));
+  assert.ok(header, 'no "| Severity | Definition | Confirmed | ... " summary header to check');
+  const headCells = header.split('|').map((c) => c.trim().toLowerCase());
+  const idxConfirmed = headCells.indexOf('confirmed');
+  const idxOpen = headCells.indexOf('open');
+  const idxFixed = headCells.indexOf('fixed');
+  assert.ok(idxConfirmed >= 0 && idxOpen >= 0 && idxFixed >= 0,
+    `summary header must name Confirmed, Open and Fixed; got ${JSON.stringify(headCells.filter(Boolean))}`);
+  assert.ok(idxConfirmed < idxOpen && idxOpen < idxFixed,
+    `summary header columns are transposed: Confirmed@${idxConfirmed}, Open@${idxOpen}, Fixed@${idxFixed} - the numbers under a label are what a reader believes`);
+
   const want = { P0: 0, P1: 0, P2: 0, P3: 0 };
   for (const r of rows) want[r.sev] += 1;
   for (const [sev, total] of Object.entries(want)) {
     const line = text.split(/\r?\n/).find((l) => new RegExp(`^\\|\\s*${sev}\\s*\\|`).test(l));
     assert.ok(line, `no "${sev} | ..." summary row to check`);
-    const nums = (line.split('|').map((c) => c.trim())).filter((c) => /^\d+$/.test(c)).map(Number);
-    assert.ok(nums.length >= 3, `${sev} summary row has fewer than three numeric columns: ${line}`);
+    const cells = line.split('|').map((c) => c.trim());
+    // Read each number BY THE HEADER'S OWN INDEX rather than by a hard-coded
+    // position, so the check follows the labels it just verified.
+    const numAt = (i) => {
+      const v = cells[i];
+      assert.ok(v !== undefined && /^\d+$/.test(v),
+        `${sev}: the cell under the "${headCells[i]}" column is ${JSON.stringify(v)}, not a count`);
+      return Number(v);
+    };
     const actualFixed = rows.filter((r) => r.sev === sev && /fixed/.test(r.status)).length;
-    assert.equal(nums[0], total, `${sev}: summary says ${nums[0]} total, rows contain ${total}`);
-    assert.equal(nums[1], actualFixed, `${sev}: summary says ${nums[1]} fixed, rows contain ${actualFixed}`);
-    assert.equal(nums[2], total - actualFixed, `${sev}: summary says ${nums[2]} open, rows contain ${total - actualFixed}`);
+    assert.equal(numAt(idxConfirmed), total, `${sev}: summary says ${numAt(idxConfirmed)} confirmed, rows contain ${total}`);
+    assert.equal(numAt(idxOpen), total - actualFixed, `${sev}: summary says ${numAt(idxOpen)} open, rows contain ${total - actualFixed}`);
+    assert.equal(numAt(idxFixed), actualFixed, `${sev}: summary says ${numAt(idxFixed)} fixed, rows contain ${actualFixed}`);
   }
 });
