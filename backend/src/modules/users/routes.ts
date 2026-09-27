@@ -5,6 +5,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDurableWrite } from '../../lib/db.js';
 import { VmrError } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { authRequired, requireRole } from '../../middleware/auth.js';
 
 export const usersRouter = Router();
 
@@ -32,7 +33,39 @@ const updateSchema = z.object({
   disabled: z.boolean().optional(),
 });
 
-// Guard middleware is applied globally in main.ts (SuperAdmin-only for users management)
+/**
+ * P0 / BE-052 — the SuperAdmin gate LIVES HERE, with the routes it protects.
+ *
+ * It used to be applied at the MOUNT in main.ts
+ * (`app.use('/api/v1/users', asyncHandler(authRequired), requireRole('SuperAdmin'), usersRouter)`)
+ * and documented HERE by a comment. A comment is not a control: `users` was the
+ * only router in main.ts whose role guard was not internal, so deleting the one
+ * call site removed the entire user-management authorization and NOTHING
+ * failed — verified by mutation, not inferred (it left 5 files / 69 tests green,
+ * exit 0). It was also one careless second mount away from every user in every
+ * tenant plus user creation being served to any authenticated caller, and
+ * `src/middleware/async-handler.test.ts` already imports this router bare, so
+ * the unguarded shape is a real import in this repo today.
+ *
+ * `usersRouter.use(...)` is the same idiom `settingsRouter` already uses
+ * (`settingsRouter.use('/', asyncHandler(authRequired))` at settings/routes.ts:73),
+ * so this is the repo's own convention for "every route on this router needs
+ * this", not a new mechanism. The control now travels with the thing it
+ * protects: this file cannot be mounted anywhere — by main.ts or by anything
+ * else — without the guard, because the guard is part of the exported object.
+ *
+ * ORDER IS THE POINT. `authRequired` runs FIRST, so an anonymous caller is
+ * answered 401 (nothing has been established) rather than a 403 that would
+ * assert a role it never proved — and a SuperAdmin CLAIM with no user row is
+ * 401 too, because `authRequired` re-resolves the current principal (BE-005)
+ * before `req.user` exists. `authRequired` is async, so it is wrapped in
+ * `asyncHandler` exactly as main.ts wraps it: invoked as a bare call its
+ * rejected promise would belong to nobody and the request would hang.
+ *
+ * `users-guard.test.ts` is the test that goes red if this line is deleted.
+ */
+usersRouter.use('/', asyncHandler(authRequired), requireRole('SuperAdmin'));
+
 usersRouter.get('/', asyncHandler(async (_req, res, next) => {
   try {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });

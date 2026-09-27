@@ -30,7 +30,6 @@ type AuthCtx = {
   loaded: boolean;
   load: () => void;
   can: (action: string) => boolean;
-  isSuperAdmin: boolean;
   logout: () => void;
 };
 
@@ -97,8 +96,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     fetch(`${API}/auth/logout`, { method: "POST", headers, credentials: "include" }).catch(() => {});
   }, []);
 
+  // P0 / BE-052: this context used to carry `isSuperAdmin`, a LITERAL
+  // `user?.role === "SuperAdmin"` — a second source of truth that never consulted
+  // PERM_MAP. It was read in four places on the users console and is now read
+  // NOWHERE, and it is gone rather than deprecated: the settings console had
+  // already moved to `manage_settings` (FE-016) and the users console has now
+  // moved to `manage_users` + `create_user`, so the field had no remaining
+  // reader. Leaving it would have left an unused rule in the table-shaped object
+  // every page imports — the restated-expression defect from the direction that
+  // is harder to see, because a grep for "isSuperAdmin" finds a real comparison
+  // and reads as a live gate. Removing it from this TYPE is also the structural
+  // control: a page that reached for it again would not typecheck, which
+  // `app/users/users-permissions.test.tsx` backs behaviourally with a read
+  // counter. If you need "may this role do X", ask `can(action)` here, or
+  // `useCapability` / `capabilityFor` from ./rbac for the decision AND the
+  // sentence that states it.
   return (
-    <AuthContext.Provider value={{ user, loaded, load, can, isSuperAdmin: user?.role === "SuperAdmin", logout }}>
+    <AuthContext.Provider value={{ user, loaded, load, can, logout }}>
       {children}
     </AuthContext.Provider>
   );

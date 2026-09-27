@@ -6,6 +6,7 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth } from "../../components/auth";
+import { useCapability } from "../../components/rbac";
 import {
   AlertDialog,
   Chip,
@@ -93,14 +94,34 @@ export default function UsersPage() {
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
 
+  // P0 / BE-052: every gate on this page is ONE row of the shared permission
+  // table. It used to ask `auth.isSuperAdmin` — a hand-written
+  // `user?.role === "SuperAdmin"` literal in components/auth.tsx — in FOUR
+  // places (the page gate, the Create card, the per-row role select, the
+  // per-row actions), and then restated the minimum role in five more
+  // hand-written strings. Meanwhile PERM_MAP's own `create_user` entry sat
+  // there consulted by NOTHING: the restated-expression defect from the other
+  // direction, an UNUSED rule, which is harder to notice than a copy because a
+  // grep for the rule finds it.
+  //
+  // The server is the authority — modules/users/routes.ts applies ONE
+  // `requireRole('SuperAdmin')` to the whole router — and these are that rule
+  // asked through the single entry point, so the gate, the notice and the
+  // "Requires X" copy are three readings of one answer. `reason` is EMPTY when
+  // the role is allowed, so a refusal can never be drawn beside a control that
+  // works — that invariant is why the copy below is safe to interpolate.
+  const manageUsers = useCapability("manage_users");
+  const createAccount = useCapability("create_user");
+  const canManageUsers = manageUsers.allowed;
+
   // Whole page is SuperAdmin-only: anyone else is sent back to / with a message.
-  const pageDenied = auth.loaded && !auth.isSuperAdmin;
+  const pageDenied = auth.loaded && !canManageUsers;
   useEffect(() => {
     if (!pageDenied) return;
-    try { sessionStorage.setItem("vmr_notice", "Users & RBAC requires SuperAdmin — you were sent back to the dashboard."); } catch {}
+    try { sessionStorage.setItem("vmr_notice", `Users & RBAC — ${manageUsers.reason}. You were sent back to the dashboard.`); } catch {}
     const t = setTimeout(() => router.replace("/"), 1500);
     return () => clearTimeout(t);
-  }, [pageDenied, router]);
+  }, [pageDenied, manageUsers.reason, router]);
 
   useEffect(() => { auth.load(); load(); }, []);
 
@@ -156,7 +177,7 @@ export default function UsersPage() {
     // error and the network message blames an API that did answer.
     if (isApiContractError(e)) return String(e.message);
     if (!e || e.status == null) return "Network error — cannot reach API (is backend on :3001?)";
-    if (e.status === 401 || e.status === 403) return `Permission denied (${e.status}) — requires SuperAdmin`;
+    if (e.status === 401 || e.status === 403) return `Permission denied (${e.status}) — ${manageUsers.reason}`;
     return `Failed (${e.status})${e.message ? `: ${String(e.message).slice(0, 100)}` : ""}`;
   }
 
@@ -191,10 +212,14 @@ export default function UsersPage() {
   if (pageDenied) {
     return (
       <Shell active="/users">
-        <PageHeader title="Users & RBAC" subtitle="Manage access — SuperAdmin only" />
+        <PageHeader title="Users & RBAC" subtitle={`Manage access — ${manageUsers.needs} only`} />
         <Content>
           <Card title="Not authorized">
-            <div className="text-xs text-text-secondary">Users &amp; RBAC requires the SuperAdmin role — redirecting to the dashboard…</div>
+            {/* The table's own sentence, not a restated "requires the SuperAdmin
+                role": `reason` is derived from PERM_MAP and is EMPTY for a role
+                the page would let through, so this branch cannot print a refusal
+                beside a working console. */}
+            <div className="text-xs text-text-secondary">{`Users & RBAC — ${manageUsers.reason}. Redirecting to the dashboard…`}</div>
             <div className="mt-3"><Button variant="secondary" onPress={() => router.push("/")}>Back to dashboard now</Button></div>
           </Card>
         </Content>
@@ -217,9 +242,9 @@ export default function UsersPage() {
 
   return (
     <Shell active="/users">
-      <PageHeader title="Users & RBAC" subtitle="Manage access — SuperAdmin only" />
+      <PageHeader title="Users & RBAC" subtitle={`Manage access — ${manageUsers.needs} only`} />
       <Content>
-        {auth.isSuperAdmin && (
+        {createAccount.allowed && (
           <Card title="Create user">
             <Form onSubmit={createUser} className="flex flex-wrap gap-3 items-end">
               <TextField value={email} onChange={setEmail} type="email" isRequired className="w-56">
@@ -253,7 +278,7 @@ export default function UsersPage() {
 
         <Card title="Users" subtitle={`${users.length} accounts`} padding="p-0">
           {loading ? <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
-          : loadDenied ? <EmptyState title="No permission" description="Listing users requires SuperAdmin — sign in with an admin account." action={<Button variant="primary" onPress={() => router.push("/login")}>Sign in</Button>} />
+          : loadDenied ? <EmptyState title="No permission" description={`Listing users requires ${manageUsers.needs} — sign in with an admin account.`} action={<Button variant="primary" onPress={() => router.push("/login")}>Sign in</Button>} />
           : users.length === 0 ? (rosterUnreadable ? null : <EmptyState title="No users found" description="No user accounts exist yet — create the first one above." />)
           : (
             <Table>
@@ -285,7 +310,7 @@ export default function UsersPage() {
                       <Table.Row key={u.id} id={u.id} className="hover:bg-surface-hover">
                         <Table.Cell className="mono text-text-primary">{u.email}</Table.Cell>
                         <Table.Cell>
-                          {auth.isSuperAdmin ? (
+                          {canManageUsers ? (
                             <Select defaultValue={u.role} onChange={(v) => { if (v != null) patch(u.id, { role: String(v) }); }} className="w-32">
                               <Select.Trigger>
                                 <Select.Value className="mono text-2xs" />
@@ -307,7 +332,7 @@ export default function UsersPage() {
                         <Table.Cell>{u.disabled ? <Chip color="danger" variant="soft" size="sm" className="font-mono text-2xs">Disabled</Chip> : <Chip color="success" variant="soft" size="sm" className="font-mono text-2xs">Active</Chip>}</Table.Cell>
                         <Table.Cell>
                           <div className="flex gap-1">
-                            {auth.isSuperAdmin && <>
+                            {canManageUsers && <>
                               {u.disabled
                                 ? <Button variant="ghost" aria-label="Enable" onClick={() => patch(u.id, { disabled: false })} className="!text-2xs"><Check size={14} className="shrink-0" /></Button>
                                 : <Button variant="ghost" aria-label="Disable" onClick={() => setPendingAction({ kind: "disable", id: u.id, email: u.email })} className="!text-2xs"><Ban size={14} className="shrink-0" /></Button>}

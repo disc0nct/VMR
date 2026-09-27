@@ -170,15 +170,35 @@ function routeGate(rel: string, router: string, verb: string, routePath: string)
   return gates.length ? Array.from(new Set(gates)) : null;
 }
 
-/** The roles a mount in main.ts is gated with, e.g. `app.use('/api/v1/users', …, requireRole('SuperAdmin'), …)`. */
-function mountGate(mountPath: string): string[] {
-  const src = readSource("main.ts");
-  const m = new RegExp(`app\\.use\\(\\s*['"\`]${mountPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"\`]`).exec(src);
-  if (!m) throw new Error(`nav-backend-contract: main.ts no longer mounts ${mountPath}`);
-  const window = src.slice(m.index, m.index + 400);
-  const gate = /requireRole\(([^)]*)\)/.exec(window);
-  if (!gate) throw new Error(`nav-backend-contract: ${mountPath} is mounted with no requireRole`);
-  return resolveRequireRole(src, gate[1]);
+/**
+ * The roles the USERS console is gated with, read out of the ROUTER.
+ *
+ * P0 / BE-052. This used to be `mountGate('/api/v1/users')`, which scanned
+ * main.ts's `app.use(...)` arguments for a `requireRole`. That gate was
+ * REMOVED — it was the only mount-time role guard left in the file, it lived at
+ * a distance from the routes it protected, and deleting it removed the whole
+ * user-management authorization with every test green (5 files / 69 tests /
+ * exit 0). The gate is now `usersRouter.use('/', asyncHandler(authRequired),
+ * requireRole('SuperAdmin'))` inside the router, so the extractor reads it
+ * there.
+ *
+ * The window matters as much as the location: `routeGate` bounds the scan at the
+ * NEXT `usersRouter.<verb>(` registration, so a `requireRole` belonging to a
+ * different route cannot be attributed to this one, and the main.ts mount is
+ * still asserted to exist separately — a mount that vanished would now fail the
+ * "the console is never wider than the backend" sweep on a different axis
+ * rather than silently changing what this returns.
+ */
+function usersConsoleGate(): string[] {
+  const gate = routeGate("modules/users/routes.ts", "usersRouter", "use", "/");
+  if (!gate) {
+    throw new Error(
+      "nav-backend-contract: usersRouter.use('/') carries no requireRole — the users console is " +
+        "ungated. Per-P0/BE-052 that gate belongs INSIDE the router; do not put it back on the " +
+        "mount in main.ts, where deleting it is invisible.",
+    );
+  }
+  return gate as string[];
 }
 
 /* ------------------------------------------------------------------ *
@@ -194,7 +214,7 @@ const INTEGRATION: Ref[] = [R("modules/integration/routes.ts", "integrationRoute
 const SETTINGS: Ref[] = [R("modules/settings/routes.ts", "settingsRouter", "/"), R("modules/settings/routes.ts", "settingsRouter", "/trivy")];
 const AUDIT: Ref[] = [R("modules/audit/routes.ts", "auditRouter", "/"), R("modules/audit/routes.ts", "auditRouter", "/verify")];
 
-/** Every GET a page reads on load, by href. `/users` is a mount, not a route. */
+/** Every GET a page reads on load, by href. `/users` is a router-wide gate. */
 const PAGE_READS: Record<string, Ref[] | null> = {
   "/": [R("modules/report/routes.ts", "reportRouter", "/summary"), R("modules/report/routes.ts", "reportRouter", "/trends"), R("modules/vuln/routes.ts", "vulnRouter", "/"), R("modules/remediation/routes.ts", "remediationRouter", "/"), R("modules/inventory/routes.ts", "inventoryRouter", "/")],
   "/findings": [R("modules/vuln/routes.ts", "vulnRouter", "/"), R("modules/inventory/routes.ts", "inventoryRouter", "/"), R("modules/report/routes.ts", "reportRouter", "/evidence/:deviceId/:findingId/diff")],
@@ -330,9 +350,10 @@ describe("the console is never WIDER than the backend on any page", () => {
     const declared = PAGE_READS[href];
     expect(Object.prototype.hasOwnProperty.call(PAGE_READS, href), `${href} has no declared backend reads — a new nav entry must declare them`).toBe(true);
 
-    // `/users` is gated at the MOUNT in main.ts, not on a route, so its
+    // `/users` is gated by ONE `requireRole` applied to the whole router
+    // (modules/users/routes.ts, since P0 / BE-052), not per route, so its
     // admitted set comes from there.
-    const backend: Role[] = declared === null ? mountGate("/api/v1/users") as Role[] : backendAdmits(declared);
+    const backend: Role[] = declared === null ? usersConsoleGate() as Role[] : backendAdmits(declared);
     expect(backend.length, `${href}: the extractor admitted NO role, which would make the subset check vacuous`).toBeGreaterThan(0);
 
     const shown: Role[] = ALL_ROLES.filter((role) => canViewPage(role, item.action));
@@ -349,7 +370,7 @@ describe("the console is never WIDER than the backend on any page", () => {
     const withheld: string[] = [];
     for (const item of nav()) {
       const declared = PAGE_READS[item.href];
-      const backend: Role[] = declared === null ? mountGate("/api/v1/users") as Role[] : backendAdmits(declared);
+      const backend: Role[] = declared === null ? usersConsoleGate() as Role[] : backendAdmits(declared);
       for (const role of ALL_ROLES) {
         if (backend.includes(role) && !canViewPage(role, item.action)) withheld.push(`${item.href}/${role}`);
       }
@@ -466,13 +487,57 @@ describe("posture_remediate mirrors the gate the posture POSTs actually sit behi
   });
 });
 
-describe("the Users page is gated by the mount, and create_user matches it", () => {
-  it("set-equal, both directions", () => {
-    const mount = mountGate("/api/v1/users");
-    expect(mount.length, "the users mount gate parsed empty").toBeGreaterThan(0);
-    for (const role of ALL_ROLES) {
-      expect(canViewPage(role, "create_user"), `users mount / ${role}`).toBe(mount.includes(role));
+describe("the Users console is gated by the ROUTER, and both of its rows match it", () => {
+  it("the gate is a real, non-empty registration inside modules/users/routes.ts", () => {
+    // The extraction target itself is asserted, so "the gate parsed empty" can
+    // never quietly become "the console is admitted by nobody" and pass the
+    // subset checks below for the wrong reason.
+    const gate = usersConsoleGate();
+    expect(gate.length, "the users router gate parsed empty").toBeGreaterThan(0);
+    for (const role of gate) {
+      expect(ALL_ROLES, `the users router gate names an unknown role ${role}`).toContain(role);
     }
+  });
+
+  it("and it is NOT back on the mount in main.ts, which is where BE-052 found it", () => {
+    // The reason the gate moved: a mount-time guard is a convention a second
+    // mount can drop silently. `app.use('/api/v1/users', …, requireRole(…))`
+    // must therefore no longer parse, and the mount must still exist — so this
+    // fails both if someone restores the old shape and if someone deletes the
+    // route entirely.
+    //
+    // The window is bounded at the NEXT `app.use(` rather than at a fixed
+    // character count, so a `requireRole` belonging to a different mount — or a
+    // comment that happens to mention one — cannot be read as this mount's
+    // gate. That is the same discipline `routeGate` applies to registrations,
+    // and without it this assertion would be a tripwire on its neighbours.
+    const src = readSource("main.ts");
+    const m = /app\.use\(\s*['"`]\/api\/v1\/users['"`]/.exec(src);
+    expect(m, "main.ts no longer mounts /api/v1/users at all").toBeTruthy();
+    const next = /app\.use\(/.exec(src.slice(m!.index + 1));
+    const window = next ? src.slice(m!.index, m!.index + 1 + next.index) : src.slice(m!.index);
+    expect(
+      /requireRole\(/.test(window),
+      "the users guard is back on the mount in main.ts — it belongs inside the router, where it " +
+        "cannot be dropped by adding a second mount (P0 / BE-052)",
+    ).toBe(false);
+  });
+
+  it.each(["create_user", "manage_users"])("%s is set-equal to the router gate, in both directions", (action) => {
+    // BOTH rows, because the console asks two questions of one server rule: the
+    // page gate (`manage_users`) and the Create form / nav item (`create_user`).
+    // Both are set-equal rather than subset-only, so a WIDENING on either side
+    // is a named failure instead of a permission the server would refuse.
+    const gate = usersConsoleGate();
+    for (const role of ALL_ROLES) {
+      expect(canViewPage(role, action), `users router gate / ${role}`).toBe(gate.includes(role));
+    }
+    // The two rows agree today — they share one array in rbac.tsx — and this is
+    // the assertion that says so, so a future split has to be a decision.
+    expect(
+      canViewPage("TenantAdmin", "manage_users"),
+      "manage_users and create_user must not diverge without a decision: the server gates both the same way",
+    ).toBe(canViewPage("TenantAdmin", "create_user"));
   });
 });
 

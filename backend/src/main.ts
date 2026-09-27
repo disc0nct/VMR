@@ -630,8 +630,19 @@ app.use('/api/v1/agent/offline-pkg', offlinePkgRouter);
 app.use('/api/v1/agent', agentRouter);
 app.use('/api/v1/agent/est', estRouter);
 app.use('/api/v1/posture', postureRouter);
-// Users management — SuperAdmin only
-app.use('/api/v1/users', asyncHandler(authRequired), requireRole('SuperAdmin'), usersRouter);
+// Users management — SuperAdmin only.
+// P0 / BE-052: the `asyncHandler(authRequired), requireRole('SuperAdmin')` pair
+// that used to sit HERE has moved INTO modules/users/routes.ts, as the router's
+// own first layer, so the control travels with the routes it protects. `users`
+// was the only router in this file whose role gate was external, and a
+// mount-time guard is a convention a second mount can silently drop: deleting
+// this one argument removed the whole user-management authorization with every
+// test still green. `users-guard.test.ts` is the acceptance test, and it drives
+// the router BARE (no help from main.ts) as well as through this mount, so the
+// gate is proved to be a property of the router rather than of this line.
+// NOTHING else about this file's authorization changed: the global WRITE_ROLES
+// write gate above is a separate, tested control and is untouched.
+app.use('/api/v1/users', usersRouter);
 // Platform settings — all authenticated users can read, SuperAdmin only for writes
 app.use('/api/v1/settings', settingsRouter);
 
