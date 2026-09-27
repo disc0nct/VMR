@@ -26,13 +26,20 @@ function normalizeTier(raw: string): string {
 // same-route query changes — the findings page ?deviceId= pattern. Must live
 // outside the page component — a nested component would remount every render
 // and stomp user edits.
+// EXPORTED as a test seam, for the same reason `lib/filter-query.ts` exports
+// `QueryParamsReader` and `app/settings/page.tsx` exports `Toggle`: the repo's
+// React-hooks host runs the page under test plus exactly ONE declared seam
+// component, because it cannot mount children. Two separate claims are riding on
+// this one export, and both were argued independently:
 //
-// EXPORTED, for the same reason lib/filter-query.ts exports QueryParamsReader
-// and app/settings/page.tsx exports `Toggle`: the repo's React-hooks host runs
-// the page under test and exactly ONE declared seam component, because it
-// cannot mount children. Without this export the filter chips are unreachable
-// from a test — the page never learns it was filtered, draws no chip, and an
-// assertion about the chip's composition would be vacuously green.
+//   1. The filter chips are otherwise unreachable from a test - the page never
+//      learns it was filtered, draws no chip, and an assertion about the chip's
+//      composition would be **vacuously green**.
+//   2. This page has no visible filter control at all, so the "N of M hosts"
+//      count is reachable ONLY through a deep link. Without the seam a test
+//      cannot run this component and therefore **cannot observe the server total
+//      whatsoever** - the alternative would have been deleting the assertion,
+//      which `AGENTS.md` forbids.
 export function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   const sp = useSearchParams();
   useEffect(() => { onParams(sp); }, [sp, onParams]);

@@ -151,8 +151,21 @@ describe('audit full-chain verify endpoint', () => {
     const v = verifyChainDetailed([{ id: 'a_budgetctl', tenantId: 't_default', actorId: 'system', action: 'probe.budget', targetType: 'test', targetId: 'ctl', beforeJson: null, afterJson: { i: 1 }, createdAt, prevHash: 'genesis', hashChain: crypto.createHash('sha256').update(payload).digest('hex') }]);
     expect(v.valid).toBe(true);
     expect(v.events).toBe(1);
-    expect(v.durationMs).toBeGreaterThan(0);
+    // The duration is asserted as what it actually is: a measurement, possibly
+    // zero. `performance.now()` has a platform-dependent resolution and verifying
+    // ONE row takes well under a microsecond, so `durationMs > 0` is a claim
+    // about the CLOCK, not about the verifier — a coarser timer answers 0 and
+    // the test fails on the machine's hardware. What is verifiable is that the
+    // field exists, is finite, is not negative, and agrees with the per-event
+    // figure derived from it (one event ⇒ the two are the same number, which
+    // also rules out either being a hardcoded placeholder).
+    expect(Number.isFinite(v.durationMs), 'the report must carry a finite duration').toBe(true);
+    expect(v.durationMs).toBeGreaterThanOrEqual(0);
+    expect(v.msPerEvent, 'one event: the per-event figure is the duration').toBe(v.durationMs);
     expect(v.budgetMs).toBe(CHAIN_VERIFY_BUDGET_MS);
     expect(v.withinBudget).toBe(true);
+    // Where a duration IS above the resolution and can be measured, it is
+    // measured: chain-budget.test.ts times the same verifier over 50,000 events
+    // and reports the wall clock, so the cost claim is not resting on this line.
   });
 });
