@@ -20,6 +20,7 @@ import {
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { fetchApi, isApiContractError, requireArrayField } from "../../components/api";
+import { useLatestRequest } from "../../lib/latest-request";
 
 const ROLES = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator", "Auditor", "Viewer"];
 
@@ -70,6 +71,10 @@ function compareCells(a: unknown, b: unknown): number {
 export default function UsersPage() {
   const auth = useAuth();
   const router = useRouter();
+  // Roster reads are versioned: one instance per refreshable resource, disposed
+  // on unmount. See lib/latest-request.ts for why the "is this still the
+  // newest?" check lives at the state write and not in fetchApi.
+  const latest = useLatestRequest();
   const [users, setUsers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadDenied, setLoadDenied] = useState(false);
@@ -100,10 +105,18 @@ export default function UsersPage() {
   useEffect(() => { auth.load(); load(); }, []);
 
   function load() {
+    // Every roster read is a VERSION. `begin()` cancels the read still in
+    // flight, and `isCurrent(ticket)` is what decides whether THIS answer is
+    // allowed to write — otherwise a slow mount read that lands after the
+    // post-create read restores a pre-create roster while the strip still says
+    // "Created …". Both mechanisms, because they are not substitutes: the
+    // version prevents the WRONG ANSWER, the abort only the wasted work.
+    const { ticket, signal } = latest.begin();
     setLoading(true);
     setLoadDenied(false);
     setRosterUnreadable(false);
-    fetchApi("/users").then(d => {
+    fetchApi("/users", { signal }).then(d => {
+      if (!latest.isCurrent(ticket)) return;
       if (d.error) setMsg(typeof d.error === "string" ? d.error : JSON.stringify(d.error).slice(0, 120));
       // The roster IS this page, so `d.users || []` was the defect: a `{}` body
       // from a broken transport (an HTML 200 from a reverse proxy) rendered
@@ -112,11 +125,20 @@ export default function UsersPage() {
       // `res.json({ users, total, roles, source })`), so a missing key is drift.
       else setUsers(requireArrayField(d, "users", "/users"));
     }).catch((e: any) => {
+      // A superseded or unmounted read reports nothing at all: its failure is
+      // not this page's current state, and painting one would blame a working
+      // API for a request the operator replaced.
+      if (!latest.isCurrent(ticket)) return;
       if (isApiContractError(e)) { setRosterUnreadable(true); setMsg(describeFailure(e)); }
       else if (e?.status === 401 || e?.status === 403) { setLoadDenied(true); setUsers([]); }
       else if (e?.status) setMsg(e.message || `Load failed (${e.status})`);
       else setMsg("Network error — cannot reach API (is backend on :3001?)");
-    }).finally(() => setLoading(false));
+    }).finally(() => {
+      latest.settle(ticket);
+      // Guarded like the handlers above: a superseded read clearing `loading`
+      // would pull the spinner down while the newer read is still outstanding.
+      if (latest.isCurrent(ticket)) setLoading(false);
+    });
   }
 
   async function createUser(e: React.FormEvent) {
