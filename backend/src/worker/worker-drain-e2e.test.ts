@@ -27,9 +27,23 @@
  *
  * WHY SHORT INTERVALS. The production periods run from 5 minutes to 7 days, so
  * a real observation window would have to be a week. Each worker's own env knob
- * (SLA_CHECK_INTERVAL_MS, VMR_INGEST_POLL_MS, EPSS_REFRESH_INTERVAL_MS) is used
- * instead. That changes WHEN a tick fires, never WHETHER the registry can stop
- * it — the mechanism under test is the registry, and the count is the evidence.
+ * (SLA_CHECK_INTERVAL_MS, VMR_INGEST_POLL_MS) is used instead. That changes WHEN
+ * a tick fires, never WHETHER the registry can stop it — the mechanism under test
+ * is the registry, and the count is the evidence.
+ *
+ * EPSS REFRESH IS THE EXCEPTION, AND IT IS NOT COSMETIC. P2 Task 19 (WK-017)
+ * made `EPSS_REFRESH_INTERVAL_MS` a BOUNDED value with a 60s floor
+ * (`EPSS_LIMITS.minIntervalMs`), and an out-of-range value is refused rather than
+ * clamped. This harness used to set it to 300ms; after that change the worker
+ * refused to arm at all, so it never entered the registry and this file silently
+ * stopped covering it — the drain test still passed, because eleven other
+ * workers still arm. A coverage claim in a comment that no longer holds is the
+ * same defect as a test that cannot fail, so the value here is one the worker
+ * accepts (60s) and the registration is ASSERTED below rather than assumed.
+ * The trade is stated in the test body: at 60s the tick does not FIRE inside a
+ * 4s window, so what is proved for `epss-refresh` is "it registered and armed
+ * timers, and those timers were cleared" — the registry contract — rather than
+ * "a fired callback was suppressed".
  *
  * THE TWO VACUITY TRAPS, AND HOW BOTH ARE CLOSED.
  *   * "Nothing fired after shutdown" passes if nothing ever fired. Closed by
@@ -222,7 +236,11 @@ function runHarness(): Harness {
         SLA_CHECK_INTERVAL_MS: '300',
         VMR_INGEST_POLL_MS: '300',
         VMR_INGEST_QUEUE_DIR: path.join(dir, 'queue'),
-        EPSS_REFRESH_INTERVAL_MS: '300',
+        // 60s, not 300ms: P2 Task 19's `EPSS_LIMITS.minIntervalMs` is 60s and an
+        // out-of-range interval is REFUSED, so 300ms left epss-refresh
+        // unregistered and this file covering eleven workers instead of twelve.
+        // Still a value the worker accepts, so the registry really holds it.
+        EPSS_REFRESH_INTERVAL_MS: '60000',
         // NATS ENABLED, pointing at a closed loopback port. This is deliberate
         // and it is what makes the command-bus worker testable at all: with
         // NATS off, `ensureCommandBus()` short-circuits and the resubscribe
@@ -284,6 +302,19 @@ describe('every worker is drained before Prisma disconnects', () => {
 
   it('fires NO worker timer callback and leaves NO worker timer armed after shutdownWorkers()', () => {
     const r = harness();
+    // `epss-refresh` is asserted BY NAME here rather than left to a comment in
+    // main-shutdown-contract.test.ts to claim for it. Two reasons, both
+    // measured: (a) P2 Task 19's 60s floor on EPSS_REFRESH_INTERVAL_MS means a
+    // short knob no longer arms this worker at all, so a name-in-a-comment
+    // coverage claim would be false; (b) this is the only assertion in the file
+    // that reads the registry, so it is the only place a worker that stopped
+    // registering could be noticed.
+    //   * POSITIVE CONTROL FIRST: it registered, and it armed timers. Without
+    //     this, "no epss-refresh timer survived the drain" is satisfied by a
+    //     boot in which epss-refresh armed nothing at all.
+    expect(r.registered).toContain('epss-refresh');
+    expect(r.armedBefore).toContain('epss-refresh');
+    //   * Then the property, for that worker like every other.
     // The property. A future worker that arms a raw setInterval is caught HERE,
     // and ownersFiredAfter/armedAfter name it — so the failure says which
     // module escaped instead of just reporting a count.
