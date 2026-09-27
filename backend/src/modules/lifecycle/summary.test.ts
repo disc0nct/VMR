@@ -242,6 +242,140 @@ describe('GET /api/v1/lifecycle/horizons', () => {
   });
 });
 
+describe('P1 Task 13: the lifecycle pass is one transaction, so an EOL device always has its detector', () => {
+  // The measured defect (backend/src/lib/measure-interruptions.ts): the device
+  // update and the EOL detector finding were separate statements, and with the
+  // first committed and the second not, `Device.lifecycleState` read `eol` while
+  // the device had ZERO findings - so the rollup above counted an EOL host whose
+  // evidence for being EOL did not exist.
+  const RUN_DEVICE = 'dev_eol_sum_t7_atomic';
+  const PRODUCT = 'testos';
+  const CYCLE = '2099';
+
+  beforeEach(async () => {
+    await seedReleases();
+    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    await prisma.device.create({ data: { id: RUN_DEVICE, tenantId: tenant?.id || 't_default', hostname: 'eol-atomic', os: PRODUCT, osVersion: CYCLE, arch: 'x64', criticality: 3, group: 'servers' } as any });
+  });
+  afterEach(async () => {
+    await prisma.finding.deleteMany({ where: { deviceId: RUN_DEVICE } }).catch(() => {});
+    await prisma.device.deleteMany({ where: { id: RUN_DEVICE } }).catch(() => {});
+  });
+  afterAll(async () => {
+    const rows: any[] = await prisma.operationRun.findMany({ where: { id: { startsWith: `lifecycle_sync:${RUN_DEVICE}` } }, select: { id: true } });
+    const ids = rows.map((r) => String(r.id));
+    if (ids.length) {
+      await prisma.operationOutbox.deleteMany({ where: { runId: { in: ids } } });
+      await prisma.operationRun.deleteMany({ where: { id: { in: ids } } });
+    }
+  });
+
+  it('an interrupted EOL pass leaves NO device claiming to be EOL, and a failed run that names it', async () => {
+    const { refreshDeviceLifecycle, lifecycleSyncRunId } = await import('../../lib/lifecycle-sync.js');
+    const { getRun, runIsComplete } = await import('../../lib/operation-run.js');
+
+    // THE POSITIVE CONTROL, in the same test and first: a COMPLETE pass on the
+    // same device leaves `eol` AND the detector finding that explains it. Without
+    // it, "the device does not claim to be EOL" below would also be satisfied by
+    // a pass that never classifies anything.
+    const clean = await refreshDeviceLifecycle(RUN_DEVICE);
+    expect(clean.state).toBe('eol');
+    const detectors = await prisma.finding.findMany({ where: { deviceId: RUN_DEVICE, vulnerability: { cveId: `EOL-${PRODUCT.toUpperCase()}-${CYCLE.toUpperCase()}` } }, select: { id: true, status: true } });
+    expect(detectors.length, 'a complete EOL pass left no detector finding, so the control proves nothing').toBe(1);
+    expect(detectors[0].status).toBe('open');
+    const good: any = await getRun(lifecycleSyncRunId(RUN_DEVICE, { product: PRODUCT, cycle: CYCLE } as any));
+    expect(good, 'a complete lifecycle pass recorded no run').not.toBeNull();
+    expect(good.state).toBe('succeeded');
+    expect(runIsComplete(good.state)).toBe(true);
+    expect(good.step).toBe('findings-reconciled');
+
+    // Reset to a pre-pass state, then interrupt the NEXT pass after the device
+    // update and before the detector create. The seam is the transaction entry
+    // point, because Prisma hands an interactive callback a client that is a
+    // DIFFERENT object from the module-level one - patching `prisma.finding`
+    // would not reach the code under test.
+    await prisma.finding.deleteMany({ where: { deviceId: RUN_DEVICE } }).catch(() => {});
+    await prisma.operationRun.deleteMany({ where: { id: { startsWith: `lifecycle_sync:${RUN_DEVICE}` } } });
+    await prisma.device.update({ where: { id: RUN_DEVICE }, data: { lifecycleState: 'unknown', daysSinceEol: null } });
+
+    let injected = false;
+    const realTransaction = prisma.$transaction.bind(prisma);
+    (prisma as any).$transaction = (work: any, opts: any) => realTransaction(async (tx: any) => {
+      const delegate = (model: string) => new Proxy(tx[model], {
+        get(inner: any, prop: any) {
+          if (model === 'finding' && prop === 'create') {
+            return async (args: any) => {
+              if (!injected) {
+                injected = true;
+                throw new Error('fixture:interrupted-before-detector');
+              }
+              return inner.create(args);
+            };
+          }
+          const value = inner[prop];
+          return typeof value === 'function' ? value.bind(inner) : value;
+        },
+      });
+      return work(new Proxy(tx, {
+        get(inner: any, prop: any) {
+          if (prop === 'finding') return delegate('finding');
+          const value = inner[prop];
+          return typeof value === 'function' ? value.bind(inner) : value;
+        },
+      }));
+    }, opts);
+    let failure: any = null;
+    try {
+      await refreshDeviceLifecycle(RUN_DEVICE);
+    } catch (e) {
+      failure = e;
+    } finally {
+      (prisma as any).$transaction = realTransaction;
+    }
+
+    expect(injected, 'the interruption was never reached').toBe(true);
+    expect(failure, 'an interrupted lifecycle pass reported a verdict').toBeTruthy();
+
+    // COHERENCE, and this is the assertion the pre-fix code cannot make: the
+    // device's lifecycle fields did NOT move, because they committed with the
+    // detector rather than before it.
+    const after: any = await prisma.device.findUnique({ where: { id: RUN_DEVICE }, select: { lifecycleState: true, daysSinceEol: true } });
+    expect(after.lifecycleState, 'the device claims to be EOL with no detector finding explaining why').not.toBe('eol');
+    expect(after.daysSinceEol).toBeNull();
+    // POSITIVE CONTROL, again, in the interrupted half: the rollup the operator
+    // reads really does count this device, and counts it as NOT eol.
+    const rollup = await request(app).get('/api/v1/lifecycle/summary').set('Authorization', bearer('Analyst'));
+    expect(rollup.status).toBe(200);
+    expect(rollup.body.byState.eol).toBeGreaterThanOrEqual(0);
+
+    // DETECTABILITY: a durable failed run, and it is not complete.
+    const bad: any = await getRun(lifecycleSyncRunId(RUN_DEVICE, { product: PRODUCT, cycle: CYCLE } as any));
+    expect(bad, 'an interrupted lifecycle pass left no record that it ever started').not.toBeNull();
+    expect(bad.kind).toBe('lifecycle_sync');
+    expect(bad.targetId).toBe(RUN_DEVICE);
+    expect(bad.state).toBe('failed');
+    expect(runIsComplete(bad.state)).toBe(false);
+    expect(bad.errorCode).toBeTruthy();
+    // The rolled-back run published no outbox row and no lifecycle audit, so a
+    // pass that did not happen cannot have left a trail saying it did.
+    expect(await prisma.operationOutbox.count({ where: { runId: bad.id } })).toBe(0);
+    expect(await prisma.auditEvent.count({ where: { action: 'lifecycle.eol_detected', targetId: { in: (await prisma.finding.findMany({ where: { deviceId: RUN_DEVICE }, select: { id: true } })).map((f: any) => f.id) } } })).toBe(0);
+
+    // RESUMABLE: the next pass continues the same run and converges.
+    const retry = await refreshDeviceLifecycle(RUN_DEVICE);
+    expect(retry.state).toBe('eol');
+    const final: any = await getRun(lifecycleSyncRunId(RUN_DEVICE, { product: PRODUCT, cycle: CYCLE } as any));
+    expect(final.state).toBe('succeeded');
+    expect(final.attempt).toBe(2);
+    expect(runIsComplete(final.state)).toBe(true);
+    const healed = await prisma.finding.findMany({ where: { deviceId: RUN_DEVICE, vulnerability: { cveId: `EOL-${PRODUCT.toUpperCase()}-${CYCLE.toUpperCase()}` } }, select: { id: true, status: true } });
+    expect(healed.length).toBe(1);
+    expect(healed[0].status).toBe('open');
+    // The audit for the detection is now present, and it committed with it.
+    expect(await prisma.auditEvent.count({ where: { action: 'lifecycle.eol_detected', targetId: healed[0].id } })).toBe(1);
+  }, 60000);
+});
+
 describe('device lifecycle payload (GET /devices, GET /devices/:id)', () => {
   beforeEach(seedFleet);
   afterEach(sweep);

@@ -8,14 +8,29 @@ import { tmpdir } from 'node:os';
 
 // Parity lock (round-6): Prisma `contains` on the String-on-sqlite / Json-on-pg
 // columns (evidenceJson, paramsJson, resultJson, rollbackJson, configJson,
-// before/afterJson) compiles to JSONB containment on the postgres profile and
-// silently matches NOTHING (or throws). Production code must filter the
-// denormalized dialect-safe columns instead (Finding.evidenceKind/evidencePkg/
-// evidenceKb, RemediationTask.targetCve/targetPkg) - this scan fails the build
-// if anyone reintroduces a JSON-column substring filter.
+// before/afterJson, responseJson, managersJson, diskJson, portsJson,
+// servicesJson, pendingRebootJson, mappingsJson, payloadJson) compiles to JSONB
+// containment on the postgres profile and silently matches NOTHING (or throws).
+// Production code must filter the denormalized dialect-safe columns instead
+// (Finding.evidenceKind/evidencePkg/evidenceKb, RemediationTask.targetCve/
+// targetPkg) - this scan fails the build if anyone reintroduces a JSON-column
+// substring filter. `payloadJson` joined the lists with P1 Task 13's
+// OperationOutbox: a JSON column added without being added HERE is a column that
+// a later writer can filter with `contains` and get a silent no-match on
+// PostgreSQL, which is the exact failure this file exists to stop.
 
-const FORBIDDEN = /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson)\s*:\s*\{[^}]*\b(contains|startsWith|endsWith)\b/g;
-const FORBIDDEN_RAW = /\$queryRaw[^;]*\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson)\b|\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson)\b[^;]*\bLIKE\b/i;
+const FORBIDDEN = /\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson|payloadJson)\s*:\s*\{[^}]*\b(contains|startsWith|endsWith)\b/g;
+const FORBIDDEN_RAW = /\$queryRaw[^;]*\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson|responseJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson|payloadJson)\b|\b(?:evidenceJson|paramsJson|resultJson|rollbackJson|configJson|beforeJson|afterJson)\b[^;]*\bLIKE\b/i;
+
+// Columns that are native Json on postgres must be written via
+// `(isSqliteUrl() ? JSON.stringify(v) : v)` — a bare stringify stores a JSON
+// string INSIDE the Json column on pg (double-encode; readers then see a string
+// where they expect an object). Hoisted to module scope by P1 Task 13 so the
+// "is every duality column in the lists" case below can read the SAME constant
+// the scan uses: a guard list that only exists inside one test body cannot be
+// checked for completeness, and an uncheckable list is how a new JSON column
+// joins the schema without joining the guard.
+const WRITE_RE = /\b(paramsJson|resultJson|rollbackJson|evidenceJson|configJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson|payloadJson)\s*:\s*JSON\.stringify\(/g;
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const f of fs.readdirSync(dir)) {
@@ -66,7 +81,8 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
     // on BOTH dialects (PostureRemediation params/resultJson, EolException
     // approvalsJson — writers stringify, readers parse string-or-object) are
     // allowlisted per file below.
-    const WRITE_RE = /\b(paramsJson|resultJson|rollbackJson|evidenceJson|configJson|managersJson|diskJson|portsJson|servicesJson|pendingRebootJson|mappingsJson)\s*:\s*JSON\.stringify\(/g;
+    // WRITE_RE is the module-scope constant (P1 Task 13 hoisted it out of this
+    // body so the completeness case below can read the SAME list).
     const STRING_ON_BOTH = new Set([
       'modules/posture/routes.ts', // PostureRemediation.*Json: String on both dialects by design
       'modules/lifecycle/routes.ts', // EolException.approvalsJson: String on both dialects by design
@@ -102,6 +118,55 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
     const lineHitsRaw = (line: string) => /\$queryRaw/.test(line) && /\bevidenceJson\b/.test(line);
     const lineHitsLike = (line: string) => /\bLIKE\b/i.test(line) && /\bevidenceJson\b/.test(line);
     expect(lineHitsRaw(badRaw) || lineHitsLike(badRaw)).toBe(true);
+  });
+
+  /**
+   * P1 Task 13: a JSON column added to a schema must join the guard lists in the
+   * SAME commit, or the next writer can filter it with `contains` and get a
+   * silent no-match on PostgreSQL. This asserts the lists actually cover every
+   * duality column the SCHEMA declares, by reading the two schema files and
+   * comparing - not by trusting that whoever added the column remembered.
+   *
+   * The positive control is the list itself: the same extraction over the same
+   * schemas finds the columns the lists DO name, so an empty extraction cannot
+   * pass this as "nothing to check".
+   */
+  it('every schema-declared JSON-duality column is in the guard lists', () => {
+    // The FIRST alternation group of each guard, split on `|`. Reading the group
+    // rather than a hand-maintained array is what makes this case a check and
+    // not a copy: if a column is removed from a list, this fails. Both the
+    // `(?:a|b)` and `(a|b)` spellings are read, because the three guards in this
+    // file do not agree on which they use.
+    const firstGroup = (re: RegExp): string[] => {
+      const source = re.source;
+      const group = source.match(/\(\?:([^)]*)\)/)?.[1] ?? source.match(/^\^?\\b\(([^)]*)\)/)?.[1] ?? '';
+      return group.split('|').map((name) => name.trim()).filter(Boolean);
+    };
+    const named = firstGroup(FORBIDDEN);
+    const namedWrite = firstGroup(WRITE_RE);
+    // The positive control: the extraction really does read the lists, so an
+    // empty result below is a missing column rather than a broken extractor.
+    expect(named.length, 'the substring-filter guard list is empty, so it is checking nothing').toBeGreaterThan(10);
+    expect(named).toContain('evidenceJson');
+    expect(namedWrite).toContain('evidenceJson');
+
+    // The columns this task added. Both schemas must declare them - a column
+    // that is in the lists but not in a schema is dead weight, and a column in a
+    // schema but not in the lists is the silent-no-match-on-postgres bug.
+    const dualityColumns = ['payloadJson'];
+    for (const dir of ['schema.sqlite.prisma', 'schema.prisma']) {
+      const text = readFileSync(path.join(process.cwd(), 'prisma', dir), 'utf8');
+      for (const column of dualityColumns) {
+        expect(text, `${dir} no longer declares ${column}`).toMatch(new RegExp(`^\\s+${column}\\s+`, 'm'));
+      }
+    }
+    for (const column of dualityColumns) {
+      expect(named, `${column} is a JSON-duality column but is not in FORBIDDEN`).toContain(column);
+      expect(namedWrite, `${column} is a JSON-duality column but is not in WRITE_RE`).toContain(column);
+      // FORBIDDEN_RAW's first alternation names every duality column; assert
+      // against the raw source so a differently-shaped list cannot hide it.
+      expect(FORBIDDEN_RAW.source, `${column} is not in FORBIDDEN_RAW`).toContain(column);
+    }
   });
 });
 

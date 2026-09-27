@@ -6,6 +6,8 @@ import { sha256Json } from '../../lib/hash.js';
 import { signCommand } from '../../lib/pki.js';
 import { findDeviceResultKey, hashCommandNonce } from '../../lib/command-store.js';
 import { verifyResultProof, type ResultProofCommandBinding } from '../../lib/result-proof.js';
+import { EVIDENCE_STAGING_PREFIX, fsyncFile, isEvidenceStagingName, publishStagedDirectory } from './evidence-publish.js';
+export { EVIDENCE_STAGING_PREFIX, isEvidenceStagingName };
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -258,8 +260,31 @@ function localPath(deviceId: string, findingId: string, which: 'pre' | 'post' | 
  * `result.prePath` keeps compiling; only the `stored` discriminant says whether
  * anything was actually written.
  */
+/**
+ * P1 Task 13 adds two fields to the stored arm, and both exist because the old
+ * one-field answer could not be acted on.
+ *
+ * durable is WHICH stores the record actually reached. The old code returned
+ * stored: true whether or not the S3 upload had happened, so "evidence is
+ * archived" and "evidence is archived where the contract says" were the same
+ * answer, and an S3 outage was a debug line above a success.
+ *
+ * publication is HOW the record became visible: 'atomic' means one rename, so
+ * no reader can ever observe a half-written record. It is reported rather than
+ * assumed, because an atomicity claim that is only ever one value is a claim
+ * nobody checked.
+ */
 export type StoreEvidenceResult =
-  | { stored: true; prePath: string; postPath: string; attestation: string }
+  | {
+      stored: true;
+      prePath: string;
+      postPath: string;
+      attestation: string;
+      /** 'local-and-remote' | 'local-only'. Never 'remote' alone: local is where it lands first. */
+      durable: 'local-and-remote' | 'local-only';
+      /** 'atomic' when the directory was published by a single rename. */
+      publication: 'atomic' | 'in-place';
+    }
   | {
     stored: false;
     prePath: null;
@@ -296,9 +321,20 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
   }
   const deviceProven = proof.kind === 'proven';
 
-  await fs.promises.mkdir(path.dirname(prePath), { recursive: true });
-  await fs.promises.writeFile(prePath, JSON.stringify(rec.preJson, null, 2), 'utf8');
-  await fs.promises.writeFile(postPath, JSON.stringify(rec.postJson, null, 2), 'utf8');
+  // P1 Task 13: NOTHING is written to the live record directory any more. The
+  // whole record is built in a private staging directory and published with a
+  // single rename (see evidence-publish.ts for the measurement this replaces).
+  // A crash before that rename leaves no half-written record for a reader to
+  // find - the failure it leaves is an ABSENT record, which is honest, rather
+  // than a partial one, which is not.
+  const finalDir = path.dirname(prePath);
+  // The staging directory is a SIBLING of the live record directory, not a
+  // child of it, so `getEvidenceBundle`'s depth walk and the Task 14 selection
+  // never have to reason about a record that is mid-publication.
+  const stagingDir = path.join(
+    path.dirname(finalDir),
+    EVIDENCE_STAGING_PREFIX + path.basename(finalDir) + '-' + crypto.randomBytes(6).toString('hex'),
+  );
 
   const computedChanged = rec.changed ?? (JSON.stringify(rec.preJson) !== JSON.stringify(rec.postJson) || (rec.preHash || sha256Json(rec.preJson)) !== (rec.postHash || sha256Json(rec.postJson)));
   // verified != changed: a diff only proves mutation, not remediation.
@@ -342,8 +378,31 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
     preJson: rec.preJson,
     postJson: rec.postJson,
   };
-  await fs.promises.writeFile(diffPath, JSON.stringify(diff, null, 2), 'utf8');
+  // The staged set. pre.json, post.json and diff.json are all written HERE, all
+  // fsynced, and only then published - so the three files become visible as one
+  // unit or not at all.
+  const staged: Array<[string, string]> = [
+    [path.join(stagingDir, 'pre.json'), JSON.stringify(rec.preJson, null, 2)],
+    [path.join(stagingDir, 'post.json'), JSON.stringify(rec.postJson, null, 2)],
+    [path.join(stagingDir, 'diff.json'), JSON.stringify(diff, null, 2)],
+  ];
+  let publication: 'atomic' | 'in-place';
+  try {
+    await fs.promises.mkdir(stagingDir, { recursive: true });
+    for (const [file, body] of staged) {
+      await fs.promises.writeFile(file, body, 'utf8');
+      await fsyncFile(file);
+    }
+    publication = await publishStagedDirectory(stagingDir, finalDir);
+  } catch (err) {
+    // The record was NOT published. Remove the staging directory so the next
+    // attempt starts clean, and surface the failure rather than leaving a
+    // .staging-* directory a future walk could mistake for evidence.
+    await fs.promises.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 
+  let uploaded = false;
   // Try MinIO if configured (now installed as @aws-sdk/client-s3 for smooth on-prem S3/MinIO)
   // Health cached 30s (not per-request probe) + HeadBucket semantics: GET / returns
   // non-null even on 403/wrong creds, so probe effectiveness requires bucket check.
@@ -369,7 +428,7 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
       }
       if (!healthy) {
         logger.warn({ endpoint: S3_ENDPOINT }, 'S3 unreachable (cached) — evidence stored locally only');
-        return { stored: true, prePath, postPath, attestation: diff.attestationSig };
+        return { stored: true, prePath, postPath, attestation: diff.attestationSig, durable: 'local-only', publication };
       }
       const { S3Client, PutObjectCommand }: any = await import('@aws-sdk/client-s3').catch(() => ({ S3Client: null }));
       if (S3Client) {
@@ -388,6 +447,7 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
           await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/post.json`, Body: JSON.stringify(rec.postJson), ContentType: 'application/json' }));
           await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/diff.json`, Body: JSON.stringify(diff), ContentType: 'application/json' }));
           logger.info(`evidence uploaded to s3 ${rec.deviceId}/${rec.findingId} (pre/post/diff)`);
+          uploaded = true;
         }
       }
     } catch (e) {
@@ -395,8 +455,14 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
     }
   }
 
-  logger.info({ deviceId: rec.deviceId, findingId: rec.findingId, preHash: diff.preHash, postHash: diff.postHash }, 'evidence stored');
-  return { stored: true, prePath, postPath, attestation: diff.attestationSig };
+  // P1 Task 13: the S3 arm's outcome is now a REPORTED value, not an assumption.
+  // durable starts at 'local-only' and is only raised to 'local-and-remote'
+  // by a completed upload, so an unreachable endpoint, a missing credential and
+  // a thrown SDK error all say the same true thing.
+  let durable: 'local-and-remote' | 'local-only' = 'local-only';
+  if (uploaded) durable = 'local-and-remote';
+  logger.info({ deviceId: rec.deviceId, findingId: rec.findingId, preHash: diff.preHash, postHash: diff.postHash, durable, publication }, 'evidence stored');
+  return { stored: true, prePath, postPath, attestation: diff.attestationSig, durable, publication };
 }
 
 /**
@@ -553,7 +619,16 @@ export async function getEvidenceBundle(deviceId?: string): Promise<EvidenceBund
       let stat: fs.Stats;
       try { stat = await fs.promises.lstat(p); } catch { continue; }
       if (stat.isSymbolicLink()) { refused.links += 1; continue; }
-      if (stat.isDirectory()) { await walk(p, depth + 1); continue; }
+      // P1 Task 13: a .staging-* directory is a PUBLICATION IN PROGRESS, not
+      // evidence. The old walk descended into it, so a record that was mid-write
+      // was archived as a member of the device's evidence - which is the
+      // half-written record this whole change exists to stop, re-introduced one
+      // layer up.
+      if (stat.isDirectory()) {
+        if (isEvidenceStagingName(e.name)) continue;
+        await walk(p, depth + 1);
+        continue;
+      }
       // Sockets, FIFOs and device nodes are not evidence; archiving one would
       // block the walk on a FIFO read forever.
       if (!stat.isFile()) { refused.irregular += 1; continue; }

@@ -445,6 +445,62 @@ model MsrcClaim {
   @@index([state, leaseExpiresAt])
 }
 
+// P1 Task 13: the durable record of a MULTI-STEP operation. Provider-native
+// PostgreSQL twin of the sqlite model of the same name; the column set, the
+// constraints and the index names are identical, and the ONLY differences are the
+// two dialect spellings the rest of this directory already uses
+// (DATETIME -> TIMESTAMP(3), inline PRIMARY KEY -> named CONSTRAINT) plus the
+// ONE BY-DESIGN duality difference that is the point of the two schemas existing:
+// OperationOutbox.payloadJson is native JsonB here and TEXT on sqlite.
+//
+// The reasoning - the four measured interruptions, why `state` is the whole point,
+// why only `succeeded` may be read as complete, why `tenantId`/`targetId` carry no
+// FK so a run survives the deletion it describes, and why a run is never
+// satisfiable from the in-memory arm - is written out in full in the SQLite
+// schema's comment and in prisma/migrations/20260925070000_operation_runs/
+// migration.sql. It applies identically here.
+model OperationRun {
+  id         String    @id
+  kind       String
+  targetId   String
+  tenantId   String?
+  state      String    @default("running")
+  attempt    Int       @default(1)
+  contentHash String?
+  step       String?
+  errorCode  String?
+  errorText  String?
+  owner      String?
+  leaseExpiresAt DateTime?
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  updatedAt  DateTime  @updatedAt
+  outbox     OperationOutbox[]
+
+  @@index([kind, targetId])
+  @@index([state, leaseExpiresAt])
+  @@index([state, updatedAt])
+}
+
+model OperationOutbox {
+  id      String @id @default(cuid())
+  runId   String
+  run     OperationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  kind    String
+  payloadJson Json?
+  state     String    @default("pending")
+  attempts  Int       @default(0)
+  reason    String?
+  nextAttemptAt DateTime?
+  deliveredAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([runId, kind])
+  @@index([state, nextAttemptAt])
+  @@index([state, createdAt])
+}
+
 model AuditEvent {
   id         String   @id @default(cuid())
   tenantId   String

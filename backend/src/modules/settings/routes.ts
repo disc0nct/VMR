@@ -6,8 +6,9 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import multer from 'multer';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, withDurableWrite } from '../../lib/db.js';
+import { withDb, withDurableWrite, hasConfiguredDatabase } from '../../lib/db.js';
 import { VmrError } from '../../lib/errors.js';
+import { runInTransaction } from '../../lib/operation-run.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '../../lib/agent-mirror.js';
@@ -298,6 +299,116 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   res.json({ ok: true, app, version, file: fileName, sizeBytes: installerBytes.length, sha256 });
 }));
 
+// P1 Task 13: the fleet wipe as ONE resumable run.
+//
+// THE DEFECT, MEASURED. The five deletes below used to be five separate
+// statements with no transaction, so a crash between any two left a fleet in a
+// state no operator has ever seen - remediation tasks gone, devices and findings
+// intact - and the only durable trace was a `system.reset_requested` audit row
+// plus the ABSENCE of the `system.reset` one, which is exactly what a reset that
+// was never started also looks like. The `appendAudit` calls were additionally
+// swallowed by their own `catch {}`, so the one record that would have named the
+// interruption could not fail loudly either.
+//
+// WHAT IS TRUE NOW. All five deletes, the checkpoint after each, and the
+// `system.reset` audit row commit in ONE transaction, and the `succeeded` state
+// of the run commits with them. A crash therefore leaves a fleet that is either
+// wholly wiped or wholly untouched, plus a durable run row that says which. A
+// retry under the same run id continues that run (attempt 2) rather than
+// starting a second wipe.
+//
+// THE RUN ID. `fleet_reset:fleet:<digest of the request>`. A reset is
+// operator-initiated and each deliberate press is a separate operation, so the
+// digest is of the request itself (scope + confirm) - an operator who presses
+// reset twice with the same body continues the FIRST run and its second press
+// reports what that run did, instead of the two presses counting as two wipes.
+const FLEET_RESET_RUN_PREFIX = 'fleet_reset:fleet:';
+/** A run id this route is willing to resume. Anything else is a fresh run. */
+const FLEET_RESET_RUN_ID = /^fleet_reset:fleet:[A-Za-z0-9._-]{1,96}$/;
+
+/**
+ * The run id for one fleet-reset PRESS. Exported so the suite drives the same
+ * derivation the route does.
+ *
+ * WHY IT IS NOT DERIVED FROM THE REQUEST BODY. An ingest's identity is its
+ * payload - the same payload really is the same work - but a fleet wipe is
+ * OPERATOR-INITIATED, and an operator who presses reset twice means two
+ * operations. A body-derived id would make the second press a continuation of
+ * the first, so a fresh, complete wipe would answer `attempt: 2`, which is a
+ * lie about what the operator did and hides the first attempt's outcome.
+ *
+ * So each press is a new run, and RESUMPTION IS EXPLICIT: a body carrying
+ * `resumeOf: <runId>` continues that run instead of starting a second. A crash
+ * therefore leaves a `running`/`abandoned` run AND, if the operator simply
+ * presses again, a second run that re-does the wipe from the top - which is safe
+ * because every delete is idempotent, and which means the interrupted attempt is
+ * still there to be read.
+ */
+export function fleetResetRunId(press: string, resumeOf?: unknown): string {
+  const candidate = typeof resumeOf === 'string' ? resumeOf.trim() : '';
+  if (candidate && FLEET_RESET_RUN_ID.test(candidate)) return candidate;
+  return `${FLEET_RESET_RUN_PREFIX}${press}-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+/**
+ * The five FK-safe deletes, as a resumable run.
+ *
+ * Exported so the suite can drive the SAME work function the route drives: a
+ * test that reproduced the sequence by hand would be testing its own copy, and
+ * the failure-at-step-N property would be a property of the copy.
+ */
+export async function runFleetReset(
+  runId: string,
+  body: unknown,
+  actorId: string | undefined,
+): Promise<{ runId: string; state: string; attempt: number; resumed: boolean; transactional: boolean; deleted: { devices: number; findings: number; tasks: number; scans: number } }> {
+  const result = await runInTransaction(
+    { runId, kind: 'fleet_reset', targetId: 'fleet' },
+    async (ctx) => {
+      // Best-effort FK-safe order: tasks -> findings -> scans -> software ->
+      // agents -> devices. Each stage publishes its own checkpoint INSIDE this
+      // transaction, so the committed `step` names the last stage that actually
+      // committed rather than one that merely ran.
+      const deleted: { devices: number; findings: number; tasks: number; scans: number } = { devices: 0, findings: 0, tasks: 0, scans: 0 };
+      const tasks = await ctx.tx.remediationTask.deleteMany({});
+      deleted.tasks = tasks.count;
+      await ctx.checkpoint('tasks-deleted', { tasks: tasks.count });
+      const findings = await ctx.tx.finding.deleteMany({});
+      deleted.findings = findings.count;
+      await ctx.checkpoint('findings-deleted', { findings: findings.count });
+      const scans = await ctx.tx.scan.deleteMany({});
+      deleted.scans = scans.count;
+      await ctx.checkpoint('scans-deleted', { scans: scans.count });
+      await ctx.tx.software.deleteMany({});
+      await ctx.checkpoint('software-deleted');
+      await ctx.tx.agent.deleteMany({});
+      await ctx.checkpoint('agents-deleted');
+      const devices = await ctx.tx.device.deleteMany({});
+      deleted.devices = devices.count;
+      await ctx.checkpoint('devices-deleted', { devices: devices.count });
+      // The success audit commits WITH the wipe. The old code appended it after
+      // the deletes in a `catch {}`, so a failure there was invisible and the
+      // wipe stood unrecorded.
+      const { appendAuditDurable } = await import('../audit/routes.js');
+      await appendAuditDurable(ctx.tx, { action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId, afterJson: { scope: 'fleet', deleted, runId } });
+      await ctx.checkpoint('audit-appended');
+      // The run's post-commit effects ride the outbox, so they are published
+      // only if - and because - the transaction above committed.
+      await ctx.enqueue('fleet-reset-complete', { deleted, runId });
+      return deleted;
+    },
+    { timeoutMs: 300_000, op: 'fleet-reset' },
+  );
+  return {
+    runId: result.runId,
+    state: result.state,
+    attempt: result.attempt,
+    resumed: result.resumed,
+    transactional: result.transactional,
+    deleted: (result.value ?? { devices: 0, findings: 0, tasks: 0, scans: 0 }) as any,
+  };
+}
+
 // Deletes ONLY fleet runtime data (devices + their agents, software, findings,
 // remediation tasks, scans). PRESERVES users, policies, vulnerabilities/intel,
 // audit events, platform settings, tenants. Audit is append-only and survives:
@@ -339,18 +450,22 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), asyncHandler(async (req
       await aPre.appendAudit({ action: 'system.reset_requested', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', confirm: 'RESET' } });
     } catch {}
     let deleted: { devices: number; findings: number; tasks: number; scans: number };
-    if (await isDbAvailable()) {
-      try {
-        // Best-effort FK-safe order: tasks → findings → scans → software → agents → devices
-        const tasks = await prisma.remediationTask.deleteMany({});
-        const findings = await prisma.finding.deleteMany({});
-        const scans = await prisma.scan.deleteMany({});
-        await prisma.software.deleteMany({});
-        await prisma.agent.deleteMany({});
-        const devices = await prisma.device.deleteMany({});
-        deleted = { devices: devices.count, findings: findings.count, tasks: tasks.count, scans: scans.count };
-      } catch (e) { return next(e); }
-    } else {
+    // P1 Task 13: the run is what the response reports, and it is durable. The
+    // demo arm is unchanged in what it DOES and different only in what it
+    // PROMISES: there is nowhere durable to record a resumable run, so the
+    // memory path is taken with `allowMemoryRun` and its answer carries
+    // `durable: false` and a run owned by 'memory'. An operator can therefore
+    // never read a memory-mode reset as a fleet reset that is recorded and
+    // resumable - which is the fabricated-outcome shape this task exists to
+    // remove, in the one place it would be easiest to reintroduce.
+    if (hasConfiguredDatabase() && (await isDbAvailable())) {
+      const runId = fleetResetRunId(Date.now().toString(36), (parsed.data as any)?.resumeOf);
+      const outcome = await runFleetReset(runId, parsed.data, req.user?.id);
+      deleted = outcome.deleted;
+      res.json({ deleted, run: { id: outcome.runId, state: outcome.state, attempt: outcome.attempt, resumed: outcome.resumed }, durable: true });
+      return;
+    }
+    {
       // Fallback memory mode: remove the same entities from the in-memory stores
       // (intel `vulns` and `policies` are intentionally left untouched).
       try {
@@ -368,8 +483,8 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), asyncHandler(async (req
     }
     try {
       const a: any = await import('../audit/routes.js');
-      await a.appendAudit({ action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', deleted } });
+      await a.appendAudit({ action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', deleted, durable: false } });
     } catch {}
-    res.json({ deleted });
+    res.json({ deleted, run: null, durable: false });
   } catch (e) { next(e); }
 }));

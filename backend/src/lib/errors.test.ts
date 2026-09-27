@@ -30,6 +30,14 @@ const EXPECTED_STATUS: Record<ErrorCode, number> = {
   TIMEOUT: 408,
   UPSTREAM_UNAVAILABLE: 502,
   DB_UNAVAILABLE: 503,
+  // P1 Task 13: the resumable operation run (lib/operation-run.ts). A run that
+  // cannot be recorded did not happen, so it is 503 (the platform is not
+  // misbehaving, the dependency is); a run held by another owner is a 409 so a
+  // second caller is told to wait; a rolled-back run is 503 because the state is
+  // unchanged and a retry converges.
+  OPERATION_RUN_REQUIRES_DATABASE: 503,
+  OPERATION_RUN_BUSY: 409,
+  OPERATION_RUN_FAILED: 503,
   INTERNAL: 500,
 };
 

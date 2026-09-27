@@ -29,6 +29,17 @@ export type ErrorCode =
   | 'TIMEOUT'
   | 'UPSTREAM_UNAVAILABLE'
   | 'DB_UNAVAILABLE'
+  // P1 Task 13: the multi-step operation run (lib/operation-run.ts).
+  //  * REQUIRES_DATABASE - a resumable run was asked for with no DATABASE_URL.
+  //    Retryable in the sense that configuring a database fixes it, and it is a
+  //    503 rather than a 500 because the operation genuinely did not run.
+  //  * BUSY - the run is in flight on another owner. A 409, so a second caller
+  //    is told to wait rather than told the platform is broken.
+  //  * FAILED - the operation rolled back. 503 and retryable, exactly like
+  //    DB_UNAVAILABLE, because the state is unchanged and a retry converges.
+  | 'OPERATION_RUN_REQUIRES_DATABASE'
+  | 'OPERATION_RUN_BUSY'
+  | 'OPERATION_RUN_FAILED'
   | 'INTERNAL';
 
 export class VmrError extends Error {
@@ -59,6 +70,9 @@ export class VmrError extends Error {
     TIMEOUT: 408,
     UPSTREAM_UNAVAILABLE: 502,
     DB_UNAVAILABLE: 503,
+    OPERATION_RUN_REQUIRES_DATABASE: 503,
+    OPERATION_RUN_BUSY: 409,
+    OPERATION_RUN_FAILED: 503,
     INTERNAL: 500,
   };
 
