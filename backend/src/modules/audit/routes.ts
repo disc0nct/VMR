@@ -10,13 +10,17 @@ import { requireRole } from '../../middleware/auth.js';
 // route instead of a weaker local copy. Re-exported here because the append
 // path below, the report module and the suites all import them from the route.
 import {
-  AUDIT_CHAIN_VERSION, CHAIN_GENESIS, CHAIN_VERIFY_BUDGET_MS, CHAIN_VERIFY_MAX_WORK_FACTOR,
+  AUDIT_CHAIN_VERSION, CHAIN_GENESIS, CHAIN_VERIFY_BUDGET_MS,
+  CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT,
+  CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT,
   chainPayload, eventMatches,
   sortedChain, verifyChainReport, verifyChainDetailed, verifyChain, verifyChainWindow,
 } from '../../lib/audit-chain.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 export {
-  AUDIT_CHAIN_VERSION, CHAIN_VERIFY_BUDGET_MS, CHAIN_VERIFY_MAX_WORK_FACTOR,
+  AUDIT_CHAIN_VERSION, CHAIN_VERIFY_BUDGET_MS,
+  CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT,
+  CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT,
   verifyChainDetailed, verifyChain,
 } from '../../lib/audit-chain.js';
 export const auditRouter = Router();

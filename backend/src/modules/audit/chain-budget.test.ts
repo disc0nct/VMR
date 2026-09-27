@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest';
 import crypto from 'node:crypto';
 import {
   chainPayload, CHAIN_GENESIS, CHAIN_VERIFY_BUDGET_MS,
-  CHAIN_VERIFY_MAX_WORK_FACTOR, verifyChainReport, verifyChainWindow,
+  CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT,
+  CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT,
+  verifyChainReport, verifyChainWindow,
 } from '../../lib/audit-chain.js';
 // Imported through the ROUTE, not the lib: the endpoint's re-exported verifier
 // surface is part of the contract this file is here to hold, so the budget test
@@ -61,72 +63,297 @@ function buildLedger(count: number, legacyTargetIdIndexes: ReadonlySet<number> =
   return rows;
 }
 
+/** The exact work one synchronous call performed, counted not timed. */
+type OpCounts = { serializations: number; digests: number; timestampParses: number };
+
 /**
- * Run `fn` with `JSON.stringify` counted.
+ * Count the verifier's WORK instead of its duration.
  *
- * This is the deterministic half of the budget gate. A wall clock on a shared
- * CI runner says more about the runner than about the code, and the
- * pre-fix verifier was not slow because it did more WORK — it built all three
- * payload shapes for every row and threw two of them away. Serialization count
- * is the work itself, it is exactly reproducible, and it cannot be inflated by
- * machine load. The timing gate below is the same claim in wall-clock terms.
+ * ── Why this replaced a wall-clock ratio (BE-050) ─────────────────────────
+ *
+ * The gate used to divide the verification's wall clock by a calibration loop's
+ * wall clock, on the reasoning that "the machine's speed cancels out of the
+ * ratio". That is true of machine SPEED, which is a scale factor, and false of
+ * machine LOAD, which is a time-varying multiplier: the two numbers come from
+ * two different windows of it, so a ratio of two windows is only
+ * load-insensitive if both windows happen to see identical contention. Measured
+ * on 14 samples of code that never changed, on a box with five unrelated lanes
+ * running, the factor ranged 0.268 to 2.872 — a 10.71x spread, and the top of
+ * it FAILED the 1.5 gate. On the failing sample the calibration window drew a
+ * quiet 1,107 ms while all three verifier runs were descheduled; on another the
+ * shape inverted. Both are honest measurements of two different machines.
+ *
+ * The thing being protected does not need a clock to be stated. An intact event
+ * owes the chain a KNOWN amount of work — one canonical payload serialization,
+ * one sha256, one timestamp materialization — so the budget is that constant,
+ * asserted as an exact integer. Nothing here can be moved by machine load in
+ * either direction, and best-of-N is not needed because there is no noise to
+ * average: the same call always performs the same number of operations.
+ *
+ * ── Why these three operations, and why they are counted globally ─────────
+ *
+ * They are the three places the verifier's cost actually lives, and each one
+ * is a globally-reachable primitive, so the count is an EXTERNAL observation
+ * of internal work — the verifier is not modified, instrumented or told it is
+ * being measured. `serializations` catches the pre-fix eager-variant cost (three
+ * payload shapes built for every row, one used). `digests` is counted
+ * separately so a regression that adds hashing WITHOUT adding serialization is
+ * still visible rather than hiding behind the shared budget. `timestampParses`
+ * is the one that pins LINEARITY: the pre-fix ordering parsed `createdAt` twice
+ * per COMPARISON, so its per-event parse count climbed with the ledger instead
+ * of staying flat, which is exactly the superlinear shape BE-001 alleged.
  *
  * The window is a single SYNCHRONOUS call, so nothing else in the process can
- * serialize anything inside it.
+ * perform any of these operations inside it, and every global is restored in
+ * the `finally` — a leaked `Date` would break every later test in the run.
  */
-function countSerializations<T>(fn: () => T): { value: T; serializations: number } {
-  const original = JSON.stringify;
-  let serializations = 0;
+function countOps<T>(fn: () => T): { value: T; ops: OpCounts } {
+  const ops: OpCounts = { serializations: 0, digests: 0, timestampParses: 0 };
+
+  const realStringify = JSON.stringify;
+  const realCreateHash = crypto.createHash;
+  const RealDate = globalThis.Date;
+
+  // A subclass, not a replacement function: every static (`Date.UTC`,
+  // `Date.now`, `Date.parse`) and every instance method keeps working, and the
+  // returned object IS a real Date. The only observable difference inside the
+  // window is the increment, which is the point.
+  class CountingDate extends RealDate {
+    constructor(...args: any[]) {
+      super(...(args as [any]));
+      ops.timestampParses++;
+    }
+  }
+
   JSON.stringify = function (...args: any[]) {
-    serializations++;
-    return (original as any).apply(JSON, args);
+    ops.serializations++;
+    return (realStringify as any).apply(JSON, args);
   } as typeof JSON.stringify;
+
+  crypto.createHash = ((algorithm: string, ...rest: any[]) => {
+    ops.digests++;
+    return (realCreateHash as any).call(crypto, algorithm, ...rest);
+  }) as typeof crypto.createHash;
+
+  globalThis.Date = CountingDate as unknown as DateConstructor;
+
   try {
     const value = fn();
-    return { value, serializations };
+    return { value, ops };
   } finally {
-    JSON.stringify = original;
+    JSON.stringify = realStringify;
+    crypto.createHash = realCreateHash;
+    globalThis.Date = RealDate;
   }
 }
 
-const LARGE_LEDGER = 50_000;
+/**
+ * Deterministically SHUFFLE the rows (fixed-seed LCG + Fisher-Yates).
+ *
+ * Not `Math.random`: a budget gate that reports different numbers on different
+ * runs is not evidence, and the whole point of this file is that its numbers
+ * are reproducible.
+ *
+ * A genuinely unordered permutation is required, and this is not a detail. V8's
+ * TimSort detects a monotone run in either direction and short-circuits it, so
+ * BOTH an already-chain-ordered ledger AND a `reverse()`d one (a strictly
+ * descending run) sort in n-1 comparisons. A verifier that re-parses
+ * `createdAt` once per COMPARISON is therefore completely invisible on both —
+ * measured, it reports a flat 3.000 parses/event at 20,000 and at 50,000. Only a
+ * shuffled array forces the sort to do its real ~n*log2(n) comparison work, and
+ * only then does a per-comparison cost show up as per-event cost that GROWS.
+ */
+function shuffled<T>(rows: T[]): T[] {
+  const out = rows.slice();
+  let seed = 0x2f6e2b1;
+  for (let i = out.length - 1; i > 0; i--) {
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+    const j = seed % (i + 1);
+    const tmp = out[i]; out[i] = out[j]; out[j] = tmp;
+  }
+  return out;
+}
 
-describe('audit full-chain verification budget (BE-001)', () => {
+/**
+ * The exact operation count an intact ledger is owed, plus what each pre-v2
+ * row adds on top.
+ *
+ * A canonical row owes 1 serialization and 1 digest. A pre-v2 row is hashed
+ * against the canonical shape first (1 serialization + 1 digest, a MISS), then
+ * the two legacy shapes are BUILT (2 more serializations) and hashed in order
+ * until one matches — so exactly ONE of the two variants is ever hashed. It
+ * therefore adds +2 serializations and +1 digest, not +2 and +2. (Writing +2
+ * for both is the obvious guess and it is wrong: measured, it read 5014 where
+ * the true count is 5007.)
+ */
+function expectedOps(events: number, legacyRows: number): OpCounts {
+  return {
+    serializations: events + legacyRows * 2,
+    digests: events + legacyRows,
+    timestampParses: events,
+  };
+}
+
+/**
+ * Exact integer equality of two per-event rates, cross-multiplied.
+ *
+ * `a / nA === b / nB` with no floating point anywhere: op counts are integers
+ * up to 50,000 per event-kind, and a float division would be a place for a
+ * deterministic comparison to acquire a tolerance. A tolerance here would be
+ * the flake all over again, one level down.
+ */
+function sameRate(a: number, nA: number, b: number, nB: number): boolean {
+  return a * nB === b * nA;
+}
+
+const LARGE_LEDGER = 50_000;
+const SMALL_LEDGER = 20_000;
+
+describe('audit full-chain verification op budget (BE-001, BE-050)', () => {
   // One large ledger, built once: it is the input every test below measures, and
   // rebuilding 50k chained rows per test would dominate the suite runtime.
   const large = buildLedger(LARGE_LEDGER);
 
-  it('an intact ledger costs exactly one payload serialization per event', () => {
-    const { value: report, serializations } = countSerializations(() => verifyChainReport(large));
+  it('an intact ledger costs exactly one serialization, one digest and one parse per event', () => {
+    const { value: report, ops } = countOps(() => verifyChainReport(large));
+    // Positive control first: the ledger really is intact, so an op count of
+    // "one per event" is a claim about an intact chain rather than a vacuous
+    // pass over a chain the verifier rejected (a rejected row would take the
+    // legacy path and inflate every count).
     expect(report.valid).toBe(true);
     expect(report.legacyTolerated).toBe(0);
-    // THE deterministic gate, asserted before anything else: the pre-v2 payload
-    // shapes are TOLERANCE, not a per-row tax. Building them for rows whose
-    // canonical hash already matches cost three serializations per event
-    // (150,000 here) to use one of them, and that is what "the endpoint got
-    // slow" actually was.
-    expect(serializations).toBe(LARGE_LEDGER);
+    expect(report.mismatches).toEqual([]);
     expect(report.events).toBe(LARGE_LEDGER);
+    // THE deterministic gate, asserted before anything else. The pre-v2 payload
+    // shapes are TOLERANCE, not a per-row tax. Building all three shapes for
+    // rows whose canonical hash already matches cost three serializations per
+    // event (150,000 here) to use one of them, and that is what "the endpoint
+    // got slow" actually was.
+    //
+    // Measured by mutation: reinstating the eager build reports
+    // `stringify=3.000` at BOTH 20k and 50k. So the rate-invariance gate below
+    // would NOT have caught it — a constant 3x is still a constant rate. It is
+    // caught here, by an ABSOLUTE per-event count, which is why the two gates
+    // exist side by side rather than one replacing the other. The same mutation
+    // leaves `sha256=1.000`, because the eager loop still stops at the first
+    // matching shape: the wasted work is serialization, not hashing, which is
+    // why `digests` is counted and asserted separately rather than folded into
+    // the same number.
+    const budget = expectedOps(LARGE_LEDGER, 0);
+    expect(ops.serializations).toBe(budget.serializations);
+    expect(ops.digests).toBe(budget.digests);
+    expect(ops.timestampParses).toBe(budget.timestampParses);
+    // ...and the exact per-event budgets the lib publishes are the same
+    // numbers, so the gate and the documented rule cannot drift apart.
+    expect(ops.serializations / LARGE_LEDGER).toBe(CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT);
+    expect(ops.digests / LARGE_LEDGER).toBe(CHAIN_VERIFY_SHA256_PER_EVENT);
+    expect(ops.timestampParses / LARGE_LEDGER).toBe(CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT);
   });
 
   it('builds the pre-v2 shapes only for the rows that actually need them', () => {
     // 7 legacy rows inside a 5,000-row ledger: 5,000 canonical + 7 x 2 legacy.
     const legacyIndexes = new Set([0, 1, 2, 999, 2500, 4998, 4999]);
     const ledger = buildLedger(5000, legacyIndexes);
-    const { value: report, serializations } = countSerializations(() => verifyChainReport(ledger));
+    const { value: report, ops } = countOps(() => verifyChainReport(ledger));
     // Tolerance is intact: every pre-v2 row is recognized, not flagged tamper.
     expect(report.valid).toBe(true);
     expect(report.legacyTolerated).toBe(legacyIndexes.size);
     expect(report.mismatches).toEqual([]);
     // ...and it is only paid for where it is used: 5,000 + 14, not 3 x 5,000.
-    expect(serializations).toBe(5000 + legacyIndexes.size * 2);
+    // Digests are 5,000 + 7, not 3 x 5,000: the variant loop returns on the
+    // first match, so the second legacy shape is BUILT but never hashed.
+    const budget = expectedOps(5000, legacyIndexes.size);
+    expect(ops.serializations).toBe(budget.serializations);
+    expect(ops.digests).toBe(budget.digests);
+    // A pre-v2 row is the only thing that costs a second timestamp parse, and
+    // it does not: the parse count is the event count, whatever the payload
+    // shape that turned out to match.
+    expect(ops.timestampParses).toBe(5000);
   });
 
-  it('verifies a 50,000-event ledger inside the explicit budget', { timeout: 300000 }, () => {
-    // Best of three: the minimum is the standard robust estimator for a
-    // microbenchmark (it discards the runs a shared runner was descheduled
-    // during) and is the only version of a wall clock that is not a statement
-    // about the machine. Reported in full so a run is evidence, not a verdict.
+  it('the per-event op profile is IDENTICAL at 20k and 50k rows', { timeout: 300000 }, () => {
+    // THE linearity gate, and the deterministic replacement for "per-event
+    // cost stays flat as the ledger grows" (which was a wall clock, and so was
+    // a statement about the machine).
+    //
+    // BE-001 alleged a per-event cost that grows with chain length; the
+    // measurement showed the cost is linear, but the SHAPE is what matters and
+    // a gate has to be able to fail on it. The pre-fix ordering parsed
+    // `createdAt` twice per COMPARISON, i.e. ~2*log2(n) parses per event
+    // instead of 1 — so its per-event parse count at 50,000 differs from its
+    // count at 20,000, and this comparison is red on any machine, in
+    // milliseconds, with no threshold to tune.
+    //
+    // MEASURED ON A SHUFFLED LEDGER, and that detail is load-bearing. TimSort
+    // short-circuits a monotone run in EITHER direction, so neither a
+    // chain-ordered ledger nor a `reverse()`d one exercises the comparator: a
+    // verifier that re-parses `createdAt` once per COMPARISON sorts both in n-1
+    // comparisons and reports a flat 3.000 parses/event at 20,000 and at 50,000,
+    // so a growth bug is invisible and the test below could only ever catch a
+    // flat multiple. `orderedChain` parses each timestamp once in its `map` and
+    // then sorts on numbers, so a shuffled input costs the correct
+    // implementation exactly the same one parse per row while forcing the sort
+    // to do real comparison work — which is what makes the comparison below
+    // mean "growth" rather than "more work".
+    const small = shuffled(buildLedger(SMALL_LEDGER));
+    const largeUnordered = shuffled(buildLedger(LARGE_LEDGER));
+    const measure = (rows: ChainRow[]) => {
+      const { value: report, ops } = countOps(() => verifyChainReport(rows));
+      expect(report.valid).toBe(true);
+      return ops;
+    };
+    const smallOps = measure(small);
+    const largeOps = measure(largeUnordered);
+    console.log(
+      `[chain-op-budget] shuffled per-event @${SMALL_LEDGER} stringify=${(smallOps.serializations / SMALL_LEDGER).toFixed(3)} ` +
+      `sha256=${(smallOps.digests / SMALL_LEDGER).toFixed(3)} parses=${(smallOps.timestampParses / SMALL_LEDGER).toFixed(3)} | ` +
+      `@${LARGE_LEDGER} stringify=${(largeOps.serializations / LARGE_LEDGER).toFixed(3)} ` +
+      `sha256=${(largeOps.digests / LARGE_LEDGER).toFixed(3)} parses=${(largeOps.timestampParses / LARGE_LEDGER).toFixed(3)}`,
+    );
+    // The absolute per-event numbers, first, so a failure says which one moved.
+    expect(smallOps.serializations).toBe(SMALL_LEDGER);
+    expect(smallOps.digests).toBe(SMALL_LEDGER);
+    expect(smallOps.timestampParses).toBe(SMALL_LEDGER);
+    expect(largeOps.serializations).toBe(LARGE_LEDGER);
+    expect(largeOps.digests).toBe(LARGE_LEDGER);
+    expect(largeOps.timestampParses).toBe(LARGE_LEDGER);
+    // ...and then the claim under test: constant per-event work, cross-
+    // multiplied so no float and no tolerance is involved.
+    //
+    // This assertion is load-bearing in its OWN right, not merely shadowed by
+    // the absolute counts above. Proven by mutation with those six assertions
+    // temporarily removed: the per-comparison implementation then fails HERE and
+    // nowhere else in this test ("expected false to be true"), because its rate
+    // is 26.985 parses/event at 20,000 and 29.582 at 50,000 — different rates,
+    // not merely large ones. A constant 3x (the eager-variant mutation) does
+    // NOT fail here, and is caught by the absolute counts instead. The two
+    // assertions therefore cover different regressions and both are required.
+    expect(sameRate(smallOps.timestampParses, SMALL_LEDGER, largeOps.timestampParses, LARGE_LEDGER)).toBe(true);
+    expect(sameRate(smallOps.serializations, SMALL_LEDGER, largeOps.serializations, LARGE_LEDGER)).toBe(true);
+    expect(sameRate(smallOps.digests, SMALL_LEDGER, largeOps.digests, LARGE_LEDGER)).toBe(true);
+    // Negative control for the control: the comparison this replaces, on a
+    // synthetic per-COMPARISON rate, DOES fail. Without it, `sameRate` could
+    // be a function that always returns true and this test would prove
+    // nothing — which is the defect class this file was rewritten to remove.
+    const perComparisonParses = (n: number) => 2 * Math.ceil(Math.log2(n));
+    expect(sameRate(perComparisonParses(SMALL_LEDGER), SMALL_LEDGER, perComparisonParses(LARGE_LEDGER), LARGE_LEDGER)).toBe(false);
+  });
+
+  it('verifies a 50,000-event ledger inside the explicit wall-clock ceiling', { timeout: 300000 }, () => {
+    // A SEPARATE concern from the op budget above, and deliberately so: this
+    // is a wall-clock ceiling on a product requirement ("one whole-ledger
+    // verification completes inside CHAIN_VERIFY_BUDGET_MS"), not a
+    // machine-independence check. It is load-sensitive by nature — but failing
+    // it is a TRUE POSITIVE, because a verification that takes 15 s is a
+    // defect whatever the machine was doing, so the gate is not guessing.
+    //
+    // Best of three for the measurement (the minimum is the standard robust
+    // estimator and the only version of a clock that is not a statement about
+    // the machine). The ratio against the required work is still COMPUTED and
+    // PRINTED — the evidence BE-001 produced is worth keeping — and it is
+    // deliberately NOT asserted, because it measured 0.268..2.872 across 14
+    // samples of unchanged code. A printed number cannot fail a suite; an
+    // asserted one did, for reasons that had nothing to do with the code.
     const runs: number[] = [];
     let report: ReturnType<typeof verifyChainReport> | null = null;
     for (let run = 0; run < 3; run++) {
@@ -135,60 +362,30 @@ describe('audit full-chain verification budget (BE-001)', () => {
       runs.push(performance.now() - startedAt);
     }
     const best = Math.min(...runs);
-    // THE calibration: the cost an intact ledger CANNOT avoid, because
-    // recomputing the complete chain means hashing every event — one canonical
-    // payload serialization plus one sha256 per row. Measured here, in this
-    // process, on this fixture, so the machine's speed cancels out of the ratio
-    // below and only the verifier's own choices are left. (Recomputing the
-    // whole chain is non-negotiable: a checkpoint or partial scan that reported
-    // `valid: true` is the weakened tamper detection this finding forbids.)
     const calibration = Math.min(...[0, 1, 2].map(() => {
       const startedAt = performance.now();
       let prev = CHAIN_GENESIS;
       for (const e of large) prev = crypto.createHash('sha256').update(chainPayload(e, prev)).digest('hex');
       return performance.now() - startedAt;
     }));
-    const workFactor = best / calibration;
     const usPerEvent = (best / LARGE_LEDGER) * 1000;
     console.log(
       `[chain-budget] events=${LARGE_LEDGER} runs=[${runs.map((r) => r.toFixed(0)).join(', ')}]ms ` +
       `best=${best.toFixed(0)}ms ${usPerEvent.toFixed(2)}us/event required-work=${calibration.toFixed(0)}ms ` +
-      `workFactor=${workFactor.toFixed(2)} budget=${CHAIN_VERIFY_MAX_WORK_FACTOR} ` +
-      `absolute=${CHAIN_VERIFY_BUDGET_MS}ms valid=${report!.valid}`,
+      `ratio(diagnostic-only)=${(best / calibration).toFixed(2)} ceiling=${CHAIN_VERIFY_BUDGET_MS}ms ` +
+      `valid=${report!.valid}`,
     );
     expect(report!.valid).toBe(true);
     expect(calibration).toBeGreaterThan(0);
-    // THE budget assertion. A per-event millisecond ceiling could not carry
-    // this: the reduction is 1.95x, which is smaller than the spread between
-    // CI runners, so any absolute number tight enough to catch it would be
-    // tight enough to flake. Measured against the work the verifier owes the
-    // chain instead, it is machine-independent AND decisive — the eager-variant
-    // implementation measures 1.79x, this one 1.08x.
-    expect(workFactor).toBeLessThanOrEqual(CHAIN_VERIFY_MAX_WORK_FACTOR);
-    // ...and the hard absolute ceiling for one whole-ledger verification.
+    // THE wall-clock assertion: the absolute ceiling, and only the ceiling.
+    // Headroom is ~60x quiet (150 ms against 15,000 ms) and still ~5x on a box
+    // deliberately oversubscribed 20 CPU burners over 16 cores, so it does not
+    // carry the load sensitivity the ratio did.
     expect(best).toBeLessThanOrEqual(CHAIN_VERIFY_BUDGET_MS);
     // The metadata the endpoint now reports is the same measurement.
     expect(report!.durationMs).toBeGreaterThan(0);
     expect(report!.budgetMs).toBe(CHAIN_VERIFY_BUDGET_MS);
     expect(report!.withinBudget).toBe(true);
-  });
-
-  it('cost per event stays flat as the ledger grows (linear, not quadratic)', { timeout: 300000 }, () => {
-    // The recorded claim was quadratic copying. It is not, and this is what
-    // pins that down: quadrupling the ledger must not multiply the per-event
-    // cost. Generous factor (2x) so a noisy runner cannot make it flaky — the
-    // claim under test is the SHAPE, and a real O(n^2) step blows straight
-    // through any factor this loose.
-    const small = buildLedger(20_000);
-    const perEvent = (rows: ChainRow[]) => Math.min(...[0, 1, 2].map(() => {
-      const startedAt = performance.now();
-      expect(verifyChainReport(rows).valid).toBe(true);
-      return ((performance.now() - startedAt) / rows.length) * 1000;
-    }));
-    const smallCost = perEvent(small);
-    const largeCost = perEvent(large);
-    console.log(`[chain-budget] per-event 20k=${smallCost.toFixed(2)}us 50k=${largeCost.toFixed(2)}us ratio=${(largeCost / smallCost).toFixed(2)}`);
-    expect(largeCost).toBeLessThan(smallCost * 2);
   });
 
   it('verifyChainDetailed reports the same verdict and budget metadata', () => {
@@ -302,11 +499,14 @@ describe('audit full-chain tamper detection is unchanged by the budget work', ()
 
   it('the paginated window check still rejects tampering inside the page', () => {
     // Bounded cost AND unchanged verdict on the list route's path: the windowed
-    // checker is the same eventMatches, one serialization per page row.
+    // checker is the same eventMatches, one serialization and one timestamp
+    // parse per page row.
     const page = base.slice(0, 500).map((r) => ({ ...r }));
-    const { value: intact, serializations } = countSerializations(() => verifyChainWindow(page));
+    const { value: intact, ops } = countOps(() => verifyChainWindow(page));
     expect(intact).toBe(true);
-    expect(serializations).toBe(page.length);
+    expect(ops.serializations).toBe(page.length);
+    expect(ops.digests).toBe(page.length);
+    expect(ops.timestampParses).toBe(page.length);
     page[250].action = 'tampered.window';
     expect(verifyChainWindow(page)).toBe(false);
   });

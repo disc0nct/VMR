@@ -34,29 +34,79 @@ export const AUDIT_CHAIN_VERSION = '2';
 export const CHAIN_GENESIS = 'genesis';
 
 /**
- * EXPLICIT performance budget for ONE full-chain verification (BE-001).
+ * EXPLICIT performance budget for ONE full-chain verification (BE-001), and
+ * the deterministic form of it that replaced BE-001's work factor (BE-050).
  *
- * The finding behind these two constants: `GET /api/v1/audit/verify`
- * recomputes the whole ledger on every request, and the only "budget" it had
- * was the 5 s Vitest default behind the two endpoint tests — so the cost
- * surfaced as an intermittent test timeout on a 106k-event ledger
- * (3,403 ms / 3,245 ms on the runs that passed) instead of as a measurable
- * number anyone could act on. A budget nobody reports is not a budget.
+ * The finding behind this block: `GET /api/v1/audit/verify` recomputes the
+ * whole ledger on every request, and the only "budget" it had was the 5 s Vitest
+ * default behind the two endpoint tests — so the cost surfaced as an
+ * intermittent test timeout on a 106k-event ledger (3,403 ms / 3,245 ms on the
+ * runs that passed) instead of as a measurable number anyone could act on. A
+ * budget nobody reports is not a budget.
  *
- * `CHAIN_VERIFY_BUDGET_MS` is the hard ceiling for a single verification of
- * the whole table, whatever its size, and is reported by the endpoint as
- * `budgetMs` next to its own `durationMs`.
+ * There are TWO budgets here and they are deliberately different kinds of
+ * thing. Conflating them is how BE-050 happened.
  *
- * `CHAIN_VERIFY_MAX_WORK_FACTOR` is the gate that actually bites, and it is
- * deliberately NOT expressed in milliseconds-per-event: a wall clock on a
- * shared CI runner says more about the runner than about the code, and the
- * improvement being protected is smaller than the spread between runners.
- * Instead it bounds the verification against the work an intact event REQUIRES
- * (one canonical payload serialization plus one sha256), measured in the same
- * process on the same fixture, so the machine's speed cancels out and only the
- * verifier's own choices remain.
+ * 1. `CHAIN_VERIFY_BUDGET_MS` — a WALL-CLOCK CEILING on one whole-ledger
+ *    verification, whatever its size. This is a PRODUCT requirement: a
+ *    verification that takes longer than this is a defect no matter why, so
+ *    failing it is a true positive even on a badly loaded box. Reported by the
+ *    endpoint as `budgetMs` next to its own `durationMs`. Measured headroom is
+ *    large: a 50,000-event ledger verifies in ~150 ms quiet, and the ceiling is
+ *    15,000 ms.
  *
- * Measured with a real chained ledger in the exact shape the route hands the
+ * 2. The three `*_PER_EVENT` constants below — a DETERMINISTIC OP BUDGET: the
+ *    exact number of payload serializations, sha256 digests and timestamp
+ *    materializations one event is allowed to cost. No clock is involved, so
+ *    this cannot be moved by machine load, in either direction, ever.
+ *
+ * ── Why the work factor is gone (BE-050) ──────────────────────────────────
+ *
+ * BE-001 originally gated on a *ratio* — the verification's wall clock divided
+ * by a calibration loop's wall clock, on the reasoning that "the machine's
+ * speed cancels out". That reasoning was sound about machine SPEED and wrong
+ * about machine LOAD. Speed is a scale factor: a uniformly 3x slower box
+ * multiplies numerator and denominator alike and the ratio is unchanged. Load
+ * is not a scale factor — it is a time-varying multiplier, and the two
+ * measurements are taken in two different windows of it. A ratio of two
+ * wall-clock windows is only load-insensitive in the limit where both windows
+ * see identical contention, which is luck, not a property of the measurement.
+ * Best-of-N does not repair it: it turns each side into an independently
+ * sampled order statistic, which is the wrong correlation, and the minimum is
+ * precisely the estimator that rewards whichever window got lucky.
+ *
+ * Measured on a box with five unrelated lanes running, 14 samples of code that
+ * never changed, the same three verifier runs and three calibration runs:
+ *
+ *     workFactor  min 0.268   median 1.075   max 2.872   spread 10.71x
+ *
+ * and at max the gate FAILED, exactly as the reporting lane saw (2.25). The
+ * raw runs show the mechanism directly: on the failing sample the calibration
+ * window drew a quiet 1,107 ms while all three verifier runs were descheduled
+ * (3,897 / 3,180 / 3,574 ms); on another sample the shape inverted (verifier
+ * 651 ms, calibration 2,426 ms). Both pass `expect(x).toBeGreaterThan(0)` and
+ * both are honest measurements of two different machines.
+ *
+ * Recalibrating the factor under load would have moved the threshold without
+ * moving the problem, and a p99 over in-process repetitions cannot measure the
+ * between-WINDOW dispersion that is the actual defect. So the gate became the
+ * invariant that is expressible without a clock: the verifier's work per event
+ * is a KNOWN CONSTANT (one canonical payload, one sha256, one timestamp), so
+ * the budget is stated as that constant and asserted as an exact integer.
+ * `chain-budget.test.ts` counts the operations rather than the milliseconds,
+ * and additionally requires the per-event profile to be IDENTICAL at 20,000
+ * and 50,000 rows — which is the deterministic form of "per-event cost does not
+ * grow with chain length", and the one regression BE-001 alleged.
+ *
+ * What the op budget does NOT see, stated rather than glossed: a change that
+ * adds TIME without adding OPERATIONS (a `localeCompare`-based comparator, a
+ * quadratic array copy) is invisible to an op count. `CHAIN_VERIFY_BUDGET_MS`
+ * is what remains as the backstop for that, deliberately loose enough not to
+ * flake. Between them: exact per-event work is gated, catastrophic slowness is
+ * gated, and nothing claims a per-event millisecond ratio any more.
+ *
+ * The measurements that justified the BE-001 reduction are unchanged and still
+ * stand — a real chained ledger in the exact shape the route hands the
  * verifier (parsed JSON columns, ISO-string createdAt, indexed chain order),
  * best of three:
  *
@@ -67,21 +117,39 @@ export const CHAIN_GENESIS = 'genesis';
  *   200,000    821 ms     439 ms    1.87x       4.11         2.19        3N -> N
  *
  * Per-event cost is flat across a 20x range of ledger sizes: the recomputation
- * is LINEAR. The "quadratic copy" in the original report is not reproducible
- * (see the scaling test in chain-budget.test.ts). What the pre-fix code did pay
- * was a constant 3x on serialization, because `eventMatches` built all three
- * payload shapes for every row and used one.
- *
- * Against the work the verifier owes the chain (one canonical payload + one
- * sha256 per event, measured in the same process on the same fixture, exactly
- * as the regression gate does), the same 50,000-event ledger measured:
- *   pre-fix  188 ms verification / 105 ms required = 1.79x
- *   reduced  116 ms verification / 107 ms required = 1.08x
- * A factor of 1.5 therefore fails the eager-variant implementation by ~1.19x
- * and leaves ~1.39x of headroom over the reduced one.
+ * is LINEAR. The "quadratic copy" in the original report is not reproducible.
+ * What the pre-fix code did pay was a constant 3x on serialization, because
+ * `eventMatches` built all three payload shapes for every row and used one —
+ * which is now an exact-integer assertion instead of a ratio.
  */
 export const CHAIN_VERIFY_BUDGET_MS = 15000;
-export const CHAIN_VERIFY_MAX_WORK_FACTOR = 1.5;
+
+/**
+ * Canonical payload serializations one event may cost. Exactly 1: the legacy
+ * shapes are tolerance, paid only for the rows that need them, so this stays 1
+ * for an intact chain and rises to 3 for a single pre-v2 row.
+ */
+export const CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT = 1;
+
+/**
+ * sha256 digests one event may cost. Exactly 1 for a canonical row; a pre-v2
+ * row costs 3 (canonical miss, then both variants). Split from the
+ * serialization budget deliberately: they are counted separately so a
+ * regression that adds hashing without adding serialization is still visible.
+ */
+export const CHAIN_VERIFY_SHA256_PER_EVENT = 1;
+
+/**
+ * Timestamp materializations one event may cost. Exactly 1.
+ *
+ * This is the constant that pins LINEARITY, and it is the one BE-001's shape
+ * would have broken: the pre-fix ordering was
+ * `[...events].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))`,
+ * which parses twice per COMPARISON — O(n log n) parses for O(n) events, so
+ * the per-event count rises with the ledger instead of staying put. One parse
+ * per ROW is what makes the count a function of the event count alone.
+ */
+export const CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT = 1;
 
 /** Monotonic clock for the duration metadata (Node global, no import needed). */
 function elapsedMsSince(startedAt: number): number {
