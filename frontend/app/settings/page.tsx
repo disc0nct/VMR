@@ -6,6 +6,7 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth } from "../../components/auth";
+import { useCapability } from "../../components/rbac";
 import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
 import { fetchApi, fetchRaw, getApiBase } from "../../components/api";
 import { actionResultFromError, actionResultFromResponse, type ActionResult } from "../../lib/action-result";
@@ -62,7 +63,7 @@ export function readSettingsMap(body: unknown): Record<string, string> | null {
   return out;
 }
 
-function settingFailure(e: unknown, key: string, roleLabel: string): ActionResult {
+function settingFailure(e: unknown, key: string, roleLabel: string, needsRole: string): ActionResult {
   const label = labelFor(key);
   const err = (e ?? {}) as { status?: unknown; code?: unknown; message?: unknown };
   const body: Record<string, unknown> = {};
@@ -80,8 +81,11 @@ function settingFailure(e: unknown, key: string, roleLabel: string): ActionResul
   const r = actionResultFromResponse({ ok: false, status: httpStatus, body });
   // A 401/403 is a PERMISSION answer. Say that in the operator's words, keyed on
   // the code the server sent — not on the words of whatever message it chose.
+  // `needsRole` is the shared table's minimum (PERM_MAP via `capabilityFor`),
+  // NOT a literal: a hard-coded "SuperAdmin" here is the second answer to a
+  // question the permission table already answers.
   if (r.code === "FORBIDDEN" || r.code === "AUTH_REQUIRED") {
-    return { ...r, message: `${label} needs SuperAdmin permissions — you are signed in as ${roleLabel}.` };
+    return { ...r, message: `${label} needs ${needsRole} permissions — you are signed in as ${roleLabel}.` };
   }
   // Anything else: lead with the STATUS and the CODE, because the server's own
   // sentence rarely says what happened. "Auto-remediation: Settings require DB"
@@ -169,11 +173,23 @@ export default function SettingsPage() {
   const [resetConfirm, setResetConfirm] = useState("");
   const [resetResult, setResetResult] = useState("");
   const [resetBusy, setResetBusy] = useState(false);
-  // Server truth (settings/routes.ts): PUT /settings and POST /settings/reset both
-  // requireRole('SuperAdmin'). The UI gates to SuperAdmin-only — notably the fleet
-  // reset is NOT Operator-allowed server-side, so it isn't here either.
-  const canManageSettings = auth.isSuperAdmin;
-  const roleLabel = auth.user?.role || "not signed in";
+  // Server truth (settings/routes.ts): PUT /settings, POST /settings/trivy/check,
+  // POST /settings/packages/stage and POST /settings/reset are ALL
+  // `requireRole('SuperAdmin')` — narrower than the global WRITE_ROLES write
+  // gate, so "is this a write" does not answer "may this role write it". The
+  // page used to answer with `auth.isSuperAdmin`, a literal role comparison
+  // that never consults the shared permission map, and then restated the
+  // minimum role in a dozen hand-written strings. `manageSettings` is ONE
+  // capability from `components/rbac.tsx`: the decision and the sentence that
+  // states it both come from PERM_MAP, so they cannot disagree.
+  const manageSettings = useCapability("manage_settings");
+  // The two remaining writes on this page that PUT/POST a route the platform
+  // gates MORE loosely than a settings write — and which were offered to every
+  // role, so an Analyst and an Auditor each pressed them and ate a 403.
+  const previewAutoRemediation = useCapability("preview_auto_remediation");
+  const triggerScan = useCapability("trigger_scan");
+  const canManageSettings = manageSettings.allowed;
+  const roleLabel = manageSettings.role;
   const known = readState === "ok";
 
   useEffect(() => { auth.load(); load(); loadTrivy(); loadMirrors(); }, []);
@@ -266,7 +282,7 @@ export default function SettingsPage() {
       else setTrivyCheckResult(`Engine up to date (${e.staged}) · DB ${j.db?.ok ? "re-synced" : (j.db?.skipped || j.db?.error || "current")}.`);
       loadTrivy();
     } catch (err: any) {
-      setTrivyCheckResult(err?.status === 403 ? "Requires SuperAdmin permissions." : (err?.status ? `Check failed (${err.status})${err.message ? `: ${err.message}` : ""}` : "Network error — cannot reach API (is backend on :3001?)"));
+      setTrivyCheckResult(err?.status === 403 ? `Requires ${manageSettings.needs} permissions.` : (err?.status ? `Check failed (${err.status})${err.message ? `: ${err.message}` : ""}` : "Network error — cannot reach API (is backend on :3001?)"));
     }
     setTrivyChecking(false);
     setTimeout(() => setTrivyCheckResult(""), 12000);
@@ -350,7 +366,7 @@ export default function SettingsPage() {
   ): Promise<MutationOutcome> {
     const announce = opts.announce !== false;
     if (!canManageSettings) {
-      const result: ActionResult = { ok: false, status: "danger", code: "FORBIDDEN", message: `${labelFor(key)} needs SuperAdmin permissions — you are signed in as ${roleLabel}.` };
+      const result: ActionResult = { ok: false, status: "danger", code: "FORBIDDEN", message: `${labelFor(key)} needs ${manageSettings.needs} permissions — you are signed in as ${roleLabel}.` };
       if (announce) report(result);
       return { applied: false, serverValue: null, result };
     }
@@ -388,7 +404,7 @@ export default function SettingsPage() {
         result = { ok: true, status: "success", message: settingSuccessMessage(key, serverValue) };
       }
     } catch (e) {
-      result = settingFailure(e, key, roleLabel);
+      result = settingFailure(e, key, roleLabel, manageSettings.needs);
       serverValue = null;
     } finally {
       if (!opts.holdLock) {
@@ -458,6 +474,13 @@ export default function SettingsPage() {
   const [previewError, setPreviewError] = useState("");
 
   async function loadPreview() {
+    // Defence in depth behind the control's own `disabled`: the server refuses
+    // this for anything under Operator, and the console must not be the only
+    // thing that knows it.
+    if (!previewAutoRemediation.allowed) {
+      report({ ok: false, status: "danger", code: "FORBIDDEN", message: `Auto-remediation preview ${previewAutoRemediation.reason}.` });
+      return;
+    }
     setPreviewLoading(true); setPreviewError("");
     try {
       const j = await fetchApi("/remediations/preview", { method: "POST", json: {} });
@@ -467,6 +490,15 @@ export default function SettingsPage() {
   }
 
   async function triggerAll() {
+    // POST /scans/trigger carries no route-level requireRole, so main.ts's
+    // WRITE_ROLES decides: Analyst+. The button used to be offered to everyone,
+    // so a Viewer armed the two-step confirm and then ate a 403 on a fleet-wide
+    // scan — the one control on this page that can hit every online agent.
+    if (!triggerScan.allowed) {
+      report({ ok: false, status: "danger", code: "FORBIDDEN", message: `Fleet scan ${triggerScan.reason}.` });
+      setTriggerArmed(false);
+      return;
+    }
     // Two-step confirm: a fleet-wide scan hits every online agent.
     if (!triggerArmed) {
       setTriggerArmed(true);
@@ -482,7 +514,7 @@ export default function SettingsPage() {
       report({ ok: true, status: "success", message: d.message && d.message !== "Triggered" ? d.message : "Fleet scan requested — agents pick it up on their next heartbeat." });
     } catch (e: any) {
       const r = actionResultFromError(e, typeof e?.code === "string" ? e.code : "INTERNAL");
-      report({ ...r, message: e?.status === 401 || e?.status === 403 ? "You need Operator permissions or higher to trigger scans." : `${r.message}` });
+      report({ ...r, message: e?.status === 401 || e?.status === 403 ? `You need ${triggerScan.needs} permissions or higher to trigger scans.` : `${r.message}` });
     }
   }
 
@@ -556,7 +588,7 @@ export default function SettingsPage() {
             const err = typeof j.error === "string" ? j.error : JSON.stringify(j.error).slice(0, 120);
             // REAUTH_REQUIRED (stale token >5min) is a re-login prompt, not an
             // access problem — never mislabel it as "requires SuperAdmin".
-            setResetResult(j.code === "REAUTH_REQUIRED" ? `Session too old for fleet reset — please re-login and retry: ${err}` : r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires SuperAdmin: ${err}` : `Failed (${r.status}): ${err}`);
+            setResetResult(j.code === "REAUTH_REQUIRED" ? `Session too old for fleet reset — please re-login and retry: ${err}` : r.status === 401 || r.status === 403 ? `Failed (${r.status}) — requires ${manageSettings.needs}: ${err}` : `Failed (${r.status}): ${err}`);
           } else {
             const d = j.deleted || {};
             // Close on success and hint at a refresh: the fleet lists are stale now.
@@ -627,13 +659,18 @@ export default function SettingsPage() {
             <Card title="Remediation" subtitle="Controls automatic patching behavior">
               <Toggle k="auto_remediation_enabled" label="Auto-remediation" desc="When ON: every open finding above the policy risk threshold (new discoveries AND the existing backlog) gets a pkg_update task, auto-dispatched through maintenance-window/mutex/precheck gates, re-scanned and auto-verified. Requires an auto_remediate policy (riskThreshold, allowActions, requireApproval)."
                 on={known ? autoRem : null} onToggle={() => toggleSetting("auto_remediation_enabled", known ? autoRem : null, (v) => setAutoRem(v === "true"))}
-                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
+                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? manageSettings.reason : readOnlyReason} />
               <Toggle k="auto_verify_remediation" label="Auto-verify after remediation" desc="When ON, a fresh scan is requested when a task succeeds, and the task is verified automatically once that inventory confirms the fix — no manual Verify click. OFF returns to the old flow: success waits for a manual Verify against whatever inventory exists."
                 on={known ? autoVerify : null} onToggle={() => toggleSetting("auto_verify_remediation", known ? autoVerify : null, (v) => setAutoVerify(v === "true"))}
-                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
-              {/* Dry-run preview: what would auto-remediation do right now? */}
+                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? manageSettings.reason : readOnlyReason} />
+              {/* Dry-run preview: what would auto-remediation do right now?
+                  POST /remediations/preview is Operator+ (`bulkRoleOrder < 3`
+                  -> 403). The button used to be offered to every role, so an
+                  Analyst and an Auditor each pressed it and ate a server
+                  refusal; the reason beside it is the shared table's. */}
               <div className="pt-2 flex items-center gap-2 flex-wrap">
-                <Button variant="secondary" size="sm" loading={previewLoading} onClick={loadPreview}>Preview what would be created</Button>
+                <Button variant="secondary" size="sm" loading={previewLoading} disabled={!previewAutoRemediation.allowed} title={previewAutoRemediation.reason || undefined} onClick={loadPreview}>Preview what would be created</Button>
+                {!previewAutoRemediation.allowed && <span className="text-2xs text-text-muted">{previewAutoRemediation.reason}.</span>}
                 {preview && (
                   <span className="text-xs text-text-muted">
                     {preview.breaker?.tripped ? "Circuit breaker is OPEN — nothing will be created." : preview.globalEnabled ? "Simulated — nothing was created." : "Auto-remediation is currently OFF."}
@@ -677,12 +714,12 @@ export default function SettingsPage() {
                   desc="When ON, exploited vulnerabilities (KEV) need a second, different approver before dispatch — a second pair of eyes on the riskiest changes. When unset, the auto-remediate policy decides."
                   on={known ? settings.kev_two_approvals === "true" : null}
                   onToggle={() => toggleSetting("kev_two_approvals", known ? settings.kev_two_approvals === "true" : null, (v) => setSettings((s) => ({ ...s, kev_two_approvals: v })))}
-                  disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
+                  disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? manageSettings.reason : readOnlyReason} />
                 <Toggle k="maintenance_windows" label="Maintenance windows"
                   desc="Tasks only run inside the scheduled window for each device group (with holiday blackouts), so patches never land mid-business-day. Scheduling with force:true remains the explicit break-glass override."
                   on={known ? settings.maintenance_windows !== "false" : null}
                   onToggle={() => toggleSetting("maintenance_windows", known ? settings.maintenance_windows !== "false" : null, (v) => setSettings((s) => ({ ...s, maintenance_windows: v })))}
-                  disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
+                  disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? manageSettings.reason : readOnlyReason} />
               </div>
               <div className="pt-2 text-xs text-text-secondary leading-relaxed">
                 See <Link href="/policies" className="text-accent underline">Policies</Link> to change these.
@@ -724,7 +761,7 @@ export default function SettingsPage() {
                         className="max-w-40 mono text-xs"
                         placeholder="*"
                         disabled={!known || !canManageSettings || !!savingKey}
-                        title={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason}
+                        title={!canManageSettings ? manageSettings.reason : readOnlyReason}
                         onChange={(e) => setGroupDraft(String((e.target as HTMLInputElement).value || ""))}
                         onBlur={(e) => {
                           if (!canManageSettings || !known) return;
@@ -733,7 +770,7 @@ export default function SettingsPage() {
                           mutateSetting("default_scan_group", v, writerFor("default_scan_group"));
                         }}
                       />
-                      {!canManageSettings && <span className="text-2xs text-text-muted">Requires SuperAdmin — you are {roleLabel}.</span>}
+                      {!canManageSettings && <span className="text-2xs text-text-muted">{manageSettings.reason}.</span>}
                       {!known && canManageSettings && <span className="text-2xs text-text-muted">{readOnlyReason}</span>}
                     </div>
                   </div>
@@ -747,8 +784,9 @@ export default function SettingsPage() {
                   <div>
                     <div className="text-sm font-medium text-text-primary">On-demand scan</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
+                    {!triggerScan.allowed && <div className="text-2xs text-text-muted mt-1">{triggerScan.reason}.</div>}
                   </div>
-                  <Button variant="secondary" onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
+                  <Button variant="secondary" disabled={!triggerScan.allowed} title={triggerScan.reason || undefined} onClick={triggerAll}>{triggerArmed ? (<><Check size={14} className="shrink-0" />Confirm fleet scan</>) : (<><Radar size={14} className="shrink-0" />Trigger all</>)}</Button>
                 </div>
               </div>
             </Card>
@@ -814,7 +852,7 @@ export default function SettingsPage() {
                     <RefreshCw size={14} className={`shrink-0 ${trivyChecking ? "animate-spin" : ""}`} />
                     {trivyChecking ? "Checking…" : "Check for Updates"}
                   </Button>
-                  {!canManageSettings && <span className="text-2xs text-text-muted">Requires SuperAdmin to check or change.</span>}
+                  {!canManageSettings && <span className="text-2xs text-text-muted">{manageSettings.reason}.</span>}
                   {trivyCheckResult && (
                     <span className={`text-xs ${/error|fail|Cannot|Network/i.test(trivyCheckResult) ? "text-vermilion" : "text-text-secondary"}`}>{trivyCheckResult}</span>
                   )}
@@ -825,12 +863,12 @@ export default function SettingsPage() {
                   desc="When a new Trivy release is detected upstream, the server mirror fetches and stages the new build automatically. Agents provision the new engine at their next install/scan cycle."
                   on={trivyRead === "ok" ? trivy?.autoUpdateEngine === true : null}
                   onToggle={() => toggleSetting("trivy_auto_update_engine", trivyRead === "ok" ? trivy?.autoUpdateEngine === true : null, (v) => setTrivy((t: any) => ({ ...t, autoUpdateEngine: v === "true" })))}
-                  disabled={trivyRead !== "ok" || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}` : trivyRead === "ok" ? undefined : "Unknown — the server did not answer the trivy read."} />
+                  disabled={trivyRead !== "ok" || !canManageSettings || !!savingKey} reason={!canManageSettings ? manageSettings.reason : trivyRead === "ok" ? undefined : "Unknown — the server did not answer the trivy read."} />
                 <Toggle k="trivy_auto_update_db" label="Auto-update database (trivy-db)"
                   desc="Keeps the mirrored vulnerability DB fresh — the seed re-syncs on a daily schedule (and whenever a check finds it older than 24h). Agents seed their local cache from this mirror."
                   on={trivyRead === "ok" ? trivy?.autoUpdateDb === true : null}
                   onToggle={() => toggleSetting("trivy_auto_update_db", trivyRead === "ok" ? trivy?.autoUpdateDb === true : null, (v) => setTrivy((t: any) => ({ ...t, autoUpdateDb: v === "true" })))}
-                  disabled={trivyRead !== "ok" || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}` : trivyRead === "ok" ? undefined : "Unknown — the server did not answer the trivy read."} />
+                  disabled={trivyRead !== "ok" || !canManageSettings || !!savingKey} reason={!canManageSettings ? manageSettings.reason : trivyRead === "ok" ? undefined : "Unknown — the server did not answer the trivy read."} />
               </div>
             </Card>
 
@@ -866,7 +904,7 @@ export default function SettingsPage() {
               <Toggle k="package_mirror_retain_server" label="Keep packages on server"
                 desc="When ON, staged app installers stay on this server's disk after serving, so air-gapped hosts can always provision from the mirror. When OFF, the server is a pass-through cache: it fetches the installer upstream on demand, streams it to the agent, and deletes it right after serving (saves disk, needs internet)."
                 on={known ? retainPkgs : null} onToggle={() => toggleSetting("package_mirror_retain_server", known ? retainPkgs : null, (v) => setRetainPkgs(v === "true"))}
-                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? `Requires SuperAdmin — you are ${roleLabel}.` : readOnlyReason} />
+                disabled={!known || !canManageSettings || !!savingKey} reason={!canManageSettings ? manageSettings.reason : readOnlyReason} />
               <div className="pt-3 mt-1 border-t border-[var(--border-default)] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">Mirrored managers</span>
@@ -974,8 +1012,8 @@ export default function SettingsPage() {
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-sm font-medium text-text-primary">Reset settings to defaults</div>
-                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets the keys this page manages (<span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>) — other settings keys are untouched. Requires SuperAdmin.</div>
-                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
+                    <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets the keys this page manages (<span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>) — other settings keys are untouched. Requires the {manageSettings.needs} role.</div>
+                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">{manageSettings.reason}.</div>}
                   </div>
                   <Tooltip>
                     <Tooltip.Trigger>
@@ -983,14 +1021,14 @@ export default function SettingsPage() {
                         <Button variant="secondary" disabled={!canManageSettings} onPress={() => openDanger("settings")}><RotateCcw size={14} className="shrink-0" />Reset settings</Button>
                       </span>
                     </Tooltip.Trigger>
-                    <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                    <Tooltip.Content>{canManageSettings ? "Reset auto_remediation_enabled to false" : manageSettings.reason}</Tooltip.Content>
                   </Tooltip>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
                   <div>
                     <div className="text-sm font-semibold text-danger">Reset database (fleet data)</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Permanently deletes all devices, findings, tasks and scans. Cannot be undone.</div>
-                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">Requires SuperAdmin — you are {roleLabel}.</div>}
+                    {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">{manageSettings.reason}.</div>}
                   </div>
                   <Tooltip>
                     <Tooltip.Trigger>
@@ -998,7 +1036,7 @@ export default function SettingsPage() {
                         <Button variant="danger" disabled={!canManageSettings} onPress={() => openDanger("fleet")}><Trash2 size={14} className="shrink-0" />Reset fleet data</Button>
                       </span>
                     </Tooltip.Trigger>
-                    <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : `Requires SuperAdmin — you are ${roleLabel}`}</Tooltip.Content>
+                    <Tooltip.Content>{canManageSettings ? "Permanently delete all fleet data" : manageSettings.reason}</Tooltip.Content>
                   </Tooltip>
                 </div>
               </div>

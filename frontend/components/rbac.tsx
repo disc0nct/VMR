@@ -1,5 +1,5 @@
 "use client";
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { useAuth } from "./auth";
 
 export type Role = "SuperAdmin" | "TenantAdmin" | "Analyst" | "Operator" | "Auditor" | "Viewer" | null;
@@ -61,6 +61,31 @@ const PERM_MAP: Record<string, string[]> = {
   // Analyst+ — so an Analyst was told "requires the Operator role" and then
   // got a server refusal for a request the console said it could make.
   dismiss_finding: ["Operator", "TenantAdmin", "SuperAdmin"],
+  // Platform settings writes (backend/src/modules/settings/routes.ts): PUT /,
+  // POST /trivy/check, POST /packages/stage and POST /reset are ALL
+  // `requireRole('SuperAdmin')`. That is NARROWER than main.ts's global
+  // WRITE_ROLES write gate, so "it is a write" does not answer "may this role
+  // write it" and the settings page has to ask this table. It used to ask
+  // `auth.isSuperAdmin` instead — a literal `role === "SuperAdmin"` comparison
+  // that never consults PERM_MAP — so the gate and the "Requires SuperAdmin"
+  // strings drawn beside it were two hand-maintained answers to one question,
+  // and a new settings control had to remember to update both. (This is the
+  // same restated-expression defect the `EXPORT_ROLES` array was: a second
+  // answer to a question the table already answers.)
+  manage_settings: ["SuperAdmin"],
+  // POST /remediations/preview: `bulkRoleOrder(role) < 3` -> Operator+. It is a
+  // POST (so the global write gate applies) AND a stricter in-route check, and
+  // the settings console offers it on the Remediation card. Before this entry
+  // the button was offered to every role, so an Analyst and an Auditor each
+  // pressed it and ate a 403.
+  preview_auto_remediation: ["Operator", "TenantAdmin", "SuperAdmin"],
+  // POST /scans/trigger carries NO route-level requireRole, so the gate is
+  // main.ts's WRITE_ROLES — Analyst+. Encoding it as Operator+ would deny an
+  // Analyst a fleet scan the server allows, which is the MIRROR IMAGE of the
+  // defect this file exists to prevent: hiding a control the server would have
+  // allowed. `settings-permissions.test.tsx` carries the test that names this
+  // reason, so a later reader does not "fix" it into a denial.
+  trigger_scan: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
 };
 
 /** Pure (hook-free) permission check shared by useRole() and AuthProvider. */
@@ -87,6 +112,48 @@ export const MIN_ROLE_FOR: Record<string, string> = Object.fromEntries(
 /** The role an action needs, or "Operator" for an unknown action (fail closed). */
 export function minRoleFor(action: string): string {
   return MIN_ROLE_FOR[action] ?? "Operator";
+}
+
+/**
+ * ONE capability per (role, action): the decision AND the sentence that states
+ * it, both read out of PERM_MAP.
+ *
+ * Before this, a control's gate and its explanation were two independent
+ * hand-written answers. The settings page reached for `auth.isSuperAdmin` (which
+ * never consults this table) and then restated "Requires SuperAdmin" in twelve
+ * places, while the Policies page reached for `can()` + `minRoleFor()` and
+ * spelled the same sentence a thirteenth way. A permission change could
+ * therefore be applied to the gate and missed by the copy, or vice versa, with
+ * nothing to fail.
+ *
+ * `reason` is EMPTY when the action is allowed, so a caller cannot accidentally
+ * render "Requires Operator role" beside a control the current role may use.
+ * The minimum role comes from `minRoleFor`, which is derived from PERM_MAP, so
+ * the copy and the gate cannot drift without the table changing.
+ */
+export type Capability = {
+  action: string;
+  /** The signed-in role, or "not signed in" — the copy always names the reader. */
+  role: string;
+  allowed: boolean;
+  /** The minimum role PERM_MAP names. The ONLY source of "Requires X". */
+  needs: string;
+  /** "" when allowed; otherwise the one sentence a disabled control must show. */
+  reason: string;
+};
+
+/** The pure form: no hooks, so it is directly testable and reusable. */
+export function capabilityFor(role: string | null | undefined, action: string): Capability {
+  const label = role && String(role).trim() ? String(role) : "not signed in";
+  const allowed = roleCan(role, action);
+  const needs = minRoleFor(action);
+  return { action, role: label, allowed, needs, reason: allowed ? "" : `Requires ${needs} role — you are ${label}` };
+}
+
+/** The hook form, for a control that wants its own capability in the tree. */
+export function useCapability(action: string): Capability {
+  const { role } = useRole();
+  return useMemo(() => capabilityFor(role, action), [role, action]);
 }
 
 /**
