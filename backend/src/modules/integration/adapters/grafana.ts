@@ -9,17 +9,21 @@ export interface GrafanaTestResult {
   stub?: boolean;
   url?: string;
   error?: string;
-  status?: number;
+  status?: number | null;
 }
 
 export interface GrafanaDispatchResult {
   delivered: boolean;
   provider: string;
   stub?: boolean;
-  status?: number;
+  status?: number | null;
   url?: string;
   error?: string;
   id?: string;
+  /** BE-045: true ONLY on the arm that made no request because nothing is configured. */
+  notConfigured?: boolean;
+  /** BE-045: `false` when a 2xx body says the operation failed. */
+  bodyOk?: boolean;
 }
 
 function getGrafanaConfig(): { url: string; token?: string } | null {
@@ -107,8 +111,9 @@ function buildBurndownDashboard(payload: any): any {
 export async function dispatch(event: string, payload: any): Promise<GrafanaDispatchResult> {
   const cfg = getGrafanaConfig();
   if (!cfg) {
-    // stub burndown push
-    return { delivered: true, provider: "grafana", stub: true, status: 200, url: "stub://grafana/api/dashboards/db", id: `grafana-stub-${Date.now()}` };
+    // BE-045: no request was made, so nothing was delivered. The old arm said
+    // `delivered: true, status: 200` and minted a `grafana-stub-<epoch>` id.
+    return { delivered: false, provider: "grafana", stub: true, notConfigured: true, status: null, url: "stub://grafana/api/dashboards/db" };
   }
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -124,15 +129,26 @@ export async function dispatch(event: string, payload: any): Promise<GrafanaDisp
     const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal } as any);
     clearTimeout(t);
     const text = await res.text().catch(() => "");
-    if (res.ok || res.status === 201 || res.status === 200) {
+    // BE-045: a success status whose body says `ok: false` is an error in a
+    // success envelope. Reading only `res.ok` reported it as a delivery.
+    let bodyOk: boolean | undefined;
+    try {
+      const j = JSON.parse(text);
+      if (typeof j?.ok === "boolean") bodyOk = j.ok;
+    } catch {}
+    if ((res.ok || res.status === 201 || res.status === 200) && bodyOk !== false) {
       let id: string | undefined;
       try {
         const j = JSON.parse(text);
         id = j.uid || j.id || j.dashboard?.uid;
       } catch {}
-      return { delivered: true, provider: "grafana", stub: false, status: res.status, url, id };
+      return { delivered: true, provider: "grafana", stub: false, status: res.status, url, id, ...(bodyOk === undefined ? {} : { bodyOk }) };
     }
-    return { delivered: false, provider: "grafana", stub: false, status: res.status, url, error: text.slice(0, 300) };
+    return {
+      delivered: false, provider: "grafana", stub: false, status: res.status, url,
+      error: (bodyOk === false ? `Grafana answered ${res.status} with ok:false` : `Grafana answered ${res.status}`) + (text ? `: ${text.slice(0, 240)}` : ""),
+      ...(bodyOk === undefined ? {} : { bodyOk }),
+    };
   } catch (e: any) {
     return { delivered: false, provider: "grafana", stub: false, status: 0, url, error: String(e).slice(0, 200) };
   }

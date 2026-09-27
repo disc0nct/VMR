@@ -255,11 +255,26 @@ export default function IntegrationsPage() {
       : { cve: "CVE-2024-3094", risk: 95, host: "synthetic-probe", test: true, synthetic: true };
     setDispatchMsg(picked ? `Dispatching CEF for ${payload.cve}…` : "Dispatching synthetic probe (no open findings — labeled test event)…");
     try {
-      await fetchApi("/integrations/wazuh/dispatch", {
+      // BE-045: the answer's `delivered` IS the receipt, so the button reads it
+      // instead of treating any 2xx as a dispatch. It used to say "Dispatched
+      // CEF for <CVE> to SIEM" on every 2xx, including the air-gapped
+      // `200 { delivered: false, code: INTEGRATION_NOT_CONFIGURED }` — so the
+      // console told the operator an alert reached a SIEM that was never
+      // contacted, and cleared the message before anyone checked. A not-delivered
+      // answer now says what the receipt said, and the `role="alert"` note carries
+      // it.
+      const res: any = await fetchApi("/integrations/wazuh/dispatch", {
         method: "POST",
         json: { event: "remediation.dispatched", payload, format: "CEF" },
       });
-      setDispatchMsg(picked ? `Dispatched CEF for ${payload.cve} to SIEM (stub if no WAZUH_URL)` : "Dispatched synthetic probe CEF to SIEM (stub if no WAZUH_URL)");
+      const what = picked ? `CEF for ${payload.cve}` : "the synthetic probe CEF";
+      if (res?.delivered === true) {
+        const at = res?.integration?.providerStatus ? ` (HTTP ${res.integration.providerStatus})` : "";
+        setDispatchMsg(`Dispatched ${what} to SIEM${at}`);
+      } else {
+        const reason = res?.integration?.reason ? ` — ${res.integration.reason}` : "";
+        setDispatchMsg(`NOT delivered: ${what}${reason}. ${res?.error || "The SIEM endpoint did not accept the event."}`);
+      }
       fetchDispatches();
       setTimeout(() => setDispatchMsg(""), 4000);
     } catch (e: any) {
@@ -344,8 +359,11 @@ export default function IntegrationsPage() {
             </span>
           </div>
         </div>
-        {n8nMsg && <div className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
-        {dispatchMsg && <div className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2">{dispatchMsg}</div>}
+        {n8nMsg && <div role="status" className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
+        {/* `role="status"`: the CEF result is a STATUS, not an error, and it now
+            has to be readable as one — including the "NOT delivered" answer, which
+            is the case an operator most needs announced and least used to get. */}
+        {dispatchMsg && <div role="status" className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2">{dispatchMsg}</div>}
 
         <div className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 mono text-2xs text-text-muted">
           <span className="font-semibold text-text-secondary">Lab mode:</span> All adapters stub when env vars not set (<span className="mono">WAZUH_URL</span>,{" "}

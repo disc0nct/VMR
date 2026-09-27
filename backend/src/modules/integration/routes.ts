@@ -52,9 +52,11 @@ function stubMessage(provider: string, envHint: string): string {
   return `${provider} is not configured (set ${envHint}); running in stub mode — no live connection was made.`;
 }
 
-function hasStubResult(result: any): boolean {
-  return Array.isArray(result?.results) && result.results.some((r: any) => r?.stub);
-}
+// BE-045: `hasStubResult` used to decide, on its own, whether a fan-out reached
+// a real server — and `stub: true` on a result row is set by the branch that
+// decided NOT to open a socket, so it could only ever have been used to soften a
+// message, never to make a claim. It is gone; `provider-receipt.ts` now judges a
+// fan-out from the same facts the provider arms are judged from.
 
 // Provider definitions for hub UI — 6 tiles
 const PROVIDERS = [
@@ -181,20 +183,44 @@ integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
       : await dispatch(wh.event, payload);
     // Honesty: delivered reflects the actual dispatch attempt only — never forced
     // true for demo/`.local` URLs. Seeded demo webhooks are labeled demo:true.
-    const delivered = result.delivered > 0;
-    const stub = hasStubResult(result) || !!wh.demo;
-    res.json({
-      delivered,
+    //
+    // BE-045: `result.delivered > 0` is a real count, so the BOOLEAN here was
+    // already derived from something that happened — this door was not a
+    // `dispatched: true`-over-nothing instance. What it conflated was the STATUS:
+    // a webhook that answered 401, or a host that never answered, still produced
+    // a 200. It now classifies the fan-out through the same `provider-receipt`
+    // vocabulary as `/:provider/dispatch`, so a refused test is a refusal in the
+    // HTTP sense too — while a demo-URL test stays 200 with `delivered: false`,
+    // which is what `webhook-scope.test.ts` depends on.
+    const { classifyWebhookFanout, deliveredBlock, notDeliveredResponse } = await import('./provider-receipt.js');
+    const receipt = classifyWebhookFanout(result, 'webhook');
+    if (!receipt.delivered) {
+      const out = notDeliveredResponse(receipt, {
+        demo: !!wh.demo,
+        // `stub` stays on the wire in BOTH arms: it is the flag the hub UI and
+        // `intel/honesty.test.ts` read to know the target was a demo endpoint,
+        // and dropping it from the refusal arm would be a silent contract
+        // removal rather than a correction.
+        stub: receipt.simulated,
+        to: wh.url,
+        payload: { event: wh.event, test: true, format: format || 'JSON' },
+        dispatch: result,
+        ...(wh.demo ? { message: 'Demo webhook (no real endpoint configured) — delivery was simulated, not sent to a live server.' } : {}),
+      });
+      return res.status(out.status).json(out.body);
+    }
+    return res.json({
+      delivered: true,
       demo: !!wh.demo,
-      stub,
+      stub: false,
       to: wh.url,
       payload: { event: wh.event, test: true, format: format || 'JSON' },
       dispatch: result,
-      ...(wh.demo ? { message: 'Demo webhook (no real endpoint configured) — delivery was simulated, not sent to a live server.' } : {}),
+      integration: deliveredBlock(receipt),
     });
   } catch (e: any) {
     // Adapter/network throw must not become an unhandled rejection (process crash)
-    return res.status(500).json({ error: String(e).slice(0, 150) });
+    return res.status(502).json({ error: 'The webhook delivery could not be attempted. Nothing was delivered.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, detail: String(e).slice(0, 150) });
   }
 }));
 
@@ -209,10 +235,26 @@ integrationRouter.post('/ticketing/jira', asyncHandler(async (req, res) => {
       return res.status(400).json({ error: 'cve must be a non-empty string', code: 'VALIDATION' });
     }
     const ticket = await createJiraTicket({ id: findingId || cve, cve });
-    res.status(201).json({ ticket });
+    // BE-045: `createJiraTicket` answers `real: false` with a RANDOM `VMR-<n>`
+    // key and a `jira.local` URL when JIRA is unset or its REST call failed. A
+    // 201 for that is the same boolean-over-nothing shape as `dispatched: true`
+    // over an AWX 500: a caller that stores the key as a ticket reference ends
+    // up with a pointer to a ticket that does not exist, and `jira.local` is not
+    // a place it can be checked. 201 is now reserved for a ticket JIRA really
+    // created; the air-gapped answer is the same closed-set `integration`
+    // shape the dispatch routes use, and it never presents the minted key.
+    if (ticket?.real === true) {
+      return res.status(201).json({ ticket: { ...ticket, delivered: true }, delivered: true });
+    }
+    const { classifyProviderDelivery, notDeliveredResponse } = await import('./provider-receipt.js');
+    const out = notDeliveredResponse(
+      classifyProviderDelivery({ delivered: false, notConfigured: true, stub: true, status: null }, 'jira'),
+      { delivered: false },
+    );
+    return res.status(out.status).json(out.body);
   } catch (e: any) {
     // Adapter throw (JIRA unreachable etc.) must not become an unhandled rejection
-    return res.status(500).json({ error: String(e).slice(0, 150) });
+    return res.status(502).json({ error: 'The Jira ticket could not be created. No ticket exists.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, detail: String(e).slice(0, 150) });
   }
 }));
 
@@ -344,6 +386,17 @@ integrationRouter.get('/:provider/test', asyncHandler(async (req, res) => {
 // (the task's own device + the tenant's own orchestrator policy); a caller-
 // supplied templateId / limit / extraVars is never read. Registered before the
 // generic `/:provider/dispatch` route so this exact path wins.
+//
+// BE-045: this route used to answer `200 { dispatched: true }` for EVERY
+// non-simulated adapter result. Measured, before the fix, against the same
+// fixtures: an AWX 500, 401, 409, 429, a 200 carrying `ok: false`, a 201 with no
+// job id, an unreachable AWX and an unset AWX_URL were all `200 dispatched:true`.
+// The receipt existed (`awx.ts` sets `state` on every arm, and BE-044 built
+// `awx-receipt.ts` around it) and this route simply never read it. It now runs
+// the SAME `classifyAwxLaunch` + `awxRefusalResponse` pair the remediation and
+// policy routes run, so there is one answer per outcome on all three doors — and
+// the `remediation.awx_dispatched` notification moved behind the accepted
+// branch, so a refusal no longer fires the "it was dispatched" webhook.
 integrationRouter.post('/awx/dispatch', asyncHandler(async (req, res) => {
   if (req.body?.taskId !== undefined && (typeof req.body.taskId !== 'string' || req.body.taskId.length > 128)) {
     return res.status(400).json({ error: 'taskId must be a string (max 128 chars)', code: 'VALIDATION' });
@@ -392,51 +445,83 @@ integrationRouter.post('/awx/dispatch', asyncHandler(async (req, res) => {
   // here - a caller flag cannot launch an AWX job for a task the server signed
   // as a dry run, nor suppress one for a task it signed as real.
   const dryRun = !!task.dryRun;
+  // Dynamic import to avoid a cycle; this is the SAME adapter, and the SAME
+  // receipt classifier, the remediation route and the policy route use.
+  let result: any;
   try {
     const { triggerAwxJob } = await import('../remediation/awx.js');
-    const result = await triggerAwxJob({
+    result = await triggerAwxJob({
       playbook,
       limit,
       extraVars,
       templateId: policyConfig.templateId ?? process.env.AWX_TEMPLATE_ID,
       dryRun,
     });
-    if (result.simulated) {
-      // No job id exists for a simulation: return the local result and emit no
-      // dispatched notification.
-      return res.json({
-        dispatched: false,
-        simulated: true,
-        dryRun: true,
-        resultKind: 'dry_run',
-        exitCode: 0,
-        jobId: null,
-        jobIdText: '',
-        stub: true,
-        playbook,
-        limit,
-        receipt: result.receipt,
-      });
-    }
-    // Dispatch receipt: which server-resolved template/target, never the vars.
-    try {
-      const d: any = await import('./dispatcher.js');
-      await d.dispatch('remediation.awx_dispatched', { taskId: task.id, deviceId: task.deviceId, jobId: result.jobId, stub: result.stub, receipt: result.receipt });
-    } catch {}
+  } catch (e: any) {
+    // The adapter reports `unreachable` as a VALUE, so a throw here is a defect
+    // on the launch path, not a refusal anybody can retry. It is still answered
+    // on the flat {error, code} envelope with the same code the policy route
+    // uses for the identical fact, rather than the old bare
+    // `500 AWX_DISPATCH_FAILED` (which carried no `awx` discriminator, so a
+    // client could not tell it from a refusal).
+    return res.status(502).json({
+      error: 'The AWX launch could not be attempted. No job was created and no dispatch notification was emitted.',
+      code: 'AWX_LAUNCH_ATTEMPT_FAILED',
+      dispatched: false,
+      taskId: task.id,
+      detail: String(e?.message || e).slice(0, 200),
+      awx: { outcome: 'refused', reason: 'launch-attempt-threw', retryable: true, requestSent: false, awxStatus: null, jobId: null },
+    });
+  }
+
+  // BE-045: the launch state decides the answer, re-derived from the adapter's
+  // own fields (HTTP 2xx + ok + a POSITIVE numeric job id) rather than read off
+  // a resolved promise. This is the same function the remediation route calls on
+  // the same adapter, so a refusal reason means the same thing on all three.
+  const { classifyAwxLaunch, awxRefusalResponse } = await import('../remediation/awx-receipt.js');
+  const decision = classifyAwxLaunch(result);
+  if (decision.outcome === 'simulated') {
+    // No job id exists for a simulation: return the local result and emit no
+    // dispatched notification.
     return res.json({
-      dispatched: true,
-      simulated: false,
-      resultKind: 'execution',
-      jobId: result.jobIdNumber ?? result.jobId,
-      jobIdText: result.jobId,
-      stub: result.stub,
+      dispatched: false,
+      simulated: true,
+      dryRun: true,
+      resultKind: 'dry_run',
+      exitCode: 0,
+      jobId: null,
+      jobIdText: '',
+      stub: true,
       playbook,
       limit,
       receipt: result.receipt,
     });
-  } catch (e: any) {
-    return res.status(500).json({ error: 'AWX dispatch failed', code: 'AWX_DISPATCH_FAILED', detail: String(e?.message || e).slice(0, 200) });
   }
+  if (decision.outcome === 'refused') {
+    // Nothing is on the wire, so the `remediation.awx_dispatched` notification
+    // is NOT emitted: that event is read by operators and by downstream
+    // automation as "AWX has this job", and firing it over a refusal is the
+    // same false operational state as answering `dispatched: true`.
+    const refusal = awxRefusalResponse(decision, { taskId: task.id, deviceId: task.deviceId, playbook, limit });
+    return res.status(refusal.status).json(refusal.body);
+  }
+  // Positive receipt: AWX returned 2xx, ok, and a positive numeric job id.
+  try {
+    const d: any = await import('./dispatcher.js');
+    await d.dispatch('remediation.awx_dispatched', { taskId: task.id, deviceId: task.deviceId, jobId: decision.jobId, stub: false, receipt: result.receipt });
+  } catch {}
+  return res.json({
+    dispatched: true,
+    simulated: false,
+    resultKind: 'execution',
+    jobId: decision.jobId,
+    jobIdText: decision.jobIdText,
+    stub: false,
+    playbook,
+    limit,
+    receipt: result.receipt,
+    awx: { outcome: decision.outcome, reason: null, retryable: false, requestSent: true, awxStatus: decision.awxStatus, jobId: decision.jobId, templateId: decision.templateId || null, limit: decision.limit || null, extraVarsHash: decision.extraVarsHash, droppedVarKeys: decision.droppedKeys },
+  });
 }));
 
 function parseIntegrationJson(value: unknown): any {
@@ -446,6 +531,30 @@ function parseIntegrationJson(value: unknown): any {
 }
 
 // Per-provider dispatch test (optional POST for hub)
+//
+// BE-045: every arm of this route used to answer `200 { delivered: <whatever the
+// adapter said> }` WITHOUT the route ever reading it. Measured, before the fix:
+//
+//   Wazuh 500/401/404/unreachable  -> 200 { delivered: false, status: 0, "all
+//     endpoints failed" }   (a refusal, a wrong-path 404 and a dead host were
+//     the SAME answer)
+//   Wazuh 200 with ok:false       -> 200 { delivered: true, status: 200 }
+//   WAZUH_URL unset               -> 200 { delivered: true, id: "wazuh-stub-<epoch>" }
+//   GLPI unset                    -> 200 { delivered: true, id: 8173,
+//     url: ".../ticket.form.php?id=8173" }   (a fabricated TICKET NUMBER)
+//   OCS 404 (configured)          -> 200 { delivered: true, stub: true, status: 200 }
+//   TACTICAL 404 (configured)     -> 200 { delivered: true, status: 200,
+//     id: "tactical-stub-<epoch>" }
+//
+// Every one of those is a boolean derived from something that did not happen,
+// and the last two are the worst shape of all: a fabricated receipt for a
+// request that WAS made and WAS refused.
+//
+// Now every arm classifies its adapter result through
+// `provider-receipt.classifyProviderDelivery` and answers with the flat
+// `{ error, code }` envelope plus a closed-set `integration` discriminator, and
+// the raw adapter object is NO LONGER SPREAD — a locally minted `id` can no
+// longer survive into the answer body.
 integrationRouter.post('/:provider/dispatch', asyncHandler(async (req, res) => {
   const provider = String(req.params.provider).toLowerCase();
   const event = req.body?.event || 'finding.created';
@@ -462,43 +571,76 @@ integrationRouter.post('/:provider/dispatch', asyncHandler(async (req, res) => {
   } catch {
     return res.status(400).json({ provider, error: 'payload must be JSON-serializable', code: 'VALIDATION' });
   }
-  const stubNote = (name: string, envHint: string) => ({ message: `${name} not configured (set ${envHint}) — dispatch simulated in stub mode, nothing reached a live server.` });
+  const {
+    classifyProviderDelivery,
+    classifyWebhookFanout,
+    deliveredBlock,
+    notDeliveredResponse,
+  } = await import('./provider-receipt.js');
+  // One place decides the answer, for every arm below. `delivered` is the
+  // receipt's outcome, never a field passed through from an adapter.
+  const answer = (receipt: ReturnType<typeof classifyProviderDelivery>, label: string, extra?: Record<string, unknown>) => {
+    if (receipt.delivered) {
+      return res.json({
+        provider: label,
+        delivered: true,
+        stub: false,
+        status: receipt.providerStatus,
+        id: receipt.providerId ?? undefined,
+        message: receipt.message,
+        integration: deliveredBlock(receipt),
+        ...(extra || {}),
+      });
+    }
+    const out = notDeliveredResponse(receipt, { provider: label, ...(extra || {}) });
+    return res.status(out.status).json(out.body);
+  };
+  /** Adapter arms: classify the adapter's own result. */
+  const answerAdapter = (raw: any, label: string, extra?: Record<string, unknown>) =>
+    answer(classifyProviderDelivery(raw, label), label, extra);
+  /** The generic arm: classify the webhook fan-out with the same vocabulary. */
+  const answerFanout = (result: any, label: string, extra?: Record<string, unknown>) =>
+    answer(classifyWebhookFanout(result, label), label, extra);
   try {
     if (provider === 'grafana') {
       const mod: any = await import('./adapters/grafana.js');
-      const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r, ...(r.stub ? stubNote('Grafana', 'GRAFANA_URL') : {}) });
+      return answerAdapter(await mod.dispatch(event, payload), 'grafana');
     }
     if (provider === 'wazuh' || provider === 'siem') {
       const mod: any = await import('./adapters/wazuh.js');
-      const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r, ...(r.stub ? stubNote('Wazuh/SIEM', 'WAZUH_URL') : {}) });
+      return answerAdapter(await mod.dispatch(event, payload), 'wazuh');
     }
     if (provider === 'glpi') {
       const mod: any = await import('./adapters/glpi.js');
-      const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r, ...(r.stub ? stubNote('GLPI', 'GLPI_URL + tokens') : {}) });
+      return answerAdapter(await mod.dispatch(event, payload), 'glpi');
     }
     if (provider === 'ocs') {
       const mod: any = await import('./adapters/ocs.js');
-      const r = await mod.dispatch(event, payload);
-      return res.json({ provider, ...r, ...(r.stub ? stubNote('OCS Inventory', 'OCS_URL') : {}) });
+      return answerAdapter(await mod.dispatch(event, payload), 'ocs');
     }
     if (provider === 'tactical' || provider === 'tacticalrmm' || provider === 'rmm') {
       const mod: any = await import('./adapters/tactical.js');
-      const r = await mod.dispatch(event, payload);
-      return res.json({ provider: 'tactical', ...r, ...(r.stub ? stubNote('Tactical RMM', 'TACTICAL_URL + TACTICAL_TOKEN') : {}) });
+      return answerAdapter(await mod.dispatch(event, payload), 'tactical');
     }
-    // generic via dispatcher
-    const data: any = format && String(format).toUpperCase() === 'CEF' ? { event, data: payload, format: 'CEF' } : payload;
-    const result: any = format && String(format).toUpperCase() === 'CEF' ? await dispatch({ event, data: payload, format: 'CEF' } as any) : await dispatch(event, payload);
-    const deliveredOut = result.delivered > 0;
-    const extra: any = {};
-    if (!deliveredOut) extra.message = 'Nothing was delivered (no matching webhook or endpoint unreachable); configure a webhook for real delivery.';
-    else if (hasStubResult(result)) extra.message = 'Delivered to a stub/demo endpoint only; configure a real server URL for production delivery.';
-    return res.json({ provider, ...result, delivered: deliveredOut, ...extra });
+    // generic via dispatcher — the webhook fan-out. Same receipt vocabulary, so
+    // one client reads one language across all five arms.
+    const result: any = format && String(format).toUpperCase() === 'CEF'
+      ? await dispatch({ event, data: payload, format: 'CEF' } as any)
+      : await dispatch(event, payload);
+    // `results` / `cef` stay in the body — they are the evidence an operator
+    // reads — but they no longer DECIDE `delivered`.
+    return answerFanout(result, provider, { results: result?.results ?? [], ...(result?.cef ? { cef: result.cef } : {}), ...(result?.format ? { format: result.format } : {}) });
   } catch (e: any) {
-    return res.status(500).json({ provider, error: String(e).slice(0, 150) });
+    // A throw out of an adapter is a defect on the launch path, not a refusal
+    // anybody can retry — and it must never read as "delivered".
+    return res.status(502).json({
+      provider,
+      error: `The ${provider} delivery could not be attempted. Nothing was delivered.`,
+      code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED',
+      delivered: false,
+      detail: String(e?.message || e).slice(0, 200),
+      integration: { outcome: 'not-delivered', reason: 'dispatch-attempt-threw', retryable: true, requestSent: false, simulated: false, provider, providerStatus: null, providerId: null },
+    });
   }
 }));
 

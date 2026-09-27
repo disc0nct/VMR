@@ -21,9 +21,20 @@ describe("grafana adapter (Task 7)", () => {
 
   it("dispatch stubs burndown push when no URL", async () => {
     const r: any = await grafana.dispatch("burndown.update", { weeks: ["W1", "W2"], risk: [60, 55], findings: [10, 8] });
-    expect(r.delivered).toBe(true);
     expect(r.provider).toBe("grafana");
-    if (!process.env.GRAFANA_URL) expect(r.stub).toBe(true);
+    if (!process.env.GRAFANA_URL) {
+      // BE-045: this arm made NO request, so `delivered: true` was the
+      // boolean-over-nothing shape. The expectation is now the honest one, and
+      // `notConfigured` is what tells the delivery receipt WHICH nothing happened.
+      expect(r.stub).toBe(true);
+      expect(r.notConfigured).toBe(true);
+      expect(r.delivered).toBe(false);
+      // No locally minted dashboard id: an operator cannot be handed a
+      // `grafana-stub-<epoch>` that looks like a Grafana dashboard.
+      expect(r.id ?? null).toBeNull();
+    } else {
+      expect(typeof r.delivered).toBe("boolean");
+    }
   });
 
   it("dispatch handles event payload", async () => {

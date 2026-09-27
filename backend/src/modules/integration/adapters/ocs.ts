@@ -198,10 +198,25 @@ export async function getHealth(opts?: { host?: string }): Promise<{ ok: boolean
  * Dispatch event to OCS — OCS is inventory source, not event sink; shim as stub or webhook post.
  * When OCS_URL set, we POST to /ocsapi/v1/computers?event=... as demo; else stub.
  */
-export async function dispatch(event: string, payload: any): Promise<{ delivered: boolean; provider: string; stub?: boolean; status?: number; error?: string }> {
+export interface OCSDispatchResult {
+  delivered: boolean;
+  provider: string;
+  stub?: boolean;
+  status?: number | null;
+  error?: string;
+  /** BE-045: true ONLY on the arm that made no request because nothing is configured. */
+  notConfigured?: boolean;
+  /** BE-045: `false` when a 2xx body says the operation failed. */
+  bodyOk?: boolean;
+  id?: string;
+}
+
+export async function dispatch(event: string, payload: any): Promise<OCSDispatchResult> {
   const host = process.env.OCS_URL || process.env.OCS_HOST || "";
   if (!host) {
-    return { delivered: true, provider: "ocs", stub: true, status: 200 };
+    // BE-045: no request was made, so nothing was delivered. The old arm said
+    // `delivered: true, status: 200`.
+    return { delivered: false, provider: "ocs", stub: true, notConfigured: true, status: null };
   }
   // Try to POST a webhook shim to OCS; OCS may not support events, so we treat as stub-like success if endpoint exists
   const base = host.startsWith("http") ? host : `http://${host}`;
@@ -216,16 +231,37 @@ export async function dispatch(event: string, payload: any): Promise<{ delivered
       signal: controller.signal,
     } as any);
     clearTimeout(t);
-    if (res.ok || res.status === 201 || res.status === 202) {
-      return { delivered: true, provider: "ocs", stub: false, status: res.status };
+    const text = await res.text().catch(() => "");
+    // BE-045: a success status whose body says `ok: false` is an error in a
+    // success envelope. Reading only `res.ok` reported it as a delivery.
+    let bodyOk: boolean | undefined;
+    try {
+      const j = JSON.parse(text);
+      if (typeof j?.ok === "boolean") bodyOk = j.ok;
+    } catch {}
+    if ((res.ok || res.status === 201 || res.status === 202) && bodyOk !== false) {
+      let id: string | undefined;
+      try {
+        const j = JSON.parse(text);
+        id = j?.id ?? j?.event_id ?? undefined;
+      } catch {}
+      return { delivered: true, provider: "ocs", stub: false, status: res.status, id, ...(bodyOk === undefined ? {} : { bodyOk }) };
     }
-    // If endpoint 404, fallback to stub success (OCS may not have events API; we don't want to break lab)
-    if (res.status === 404) {
-      return { delivered: true, provider: "ocs", stub: true, status: 200 };
-    }
-    return { delivered: false, provider: "ocs", stub: false, status: res.status, error: await res.text().catch(() => "") };
+    // BE-045: the old 404 branch answered `delivered: true, stub: true,
+    // status: 200` — a fabricated SUCCESS receipt over a real HTTP refusal, and
+    // indistinguishable from the unconfigured arm above. A 404 means OCS has no
+    // events API at this path: that is a refusal of a request that WAS made, so
+    // it is reported as one.
+    return {
+      delivered: false,
+      provider: "ocs",
+      stub: false,
+      status: res.status,
+      error: (bodyOk === false ? `OCS answered ${res.status} with ok:false` : `OCS answered ${res.status}`) + (text ? `: ${text.slice(0, 160)}` : ""),
+      ...(bodyOk === undefined ? {} : { bodyOk }),
+    };
   } catch (e: any) {
-    // Network failure when host set -> delivered false, but for Windows-native lab we want stub true? Since env set indicates lab-full, we return false
+    // A request went out and never came back — distinct from the refusal above.
     return { delivered: false, provider: "ocs", stub: false, status: 0, error: String(e).slice(0, 150) };
   }
 }

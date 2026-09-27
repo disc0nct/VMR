@@ -73,9 +73,15 @@ describe("tactical adapter", () => {
     expect(typeof run.jobId).toBe("string");
 
     const d: any = await tactical.dispatch("finding.created", { cve: "CVE-2024-3094" });
-    expect(d.delivered).toBe(true);
+    // BE-045: this arm made NO request, so `delivered: true` was the
+    // boolean-over-nothing shape. `notConfigured` is what tells the delivery
+    // receipt WHICH nothing happened, and no task id is minted for a Tactical
+    // that was never contacted.
+    expect(d.delivered).toBe(false);
     expect(d.provider).toBe("tactical");
     expect(d.stub).toBe(true);
+    expect(d.notConfigured).toBe(true);
+    expect(d.id ?? null).toBeNull();
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -177,9 +183,13 @@ describe("tactical adapter", () => {
       throw new Error("must not call network in stub");
     });
     const stub: any = await tactical.dispatch("finding.created", { cve: "CVE-2024-3094" });
-    expect(stub.delivered).toBe(true);
+    // BE-045: no request was made, so nothing was delivered. See the same file's
+    // "stub mode without env never touches network" case for the full receipt.
+    expect(stub.delivered).toBe(false);
     expect(stub.provider).toBe("tactical");
     expect(stub.stub).toBe(true);
+    expect(stub.notConfigured).toBe(true);
+    expect(stub.id ?? null).toBeNull();
 
     setLiveEnv();
     (globalThis as any).fetch = vi.fn(async (url: any, opts: any) => {

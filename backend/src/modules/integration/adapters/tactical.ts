@@ -11,7 +11,7 @@ export interface TacticalTestResult {
   url?: string;
   error?: string;
   agentCount?: number;
-  status?: number;
+  status?: number | null;
 }
 
 export interface TacticalAgent {
@@ -32,16 +32,20 @@ export interface TacticalDispatchResult {
   delivered: boolean;
   provider: string;
   stub?: boolean;
-  status?: number;
+  status?: number | null;
   error?: string;
   id?: string;
+  /** BE-045: true ONLY on the arm that made no request because nothing is configured. */
+  notConfigured?: boolean;
+  /** BE-045: `false` when a 2xx body says the operation failed. */
+  bodyOk?: boolean;
 }
 
 export interface TacticalScriptResult {
   ok: boolean;
   jobId?: string;
   stub?: boolean;
-  status?: number;
+  status?: number | null;
   error?: string;
 }
 
@@ -284,7 +288,9 @@ export async function getSoftware(agentId: string, opts?: { timeoutMs?: number }
 export async function dispatch(event: string, payload: any): Promise<TacticalDispatchResult> {
   const cfg = getTacticalConfig();
   if (!cfg) {
-    return { delivered: true, provider: "tactical", stub: true, status: 200, id: `tactical-stub-${Date.now()}` };
+    // BE-045: no request was made, so nothing was delivered. The old arm said
+    // `delivered: true, status: 200` and minted a `tactical-stub-<epoch>` id.
+    return { delivered: false, provider: "tactical", stub: true, notConfigured: true, status: null };
   }
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -307,17 +313,32 @@ export async function dispatch(event: string, payload: any): Promise<TacticalDis
     const t = setTimeout(() => controller.abort(), 5000);
     const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal } as any);
     clearTimeout(t);
-    if (res.ok || res.status === 201 || res.status === 202) {
-      const j: any = await res.json().catch(() => ({}));
-      const id = j?.id ?? j?.task_id ?? j?.pk ?? undefined;
-      return { delivered: true, provider: "tactical", stub: false, status: res.status, id: id != null ? String(id) : undefined };
-    }
-    if (res.status === 404) {
-      return { delivered: true, provider: "tactical", stub: true, status: 200, id: `tactical-stub-${Date.now()}` };
-    }
     const text = await res.text().catch(() => "");
-    return { delivered: false, provider: "tactical", stub: false, status: res.status, error: text.slice(0, 200) };
+    let j: any = {};
+    try { j = JSON.parse(text) || {}; } catch {}
+    // BE-045: a success status whose body says `ok: false` is an error in a
+    // success envelope, not a delivery.
+    const bodyOk = typeof j.ok === "boolean" ? j.ok : undefined;
+    if ((res.ok || res.status === 201 || res.status === 202) && bodyOk !== false) {
+      const id = j?.id ?? j?.task_id ?? j?.pk ?? undefined;
+      return {
+        delivered: true, provider: "tactical", stub: false, status: res.status,
+        id: id != null ? String(id) : undefined,
+        ...(bodyOk === undefined ? {} : { bodyOk }),
+      };
+    }
+    // BE-045: the old 404 branch answered `delivered: true, stub: true,
+    // status: 200` with a minted `tactical-stub-<epoch>` id — a fabricated
+    // SUCCESS receipt over a real HTTP refusal, and byte-identical in shape to
+    // the unconfigured arm, so an operator could not tell "Tactical has no tasks
+    // API" from "Tactical was never contacted".
+    return {
+      delivered: false, provider: "tactical", stub: false, status: res.status,
+      error: (bodyOk === false ? `Tactical answered ${res.status} with ok:false` : `Tactical answered ${res.status}`) + (text ? `: ${text.slice(0, 160)}` : ""),
+      ...(bodyOk === undefined ? {} : { bodyOk }),
+    };
   } catch (e: any) {
+    // A request went out and never came back — distinct from the refusal above.
     return { delivered: false, provider: "tactical", stub: false, status: 0, error: String(e).slice(0, 200) };
   }
 }
