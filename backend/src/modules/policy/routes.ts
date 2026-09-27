@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDbWrite, parseJsonField, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
-import { currentTenantId } from '../../lib/tenant.js';
+import { currentTenantId, resolveTenantScope, unresolvedScopeResponse, isPlatformCaller } from '../../lib/tenant.js';
 import { defaultTenantId, policiesListed } from '../../lib/policy.js';
 import { warn } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
@@ -51,6 +51,65 @@ policyRouter.get('/', asyncHandler(async (req, res) => {
 }));
 
 const createSchema = z.object({ type: z.string(), name: z.string(), configJson: z.record(z.any()), enabled: z.boolean().optional(), tenantId: z.string().optional() });
+
+/**
+ * The ONE write-scope decision a policy MUTATION makes, shared by PATCH, DELETE
+ * and the AWX trigger. Fail-CLOSED (P2 Task 11 / FE-017's "add a tenant-scope
+ * regression for non-SuperAdmin deletion", which is what surfaced this).
+ *
+ * The guard used to be
+ *
+ *   if (!isSuper) { const caller = await currentTenantId(req);
+ *                  if (caller && existing.tenantId && existing.tenantId !== caller) return null; }
+ *
+ * and the leading `caller &&` is a FAIL-OPEN. `currentTenantId` returns null for
+ * a claim that names no tenant and for a tenant lookup that THREW — and in
+ * exactly those cases the comparison was skipped entirely, so a write-role
+ * caller with an unresolvable scope could PATCH, DELETE and launch AWX jobs
+ * from ANOTHER tenant's policy. `resolveTenantScope` exists precisely to keep
+ * "the claim does not resolve" and "this caller is entitled to the platform
+ * view" as two different answers; a mutation must never confuse them.
+ *
+ * `tenantId: null` means the explicit SuperAdmin platform exemption (retained:
+ * it is a route-role exemption, and a policy console is where a platform
+ * operator works). Every other caller gets exactly one tenant, and a row whose
+ * `tenantId` is not that tenant is simply not theirs.
+ */
+type PolicyWriteScope = { tenantId: string | null; unresolved: any | null };
+
+/**
+ * KNOWN, DELIBERATELY VISIBLE GAP — these three writes are NOT audited.
+ *
+ * `POST /policies`, `PATCH /policies/:id` and `DELETE /policies/:id` commit
+ * through `withDbWrite`, which carries no `appendAudit` and no `setting.updated`
+ * -style event, so the audit chain records nothing when a policy that governs
+ * auto-remediation, maintenance windows or SLAs is created, edited, toggled or
+ * deleted. (`POST /:id/trigger` IS audited, in three forms: `…_dry_run`,
+ * `…_launch_refused` and `…_triggered`.)
+ *
+ * It was NOT closed here. Closing it means choosing a vocabulary — three new
+ * event names, and whether a tenant policy edit is one `policy.updated` or a
+ * per-key `policy.key_updated` — and inventing event vocabulary is a product
+ * decision, not a durability fix. The alternative half-measure, wrapping the
+ * mutation in `withDurableWrite` with a placeholder event, would put a name
+ * nobody chose into a tamper-evident chain. The claim is recorded here and in
+ * the lane report instead, where a reader cannot miss it, and `POST /audit/verify`
+ * will report the chain as VALID while this hole is open: chain validity is not
+ * trail completeness.
+ */
+async function resolvePolicyWriteScope(req: any): Promise<PolicyWriteScope> {
+  if (isPlatformCaller(req)) return { tenantId: null, unresolved: null };
+  const scope = await resolveTenantScope(req);
+  if (scope.kind === 'unresolved') return { tenantId: null, unresolved: scope };
+  return { tenantId: scope.kind === 'tenant' ? scope.tenantId : null, unresolved: null };
+}
+
+/** Is this row the caller's to mutate? `null` scope = SuperAdmin platform view. */
+function policyWritableBy(row: any, scope: PolicyWriteScope): boolean {
+  if (scope.tenantId === null) return true;
+  if (!row?.tenantId) return false;
+  return String(row.tenantId) === String(scope.tenantId);
+}
 
 // PATCH validation: previously body.name/configJson/enabled were read raw —
 // enabled:"false" (truthy string) flipped policies ON and a string configJson
@@ -108,13 +167,19 @@ policyRouter.patch('/:id', asyncHandler(authRequired), requireRole('SuperAdmin',
   if (body.name !== undefined) patch.name = body.name;
   if (body.configJson !== undefined) patch.configJson = body.configJson;
   if (body.enabled !== undefined) patch.enabled = body.enabled;
+  // Resolved BEFORE the write arm, so an unresolvable scope is refused with the
+  // platform's own typed answer (503 TENANT_SCOPE_UNRESOLVED) instead of being
+  // read as "no scope restriction applies". 503, not 404: the request is
+  // well-formed and the caller is authenticated — the platform cannot say WHICH
+  // tenant it is, and "Not found" would blame the policy.
+  const scope = await resolvePolicyWriteScope(req);
+  if (scope.unresolved) return unresolvedScopeResponse(scope.unresolved, res);
   const data = await withDbWrite(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
     // R6-4: tenant guard - non-SuperAdmin may only touch their own tenant's
     // policy; out-of-scope ids 404 (no existence disclosure).
-    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
-    if (!isSuper) { const caller = await currentTenantId(req); if (caller && existing.tenantId && existing.tenantId !== caller) return null; }
+    if (!policyWritableBy(existing, scope)) return null;
     const isSqlite = isSqliteUrl();
     const updateData: any = { ...patch };
     if (updateData.configJson && typeof updateData.configJson === 'object') {
@@ -133,11 +198,12 @@ policyRouter.patch('/:id', asyncHandler(authRequired), requireRole('SuperAdmin',
 }));
 
 policyRouter.delete('/:id', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
+  const scope = await resolvePolicyWriteScope(req);
+  if (scope.unresolved) return unresolvedScopeResponse(scope.unresolved, res);
   const data = await withDbWrite(async () => {
     const existing: any = await prisma.policy.findUnique({ where: { id: req.params.id } });
     if (!existing) return null;
-    const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
-    if (!isSuper) { const caller = await currentTenantId(req); if (caller && existing.tenantId && existing.tenantId !== caller) return null; }
+    if (!policyWritableBy(existing, scope)) return null;
     await prisma.policy.delete({ where: { id: req.params.id } });
     return { ok: true, source: 'db' };
   }, async () => {
@@ -178,6 +244,11 @@ const POLICY_FLEET_TRIGGER_REFUSED_CODE = 'POLICY_FLEET_TRIGGER_REFUSED';
 const POLICY_STORE_UNAVAILABLE = 'Policy store unavailable - the policy could not be read, so no launch was attempted. Retry shortly.';
 
 policyRouter.post('/:id/trigger', asyncHandler(authRequired), requireRole('SuperAdmin', 'TenantAdmin', 'Operator'), asyncHandler(async (req, res) => {
+  // Same fail-closed write scope as PATCH/DELETE, and it is decided BEFORE the
+  // policy is read: a launch is a mutation of the orchestrator, and an
+  // unresolvable caller scope must not be read as "any policy will do".
+  const scope = await resolvePolicyWriteScope(req);
+  if (scope.unresolved) return unresolvedScopeResponse(scope.unresolved, res);
   // P1 Task 12: the read is FAIL-CLOSED. It used to run through `withDb`, whose
   // fallback is the in-memory demo array - so a CONFIGURED database that threw
   // answered `404 Policy not found` for a policy that exists. That is the worst
@@ -198,8 +269,7 @@ policyRouter.post('/:id/trigger', asyncHandler(authRequired), requireRole('Super
         // R6-4: launching an AWX playbook from another tenant's policy is
         // off-limits. Answered as NOT_FOUND, never 403: a 403 would disclose
         // that the id exists in some other tenant.
-        const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
-        if (!isSuper) { const caller = await currentTenantId(req); if (caller && p.tenantId && p.tenantId !== caller) return null; }
+        if (!policyWritableBy(p, scope)) return null;
         return { ...p, configJson: parseJsonField(p.configJson) };
       })()
     : (() => { const p = policies.find(x => x.id === req.params.id); return p ? { ...p } : null; })();

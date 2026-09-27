@@ -249,7 +249,13 @@ describe("FE-004 — default_scan_group is gated like every other SuperAdmin wri
     if (!input) throw new Error("settings page: default_scan_group input not found");
     expect(input.props.disabled).toBe(true);
     // And the reason is on screen, not just in a title attribute.
-    expect(treeHasText(host.tree(), /Requires SuperAdmin — you are TenantAdmin/)).toBe(true);
+    // P2 Task 11 re-based this string, it did not weaken the assertion: the page
+    // now builds the sentence from the shared permission table
+    // (`Requires <minimum> role — you are <role>`), which is the same wording
+    // the Policies page has always used. The assertion is still exact-copy and
+    // still proves the page names BOTH the real minimum role and the reader's
+    // own role; a copy that dropped either half still fails here.
+    expect(treeHasText(host.tree(), /Requires SuperAdmin role — you are TenantAdmin/)).toBe(true);
     // Blurring it must not fire a PUT either.
     if (typeof input.props.onBlur === "function") {
       host.act(() => (input.props.onBlur as (e: any) => void)({ target: { value: "servers" } }));
