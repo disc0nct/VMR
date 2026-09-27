@@ -824,3 +824,66 @@ test('every decision record points at code and at a test that exist', (t) => {
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// 13. The ledger's summary is DERIVED from its rows, never typed (BE-053).
+// ---------------------------------------------------------------------------
+// The ledger states its own rule at the top: the per-row Status column is
+// authoritative and the summary table above it "has been wrong while the rows were
+// right". This check makes that rule executable, because a rule nobody runs is a
+// comment - the same defect class as a comment standing in for a control.
+//
+// It exists because the drift happened: after BE-053 was recorded, the prose read
+// "111 open, 61 fixed" while the rows said 110 open, 62 fixed.
+//
+// THE PARSE IS BOUNDED DELIBERATELY. Nine ledger cells contain a literal `|` (a
+// `||` in prose, or a `A||B` in an expression), so an unbounded split mis-slices
+// those rows and can read a cell from the wrong column. Only the first five
+// pipe-delimited fields are taken, and the Status cell is the fourth - which no
+// amount of trailing `|` can shift. A naive `-split '|'` index would have made this
+// check itself the next instance of the defect it exists to catch.
+test('the findings ledger summary is derived from its per-row Status column', () => {
+  const file = join(repo, 'docs', 'audits', '2026-09-24-production-readiness-findings.md');
+  const text = readFileSync(file, 'utf8');
+
+  // POSITIVE CONTROL: a regex that matched nothing would make every assertion
+  // below vacuously true, so the extraction has to prove it found rows first.
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\|\s*`((?:FE|BE|WK|AG|OP)-\d{3})`\s*\|\s*(P[0-3])\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|/.exec(line);
+    if (m) rows.push({ id: m[1], sev: m[2], area: m[3], status: m[4] });
+  }
+  assert.ok(rows.length >= 100, `only ${rows.length} canonical rows parsed - the extraction proved nothing`);
+
+  // A duplicate id means one of the two rows is silently not counted, which would
+  // make every total below wrong in a way no reader could see.
+  const seen = new Map();
+  for (const r of rows) {
+    assert.ok(!seen.has(r.id), `duplicate canonical id ${r.id} - one of the two rows would be uncounted`);
+    seen.set(r.id, r);
+  }
+
+  const fixed = rows.filter((r) => /fixed/.test(r.status)).length;
+  const open = rows.length - fixed;
+
+  // 1. The prose line. Its own wording is quoted so a reword cannot silently skip it.
+  const prose = /Confirmed canonical rows: \*\*(\d+)\*\*\.\s*\*\*(\d+) open, (\d+) fixed\.\*\*/.exec(text);
+  assert.ok(prose, 'no "Confirmed canonical rows: **N**. **X open, Y fixed.**" line to check');
+  assert.equal(Number(prose[1]), rows.length, `prose claims ${prose[1]} rows; the rows contain ${rows.length}`);
+  assert.equal(Number(prose[2]), open, `prose claims ${prose[2]} open; the rows contain ${open}`);
+  assert.equal(Number(prose[3]), fixed, `prose claims ${prose[3]} fixed; the rows contain ${fixed}`);
+
+  // 2. The summary table, per severity. Column order is Total | Fixed | Open | ...
+  const want = { P0: 0, P1: 0, P2: 0, P3: 0 };
+  for (const r of rows) want[r.sev] += 1;
+  for (const [sev, total] of Object.entries(want)) {
+    const line = text.split(/\r?\n/).find((l) => new RegExp(`^\\|\\s*${sev}\\s*\\|`).test(l));
+    assert.ok(line, `no "${sev} | ..." summary row to check`);
+    const nums = (line.split('|').map((c) => c.trim())).filter((c) => /^\d+$/.test(c)).map(Number);
+    assert.ok(nums.length >= 3, `${sev} summary row has fewer than three numeric columns: ${line}`);
+    const actualFixed = rows.filter((r) => r.sev === sev && /fixed/.test(r.status)).length;
+    assert.equal(nums[0], total, `${sev}: summary says ${nums[0]} total, rows contain ${total}`);
+    assert.equal(nums[1], actualFixed, `${sev}: summary says ${nums[1]} fixed, rows contain ${actualFixed}`);
+    assert.equal(nums[2], total - actualFixed, `${sev}: summary says ${nums[2]} open, rows contain ${total - actualFixed}`);
+  }
+});
