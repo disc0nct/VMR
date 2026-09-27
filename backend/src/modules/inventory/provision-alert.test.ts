@@ -28,7 +28,10 @@ async function createDevice(hostname: string) {
 
 async function cleanupDevice(deviceId: string) {
   try { await prisma.agent.deleteMany({ where: { deviceId } }); } catch {}
-  try { await (prisma as any).auditEvent.deleteMany({ where: { targetId: deviceId } }); } catch {}
+  // BE-055: the device's audit events STAY. This file asserts on the in-memory
+  // dispatch log, never on audit rows, so the delete it used to do here only
+  // removed rows from the middle of the hash chain — which is the tamper
+  // `GET /audit/verify` reports, to every suite that ran afterwards.
   try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
 }
 

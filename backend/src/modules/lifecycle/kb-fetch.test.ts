@@ -242,12 +242,39 @@ function msuFilesFor(kb: string): string[] {
   try { return fs.readdirSync(msuDir()).filter((f) => f.startsWith(`KB${kb}-`) || f.startsWith(`KB${kb}.`)); } catch { return []; }
 }
 
-async function waitForAudit(action: string, targetId: string, timeoutMs = 15_000): Promise<boolean> {
-  const started = Date.now();
+/**
+ * Wait for the audit event this test's action produces.
+ *
+ * `since` MUST be the moment the ACTION began, not the moment this poll starts.
+ * Both call sites poll only after `pollJob(..., isTerminal)` has already
+ * returned, i.e. after the detached job has written its completion event — so a
+ * `since` captured here is LATER than the row being waited for, the `createdAt`
+ * filter excludes it, and the poll spins out its full timeout. That is not
+ * hypothetical: the first version of this fix captured `Date.now()` here and
+ * failed exactly those two tests, timing out 15 s apiece.
+ *
+ * The timeout is deliberately measured from a SEPARATE clock (`pollStart`).
+ * Conflating the two is the same bug wearing a different hat: the action may
+ * legitimately have taken longer than `timeoutMs` (a 90 s MSU transfer does),
+ * and a timeout measured from `since` would then expire on the first
+ * iteration, before the poll had looked at all.
+ *
+ * Why a time bound instead of the pre-test `deleteMany` this replaces: deleting
+ * an audit row from the middle of a hash chain is the tamper
+ * `GET /api/v1/audit/verify` reports, to every suite that ran afterwards and
+ * with no evidence of which one did it. `createdAt: desc` also means the poll
+ * returns the NEWEST matching row, so it no longer depends on the natural order
+ * `findFirst` happens to see in an accumulating table.
+ */
+async function waitForAudit(action: string, targetId: string, since: number, timeoutMs = 15_000): Promise<boolean> {
+  const pollStart = Date.now();
   for (;;) {
-    const row = await prisma.auditEvent.findFirst({ where: { action, targetId } });
+    const row = await prisma.auditEvent.findFirst({
+      where: { action, targetId, createdAt: { gte: new Date(since) } },
+      orderBy: { createdAt: 'desc' },
+    });
     if (row) return true;
-    if (Date.now() - started > timeoutMs) return false;
+    if (Date.now() - pollStart > timeoutMs) return false;
     await new Promise((r) => setTimeout(r, 150));
   }
 }
@@ -277,7 +304,9 @@ afterAll(async () => {
   await new Promise<void>((r) => live!.close(() => r()));
   await new Promise<void>((r) => cdn!.close(() => r()));
   for (const kb of MY_KBS) scrubKb(kb);
-  await prisma.auditEvent.deleteMany({ where: { targetId: { in: MY_KBS } } });
+  // BE-055: the audit rows for these KBs STAY. `waitForAudit` is bounded by
+  // `since` now, so it no longer needs a pre-test delete to be honest, and a
+  // delete here removed rows from the middle of the hash chain.
 });
 
 beforeEach(() => {
@@ -288,7 +317,8 @@ afterEach(async () => {
   if (safety) { clearTimeout(safety); safety = null; }
   await drainStoreJobs();
   for (const kb of MY_KBS) scrubKb(kb);
-  await prisma.auditEvent.deleteMany({ where: { targetId: { in: MY_KBS } } });
+  // BE-055: no audit delete here — see the note in `waitForAudit`. Per-test
+  // freshness comes from the poll's `since` bound instead.
 });
 
 // --- existing contract (must not regress) -----------------------------------
@@ -358,7 +388,7 @@ describe('durable asynchronous KB fetch', () => {
     expect(byKb.status).toBe(200);
     expect(byKb.body.jobId).toBe(jobId);
     expect(byKb.body.status).toBe('error');
-    expect(await waitForAudit('lifecycle.msu_fetch_failed', KB_HELD)).toBe(true);
+    expect(await waitForAudit('lifecycle.msu_fetch_failed', KB_HELD, started)).toBe(true);
     expect(msuFilesFor(KB_HELD)).toEqual([]); // no .part survived the terminal path
   });
 
@@ -471,6 +501,7 @@ describe('durable asynchronous KB fetch', () => {
 
   it('streams a real signed MSU to a ready job and audits the detached completion', { timeout: 120_000 }, async () => {
     const sub = await ensureTestUser('kb-t4-ready', 'Operator');
+    const fetchStarted = Date.now();
     const res = await postKbFetch(KB_SLOW, sub, { downloadUrl: `${base}/slow.msu` });
     expect(res.status).toBe(202);
     const jobId = String(res.body.jobId);
@@ -496,8 +527,10 @@ describe('durable asynchronous KB fetch', () => {
     expect(done.sha256).toBe(FIXTURE.sha256); // byte-identity through the pipeline
     expect(String(done.file)).toMatch(/\.msu$/);
     expect(loadMsuCatalog()[KB_SLOW]).toEqual({ file: done.file, sha256: FIXTURE.sha256 });
-    // The completion audit is written by the JOB, after the request is gone.
-    expect(await waitForAudit('lifecycle.msu_fetch_ready', KB_SLOW)).toBe(true);
+    // The completion audit is written by the JOB, after the request is gone —
+    // and by the time `pollJob` above returned terminal, so `since` is the
+    // moment the FETCH was requested, not the moment this poll began.
+    expect(await waitForAudit('lifecycle.msu_fetch_ready', KB_SLOW, fetchStarted, 30_000)).toBe(true);
   });
 
   it('answers 200 for a real job id and 404 for one the store does not hold', { timeout: 60_000 }, async () => {

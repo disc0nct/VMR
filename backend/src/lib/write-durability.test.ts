@@ -583,7 +583,16 @@ describe('a security-relevant mutation never commits without its durable audit',
       expect(await db.user.findUnique({ where: { email: victimEmail } }), 'a credential committed with no record of who minted it').toBeNull();
     } finally {
       await db.user.deleteMany({ where: { email: { in: [controlEmail, victimEmail] } } }).catch(() => {});
-      await db.auditEvent.deleteMany({ where: { action: 'user.created', targetId: controlUser.id } }).catch(() => {});
+      // BE-055: the control's `user.created` event STAYS. Deleting an audit row
+      // from the middle of a hash chain is the tamper the chain verifier exists
+      // to detect, so the cleanup used to break the ledger for every suite that
+      // ran after this one — `GET /api/v1/audit/verify` answering
+      // `chainValid:false` on a platform nobody had tampered with, with this
+      // file three steps and four minutes upstream. This file's own probe rows
+      // are already permanent for that reason (see the cleanup note at the end
+      // of the chain-intactness suite below); these are the same rule applied
+      // to the control rows. The database is per-run and disposable, so a
+      // permanent event costs nothing.
     }
   }, 60000);
 
@@ -599,7 +608,14 @@ describe('a security-relevant mutation never commits without its durable audit',
       expect(ok.body?.user?.role).toBe('Analyst');
       expect(await db.auditEvent.count({ where: { action: 'user.updated', targetId: id } }), 'the control run left no event, so the rollback proves nothing').toBe(1);
       await db.user.update({ where: { id }, data: { role: 'Viewer' } });
-      await db.auditEvent.deleteMany({ where: { action: 'user.updated', targetId: id } });
+      // BE-055: this used to DELETE the control's event here so the assertion
+      // below could read `count === 0`. That is the delete that broke the hash
+      // chain for the rest of the run, and the count was a weaker assertion for
+      // it: a leak still shows up as a count that GREW, whereas a delete can
+      // also hide a leak. So the claim is now a before/after delta — the idiom
+      // this same file already uses at its `finding.triage` and
+      // `setting.updated` cases — and the event stays on the ledger.
+      const eventsBeforeRoleChange = await db.auditEvent.count({ where: { action: 'user.updated', targetId: id } });
 
       const out = await withStoreFailure('models', ['auditEvent'], () =>
         request(app).patch(`/api/v1/users/${id}`).set('Authorization', adminAuth).send({ role: 'SuperAdmin' }));
@@ -610,10 +626,13 @@ describe('a security-relevant mutation never commits without its durable audit',
       // is what is asserted.
       const after = await db.user.findUnique({ where: { id } });
       expect(after.role, 'a demotion committed with no event is the unbacked claim this closes').toBe('Viewer');
-      expect(await db.auditEvent.count({ where: { action: 'user.updated', targetId: id } })).toBe(0);
+      expect(
+        await db.auditEvent.count({ where: { action: 'user.updated', targetId: id } }),
+        'the role change committed without an event naming it',
+      ).toBe(eventsBeforeRoleChange);
     } finally {
       await db.user.deleteMany({ where: { id } }).catch(() => {});
-      await db.auditEvent.deleteMany({ where: { targetId: id } }).catch(() => {});
+      // The `user.updated` event stays: see the note above.
     }
   }, 60000);
 
@@ -629,7 +648,11 @@ describe('a security-relevant mutation never commits without its durable audit',
       expect(ok.status, `control run answered ${ok.status} ${JSON.stringify(ok.body)}`).toBe(200);
       expect(await db.user.findUnique({ where: { id: controlId } }), 'the control run did not delete the account, so the rollback proves nothing').toBeNull();
       expect(await db.auditEvent.count({ where: { action: 'user.deleted', targetId: controlId } }), 'the control run left no event, so the rollback proves nothing').toBe(1);
-      await db.auditEvent.deleteMany({ where: { action: 'user.deleted', targetId: controlId } });
+      // BE-055: no delete here. The assertion below counts events for the
+      // VICTIM's id, which never had a `user.deleted` event at all, so the old
+      // `deleteMany({targetId: controlId})` was removing a row from the middle
+      // of the hash chain to satisfy nothing. The control's event stays.
+      const victimEventsBefore = await db.auditEvent.count({ where: { action: 'user.deleted', targetId: id } });
 
       const out = await withStoreFailure('models', ['auditEvent'], () =>
         request(app).delete(`/api/v1/users/${id}`).set('Authorization', adminAuth));
@@ -638,10 +661,13 @@ describe('a security-relevant mutation never commits without its durable audit',
       // The row is gone and the event is the ONLY durable answer to "who removed
       // this account", so losing it is unrecoverable. Assert the row survives.
       expect(await db.user.findUnique({ where: { id } }), 'the account was destroyed with no record of who destroyed it').toBeTruthy();
-      expect(await db.auditEvent.count({ where: { action: 'user.deleted', targetId: id } })).toBe(0);
+      expect(
+        await db.auditEvent.count({ where: { action: 'user.deleted', targetId: id } }),
+        'the account was removed with no event naming who removed it',
+      ).toBe(victimEventsBefore);
     } finally {
       await db.user.deleteMany({ where: { id: { in: [id, controlId] } } }).catch(() => {});
-      await db.auditEvent.deleteMany({ where: { action: 'user.deleted', targetId: { in: [id, controlId] } } }).catch(() => {});
+      // The `user.deleted` events stay: see the note above.
     }
   }, 60000);
 
@@ -654,7 +680,8 @@ describe('a security-relevant mutation never commits without its durable audit',
     expect(controlScanId, 'the control run created no scan, so the rollback proves nothing').toBeTruthy();
     expect(await db.auditEvent.count({ where: { action: 'scan.requested', targetId: controlScanId } }), 'the control run left no event, so the rollback proves nothing').toBe(1);
     await db.scan.deleteMany({ where: { id: controlScanId } });
-    await db.auditEvent.deleteMany({ where: { action: 'scan.requested', targetId: controlScanId } });
+    // BE-055: the control's `scan.requested` event stays. Nothing below counted
+    // it, so deleting it only removed a row from the middle of the hash chain.
 
     const before = await db.scan.count({ where: { deviceId } });
     const out = await withStoreFailure('models', ['auditEvent'], () =>
@@ -678,7 +705,18 @@ describe('a security-relevant mutation never commits without its durable audit',
       expect(controlId, 'the control run filed no exception, so the rollback proves nothing').toBeTruthy();
       expect(await db.auditEvent.count({ where: { action: 'lifecycle.exception_created', targetId: controlId } }), 'the control run left no event, so the rollback proves nothing').toBe(1);
       await db.eolException.deleteMany({ where: { id: controlId } });
-      await db.auditEvent.deleteMany({ where: { action: 'lifecycle.exception_created', targetId: controlId } });
+      // BE-055: the control's `lifecycle.exception_created` event stays, and the
+      // negative case below compares counts instead of re-reading a deleted
+      // baseline. Two defects meet here and both are fixed by the same change:
+      //  - the old `deleteMany({targetId: controlId})` removed a row from the
+      //    middle of the hash chain, which is the tamper `GET /audit/verify`
+      //    reports — for every suite that ran afterwards, unattributably;
+      //  - the old assertion counted events on `targetId: eolDevice.id`, but
+      //    the route stamps the EXCEPTION id onto this action, so that count
+      //    was 0 whether or not the boundary leaked. It could not fail.
+      // The delta form is strictly stronger: it also catches a duplicate event,
+      // which a `=== 0` assertion can be made to pass by deleting.
+      const eventsBeforeDenied = await db.auditEvent.count({ where: { action: 'lifecycle.exception_created', targetId: controlId } });
 
       const out = await withStoreFailure('models', ['auditEvent'], () =>
         request(app).post('/api/v1/lifecycle/exceptions').set('Authorization', opAuth).send(body));
@@ -687,11 +725,14 @@ describe('a security-relevant mutation never commits without its durable audit',
       // The row. An accepted-risk exception with no event is a signed-for risk
       // nobody can attribute.
       expect(await db.eolException.findUnique({ where: { deviceId: eolDevice.id } }), 'a risk acceptance was filed with no record of who signed for it').toBeNull();
-      expect(await db.auditEvent.count({ where: { action: 'lifecycle.exception_created', targetId: eolDevice.id } })).toBe(0);
+      expect(
+        await db.auditEvent.count({ where: { action: 'lifecycle.exception_created', targetId: controlId } }),
+        'a risk acceptance was filed with no event naming it',
+      ).toBe(eventsBeforeDenied);
     } finally {
       await db.eolException.deleteMany({ where: { deviceId: eolDevice.id } }).catch(() => {});
       await db.device.deleteMany({ where: { id: eolDevice.id } }).catch(() => {});
-      await db.auditEvent.deleteMany({ where: { targetId: { startsWith: 'dev_be013eol_' } } }).catch(() => {});
+      // The `lifecycle.exception_created` event stays: see the note above.
     }
   }, 60000);
 
@@ -717,7 +758,14 @@ describe('a security-relevant mutation never commits without its durable audit',
       const rewound: any = await db.eolException.findUnique({ where: { id: exceptionId } });
       const approvals = JSON.parse(rewound.approvalsJson || '[]');
       await db.eolException.update({ where: { id: exceptionId }, data: { approvalsJson: JSON.stringify(approvals.slice(0, 1)) } });
-      await db.auditEvent.deleteMany({ where: { action: 'lifecycle.exception_approved', targetId: exceptionId } });
+      // BE-055: no delete here. The old
+      // `deleteMany({action:'lifecycle.exception_approved', targetId: exceptionId})`
+      // made the assertion below read `=== 0`, but it removed a row from the
+      // middle of the hash chain to do it — so a leak would have been able to
+      // hide behind a delete, and every later suite's `/audit/verify` went red
+      // with no evidence of which suite did it. The delta form catches the leak
+      // AND a duplicate.
+      const eventsBeforeDenied = await db.auditEvent.count({ where: { action: 'lifecycle.exception_approved', targetId: exceptionId } });
 
       const out = await withStoreFailure('models', ['auditEvent'], () =>
         request(app).post(`/api/v1/lifecycle/exceptions/${exceptionId}/approve`).set('Authorization', secondAuth).send({}));
@@ -726,12 +774,16 @@ describe('a security-relevant mutation never commits without its durable audit',
       const after: any = await db.eolException.findUnique({ where: { id: exceptionId } });
       const afterApprovals = JSON.parse(after.approvalsJson || '[]');
       expect(afterApprovals.length, 'an approval vote was cast with no event naming who cast it').toBe(1);
-      expect(await db.auditEvent.count({ where: { action: 'lifecycle.exception_approved', targetId: exceptionId } })).toBe(0);
+      expect(
+        await db.auditEvent.count({ where: { action: 'lifecycle.exception_approved', targetId: exceptionId } }),
+        'an approval vote was cast with no event naming who cast it',
+      ).toBe(eventsBeforeDenied);
     } finally {
       await db.eolException.deleteMany({ where: { deviceId: eolDevice.id } }).catch(() => {});
       await db.device.deleteMany({ where: { id: eolDevice.id } }).catch(() => {});
       await db.user.deleteMany({ where: { id: 'be013-second-approver' } }).catch(() => {});
-      await db.auditEvent.deleteMany({ where: { targetId: { startsWith: 'dev_be013ap_' } } }).catch(() => {});
+      // The `lifecycle.exception_created` / `lifecycle.exception_approved`
+      // events stay: see the note above.
     }
   }, 60000);
 
@@ -745,7 +797,9 @@ describe('a security-relevant mutation never commits without its durable audit',
     expect(controlTaskId, `the control run queued no task: ${JSON.stringify(ok.body)}`).toBeTruthy();
     expect(await db.auditEvent.count({ where: { action: 'remediation.created', targetId: controlTaskId } }), 'the control run left no per-task event, so the rollback proves nothing').toBe(1);
     await db.remediationTask.deleteMany({ where: { id: controlTaskId } });
-    await db.auditEvent.deleteMany({ where: { action: 'remediation.created', targetId: controlTaskId } });
+    // BE-055: the control's per-task event stays. The assertion below counts
+    // `remediationTask` rows, not audit rows, so this delete served nothing
+    // except removing a row from the middle of the hash chain.
 
     const before = await db.remediationTask.count({ where: { findingId } });
     const out = await withStoreFailure('models', ['auditEvent'], () =>
@@ -1441,7 +1495,13 @@ describe('appendAudit never redirects a failed durable append into the memory ch
   it('a configured database answers a retryable failure and counts the loss', async () => {
     const mod: any = await import('../modules/audit/routes.js');
     mod.__resetAuditDegradedForTests();
-    const before = await db.auditEvent.count();
+    // BE-055: scoped to THIS probe's action, not the whole table. A table-wide
+    // count is a load-dependent assertion — any event another suite or a
+    // background worker appends between the two reads moves it, which is the
+    // same intermittency class as the chain break, in a smaller costume. The
+    // scoped form says exactly what this test means: this probe's event is not
+    // in the ledger.
+    const before = await db.auditEvent.count({ where: { action: 't8.degraded_probe' } });
     const out = await withStoreFailure('models', ['auditEvent'], async () => {
       const thrown = await mod.appendAudit({ action: 't8.degraded_probe', targetType: 'test', targetId: 't8' }).then(
         () => null,
@@ -1452,7 +1512,7 @@ describe('appendAudit never redirects a failed durable append into the memory ch
     expect(out.result.thrown, 'a failed durable append must be visible to its caller').toBeTruthy();
     expect(out.result.thrown.code).toBe('DB_UNAVAILABLE');
     expect(out.result.thrown.status).toBe(503);
-    expect(await db.auditEvent.count()).toBe(before);
+    expect(await db.auditEvent.count({ where: { action: 't8.degraded_probe' } }), 'a failed durable append reached the ledger anyway').toBe(before);
     const state = mod.auditDegradedState();
     expect(state.degraded, 'the degraded state must be exposed, not silent').toBe(true);
     expect(state.durableFailures).toBeGreaterThan(0);
