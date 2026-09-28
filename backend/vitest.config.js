@@ -22,7 +22,16 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     fileParallelism: false,
-    globalSetup: "./tests/global-setup-isolated-db.mjs",
+    // ORDER MATTERS. The sweep runs FIRST so that per-run test databases abandoned by earlier
+    // runs (one per VMR_TEST_DB=<name> invocation, 106 files / 368 MB measured on this checkout)
+    // are gone before anything else touches the directory; it can never take a database a run in
+    // flight is using, because it decides from mtime age and not from the name it recognises.
+    // See tests/global-setup-sweep-test-dbs.ts, and tests/msu-mirror-reaper.mjs, which reaps the
+    // same class of leak for MSU mirrors from the second entry.
+    globalSetup: [
+      "./tests/global-setup-sweep-test-dbs.ts",
+      "./tests/global-setup-isolated-db.mjs",
+    ],
     // Test-only Prisma middleware emulating the writers' index stamping for
     // direct-DB seeds (tests/setup-index-stamp.ts). Never loaded by the
     // running server.

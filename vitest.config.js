@@ -12,7 +12,15 @@ export default defineConfig({
     // input and suite fixtures never write to the live database. Relative
     // SQLite paths resolve against backend/prisma (schema location), so this is
     // cwd-independent. See backend/tests/provision-isolated-db.mjs.
-    globalSetup: "./backend/tests/global-setup-isolated-db.mjs",
+    // Array form, sweep FIRST. Every entry must have a DEFAULT export: vitest 4.1.11 rejects a
+    // globalSetup module that only named-exports `setup` with `invalid globalSetup file` and
+    // aborts the run, which was measured rather than assumed. Teardowns returned from every
+    // entry's default export do run, so the provisioning teardown below is unaffected.
+    // See backend/tests/global-setup-sweep-test-dbs.ts.
+    globalSetup: [
+      "./backend/tests/global-setup-sweep-test-dbs.ts",
+      "./backend/tests/global-setup-isolated-db.mjs",
+    ],
     // NOTE: no setupFiles here by design — backend/tests/setup-index-stamp.ts
     // is a backend Prisma shim (backend/vitest.config.js loads it). Loading it
     // from the ROOT config would force backend Prisma state into frontend
