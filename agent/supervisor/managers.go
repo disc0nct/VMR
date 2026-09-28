@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -438,6 +437,12 @@ func installChocoFromServer(dataDir, nupkgPath string) error {
 		return fmt.Errorf("choco nupkg unreadable: %v", err)
 	}
 	defer zr.Close()
+	// AG-012: the same bounded accounting the tar and public-zip paths use.
+	// This loop used to swallow every error AND copy without a limit, so a
+	// validly hashed nupkg could fill the boot volume on a Win7 host and the
+	// only symptom would be a chocolatey install that failed for no stated
+	// reason.
+	expansion := &archiveExpansion{budget: defaultArchiveBudget}
 	for _, f := range zr.File {
 		// Zip-slip guard: every entry must stay inside the staging dir.
 		dest := filepath.Join(stageDir, filepath.FromSlash(f.Name))
@@ -448,19 +453,26 @@ func installChocoFromServer(dataDir, nupkgPath string) error {
 			_ = os.MkdirAll(dest, 0755)
 			continue
 		}
+		if f.UncompressedSize64 > uint64(defaultArchiveBudget.MaxFileBytes) {
+			return refuse("one nupkg entry", int64(f.UncompressedSize64), defaultArchiveBudget.MaxFileBytes)
+		}
 		_ = os.MkdirAll(filepath.Dir(dest), 0755)
 		rc, err := f.Open()
 		if err != nil {
-			continue
+			return fmt.Errorf("nupkg entry %s unreadable: %v", f.Name, err)
 		}
 		out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
 			rc.Close()
-			continue
+			return fmt.Errorf("nupkg entry %s unwritable: %v", f.Name, err)
 		}
-		_, _ = io.Copy(out, rc)
+		_, copyErr := expansion.copyEntry(out, rc)
 		out.Close()
 		rc.Close()
+		if copyErr != nil {
+			os.Remove(dest)
+			return fmt.Errorf("nupkg %s not expanded: %w", filepath.Base(nupkgPath), copyErr)
+		}
 	}
 	installScript := filepath.Join(stageDir, "tools", "chocolateyInstall.ps1")
 	if _, err := os.Stat(installScript); err != nil {

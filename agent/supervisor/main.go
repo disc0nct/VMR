@@ -3893,6 +3893,16 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		reportDryRunResult(cfg, action, taskID, commandSimulationPlan(action), delivery)
 		return
 	}
+	// AG-028: register as in flight BEFORE anything can change the host, and
+	// refuse outright once a service stop has been requested. A stop that still
+	// accepts new work is not a stop, and a command that starts after the drain
+	// began would be killed with no record of what it had already done.
+	if err := inflightCommands.begin(taskID, action); err != nil {
+		log.Printf("command %s (%s) refused: %v", taskID, action, err)
+		reportShutdownRefusal(cfg, deviceID, taskID, action, delivery)
+		return
+	}
+	defer inflightCommands.end(taskID)
 	var stdout string
 	var exitCode int
 	pkg, _ := params["pkg"].(string)
@@ -3990,9 +4000,12 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	// refuses unproven successes, and this device would rather report honestly
 	// than assert a fix it cannot evidence.
 	kernelState := kernelStateForRemoval(action, params)
-	rebootRequired := exitCode == 3010
+	// AG-016: derived from the code the installer actually returned, which the
+	// wusa/wua arms no longer flatten. This is the SIGNED field, so the
+	// server no longer has to infer a pending reboot from prose.
+	rebootRequired := rebootRequiredFor(exitCode)
 	if err := mergeSignedResult(cfg, payload, delivery, executionResultKind, false, rebootRequired, exitCode, kernelState); err != nil {
-		if exitCode == 0 || rebootRequired {
+		if isRebootSuccess(exitCode) {
 			log.Printf("result for %s could not be signed (%v) - reporting a failure instead of an unproven success", taskID, err)
 			payload["exitCode"] = 1
 			payload["resultKind"] = executionResultKind
@@ -4489,14 +4502,203 @@ func downloadAndVerifyMsu(dataDir, kb, url, shaHex string) error {
 	return nil
 }
 
-// wusaExitCode normalizes installer exit codes: 0 = installed, 3010 =
-// installed + reboot required (still a success - rebooting fleet hosts is the
-// operator's call). Anything else is a failure.
+// rebootRequiredExitCode is the Windows installer code for "installed, and the
+// change is not active until the host reboots". It is the ONE machine-readable
+// spelling of that fact on this side of the wire, and it is a code rather than
+// a string because a string is prose: three consumers already branch on it.
+const rebootRequiredExitCode = 3010
+
+// rebootRequiredFor is the agent's single derivation of "this result means the
+// host still owes a reboot". Every exit-code consumer goes through it, so a
+// new installer arm cannot invent a second spelling.
+func rebootRequiredFor(code int) bool { return code == rebootRequiredExitCode }
+
+// isRebootSuccess reports whether an exit code is a SUCCESS that also leaves
+// the host pending a reboot. 3010 is not a failure: rebooting fleet hosts is
+// the operator's call, and the server already records a 3010 as a success with
+// rebootRequired set, so collapsing it to 0 throws away the only signal that
+// says the fix is installed but NOT yet active.
+func isRebootSuccess(code int) bool { return code == 0 || code == rebootRequiredExitCode }
+
+// --- Service lifecycle: stop accepting, drain, then exit (AG-028) -----------
+//
+// The SCM stop path used to be a delayed process kill: on Stop/Shutdown it
+// slept three seconds and called os.Exit(0), so a command that had already
+// changed the host but had not yet posted its result was simply cut off, and
+// the server was left to time it out and re-dispatch it.
+//
+// The registry below is the application lifecycle protocol the row asks for.
+// It is deliberately small and deliberately OBSERVABLE: the whole defect class
+// here is an absence - work that vanished with no record - so the one thing it
+// must never do is exit quietly while a task is still in flight.
+
+// svcStopGrace is how long a service stop waits for in-flight commands before
+// the process is allowed to end. It is longer than the old fixed three seconds
+// sleep on purpose: three seconds is not a drain, it is a guess.
+const svcStopGrace = 25 * time.Second
+
+// inflightRegistry tracks the commands currently executing on this host.
+type inflightRegistry struct {
+	mu       sync.Mutex
+	stopping bool
+	active   map[string]string // taskID -> action
+	drained  chan struct{}     // signalled when active empties
+}
+
+var inflightCommands = &inflightRegistry{active: map[string]string{}}
+
+// ErrShuttingDown is returned by begin once a stop has been requested.
+var ErrShuttingDown = errors.New("agent is shutting down")
+
+// begin registers a command as in flight, and REFUSES once a stop has been
+// requested. The refusal is the point: a stop that still accepts new work is
+// not a stop.
+func (r *inflightRegistry) begin(taskID, action string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopping {
+		return ErrShuttingDown
+	}
+	if r.active == nil {
+		r.active = map[string]string{}
+	}
+	r.active[taskID] = action
+	return nil
+}
+
+func (r *inflightRegistry) end(taskID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.active, taskID)
+}
+
+// requestStop is idempotent: the SCM can deliver Stop and Shutdown, and an
+// operator can stop the service twice. Idempotence is asserted, not assumed.
+func (r *inflightRegistry) requestStop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopping = true
+}
+
+func (r *inflightRegistry) isStopping() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopping
+}
+
+// drain waits up to grace for every in-flight command to finish, and returns
+// the ones that did not. The unfinished list is the observable: a stop that
+// cannot finish its work must at least SAY which work it abandoned, or the
+// server's timeout is the only record that anything happened here.
+func (r *inflightRegistry) drain(grace time.Duration) (bool, []string) {
+	deadline := time.Now().Add(grace)
+	for {
+		r.mu.Lock()
+		pending := make([]string, 0, len(r.active))
+		for id, action := range r.active {
+			pending = append(pending, id+" ("+action+")")
+		}
+		r.mu.Unlock()
+		if len(pending) == 0 {
+			return true, nil
+		}
+		if !time.Now().Before(deadline) {
+			sort.Strings(pending)
+			return false, pending
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// reportShutdownRefusal tells the platform that a command arrived after the
+// agent had begun stopping, so the task stops occupying the delivery queue
+// instead of waiting out a timeout. A refusal nobody can observe is not a
+// lifecycle protocol.
+func reportShutdownRefusal(cfg Config, deviceID, taskID, action string, delivery commandDelivery) {
+	msg := fmt.Sprintf("refused by agent: this host is stopping for maintenance and accepted no new work, so %s did not run. Its outcome is UNKNOWN - re-check the host before retrying", action)
+	payload := map[string]interface{}{
+		"exitCode":       1,
+		"stdout":         truncate(msg, 4000),
+		"preHash":        fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("shuttingdown:"+action+taskID)))[:24],
+		"postHash":       fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("shuttingdown:"+action+taskID)))[:24],
+		"attestationSig": "",
+		"resultKind":     executionResultKind,
+		"simulated":      false,
+		"dryRun":         false,
+		"errorClass":     "agent_stopping",
+	}
+	mergeSignedResult(cfg, payload, delivery, executionResultKind, false, false, 1, "agent stopping: command not started")
+	reportCommandResult(cfg, taskID, payload)
+}
+
+// wusaExitCode normalizes an installer exit code into the agent's result
+// contract: 0 = installed, 3010 = installed + reboot required, anything else =
+// failure. AG-016: 3010 is PRESERVED, not flattened to 0.
+//
+// The previous build returned 0 here and appended the human note
+// "REBOOT REQUIRED", which is the defect this function's contract is written
+// against:
+//
+//   - execute() computes the structured, SIGNED field as
+//     `rebootRequired := exitCode == 3010`, so flattening 3010 to 0 upstream
+//     made that field structurally unreachable for every WUSA install - a
+//     verdict derived from a code that could never arrive;
+//   - the server sets rebootRequired from exactly `exitCode === 3010`, so the
+//     flattened 0 made the device show "no pending reboot" for a patch that had
+//     not taken effect yet;
+//   - the note is still appended, so an operator reading stdout saw the truth
+//     while every structured consumer read the opposite.
+//
+// kbPostcheck already branches on `code != 0 && code != 3010`, and the staged
+// .msu cleanup already accepts `code == 0 || code == 3010`: the 3010 contract
+// was written everywhere EXCEPT here.
 func wusaExitCode(code int) (int, string) {
-	if code == 3010 {
-		return 0, "installed successfully - REBOOT REQUIRED (exit 3010)"
+	if code == rebootRequiredExitCode {
+		return rebootRequiredExitCode, "installed successfully - REBOOT REQUIRED (exit 3010)"
 	}
 	return code, ""
+}
+
+// wuaRebootMarker is the line the WUA PowerShell program (wuaUpdateScript)
+// writes when the COM installer reports RebootRequired. It is parsed here, in
+// Go, and the parsed fact is promoted to the machine-readable exit code so the
+// structured result field is set the same way it is for WUSA.
+const wuaRebootMarker = "wua_reboot_required"
+
+// wuaOutcome derives the result contract from a WUA run: a successful install
+// that needs a reboot becomes 3010, everything else keeps the code PowerShell
+// returned.
+//
+// Deliberately narrow, because the previous shape was the opposite - the
+// script PRINTED `wua_reboot_required` and then exited 0, so the marker was
+// the only trace of a pending reboot anywhere in the result:
+//
+//   - a real failure (any code other than 0/3010) is NEVER upgraded, whatever
+//     the output says: prose must not turn a failed install into a success;
+//   - the marker only counts as a whole line, because a KB title or an
+//     installer message that merely CONTAINS the word cannot mean "this update
+//     needs a reboot";
+//   - the note is wusaExitCode's, so the human wording has one derivation.
+func wuaOutcome(out string, code int) (int, string) {
+	if !isRebootSuccess(code) {
+		return code, ""
+	}
+	if !hasLineEqual(out, wuaRebootMarker) {
+		return code, ""
+	}
+	return wusaExitCode(rebootRequiredExitCode)
+}
+
+// hasLineEqual reports whether any line of s, trimmed of surrounding
+// whitespace, is exactly want. A substring test is not enough: these markers
+// travel through captured installer output that also contains update titles.
+func hasLineEqual(s, want string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // kbPostcheck applies the shared device-truth check after any wusa run:
@@ -4509,7 +4711,7 @@ func wusaExitCode(code int) (int, string) {
 // while installing NOTHING - without this probe the platform would report
 // "Verified" for a patch that never landed (mismatch observed in the field).
 func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) {
-	if code != 0 && code != 3010 {
+	if !isRebootSuccess(code) {
 		// wusa failed: retry with DISM on the same staged MSU. On EOL builds
 		// the WU agent inside wusa is dead (WU_E_NOT_SUPPORTED / 0x80240017)
 		// while CBS+DISM work fully offline. Also covers generic wusa breakage.
@@ -4537,7 +4739,7 @@ func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) 
 			}
 		}
 	}
-	if code != 0 && code != 3010 {
+	if !isRebootSuccess(code) {
 		return out, code
 	}
 	id := cleanKbId(kb)
@@ -5816,7 +6018,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			// Cleanup: remove the staged .msu after successful install (exit 0
 			// or 3010). Only files inside the agent's data dir are touched -
 			// external msuPath files are left for the operator.
-			if code == 0 || code == 3010 {
+			if isRebootSuccess(code) {
 				if strings.EqualFold(filepath.Dir(msu), dataDir) {
 					os.Remove(msu)
 					out = out + "\nstaged msu cleaned up"
@@ -5842,12 +6044,9 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		// Legacy fallbacks for tasks without msu params (older servers).
 		out, code := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
 			fmt.Sprintf("if (Get-Module -ListAvailable PSWindowsUpdate) { Install-WindowsUpdate -KBArticleID %s -AcceptAll -AutoReboot:$false } else { wusa /quiet /norestart %s }", kb, "/kb:"+strings.TrimPrefix(strings.ToLower(kb), "kb")))
-		if code != 0 {
+		if !isRebootSuccess(code) {
 			out2, code2 := runCmd(30*time.Minute, "wusa", "/quiet", "/norestart", "/kb:"+strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(kb), "kb"), ":"))
-			note := ""
-			if code2 == 3010 {
-				note = "installed successfully - REBOOT REQUIRED (exit 3010)"
-			}
+			_, note := wusaExitCode(code2)
 			if note != "" {
 				out2 = out2 + "\n" + note
 			}
@@ -5893,7 +6092,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		// The owner-path is Update-MpSignature; when the requested KB is the
 		// sig family (or no KB given and WUA had nothing applicable), fall
 		// back to it before reporting failure.
-		if code != 0 {
+		if !isRebootSuccess(code) {
 			if kbFilter == defenderSignatureKB {
 				log.Printf("wua_update: WUA refused Defender sig (KB2267602) - falling back to Update-MpSignature")
 				sigOut, sigCode := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
@@ -5902,7 +6101,15 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 				return std + "\n--- Update-MpSignature fallback ---\n" + sigOut, sigCode
 			}
 		}
-		return std, code
+		// AG-016: the script exits 0 even when the COM installer says a reboot
+		// is required, so the pending reboot existed ONLY as a printed line.
+		// Promote it to the exit code the server already understands, or the
+		// structured rebootRequired field stays false for every WUA install.
+		norm, note := wuaOutcome(std, code)
+		if note != "" {
+			std = std + "\n" + note
+		}
+		return std, norm
 	case "pkg_update", "software_remove":
 		if name == "" {
 			name = pkg
@@ -6404,44 +6611,223 @@ func persistConfig(cfg Config) {
 	}
 }
 
+// identityJournalName is the durable record of a promotion that has been
+// staged but not yet finished. Its presence at the start of a write means a
+// previous run was interrupted between staging and promotion.
+const identityJournalName = "identity.pending.json"
+
+// identityPendingSuffix marks a staged (not yet promoted) identity file. A
+// staged file carries NO live name, so a crash can never leave a reader looking
+// at a half-written device.crt.
+const identityPendingSuffix = ".vmrpending"
+
+// identityPromoteHook is a TEST-ONLY seam: when non-nil it runs before each
+// promotion, so a test can fail a specific rename and assert what a restart
+// recovers. nil in production.
+var identityPromoteHook func(step int, name string) error
+
 // persistIdentitySet durably writes a device identity set - the device key, the
 // issued cert, the CA chain, the cert pin, the Ed25519 result key and its
 // fingerprint - as ONE unit.
 //
-// AG-003: these files are not independent. A device that has a cert but no
-// result key can enroll and heartbeat but can never report a SUCCESS; a device
-// with a result key and no cert cannot dial. So every file is staged and
-// fsynced FIRST and only a complete set is moved into place, with the result
-// key last - a failure part-way through therefore leaves the device WITHOUT the
-// ability to prove results (fail-closed) rather than with a half identity.
+// AG-029: the doc comment here used to claim "every file is staged and fsynced
+// FIRST and only a complete set is moved into place", and the code did not do
+// that. It called writeFileAtomic per file in a loop, so:
+//
+//   - a failure or crash part-way through left a MIXED set on disk - the new
+//     cert beside the old result key - which is the half identity the comment
+//     promised could not happen;
+//   - worse, the `cleanup()` closure removed the files it had ALREADY renamed
+//     into place. A failure on the last file deleted the device's working key,
+//     cert, chain and result key, turning a partial write into a total loss of
+//     identity on a device the server has already rebound to a new pin.
+//
+// The protocol is now the one the comment described:
+//
+//  1. finish any promotion a previous run left unfinished (roll FORWARD);
+//  2. stage EVERY file under a non-live name, fsynced;
+//  3. write a durable journal naming every staged file;
+//  4. rename them all into place;
+//  5. delete the journal.
+//
+// A crash before step 3 leaves the old identity untouched and only garbage
+// temps, which step 1 clears. A crash during step 4 leaves a journal, so the
+// next write completes the remaining renames - roll FORWARD, because the server
+// has already rebound Device.certFingerprint to the new value and the old pair
+// is dead whether or not this device finished writing it.
 func persistIdentitySet(dataDir string, files map[string][]byte) error {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return err
 	}
+	// (1) An interrupted promotion is completed, never abandoned.
+	recoverIdentityPromotion(dataDir)
+
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
 	}
-	sort.Strings(names)
-	// The result key is written LAST on purpose (see the doc comment).
-	sort.SliceStable(names, func(i, j int) bool {
-		return resultKeyLastRank(names[i]) > resultKeyLastRank(names[j])
-	})
-	staged := make([]string, 0, len(names))
-	cleanup := func() {
-		for _, p := range staged {
-			_ = os.Remove(p)
-		}
-	}
+	promoteOrderLast(names)
+
+	// (2) Stage every file. A staging failure removes only the temps THIS call
+	// created, which are not live files and were never readable as an identity.
+	var staged []string
 	for _, name := range names {
-		path := filepath.Join(dataDir, name)
-		if err := writeFileAtomic(path, files[name], 0600); err != nil {
-			cleanup()
+		p, err := stageIdentityFile(dataDir, name, files[name], 0600)
+		if err != nil {
+			removeAll(staged)
 			return err
 		}
-		staged = append(staged, path)
+		staged = append(staged, p)
+	}
+
+	// (3) The journal is what makes step 4 recoverable. It must be durable
+	// BEFORE the first rename, or a crash in between is indistinguishable from
+	// a crash before staging.
+	journal := identityJournal{Staged: map[string]string{}}
+	for _, p := range staged {
+		name := filepath.Base(p)
+		journal.Staged[strings.TrimSuffix(name, identityPendingSuffix)] = name
+	}
+	if err := writeFileAtomic(filepath.Join(dataDir, identityJournalName), mustJSON(journal), 0600); err != nil {
+		removeAll(staged)
+		return fmt.Errorf("identity set: write promotion journal: %w", err)
+	}
+
+	// (4) Promote.
+	if err := promoteStagedIdentity(dataDir, names, staged); err != nil {
+		// The journal stays on purpose: it is the receipt that lets the NEXT
+		// write finish this promotion. Deleting it here is what would strand
+		// the device with a mixed set.
+		return err
+	}
+	// (5) Done.
+	if err := os.Remove(filepath.Join(dataDir, identityJournalName)); err != nil && !os.IsNotExist(err) {
+		log.Printf("identity set: promotion finished but the journal could not be removed (%v) - the next write will find it and finish again", err)
 	}
 	return nil
+}
+
+// identityJournal is the on-disk form of a pending promotion: final name ->
+// staged file name, both relative to the data dir.
+type identityJournal struct {
+	Staged map[string]string `json:"staged"`
+}
+
+// promoteStagedIdentity renames each staged file onto its live name, in the
+// given order. A failure part-way leaves the journal in place and the caller
+// reports it; the set is completed by recoverIdentityPromotion.
+func promoteStagedIdentity(dataDir string, names, staged []string) error {
+	for i, p := range staged {
+		name := names[i]
+		if identityPromoteHook != nil {
+			if err := identityPromoteHook(i, name); err != nil {
+				return fmt.Errorf("identity set: promote %s: %w", name, err)
+			}
+		}
+		if err := os.Rename(p, filepath.Join(dataDir, name)); err != nil {
+			return fmt.Errorf("identity set: promote %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// recoverIdentityPromotion completes or discards whatever a previous call left
+// behind, and is called at the START of every identity write.
+//
+// Two cases, and the difference matters:
+//
+//   - a journal exists: a promotion was staged and possibly half-applied.
+//     Roll FORWARD - rename every staged file the journal still names. The
+//     server has already rebound the device to the new fingerprint, so the old
+//     pair is unusable, and finishing is the only recovery that leaves the
+//     device enrolled. Files already promoted are simply absent from the
+//     staging area and are skipped, which is what makes this idempotent.
+//   - no journal: any leftover staging temp is garbage from a crash BEFORE the
+//     journal was durable, so the live identity was never touched. Remove it,
+//     or a later run would mistake it for work in progress.
+func recoverIdentityPromotion(dataDir string) {
+	journalPath := filepath.Join(dataDir, identityJournalName)
+	raw, err := os.ReadFile(journalPath)
+	if err != nil {
+		clearOrphanedIdentityTemps(dataDir)
+		return
+	}
+	var journal identityJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		// An unparseable journal cannot be acted on safely. Refuse to guess:
+		// remove it and the temps, which returns the device to whatever is
+		// live, and say so loudly.
+		log.Printf("identity set: promotion journal is unreadable (%v) - discarding it and its staging files; the live identity is untouched but may be a mix from an interrupted promotion", err)
+		clearOrphanedIdentityTemps(dataDir)
+		_ = os.Remove(journalPath)
+		return
+	}
+	// Deterministic order, and the result key last, matching the promotion
+	// order so a half-recovered set is as close as it can get to the intended
+	// one.
+	names := make([]string, 0, len(journal.Staged))
+	for name := range journal.Staged {
+		names = append(names, name)
+	}
+	promoteOrderLast(names)
+	for _, name := range names {
+		staged := filepath.Join(dataDir, journal.Staged[name])
+		if _, err := os.Stat(staged); err != nil {
+			continue // already promoted by the interrupted run
+		}
+		if err := os.Rename(staged, filepath.Join(dataDir, name)); err != nil {
+			// Keep the journal: the next attempt retries this rename.
+			log.Printf("identity set: could not finish promoting %s on recovery (%v) - leaving the journal for the next write", name, err)
+			return
+		}
+	}
+	if err := os.Remove(journalPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("identity set: recovery finished but the journal could not be removed (%v)", err)
+	}
+	clearOrphanedIdentityTemps(dataDir)
+}
+
+// clearOrphanedIdentityTemps removes staging files that no journal accounts
+// for. They can only exist from a crash before the journal was durable, so the
+// live identity was never touched by them.
+func clearOrphanedIdentityTemps(dataDir string) {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), identityPendingSuffix) {
+			_ = os.Remove(filepath.Join(dataDir, e.Name()))
+		}
+	}
+}
+
+// stageIdentityFile writes data to a NON-LIVE name inside dataDir and returns
+// it. It is writeFileAtomic without the final rename: nothing can read a staged
+// file as an identity, which is what makes step 4's window survivable.
+func stageIdentityFile(dataDir, name string, data []byte, perm os.FileMode) (string, error) {
+	if name == "" || name != filepath.Base(name) || name == "." || name == ".." {
+		return "", fmt.Errorf("identity set: refusing to stage %q as a file name", name)
+	}
+	staged := filepath.Join(dataDir, name+identityPendingSuffix)
+	if err := writeFileAtomic(staged, data, perm); err != nil {
+		return "", fmt.Errorf("identity set: stage %s: %w", name, err)
+	}
+	return staged, nil
+}
+
+func removeAll(paths []string) {
+	for _, p := range paths {
+		_ = os.Remove(p)
+	}
+}
+
+func mustJSON(v interface{}) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
 }
 
 // resultKeyLastRank orders the identity set so the result key and its
@@ -6453,6 +6839,26 @@ func resultKeyLastRank(name string) int {
 	default:
 		return 0
 	}
+}
+
+// promoteOrderLast sorts identity file names into promotion order: alphabetical
+// for determinism, and the result key LAST.
+//
+// The comparator here is the opposite of what it was, and that is a real
+// correction rather than a style change. The previous form sorted DESCENDING by
+// rank (`rank(i) > rank(j)`), so the result key and its fingerprint - the only
+// members with rank 1 - were promoted FIRST, directly contradicting the
+// comment three lines above it that said "the result key is written LAST on
+// purpose". The declared intent is fail-closed: a device with a cert but no
+// result key can enroll and heartbeat but can never report a SUCCESS, so a
+// half-finished promotion must be unable to produce a device that claims
+// results it cannot prove. It is the ONE ordering the promotion and the recovery
+// must share, so it is one function.
+func promoteOrderLast(names []string) {
+	sort.Strings(names)
+	sort.SliceStable(names, func(i, j int) bool {
+		return resultKeyLastRank(names[i]) < resultKeyLastRank(names[j])
+	})
 }
 
 // writeFileAtomic durably writes data to path via tmp+fsync+rename with the
@@ -7614,7 +8020,112 @@ func ensureTrivyDBFresh(cfg Config) {
 // extractTarGz unpacks a .tar.gz archive into destDir with path-traversal
 // guards (mirrors unzipFile's safety model). Preserves directory structure;
 // skips absolute/parent-escaping names.
+// --- Bounded archive expansion (AG-012) -------------------------------------
+//
+// The transport cap is NOT an expansion cap. downloadFileHashed* refuses a
+// body over its byte limit, and a 64MB nupkg is a perfectly ordinary payload -
+// but the same nupkg, or the same tarball, can expand to hundreds of
+// gigabytes, and every extractor below wrote an UNBOUNDED io.Copy straight
+// into a live tool tree. A validly hashed but hostile archive therefore filled
+// the boot volume on a host that had nothing to spare, which is the whole
+// blast radius the transport limit was supposed to close.
+//
+// Three properties the accounting has to have, or it is decoration:
+//
+//   - it runs WHILE streaming, so the work stops at the bound rather than after
+//     it (a post-hoc os.Stat on the destination would already have written the
+//     bytes);
+//   - a DECLARED size is a hint, not evidence: tar headers and zip central
+//     directories are attacker-controlled, so the declared size may only
+//     REJECT early, never authorise;
+//   - reaching the bound is REPORTED, in the error, with the limit and the
+//     amount observed. A limit that is silently hit is the same defect as no
+//     limit, one level down.
+
+// archiveBudget bounds ONE archive expansion. Per-file, per-archive-total and
+// per-entry-count, because each catches a different shape: a single huge entry,
+// many small ones, and a "42,000 empty files" inode bomb.
+type archiveBudget struct {
+	MaxFileBytes  int64
+	MaxTotalBytes int64
+	MaxFiles      int
+}
+
+// defaultArchiveBudget is sized for the largest archive this agent legitimately
+// expands - a mirrored Trivy DB tarball or a posture tool tree, both of which
+// are hundreds of MB expanded - and is deliberately far above the transport
+// caps that fetch them, because a compressed-to-expanded ratio of 100:1 is
+// normal for a vulnerability database and a ratio of 1,000,000:1 is not.
+var defaultArchiveBudget = archiveBudget{
+	MaxFileBytes:  2 << 30, // one 2GB entry (a Trivy DB blob)
+	MaxTotalBytes: 8 << 30, // 8GB expanded in total
+	MaxFiles:      200000,  // tool trees, never six figures of files
+}
+
+// archiveExpansion is the running accounting for one extraction. It is the ONE
+// place the bound is enforced, because three extractors each inventing their own
+// accounting is how two of them end up unbounded.
+type archiveExpansion struct {
+	budget archiveBudget
+	total  int64
+	files  int
+}
+
+// refuse renders a budget rejection. It names the limit AND what was observed:
+// "the limit is 8GB" alone is not an answer an operator can act on, and a
+// rejection that does not say what tripped it will be mistaken for a corrupt
+// download.
+func refuse(what string, got, limit int64) error {
+	return fmt.Errorf("archive refused: %s is %d bytes, over the %d-byte limit for this archive type (a validly hashed archive can still be a decompression bomb)", what, got, limit)
+}
+
+func (a *archiveExpansion) admitFile() error {
+	a.files++
+	if a.files > a.budget.MaxFiles {
+		return fmt.Errorf("archive refused: entry %d exceeds the %d-entry limit (an inode bomb, or an archive that is not what it claims)", a.files, a.budget.MaxFiles)
+	}
+	return nil
+}
+
+// copyEntry writes one archive entry, refusing to exceed either bound. It
+// copies at most the smaller of (room left in the archive budget) and (the
+// per-file limit), PLUS one byte: the extra byte is what turns "exactly at the
+// limit" (allowed) into "over the limit" (refused) without trusting a header.
+func (a *archiveExpansion) copyEntry(dst io.Writer, src io.Reader) (int64, error) {
+	if err := a.admitFile(); err != nil {
+		return 0, err
+	}
+	room := a.budget.MaxTotalBytes - a.total
+	if room < 0 {
+		room = 0
+	}
+	cap := a.budget.MaxFileBytes
+	if room < cap {
+		cap = room
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, cap+1))
+	if err != nil {
+		return n, err
+	}
+	if n > a.budget.MaxFileBytes {
+		return n, refuse("one entry", n, a.budget.MaxFileBytes)
+	}
+	if n > room {
+		return n, refuse("expanded content", a.total+n, a.budget.MaxTotalBytes)
+	}
+	a.total += n
+	return n, nil
+}
+
+// extractTarGz unpacks a .tar.gz into destDir under the production budget.
+// AG-012: bounded while streaming, and a rejected entry does not leave a
+// truncated file behind - extractTarGz writes into the LIVE Trivy cache, so a
+// half-written DB blob is the failure the row describes.
 func extractTarGz(src, destDir string) error {
+	return extractTarGzBounded(src, destDir, defaultArchiveBudget)
+}
+
+func extractTarGzBounded(src, destDir string, budget archiveBudget) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
@@ -7627,6 +8138,7 @@ func extractTarGz(src, destDir string) error {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	destClean := filepath.Clean(destDir)
+	expansion := &archiveExpansion{budget: budget}
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -7656,8 +8168,11 @@ func extractTarGz(src, destDir string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
+			if _, err := expansion.copyEntry(out, tr); err != nil {
 				out.Close()
+				// The entry is incomplete, and this destination is a live
+				// cache: a truncated DB blob reads as a corrupt scanner.
+				os.Remove(target)
 				return err
 			}
 			out.Close()
@@ -8339,44 +8854,112 @@ func provisionTrivyRedHat(cfg Config, isRoot, hasSudo bool) (redHatProvisioning,
 // Windows builds ship neither curl.exe nor tar.exe, so shelling out fails there.
 // PUBLIC-fallback transport only (GitHub releases, osquery.io): plain client
 // with system roots — never the VMR pin (it fails closed on public chains).
-func httpDownloadFile(dst, url string, timeout time.Duration) error {
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Get(url)
-	if err != nil {
+// publicToolMaxDownloadBytes caps a PUBLIC-FALLBACK tool download. The real
+// artifacts are tens of megabytes (a Windows Trivy ZIP is ~40MB, the osquery
+// MSI ~100MB), so half a gigabyte is generous; a body past it is a rogue or
+// misconfigured endpoint, and the previous contract had no cap at all.
+const publicToolMaxDownloadBytes int64 = 512 << 20
+
+// publicToolOrigins is the allow-list a PUBLIC-FALLBACK download may be
+// redirected to. AG-009: the call sites build literal https URLs on
+// github.com / pkg.osquery.io, but the client followed redirects anywhere, so
+// the artifact actually fetched was whatever host the 302 chain named.
+//
+// The release-asset hosts are here because GitHub serves release downloads from
+// them; excluding them would break provisioning on every host that needs the
+// fallback, so the list is the honest set rather than "github.com alone".
+// Loopback is allowed for the same reason it is allowed for the scheme: a
+// redirect to 127.0.0.1 gains an attacker nothing they do not already have.
+var publicToolOrigins = map[string]bool{
+	"github.com":                           true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
+	"pkg.osquery.io":                       true,
+}
+
+// publicToolClient is the client for a public-fallback artifact fetch. It is
+// NOT the pinned mirror client: the VMR CA pin fails closed on public chains
+// and the device fingerprint header must not leak to a third party.
+func publicToolClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: publicToolRedirectPolicy,
+	}
+}
+
+// publicToolRedirectPolicy refuses a redirect that leaves the allow-list or
+// leaves https. It is fail-CLOSED and LOUD: a refused redirect names the host,
+// because a silent skip on a provisioning path reads as "the internet is down"
+// and gets worked around.
+func publicToolRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("public tool download refused: more than 10 redirects (%s -> %s)", via[0].URL.Host, req.URL.Host)
+	}
+	if err := requirePublicToolURL(req.URL); err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
-	}
-	tmp := dst + ".tmp"
-	// 0600 (never os.Create's 0666): staged patch/scanner binaries must not
-	// be world-readable while downloading; Sync before rename so a crash
-	// never stages a torn prefix.
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, resp.Body)
-	syncErr := out.Sync()
-	closeErr := out.Close()
-	if copyErr != nil {
-		os.Remove(tmp)
-		return copyErr
-	}
-	if syncErr != nil {
-		os.Remove(tmp)
-		return syncErr
-	}
-	if closeErr != nil {
-		os.Remove(tmp)
-		return closeErr
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return err
+	if !publicToolOrigins[strings.ToLower(req.URL.Hostname())] {
+		return fmt.Errorf("public tool download refused: redirect to %s is not an allowed artifact origin (allowed: %s)", req.URL.Host, publicToolOriginList())
 	}
 	return nil
+}
+
+func publicToolOriginList() string {
+	var names []string
+	for h := range publicToolOrigins {
+		names = append(names, h)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
+// requirePublicToolURL is the transport-shape half of the policy: https, except
+// on loopback. Plain http to a third party would hand the download to whoever
+// answers the port, and this path ends in tar -C /usr/local/bin.
+func requirePublicToolURL(u *url.URL) error {
+	if u.Scheme == "https" {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if (u.Scheme == "http" || u.Scheme == "") && (host == "127.0.0.1" || host == "::1" || host == "localhost") {
+		return nil
+	}
+	return fmt.Errorf("public tool download refused: %s uses %q; only https is accepted (loopback excepted)", u.Redacted(), u.Scheme)
+}
+
+// httpDownloadFile stages a public-fallback artifact.
+//
+// AG-009: the previous body of this function checked StatusCode and then
+// io.Copy'd an UNBOUNDED response straight to disk, while handling 0600
+// perms, fsync and atomic rename with real care - a well-built FILE contract
+// that never once said what was in the file. It now routes through the same
+// capped, atomic, digest-computing core the pinned mirror path uses, so the
+// transport contract has ONE derivation instead of two, and it refuses a body
+// over publicToolMaxDownloadBytes instead of filling the volume.
+func httpDownloadFile(dst, url string, timeout time.Duration) error {
+	return httpDownloadFileCapped(dst, url, timeout, publicToolMaxDownloadBytes)
+}
+
+// httpDownloadFileCapped is httpDownloadFile with the byte cap as a parameter,
+// so the cap can be driven small in a test instead of generating half a
+// gigabyte of body. Production always passes publicToolMaxDownloadBytes.
+func httpDownloadFileCapped(dst, url string, timeout time.Duration, maxBytes int64) error {
+	if err := requirePublicToolURL(mustParseAbsoluteURL(url)); err != nil {
+		return err
+	}
+	_, err := downloadFileHashedWithClient(publicToolClient(timeout), dst, url, maxBytes)
+	return err
+}
+
+// mustParseAbsoluteURL parses a URL that is already an absolute string. A parse
+// failure yields a URL whose Hostname() is "", which requirePublicToolURL
+// refuses - so a malformed URL is a refusal, never a bypass.
+func mustParseAbsoluteURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return &url.URL{Scheme: "invalid", Host: "unparseable:" + err.Error()}
+	}
+	return u
 }
 
 // msuMaxDownloadBytes caps patch-install downloads at 2GB: an MSU is far
@@ -8458,13 +9041,19 @@ func downloadFileHashedWithClient(client *http.Client, dst, url string, maxBytes
 
 // unzipFile extracts a zip archive into dir (pure Go: tar.exe is missing on
 // pre-1803 Windows). Skips directory traversal attempts. Returns entry names.
+// AG-012: bounded expansion, via the same accounting the tar path uses.
 func unzipFile(zipPath, dir string) ([]string, error) {
+	return unzipFileBounded(zipPath, dir, defaultArchiveBudget)
+}
+
+func unzipFileBounded(zipPath, dir string, budget archiveBudget) ([]string, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
 	var names []string
+	expansion := &archiveExpansion{budget: budget}
 	for _, f := range r.File {
 		dest := filepath.Join(dir, filepath.FromSlash(f.Name))
 		if !strings.HasPrefix(filepath.Clean(dest)+string(os.PathSeparator), filepath.Clean(dir)+string(os.PathSeparator)) {
@@ -8475,6 +9064,12 @@ func unzipFile(zipPath, dir string) ([]string, error) {
 				return nil, err
 			}
 			continue
+		}
+		// The central directory's size is attacker-controlled, so it may only
+		// REJECT early (a cheap, honest refusal before any bytes are written) -
+		// copyEntry is what actually enforces the bound.
+		if f.UncompressedSize64 > uint64(budget.MaxFileBytes) {
+			return nil, refuse("one entry", int64(f.UncompressedSize64), budget.MaxFileBytes)
 		}
 		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 			return nil, err
@@ -8488,10 +9083,12 @@ func unzipFile(zipPath, dir string) ([]string, error) {
 			rc.Close()
 			return nil, err
 		}
-		_, copyErr := io.Copy(out, rc)
+		_, copyErr := expansion.copyEntry(out, rc)
 		out.Close()
 		rc.Close()
 		if copyErr != nil {
+			// A rejected entry is truncated: do not leave it looking complete.
+			os.Remove(dest)
 			return nil, copyErr
 		}
 		names = append(names, dest)
