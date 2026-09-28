@@ -72,33 +72,46 @@ describe('playbooks loader (kev_added trigger)', () => {
     expect(viaListItem.trigger).toBe('kev_added');
   });
 
-  it('every real ansible/playbooks file carries a kev_added trigger header', async () => {
-    const { listPlaybooks, findByTrigger } = await import('../src/lib/playbooks.js');
+  it('every real playbook resolves its trigger from the comment header ALONE', async () => {
+    const { listPlaybooks, findByTrigger, parsePlaybookYaml } = await import('../src/lib/playbooks.js');
     const defs = listPlaybooks(ANSIBLE_DIR);
     expect(defs.length).toBeGreaterThanOrEqual(7);
     // The loader's trigger vocabulary (spec L145-150) is `kev_added`: patch
     // playbooks are KEV-remediation entry points, helpers run as stages of
     // the same KEV-driven remediation — none may be trigger-less.
-    // Real playbooks carry the trigger ONLY as a `# trigger:` YAML comment
-    // (a `- trigger:` list item is not a valid Ansible play and breaks
-    // `ansible-playbook playbooks/<file>.yml` with an invalid-play error).
     const kev = findByTrigger(defs, 'kev_added');
     expect(kev.length).toBeGreaterThanOrEqual(1);
     for (const f of ['windows_patch.yml', 'linux_patch.yml', 'application_update.yml', 'precheck.yml', 'postcheck.yml', 'validation.yml', 'rollback.yml']) {
       const d = defs.find((d: any) => d.file === f);
       expect(d, f).toBeDefined();
       expect(d?.trigger, f).toBe('kev_added');
-      const raw = fs.readFileSync(path.join(ANSIBLE_DIR, f), 'utf8');
-      expect(raw, `${f} must carry the trigger via comment header`).toMatch(/^\s*#\s*trigger\s*:\s*kev_added\s*$/m);
     }
-  });
 
-  it('no `- trigger:` list-item line remains in any real ansible/playbooks file', async () => {
+    // WAS TWO REGEXES OVER THE FILE'S BYTES:
+    //   expect(raw).toMatch(/^\s*#\s*trigger\s*:\s*kev_added\s*$/m)
+    //   expect(raw).not.toMatch(/^\s*-\s*trigger\s*:/m)
+    // Both are spellings, and together they are a proxy for one real claim: the
+    // trigger lives in a YAML COMMENT and nowhere else, which is what keeps the
+    // file a valid Ansible play (a `- trigger:` list item has no `hosts` and
+    // `ansible-playbook playbooks/<file>.yml` rejects it).
+    //
+    // Stated instead as a DIFFERENTIAL between two runs of the real loader: with
+    // the header removed, the loader must find NO trigger. A file carrying both
+    // shapes still resolves after the removal and fails here — which the two
+    // regexes could only catch if their spellings happened to line up.
     const files = fs.readdirSync(ANSIBLE_DIR).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
-    expect(files.length).toBeGreaterThanOrEqual(7);
+    expect(files.length, 'no ansible playbooks found — this sweep is looking at nothing').toBeGreaterThanOrEqual(7);
     for (const f of files) {
       const raw = fs.readFileSync(path.join(ANSIBLE_DIR, f), 'utf8');
-      expect(raw, `${f} must not contain a '- trigger:' list item (invalid Ansible play)`).not.toMatch(/^\s*-\s*trigger\s*:/m);
+      // POSITIVE CONTROL, in the same loop as the differential: the shipped file
+      // really does resolve its trigger, so "removing the header changes nothing"
+      // cannot be satisfied by a file that never had one.
+      expect(parsePlaybookYaml(raw, f).trigger, `${f} resolves no trigger at all — the positive control is vacuous`).toBe('kev_added');
+      const withoutHeader = raw.split('\n').filter((l) => !/^\s*#\s*trigger\s*:/.test(l)).join('\n');
+      expect(
+        parsePlaybookYaml(withoutHeader, f).trigger,
+        `${f} still resolves a trigger with the comment header removed, so it also carries a '- trigger:' list item — which is not a valid Ansible play`,
+      ).toBeNull();
     }
   });
 });
