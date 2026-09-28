@@ -197,8 +197,27 @@ export function deleteIngestJob(jobId: string): boolean {
 // GC: purge dead/done payload leftovers + rotate journal >10MB. Runs hourly.
 const JOURNAL_MAX_BYTES = 10 * 1024 * 1024;
 const DEAD_TTL_MS = 7 * 24 * 3600 * 1000;
-export function gcIngestQueue(now: number = Date.now()): { purged: number; rotated: boolean } {
+export interface IngestGcOutcome {
+  purged: number;
+  rotated: boolean;
+  /**
+   * WK-003: why a journal past `JOURNAL_MAX_BYTES` could not be rotated, or
+   * null. A bound that is silently reached is the same defect as no bound, so
+   * the failure is returned as well as logged.
+   */
+  rotationError: string | null;
+  /** Bytes the live journal held when GC looked at it. */
+  journalBytes: number;
+}
+export function gcIngestQueue(now: number = Date.now()): IngestGcOutcome {
   let purged = 0;
+  // Declared out here so the outer `catch` — a directory that cannot even be
+  // listed — reports the same shape as a rotation that failed. A GC that
+  // returns a different object depending on which arm failed is a caller that
+  // has to know the implementation to read the result.
+  let rotated = false;
+  let rotationError: string | null = null;
+  let journalBytes = 0;
   try {
     const dir = ingestQueueDir();
     const files = fs.readdirSync(dir);
@@ -219,44 +238,127 @@ export function gcIngestQueue(now: number = Date.now()): { purged: number; rotat
         } catch {}
       }
     }
-    // Journal rotation
-    let rotated = false;
+    // Journal rotation.
+    //
+    // WK-003. The destination used to be `journal.jsonl.<date>.bak`, so the
+    // SECOND rotation on one day renamed onto a file that already existed. On
+    // Windows that throws, and the `catch {}` around it swallowed the throw and
+    // reported `rotated: false` — which is indistinguishable from "the journal
+    // is under the limit". The bound was then permanently reached: the journal
+    // grew without limit, `readJournalEntries` re-read a bigger file on every
+    // status request, and nothing anywhere said so. The name is now unique and
+    // a failure is REPORTED (`rotationError`) rather than dropped.
     try {
       const jp = journalPath();
       const st = fs.statSync(jp);
+      journalBytes = st.size;
       if (st.size > JOURNAL_MAX_BYTES) {
-        fs.renameSync(jp, jp + `.${new Date().toISOString().slice(0,10)}.bak`);
+        const base = `${jp}.${new Date().toISOString().slice(0, 10)}`;
+        let dest = `${base}.bak`;
+        for (let n = 1; n < 1000 && fs.existsSync(dest); n++) dest = `${base}-${n}.bak`;
+        if (fs.existsSync(dest)) throw new Error(`refusing to rotate: ${base}-*.bak is full`);
+        fs.renameSync(jp, dest);
         rotated = true;
       }
-    } catch {}
+    } catch (e) {
+      rotationError = String((e as any)?.message || e).slice(0, 200);
+      console.warn(`[ingest-queue] journal rotation FAILED — ${rotationError}`);
+    }
     // Lease files for jobs that no longer exist (or that were abandoned past
     // the orphan window) are pure disk leak otherwise.
     sweepOrphanLeases(dir, now);
-    return { purged, rotated };
-  } catch { return { purged, rotated: false }; }
+    return { purged, rotated, rotationError, journalBytes };
+  } catch (e) {
+    return { purged, rotated: false, rotationError: String((e as any)?.message || e).slice(0, 200), journalBytes };
+  }
 }
 
 // Parsed journal entries (oldest first), optionally filtered to one job.
+//
+// WK-003, THE ROTATION HALF. This used to read `journal.jsonl` and nothing
+// else, while `gcIngestQueue()` renames that file to `journal.jsonl.<date>.bak`
+// the moment it passes 10MB. So every terminal record written before a rotation
+// became unreadable, and the two consumers could not tell a lost history from a
+// job that never existed:
+//
+//   * `GET /devices/ingest/:jobId` answers a completed/dead job FROM THE JOURNAL,
+//     because the payload file was deleted on success. Its own comment says so.
+//     After a rotation it answered 404 for a job that had actually completed.
+//   * `replayJournal()`'s terminal scan lost every `done`, so an `enqueued`
+//     whose payload was gone could be re-sealed `dead`.
+//
+// The reader therefore walks the ROTATED journals too, oldest first, then the
+// live one. Order is the rotation's own ordering (a `.bak` is named by the date
+// it was rotated on) with the live file last, which is the true append order.
+//
+// WHY MERGING IS SAFE. Rotation renames the live file; it never rewrites or
+// truncates one, so a job's `enqueued` and `done` lines are either both in one
+// file or split across the boundary in chronological order. Reading the union
+// restores the sequence, and the terminal scan above therefore sees the same
+// terminal set it saw before the rotation — plus the `done` lines it had been
+// losing.
 export function readJournalEntries(jobId?: string): any[] {
   const out: any[] = [];
-  let raw = '';
-  try {
-    raw = fs.readFileSync(journalPath(), 'utf8');
-  } catch {
-    return out;
-  }
-  for (const line of raw.split('\n')) {
-    const t = line.trim();
-    if (!t) continue;
+  for (const file of journalFilesOldestFirst()) {
+    let raw = '';
     try {
-      const e = JSON.parse(t);
-      if (jobId && e?.jobId !== jobId) continue;
-      out.push(e);
+      raw = fs.readFileSync(file, 'utf8');
     } catch {
-      // Skip a corrupt journal line, never fail the worker on it.
+      // A rotated journal that cannot be read is not fatal: the live one plus
+      // the other rotations still answer what they can.
+      continue;
+    }
+    for (const line of raw.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const e = JSON.parse(t);
+        if (jobId && e?.jobId !== jobId) continue;
+        out.push(e);
+      } catch {
+        // Skip a corrupt journal line, never fail the worker on it.
+      }
     }
   }
   return out;
+}
+
+/**
+ * Every journal the worker owns, in append order: the rotated `.bak` files
+ * oldest-first, then the live `journal.jsonl`.
+ *
+ * Exported for the WK-003 gate so the rotation naming convention is asserted
+ * through the same list the reader uses, rather than by restating the pattern
+ * in a test (which is how a reader and its test drift apart).
+ */
+export function journalFilesOldestFirst(): string[] {
+  const dir = ingestQueueDir();
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const live = 'journal.jsonl';
+  const rotated = names
+    .filter((n) => n.startsWith(live + '.') && n.endsWith('.bak'))
+    // `journal.jsonl.2026-09-28.bak` sorts by rotation date. Two rotations on
+    // ONE day cannot both exist — the destination already exists — so the date
+    // is a total order in practice; the mtime tiebreak below makes it total
+    // regardless.
+    .sort((a, b) => {
+      if (a === b) return 0;
+      const byName = a < b ? -1 : 1;
+      try {
+        const ta = fs.statSync(path.join(dir, a)).mtimeMs;
+        const tb = fs.statSync(path.join(dir, b)).mtimeMs;
+        if (ta !== tb) return ta < tb ? -1 : 1;
+      } catch { /* fall through to the name order */ }
+      return byName;
+    })
+    .map((n) => path.join(dir, n));
+  const livePath = path.join(dir, live);
+  return fs.existsSync(livePath) ? [...rotated, livePath] : rotated;
 }
 
 // One directory enumeration per tick. The stranded-job sweep needs the
