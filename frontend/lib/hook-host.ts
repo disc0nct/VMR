@@ -94,6 +94,27 @@ export function installDomStub(): void {
     addEventListener: () => {},
     removeEventListener: () => {},
   };
+  // The element CONSTRUCTORS. react-aria feature-detects the environment once, and a `window`
+  // being present is enough for it to conclude it is in a browser - at which point
+  // `useFocusVisible` reads `window.HTMLElement.prototype` to subclass it. Without this the read
+  // is `undefined.prototype` and any renderToString of a react-aria Disclosure (HeroUI
+  // `Accordion`, `Tooltip`, `ScrollShadow`) throws "Cannot read properties of undefined (reading
+  // 'prototype')" - FE-042. The hazard was LATENT and FILE-ORDER dependent: it only threw after
+  // a hooked component had mounted in the same file, so `charts-smoke.test.tsx` and
+  // `evidence-diff.test.tsx` passed only because neither mounts a hook. Providing the constructors
+  // removes the order dependency, so an unrelated edit to either file can no longer turn the suite
+  // red for a reason that has nothing to do with the edit.
+  //
+  // A real class rather than a hand-rolled `{ prototype: {} }`, deliberately: react-aria subclasses
+  // HTMLElement to capture focus and blur, so a fake would satisfy the existence check and then
+  // fail on something deeper. An empty class is the honest minimum - a real constructor with a
+  // real prototype object, which is all this read needs.
+  class StubElement {}
+  // `Element` and `Node` are here for the same reason as `HTMLElement`: each is a constructor
+  // whose `.prototype` is dereferenced during feature detection, and each is one more read that
+  // would otherwise throw for a reason unrelated to the test's subject.
+  const constructors = { HTMLElement: StubElement, Element: StubElement, Node: StubElement };
+
   const win: Record<string, unknown> = {
     scrollY: 0,
     scrollTo: () => {},
@@ -103,9 +124,17 @@ export function installDomStub(): void {
     matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
     addEventListener: () => {},
     removeEventListener: () => {},
+    ...constructors,
   };
   g.window = win;
   g.matchMedia = win.matchMedia;
+  // Also on the global, not only on the window: react-aria checks `typeof HTMLElement` in bare
+  // form on some paths and `window.HTMLElement` on others, and the stub is the only environment
+  // these tests have. Assigning both is the fix; a fix that only half-lands leaves a hazard that
+  // only appears on whichever code path was not covered.
+  g.HTMLElement = StubElement;
+  g.Element = StubElement;
+  g.Node = StubElement;
   // Pages call rAF for post-action scrolling; Node has no such global, and an
   // effect that touches it must not fail the test for that reason alone.
   if (typeof (g as { requestAnimationFrame?: unknown }).requestAnimationFrame !== "function") {
