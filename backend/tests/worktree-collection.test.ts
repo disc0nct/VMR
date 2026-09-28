@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { globSync } from 'tinyglobby';
+import { globsFor } from './worktree-glob-config.js';
 
 /**
  * A nested git worktree must never be COLLECTED as a test suite.
@@ -39,125 +39,19 @@ import { globSync } from 'tinyglobby';
  */
 const REPO = resolve(__dirname, '..', '..');
 
+/** Whether a collected path lies inside a nested git worktree. */
+const inWorktree = (p: string) => p.replace(/\\/g, '/').split('/').includes('.worktrees');
+
 const CONFIGS = [
   { label: 'root', file: 'vitest.config.js' },
   { label: 'backend', file: 'backend/vitest.config.js' },
   { label: 'frontend', file: 'frontend/vitest.config.ts' },
 ] as const;
 
-/**
- * The include and exclude lists, read from the config as text.
- *
- * A source-text read, which this campaign normally refuses - and the frontend config is `.ts`,
- * so it cannot be imported without dragging the frontend toolchain into a backend suite. It is
- * called out rather than smuggled, and it is acceptable here for one specific reason: the
- * assertion that matters (case 2) is NOT about this text. It feeds the lists to the real engine
- * over the real tree, so a wrong parse would make the test fail, not pass. A string test that
- * stands alone is a decoration; a string feeding a real walk is plumbing.
- */
-function globsFor(file: string): { include: string[]; ignore: string[] } {
-  const raw = readFileSync(join(REPO, file), 'utf8');
-  // Comments go before anything else, because the comment explaining this rule QUOTES glob
-  // patterns, and a quoted pattern inside an array is indistinguishable from a real one to a
-  // text scan. One of the quoted strings is "**/", which as an ignore pattern matches every
-  // path - so a parser that trusted prose would have excluded the entire suite and reported it
-  // as correct. See extractBalancedArray for the full account.
-  const text = blankComments(raw);
-
-  // An ABSENT `include` is not an error: vitest's own default is the same pattern this repo's
-  // two JS configs spell out, and frontend/vitest.config.ts relies on it. A test that demanded a
-  // literal array would be testing a coding convention rather than the collection rule, and would
-  // fail on the one config that is correct.
-  const pick = (key: string): string[] | null => {
-    const m = new RegExp(`${key}:\\s*\\[`).exec(text);
-    if (!m) return null;
-    return [...extractBalancedArray(text, key)!.matchAll(/"([^"]+)"/g)].map((x) => x[1]);
-  };
-  const include = pick('include');
-  return { include: include?.length ? include : [VITEST_DEFAULT_INCLUDE], ignore: pick('exclude') ?? [] };
-}
-
-/**
- * The contents of the first `key: [...]` array, with COMMENTS REMOVED first and then matched by
- * bracket balance.
- *
- * Both halves were arrived at by the parser being wrong in a way that looked like a finding, and
- * the second is the more interesting one. Stripping comments was not an obvious requirement
- * until it produced `collected: 0` - because the explanatory comment I had just written into
- * `vitest.config.js` QUOTES the patterns it describes:
- *
- *     //   observed directly, it CRASHES - ... died with ENOENT on
- *     //      ".worktrees/gate/docker-compose.yml".
- *
- * Those quoted strings sit inside the array's bracket span, so the extractor read them as
- * patterns. One of them is a bare double-star-slash - and that as an ignore pattern matches
- * EVERY path - so a parser faithful to the source faithfully excluded the entire suite. The
- * lesson is the one this campaign keeps meeting: prose about a pattern is not a pattern, and an
- * instrument that cannot tell the two will confidently report the wrong answer.
- *
- * Comments are blanked rather than deleted, so every surviving index still points at the right
- * character and the bracket walk cannot be thrown off by the removal.
- */
-function extractBalancedArray(raw: string, key: string): string | null {
-  const text = blankComments(raw);
-  const start = new RegExp(`${key}:\\s*\\[`).exec(text);
-  if (!start) return null;
-  const from = start.index + start[0].length;
-  let depth = 1;
-  let i = from;
-  let quote: string | null = null;
-  while (i < text.length && depth > 0) {
-    const ch = text[i];
-    if (quote) {
-      if (ch === '\\') i += 1;
-      else if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'" || ch === '`') quote = ch;
-    else if (ch === '[') depth += 1;
-    else if (ch === ']') depth -= 1;
-    i += 1;
-  }
-  return depth === 0 ? text.slice(from, i - 1) : null;
-}
-
-/** Replace every comment's characters with spaces, preserving length and newlines. */
-function blankComments(src: string): string {
-  const out = src.split('');
-  let i = 0;
-  let inLine = false;
-  let inBlock = false;
-  let quote: string | null = null;
-  const blank = (n: number) => {
-    for (let k = 0; k < n; k += 1) if (out[i + k] !== '\n') out[i + k] = ' ';
-  };
-  while (i < src.length) {
-    const ch = src[i];
-    const next = src[i + 1];
-    if (inLine) {
-      if (ch === '\n') inLine = false;
-      else out[i] = ' ';
-    } else if (inBlock) {
-      if (ch === '*' && next === '/') { blank(2); i += 2; inBlock = false; continue; }
-      if (ch !== '\n') out[i] = ' ';
-    } else if (quote) {
-      if (ch === '\\') { i += 2; continue; }
-      if (ch === quote) quote = null;
-    } else if (ch === '/' && next === '/') { blank(2); i += 2; inLine = true; continue; }
-    else if (ch === '/' && next === '*') { blank(2); i += 2; inBlock = true; continue; }
-    else if (ch === '"' || ch === "'" || ch === '`') quote = ch;
-    i += 1;
-  }
-  return out.join('');
-}
-
-/** vitest's documented default `include`, which two of the three configs also spell out. */
-const VITEST_DEFAULT_INCLUDE = '**/*.{test,spec}.?(c|m)[jt]s?(x)';
-
-const inWorktree = (p: string) => p.replace(/\\/g, '/').split('/').includes('.worktrees');
-
 describe('nested git worktrees are never collected as suites', () => {
   it('EVERY config excludes .worktrees, in the depth-agnostic form', () => {
     for (const cfg of CONFIGS) {
-      const { ignore } = globsFor(cfg.file);
+      const { ignore } = globsFor(join(REPO, cfg.file));
       expect(
         ignore.some((p) => p.startsWith('**/') && p.includes('.worktrees')),
         `${cfg.file} does not exclude .worktrees in the "**\/.worktrees/**" form; it has ${JSON.stringify(ignore)}`,
@@ -165,11 +59,27 @@ describe('nested git worktrees are never collected as suites', () => {
     }
   });
 
+  it('the config parser this file relies on is exported and self-tested on a KNOWN-BAD input', () => {
+    // The parser is now a shared module (worktree-glob-config.ts) because a second test needed
+    // the same extraction, and restating it would have shipped the broken version twice. So the
+    // things that broke it are asserted HERE, where its consumers can find them, rather than only
+    // in a comment above the copy that was deleted.
+    const g = globsFor(join(REPO, 'vitest.config.js'));
+    expect(g.include.length, 'the parser returned no include patterns').toBeGreaterThan(0);
+    // The comment in the real config QUOTES glob patterns, including a bare doublestar-slash that
+    // would match every path as an ignore. A parser that read prose as data excluded the whole
+    // suite and called it correct - so the assertion is that the returned patterns are the real
+    // ones, checked against ones no comment could produce.
+    expect(g.ignore, 'the parser is reading quoted strings out of comment prose').toContain('**/.worktrees/**');
+    expect(g.ignore, 'the parser returned no dist exclusion').toContain('**/dist/**');
+    expect(g.include.some((p) => p.includes('{test,spec}')), 'the include pattern was not extracted').toBe(true);
+  });
+
   it('the exclusion removes EVERY worktree file from a real collection and keeps the real suites', () => {
     // The real engine, the real config, the real tree. Both directions in one case on purpose:
     // "nothing collected under .worktrees" is trivially satisfiable by excluding everything, so
     // the same walk must still find this repository's own suites.
-    const { include, ignore } = globsFor('vitest.config.js');
+    const { include, ignore } = globsFor(join(REPO, 'vitest.config.js'));
     const collected = globSync(include, { ignore, dot: true, cwd: REPO });
 
     const leaked = collected.filter(inWorktree);
@@ -196,7 +106,7 @@ describe('nested git worktrees are never collected as suites', () => {
     // The control for the case above. If the ignore list already excluded worktrees by accident,
     // the assertion above would pass for the wrong reason and this would find nothing to
     // measure. It measures the same walk with the ONE pattern removed.
-    const { include, ignore } = globsFor('vitest.config.js');
+    const { include, ignore } = globsFor(join(REPO, 'vitest.config.js'));
     const withoutIt = ignore.filter((p) => !p.includes('.worktrees'));
     const leaked = globSync(include, { ignore: withoutIt, dot: true, cwd: REPO }).filter(inWorktree);
     if (leaked.length === 0) {
@@ -215,7 +125,7 @@ describe('nested git worktrees are never collected as suites', () => {
       ['backend/vitest.config.js', join(REPO, 'backend')],
       ['frontend/vitest.config.ts', join(REPO, 'frontend')],
     ] as const) {
-      const { include, ignore } = globsFor(file);
+      const { include, ignore } = globsFor(join(REPO, file));
       const collected = globSync(include, { ignore, dot: true, cwd: root });
       expect(collected.filter(inWorktree), `${file} collects files under .worktrees`).toEqual([]);
       expect(

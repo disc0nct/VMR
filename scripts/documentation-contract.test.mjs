@@ -762,16 +762,35 @@ test('the CI workflow runs every contract suite AGENTS.md says runs there, with 
   t.diagnostic(`e2e-contract: ${steps.length} steps, last = ${lastStep.split('\n')[0].trim()}`);
 });
 
-test('the deployment workflow still runs both gates it advertises', (t) => {
+test('the deployment workflow still runs every gate it advertises', (t) => {
   const wf = workflow('deployment-contract.yml');
   const steps = Object.values(wf?.jobs ?? {}).flatMap((j) => runSteps(j));
   assert.ok(steps.length >= 2, `the deployment-contract workflow runs ${steps.length} step(s)`);
-  for (const gate of ['production-deployment-contract.test.mjs', 'tls-deployment-smoke.ps1']) {
+  // FIVE of these, not two. The list used to hold only the two gates the workflow was written
+  // for, which is precisely how `compose-exposure.test.mjs` (13 assertions that no port is
+  // off-host reachable and no data service ships a default credential),
+  // `compose-bootstrap.contract.test.mjs` and `setup-onprem-idempotency.test.sh` sat in the
+  // repository executed by NOTHING: this check, whose whole job is keeping the workflows
+  // honest, enumerated the two it knew about and was silent about the rest. A gate that is
+  // not enumerated is not gated, so the list IS the assertion and growing it is deliberate.
+  for (const gate of [
+    'production-deployment-contract.test.mjs',
+    'tls-deployment-smoke.ps1',
+    'compose-exposure.test.mjs',
+    'compose-bootstrap.contract.test.mjs',
+    'setup-onprem-idempotency.test.sh',
+  ]) {
     const step = steps.find((s) => s.includes(gate));
     assert.ok(step, `${gate} is not run by any step of the deployment contract workflow`);
     assert.ok(existsSync(join(repo, 'scripts', gate)), `scripts/${gate} does not exist but a CI step runs it`);
   }
-  t.diagnostic(`deployment-contract: ${steps.length} run step(s)`);
+  // The converse, which is the direction that actually bites: a step naming a script that is
+  // not there is a gate that CANNOT run, and on a green dashboard it looks identical to a pass.
+  const named = [...steps.join('\n').matchAll(/scripts\/([\w.-]+)/g)].map((m) => m[1]);
+  for (const s of new Set(named)) {
+    assert.ok(existsSync(join(repo, 'scripts', s)), `a CI step names scripts/${s}, which does not exist`);
+  }
+  t.diagnostic(`deployment-contract: ${steps.length} run step(s), ${named.length} script reference(s)`);
 });
 
 // ---------------------------------------------------------------------------
