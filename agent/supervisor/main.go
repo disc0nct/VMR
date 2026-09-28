@@ -7700,7 +7700,112 @@ func ensureTrivyDBFresh(cfg Config) {
 // extractTarGz unpacks a .tar.gz archive into destDir with path-traversal
 // guards (mirrors unzipFile's safety model). Preserves directory structure;
 // skips absolute/parent-escaping names.
+// --- Bounded archive expansion (AG-012) -------------------------------------
+//
+// The transport cap is NOT an expansion cap. downloadFileHashed* refuses a
+// body over its byte limit, and a 64MB nupkg is a perfectly ordinary payload -
+// but the same nupkg, or the same tarball, can expand to hundreds of
+// gigabytes, and every extractor below wrote an UNBOUNDED io.Copy straight
+// into a live tool tree. A validly hashed but hostile archive therefore filled
+// the boot volume on a host that had nothing to spare, which is the whole
+// blast radius the transport limit was supposed to close.
+//
+// Three properties the accounting has to have, or it is decoration:
+//
+//   - it runs WHILE streaming, so the work stops at the bound rather than after
+//     it (a post-hoc os.Stat on the destination would already have written the
+//     bytes);
+//   - a DECLARED size is a hint, not evidence: tar headers and zip central
+//     directories are attacker-controlled, so the declared size may only
+//     REJECT early, never authorise;
+//   - reaching the bound is REPORTED, in the error, with the limit and the
+//     amount observed. A limit that is silently hit is the same defect as no
+//     limit, one level down.
+
+// archiveBudget bounds ONE archive expansion. Per-file, per-archive-total and
+// per-entry-count, because each catches a different shape: a single huge entry,
+// many small ones, and a "42,000 empty files" inode bomb.
+type archiveBudget struct {
+	MaxFileBytes  int64
+	MaxTotalBytes int64
+	MaxFiles      int
+}
+
+// defaultArchiveBudget is sized for the largest archive this agent legitimately
+// expands - a mirrored Trivy DB tarball or a posture tool tree, both of which
+// are hundreds of MB expanded - and is deliberately far above the transport
+// caps that fetch them, because a compressed-to-expanded ratio of 100:1 is
+// normal for a vulnerability database and a ratio of 1,000,000:1 is not.
+var defaultArchiveBudget = archiveBudget{
+	MaxFileBytes:  2 << 30, // one 2GB entry (a Trivy DB blob)
+	MaxTotalBytes: 8 << 30, // 8GB expanded in total
+	MaxFiles:      200000,  // tool trees, never six figures of files
+}
+
+// archiveExpansion is the running accounting for one extraction. It is the ONE
+// place the bound is enforced, because three extractors each inventing their own
+// accounting is how two of them end up unbounded.
+type archiveExpansion struct {
+	budget archiveBudget
+	total  int64
+	files  int
+}
+
+// refuse renders a budget rejection. It names the limit AND what was observed:
+// "the limit is 8GB" alone is not an answer an operator can act on, and a
+// rejection that does not say what tripped it will be mistaken for a corrupt
+// download.
+func refuse(what string, got, limit int64) error {
+	return fmt.Errorf("archive refused: %s is %d bytes, over the %d-byte limit for this archive type (a validly hashed archive can still be a decompression bomb)", what, got, limit)
+}
+
+func (a *archiveExpansion) admitFile() error {
+	a.files++
+	if a.files > a.budget.MaxFiles {
+		return fmt.Errorf("archive refused: entry %d exceeds the %d-entry limit (an inode bomb, or an archive that is not what it claims)", a.files, a.budget.MaxFiles)
+	}
+	return nil
+}
+
+// copyEntry writes one archive entry, refusing to exceed either bound. It
+// copies at most the smaller of (room left in the archive budget) and (the
+// per-file limit), PLUS one byte: the extra byte is what turns "exactly at the
+// limit" (allowed) into "over the limit" (refused) without trusting a header.
+func (a *archiveExpansion) copyEntry(dst io.Writer, src io.Reader) (int64, error) {
+	if err := a.admitFile(); err != nil {
+		return 0, err
+	}
+	room := a.budget.MaxTotalBytes - a.total
+	if room < 0 {
+		room = 0
+	}
+	cap := a.budget.MaxFileBytes
+	if room < cap {
+		cap = room
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, cap+1))
+	if err != nil {
+		return n, err
+	}
+	if n > a.budget.MaxFileBytes {
+		return n, refuse("one entry", n, a.budget.MaxFileBytes)
+	}
+	if n > room {
+		return n, refuse("expanded content", a.total+n, a.budget.MaxTotalBytes)
+	}
+	a.total += n
+	return n, nil
+}
+
+// extractTarGz unpacks a .tar.gz into destDir under the production budget.
+// AG-012: bounded while streaming, and a rejected entry does not leave a
+// truncated file behind - extractTarGz writes into the LIVE Trivy cache, so a
+// half-written DB blob is the failure the row describes.
 func extractTarGz(src, destDir string) error {
+	return extractTarGzBounded(src, destDir, defaultArchiveBudget)
+}
+
+func extractTarGzBounded(src, destDir string, budget archiveBudget) error {
 	f, err := os.Open(src)
 	if err != nil {
 		return err
@@ -7713,6 +7818,7 @@ func extractTarGz(src, destDir string) error {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	destClean := filepath.Clean(destDir)
+	expansion := &archiveExpansion{budget: budget}
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -7742,8 +7848,11 @@ func extractTarGz(src, destDir string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
+			if _, err := expansion.copyEntry(out, tr); err != nil {
 				out.Close()
+				// The entry is incomplete, and this destination is a live
+				// cache: a truncated DB blob reads as a corrupt scanner.
+				os.Remove(target)
 				return err
 			}
 			out.Close()
@@ -8544,13 +8653,19 @@ func downloadFileHashedWithClient(client *http.Client, dst, url string, maxBytes
 
 // unzipFile extracts a zip archive into dir (pure Go: tar.exe is missing on
 // pre-1803 Windows). Skips directory traversal attempts. Returns entry names.
+// AG-012: bounded expansion, via the same accounting the tar path uses.
 func unzipFile(zipPath, dir string) ([]string, error) {
+	return unzipFileBounded(zipPath, dir, defaultArchiveBudget)
+}
+
+func unzipFileBounded(zipPath, dir string, budget archiveBudget) ([]string, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
 	var names []string
+	expansion := &archiveExpansion{budget: budget}
 	for _, f := range r.File {
 		dest := filepath.Join(dir, filepath.FromSlash(f.Name))
 		if !strings.HasPrefix(filepath.Clean(dest)+string(os.PathSeparator), filepath.Clean(dir)+string(os.PathSeparator)) {
@@ -8561,6 +8676,12 @@ func unzipFile(zipPath, dir string) ([]string, error) {
 				return nil, err
 			}
 			continue
+		}
+		// The central directory's size is attacker-controlled, so it may only
+		// REJECT early (a cheap, honest refusal before any bytes are written) -
+		// copyEntry is what actually enforces the bound.
+		if f.UncompressedSize64 > uint64(budget.MaxFileBytes) {
+			return nil, refuse("one entry", int64(f.UncompressedSize64), budget.MaxFileBytes)
 		}
 		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 			return nil, err
@@ -8574,10 +8695,12 @@ func unzipFile(zipPath, dir string) ([]string, error) {
 			rc.Close()
 			return nil, err
 		}
-		_, copyErr := io.Copy(out, rc)
+		_, copyErr := expansion.copyEntry(out, rc)
 		out.Close()
 		rc.Close()
 		if copyErr != nil {
+			// A rejected entry is truncated: do not leave it looking complete.
+			os.Remove(dest)
 			return nil, copyErr
 		}
 		names = append(names, dest)
