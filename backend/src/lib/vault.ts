@@ -13,9 +13,37 @@ import { prisma, isDbAvailable } from './prisma.js';
 
 const VAULT_CACHE_TTL_MS = 5 * 60 * 1000; // 5m per spec
 
+/**
+ * The shipped placeholders. `backend/.env.example` writes these into a real
+ * `.env` when an operator copies it, so a value that merely EXISTS is not proof
+ * that an operator chose it — and every other secret reader in this file already
+ * knows that.
+ */
+const SECRET_PLACEHOLDER_PREFIXES = ['dev_', 'change_me', 'dev_only', '(dry-run)'];
+
+/** True when a configured secret is one of the values the repo ships as "fill me in". */
+function isShippedPlaceholder(value: string): boolean {
+  const v = value.trim();
+  if (!v) return true;
+  return SECRET_PLACEHOLDER_PREFIXES.some((p) => v.toLowerCase().startsWith(p));
+}
+
 function getVaultKey(): Buffer {
   const master = process.env.VAULT_MASTER_KEY;
   if (master) {
+    // OP-009: a SHIPPED PLACEHOLDER IS NOT A KEY. `backend/.env.example` ships
+    // `VAULT_MASTER_KEY=change_me_generate_with_openssl_rand_hex_32`, and this
+    // function used to hash whatever it was given — so a production deployment
+    // that copied the example and changed nothing would encrypt its entire
+    // SecretVault under a string published in the repository, and nothing would
+    // say so. `getJwtSecret`, `getEnrollSecret` and `getWebhookSecret` all
+    // refuse their placeholders in production; the master key was the one
+    // exception, and it is the one that guards every other secret at rest.
+    if (process.env.NODE_ENV === 'production' && isShippedPlaceholder(master)) {
+      throw new Error(
+        'VAULT_MASTER_KEY is a shipped placeholder. Generate a real one (`openssl rand -hex 32`) before starting in production — refusing to seal secrets under a published value.',
+      );
+    }
     // hex64 → 32 bytes
     if (/^[0-9a-fA-F]{64}$/.test(master)) return Buffer.from(master, 'hex');
     // otherwise hash to 32 bytes (lab / raw string)
@@ -35,8 +63,18 @@ function getVaultKey(): Buffer {
   return crypto.createHash('sha256').update(raw).digest();
 }
 
+/**
+ * OP-009: `isVaultConfigured()` is what the installer and the settings surface
+ * consult before offering vault-backed secrets, so it must not report a shipped
+ * placeholder as a working vault. A production process asking this question is
+ * asking "can I rely on the at-rest encryption?", and `VAULT_MASTER_KEY` copied
+ * verbatim out of `.env.example` is the answer no.
+ */
 export function isVaultConfigured(): boolean {
-  return !!process.env.VAULT_MASTER_KEY;
+  const master = process.env.VAULT_MASTER_KEY;
+  if (!master || !master.trim()) return false;
+  if (process.env.NODE_ENV === 'production' && isShippedPlaceholder(master)) return false;
+  return true;
 }
 
 /** Lazy, fail-closed secret readers — never capture at import time. */

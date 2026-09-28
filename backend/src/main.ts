@@ -33,7 +33,7 @@ import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
 import { csrfOriginVerdict } from './lib/csrf.js';
-import { isRevoked, fingerprintsEqual } from './lib/pki.js';
+import { revocationStateForAny, fingerprintsEqual } from './lib/pki.js';
 import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync, mtlsEnforceDeniesDevice } from './lib/mtls.js';
 import {
   corsOriginAllowed,
@@ -298,12 +298,33 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
     if (expiry && Number.isFinite(expiry.getTime()) && expiry.getTime() < Date.now()) {
       return { status: 401, error: 'Device certificate expired' };
     }
-    try {
-      const storedFp = dev.certFingerprint ? String(dev.certFingerprint) : '';
-      if ((storedFp && isRevoked(storedFp)) || isRevoked(deviceId)) {
-        return { status: 401, error: 'Device certificate revoked' };
-      }
-    } catch {}
+    // BE-009: the revocation answer is a THREE-STATE decision, and this gate is
+    // where the third state is spent. Before, the file-CRL check sat inside a
+    // bare `catch {}` and the CRL-DP path explicitly assigned `revoked = false`
+    // when the checker threw — so an unreadable, torn or otherwise broken
+    // revocation authority produced exactly the same answer as a clean one:
+    // "not revoked". A revoked device certificate kept passing the gate for as
+    // long as the revocation source was broken, which is the inverse of what a
+    // revocation list is for.
+    //
+    // The gate now REFUSES when the authority is unavailable. 503, not 401: the
+    // credential may be perfectly good, the platform simply cannot say whether
+    // it has been revoked, and an agent retries on 503. A genuine revocation
+    // still answers 401 and still does not retry.
+    const revocation = revocationStateForAny([dev.certFingerprint, deviceId]);
+    if (revocation.source === 'unavailable') {
+      console.warn(`[auth] device ${deviceId}: ${revocation.reason}`);
+      return { status: 503, error: 'Device revocation state unavailable — retry shortly' };
+    }
+    // The bounded last-known-good window was used instead of a fresh read. That
+    // is a decision an operator has to be able to see, so it is logged rather
+    // than silently honoured.
+    if (revocation.staleServed) {
+      console.warn(`[auth] device ${deviceId}: revocation list unreadable; served last-known-good (${revocation.serials} serial(s))`);
+    }
+    if (revocation.revoked) {
+      return { status: 401, error: 'Device certificate revoked' };
+    }
     const fpOk = !!fpHeader && !!dev.certFingerprint && fingerprintsEqual(fpHeader, dev.certFingerprint);
     // A verified cert matching the enrolled pin authenticates the DEVICE
     // itself — cryptographically bound, strictly stronger than the bearer
@@ -319,21 +340,26 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
     // Deferred DP wiring: consult the async CRL-DP check ONLY when a verified
     // cert was presented AND VMR_CRL_DP_URL is set (default-off: this block is
     // unreachable otherwise). Revoked serial -> 401 in the gate's standard
-    // { error } envelope. DP outage/unset/no-serial -> existing behavior
-    // exactly: the checker degrades to stale-cache/file-CRL internally and
-    // never answers revoked on error, and the belt-and-braces catch below
-    // guarantees revocation-source health can never throw into the gate.
-    // (Denial semantics live ONLY on positive revocation; DB outage still
-    // fails closed to 503 one layer up, unchanged.)
+    // { error } envelope. Unset / no serial -> existing behavior exactly.
+    //
+    // BE-009: a DP outage is no longer recorded as `revoked = false`. The old
+    // form read a checker failure as a clean serial, which is a verdict derived
+    // from something that did not happen; the gate now answers 503 for a DP
+    // that could not be consulted, exactly as it does for an unreadable file
+    // CRL. The checker still degrades to its own stale cache internally — the
+    // difference is that a DEGRADED answer is now a refusal, not a pass.
     const dpUrl = (process.env.VMR_CRL_DP_URL || '').trim();
     if (peerCert && dpUrl) {
       const serial = String((peerCert as any)?.serialNumber || '').trim();
       if (serial) {
-        try {
-          let revoked = false;
-          try { revoked = await isClientCertRevokedAsync(serial); } catch { revoked = false; }
-          if (revoked) return { status: 401, error: 'Device certificate revoked' };
-        } catch {}
+        let dpRevoked = false;
+        let dpError: any = null;
+        try { dpRevoked = await isClientCertRevokedAsync(serial); } catch (e) { dpError = e; }
+        if (dpRevoked) return { status: 401, error: 'Device certificate revoked' };
+        if (dpError) {
+          console.warn(`[auth] device ${deviceId}: CRL distribution point unavailable: ${String(dpError?.message || dpError).slice(0, 120)}`);
+          return { status: 503, error: 'Device revocation state unavailable — retry shortly' };
+        }
       }
     }
     // Round-8 finding 2: stamp the device-authenticated device id for
