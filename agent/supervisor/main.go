@@ -2996,45 +2996,63 @@ func postcheckVersionOK(installed, target string) bool {
 // dpkg-query/dpkg -s, rpm, pacman -Q, or apk info on Linux, registry
 // inventory on Windows.
 // Returns "" when not installed/unknown (fail-closed for callers).
+//
+// It is the dialect-blind wrapper around installedVersionDialect, kept for the
+// callers that only need the string. Anything that COMPARES an installed
+// version must use installedVersionDialect: the version string does not say
+// which manager's rules apply, but the probe below does (AG-019).
 func installedVersion(pkg string) string {
+	v, _ := installedVersionDialect(pkg)
+	return v
+}
+
+// installedVersionDialect is installedVersion plus the identity of the package
+// manager that answered. That identity - not a character in the version string -
+// is what selects a comparator: ':' is an rpm epoch and a dpkg epoch, and rpm
+// and dpkg disagree about '.' '-' and '_' in a release. Probing the tool is the
+// only answer that cannot be wrong about its own input.
+//
+// The probe order is unchanged (dpkg-query, dpkg, rpm, pacman, apk), so a
+// Debian host still answers from dpkg first. The rpm arm now returns the full
+// [epoch:]version[-release] identity instead of %{VERSION}: on an RHEL host
+// %{VERSION} is a strict PREFIX of every advisory string, so a postcheck
+// comparing the two could only ever conclude "older" and report every completed
+// remediation as failed (AG-019).
+func installedVersionDialect(pkg string) (string, pkgDialect) {
 	pkg = strings.TrimSpace(pkg)
 	if pkg == "" {
-		return ""
+		return "", dialectUnknown
 	}
 	if runtime.GOOS == "windows" {
 		for _, p := range winPackages() {
 			if strings.EqualFold(strings.TrimSpace(p["name"]), pkg) {
-				return strings.TrimSpace(p["version"])
+				return strings.TrimSpace(p["version"]), dialectUnknown
 			}
 		}
-		return ""
+		return "", dialectUnknown
 	}
 	if _, err := exec.LookPath("dpkg-query"); err == nil {
 		if out, code := runCmd(10*time.Second, "dpkg-query", "-W", "-f=${Version}", pkg); code == 0 {
 			if v := strings.TrimSpace(out); v != "" {
-				return v
+				return v, dialectDebian
 			}
 		}
 	}
 	if out, code := runCmd(10*time.Second, "dpkg", "-s", pkg); code == 0 {
 		for _, line := range strings.Split(out, "\n") {
 			if strings.HasPrefix(line, "Version: ") {
-				return strings.TrimSpace(strings.TrimPrefix(line, "Version: "))
+				return strings.TrimSpace(strings.TrimPrefix(line, "Version: ")), dialectDebian
 			}
 		}
 	}
-	if _, err := exec.LookPath("rpm"); err == nil {
-		if out, code := runCmd(10*time.Second, "rpm", "-q", "--queryformat", "%{VERSION}", pkg); code == 0 {
-			if v := strings.TrimSpace(out); v != "" && !strings.Contains(v, "is not installed") {
-				return v
-			}
-		}
+	if v := rpmQueryVersion(pkg); v != "" {
+		return v, dialectRPM
 	}
 	if _, err := exec.LookPath("pacman"); err == nil {
 		// pacman -Q <pkg> prints "name version" (argv, no shell).
 		if out, code := runCmd(10*time.Second, "pacman", "-Q", pkg); code == 0 {
 			if v := parsePacmanQVersion(pkg, out); v != "" {
-				return v
+				return v, dialectArch
 			}
 		}
 	}
@@ -3044,12 +3062,12 @@ func installedVersion(pkg string) string {
 		if _, code := runCmd(10*time.Second, "apk", "info", "-e", pkg); code == 0 {
 			if out, code := runCmd(10*time.Second, "apk", "info", "-v", pkg); code == 0 {
 				if v := parseApkInfoVVersion(pkg, out); v != "" {
-					return v
+					return v, dialectAPK
 				}
 			}
 		}
 	}
-	return ""
+	return "", dialectUnknown
 }
 
 // parsePacmanQVersion extracts the version for pkg from `pacman -Q` output
@@ -3123,10 +3141,15 @@ func handlePostCheck(params map[string]interface{}) (string, int) {
 	if v, ok := params["softwareExists"].(bool); ok {
 		softwareExists = v
 	}
+	// The manager that answers the probe also tells us which comparator applies
+	// to the comparison below, so the dialect travels with the version instead
+	// of being sniffed out of it (AG-019). targetVersion is the advisory string
+	// for this same package on this same host, so it is the same dialect.
+	dialect := dialectUnknown
 	// Real check: when a package is named, query the OS for its ACTUAL
 	// installed version instead of trusting the caller-supplied string.
 	if pkgParam != "" {
-		version = installedVersion(pkgParam)
+		version, dialect = installedVersionDialect(pkgParam)
 	}
 	// capture sha256(canonical-JSON(postState)) as per spec (deterministic)
 	postState := params["postState"]
@@ -3143,7 +3166,7 @@ func handlePostCheck(params map[string]interface{}) (string, int) {
 			ok = true
 		}
 	} else if targetVersion != "" && version != "" {
-		ok = postcheckVersionOK(version, targetVersion)
+		ok = postcheckVersionOKFor(dialect, version, targetVersion)
 	} else {
 		ok = version != ""
 	}
