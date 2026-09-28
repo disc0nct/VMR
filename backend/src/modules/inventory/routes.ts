@@ -2813,6 +2813,13 @@ inventoryRouter.delete('/:id', asyncHandler(async (req, res) => {
           deviceId,
           action: 'uninstall_agent',
           paramsJson: (isSqliteUrl() ? JSON.stringify(params) : params) as any,
+          // Every writer stamps the index columns (AGENTS.md round-6). This one
+          // did not, which the file-level tripwire could not see because
+          // `taskIndexFields` appears elsewhere in this file. For today's params
+          // — a `reason` string, no cve and no pkg — the derived values are both
+          // null, so this spread changes no row; it makes the invariant hold, so
+          // a future edit that puts a CVE in these params cannot skip the stamp.
+          ...taskIndexFields(params),
           // Provisionally populated; the canonical envelope's own hash/signature
           // overwrite both below. They are required NOT NULL by the row.
           payloadHash: 'pending',

@@ -47,10 +47,51 @@ describe('enrollment alias is enrollment-only (routing invariant)', () => {
     expect(routesOf(enrollRouter)).toEqual(ALIAS_CONTRACT);
   });
 
-  it('main.ts mounts the enrollment router at the alias, never the whole auth router', () => {
-    const source = fs.readFileSync(path.resolve(__dirname, '../../main.ts'), 'utf8');
-    expect(source).toMatch(/app\.use\('\/api\/v1\/enroll',\s*enrollRouter\)/);
-    expect(source).not.toMatch(/app\.use\('\/api\/v1\/enroll',\s*authRouter\)/);
+  it('the alias serves enrollment and NOTHING of authRouter, whichever router is mounted', async () => {
+    // WAS: two regexes over main.ts's bytes —
+    //   expect(source).toMatch(/app\.use\('\/api\/v1\/enroll',\s*enrollRouter\)/)
+    //   expect(source).not.toMatch(/app\.use\('\/api\/v1\/enroll',\s*authRouter\)/)
+    // A spelling check on a file. It passes for a commented-out mount, for a
+    // mount written with double quotes or a trailing comma, and it cannot see a
+    // THIRD router mounted at the same path, which is the actual hazard: the
+    // original defect was `app.use('/api/v1/enroll', authRouter)`.
+    //
+    // Replaced by a sweep driven off the LIVE router tables and observed over
+    // HTTP. Adding a route to authRouter automatically extends the probe, so a
+    // new MFA or identity endpoint cannot become alias-reachable without this
+    // going red — and a mount that stops answering at all is caught by the
+    // positive control rather than passing as a clean sweep.
+    const aliased = new Set(routesOf(enrollRouter));
+    const auth = routesOf(authRouter);
+    expect(auth.length, 'authRouter serves no routes, so this sweep would prove nothing').toBeGreaterThan(0);
+    expect(aliased.size, 'enrollRouter serves no routes, so this sweep would prove nothing').toBeGreaterThan(0);
+
+    // Probed as an authenticated WRITE role on purpose. An anonymous GET is
+    // answered 401 by the global gate before routing happens, which would make
+    // every path look absent for the wrong reason; with a write token the
+    // request passes the gate and the only thing left to observe is WHICH
+    // router actually matched. A mounted-but-gated route answers 403, which is
+    // also a defect here, so exactly 404 is the accepted answer.
+
+    // POSITIVE CONTROL, in the same test as the negative sweep: the alias
+    // really is mounted and really is answering. Without it, "every authRouter
+    // path 404s here" is also what a route that was never mounted would produce.
+    for (const route of ALIAS_CONTRACT) {
+      const [method, routePath] = route.split(' ');
+      const res = await (request(app) as any)[method.toLowerCase()](`/api/v1/enroll${routePath}`)
+        .set('Authorization', bearer('Operator')).send({});
+      expect(res.status, `POSITIVE CONTROL: ${route} is not served at the alias at all`).not.toBe(404);
+    }
+
+    for (const route of auth) {
+      // The alias serves exactly ALIAS_CONTRACT; anything of authRouter's that
+      // is not itself one of those three must 404 through the alias.
+      if (aliased.has(route)) continue;
+      const [method, routePath] = route.split(' ');
+      const res = await (request(app) as any)[method.toLowerCase()](`/api/v1/enroll${routePath}`)
+        .set('Authorization', bearer('Operator')).send({});
+      expect(res.status, `${route} is served through /api/v1/enroll — the alias is mounting more than enrollment`).toBe(404);
+    }
   });
 
   it('no MFA or identity route is reachable through the alias router', () => {

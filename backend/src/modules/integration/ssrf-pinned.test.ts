@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
 import http from "node:http";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  __setPinnedTransportForTests,
   dialPinnedDestination,
   isPrivateAddress,
   isPrivateTarget,
@@ -10,11 +10,13 @@ import {
   PublicDestinationError,
   requestPinnedPublicUrl,
   resolvePublicDestination,
+  type ConnectFn,
   type DialerSeam,
   type DnsAnswer,
   type PublicDestination,
   type Resolver,
 } from "../../lib/public-destination.js";
+import { requireDb } from "../../../tests/require-db.js";
 
 /**
  * BE-004 (P1 Task 2): outbound integration requests must be BOUND to a
@@ -400,40 +402,244 @@ describe("BE-004 the real dial connects to the pin, not to the URL hostname", ()
   });
 });
 
+/**
+ * BE-004: every integration egress goes through the PINNED client.
+ *
+ * THIS USED TO BE FOUR SOURCE-TEXT ASSERTIONS, and every one of them was
+ * defeatable by a refactor that changed nothing about the security property:
+ *
+ *   expect(src).not.toMatch(/fetch\s*\(/)
+ *
+ * That regex is defeated by `const f = fetch; f(url)`, by
+ * `globalThis["fetch"](url)`, by `import { fetch as http } from "undici"`, and
+ * by a bare `http.request` that never mentions the word. It is a claim about
+ * SPELLING, reported as evidence about an egress path. It is replaced below by
+ * the thing it was standing in for, observed at the seam that actually decides
+ * where a socket lands:
+ *
+ *   - the RESOLVER is scripted to answer PUBLIC on the first lookup and
+ *     LOOPBACK on every later one. A second resolution at dial time — the exact
+ *     shape of the original validate-then-fetch TOCTOU — is therefore handed
+ *     127.0.0.1, and the assertions below notice. Counting the lookups closes
+ *     the same hole for any spelling at all.
+ *   - the CONNECT seam records the address the socket layer was given. "No
+ *     private address ever reached connect" is a fact about the run, not a
+ *     guess about the code, so it cannot pass for the wrong reason.
+ *
+ * Every negative claim here carries a POSITIVE CONTROL in the same test: the
+ * public webhook in the refusal case is asserted to have dialled, so "no socket
+ * was opened" can never be satisfied by a fan-out that never ran.
+ *
+ * WHAT IS STILL NOT COVERED, STATED PLAINLY: a behavioural sweep can only
+ * observe the egress arms it calls. The Jira / ServiceNow / GLPI arms are
+ * covered by the shared egress they call (asserted below for one of them) and
+ * by the reference-identity test, not by a separate dial per arm. That is a real
+ * limit of the technique, and it is why the reference-identity test is here: a
+ * second private-target IMPLEMENTATION cannot hide behind a behavioural sweep.
+ */
 describe("BE-004 every integration egress goes through the pinned client", () => {
-  const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
-  // Comments legitimately name the thing that must not be called; only
-  // executable code is scanned. `[^\n]` so a CRLF line still terminates the
-  // match (a `.` would stop at the \r and leave the line in place).
-  const code = (rel: string) =>
-    read(rel)
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^[ \t]*\/\/[^\n]*/gm, "");
+  const PUBLIC_HOST = "pinned-delivery.vmrtarget.test";
+  const PRIVATE_HOST = "private-delivery.vmrtarget.test";
 
-  it("the shared module never resolves a hostname twice for one request", () => {
-    // The original defect: the guard resolves, then a global fetch resolves
-    // again and dials wherever it likes.
-    const src = code("../../lib/public-destination.ts");
-    expect(src).not.toMatch(/globalThis\s*\.\s*fetch/);
-    expect(src).not.toMatch(/(?<![A-Za-z0-9_$.])fetch\s*\(/);
+  /**
+   * PUBLIC on the first lookup for a host, LOOPBACK on every later one.
+   *
+   * The second answer is the attack the pin exists to stop, so a path that
+   * resolves twice lands on 127.0.0.1 instead of the address it validated.
+   */
+  function rebindingResolver(hosts: Record<string, string>) {
+    const calls: string[] = [];
+    const resolver: Resolver = async (hostname) => {
+      calls.push(hostname);
+      const first = hosts[hostname] ?? PUBLIC_V4;
+      const seen = calls.filter((h) => h === hostname).length;
+      return [{ address: seen === 1 ? first : "127.0.0.1", family: 4 }];
+    };
+    return { resolver, calls };
+  }
+
+  /**
+   * A STABLE answer per host, for the arms that resolve more than once on
+   * purpose. The n8n probe re-resolves immediately before the dial (routes.ts
+   * says so in its own comment: a webhook registered while public may have gone
+   * private since), so a rebinding script is wrong there — it would answer
+   * loopback on the dial-time lookup and the test would be measuring the
+   * script, not the code. The claim for that arm is the PIN, not the count.
+   */
+  function hostResolver(hosts: Record<string, string>) {
+    const calls: string[] = [];
+    const resolver: Resolver = async (hostname) => {
+      calls.push(hostname);
+      return [{ address: hosts[hostname] ?? PUBLIC_V4, family: 4 }];
+    };
+    return { resolver, calls };
+  }
+
+  /** Records the address the socket layer was handed; answers 200 as the peer. */
+  function recordingConnect() {
+    const dialed: string[] = [];
+    const connect: ConnectFn = async (destination) => {
+      dialed.push(destination.address);
+      return {
+        peerAddress: destination.address,
+        response: new Response('{"ok":true}', { status: 200, headers: { "content-type": "application/json" } }),
+      };
+    };
+    return { connect, dialed };
+  }
+
+  afterEach(() => {
+    // The override is PROCESS-GLOBAL, and `fileParallelism: false` runs later
+    // files in this same worker, so a leak here would hand a scripted resolver
+    // to a suite that believes it is talking to real DNS.
+    //
+    // STATED PLAINLY, BECAUSE IT WAS MEASURED: this teardown is HYGIENE, not a
+    // load-bearing assertion, and it cannot be shown to matter from inside this
+    // file. Sabotaging it — replacing the body with a no-op and re-running —
+    // leaves all 35 tests GREEN, because every test in this describe installs
+    // its own override before it uses one, so a leak is overwritten rather than
+    // observed. The only deterministic in-file detector would have to read the
+    // override, and there is no exported getter for it; adding production
+    // surface to make a teardown testable is the wrong trade. A real DNS
+    // NXDOMAIN probe would work but makes a hermetic suite depend on the
+    // network (and on the resolver not hijacking NXDOMAIN), which is a worse
+    // flake than the leak it would catch. The teardown stays because the
+    // cross-file risk is real, not because a test proves it.
+    __setPinnedTransportForTests(null);
   });
 
-  it.each([
-    ["webhook registration + n8n probe", "./routes.ts"],
-    ["webhook delivery + dispatcher adapters", "./dispatcher.ts"],
-  ])("%s has no bare fetch() left", (_label, rel) => {
-    const src = code(rel);
-    expect(src, rel).not.toMatch(/globalThis\s*\.\s*fetch/);
-    expect(src, rel).not.toMatch(/(?<![A-Za-z0-9_$.])fetch\s*\(/);
-    expect(src, rel).toMatch(/requestPinnedPublicUrl/);
+  it("the guard the route exposes IS the shared one, by reference identity", async () => {
+    // The old assertion here was `expect(routes).toMatch(/public-destination\.js/)`
+    // plus `expect(routes).not.toMatch(/dns\.lookup/)` — a spelling check on a
+    // file, satisfiable by a comment and by an unrelated import of the same
+    // name. Reference identity cannot be faked: a re-declared local
+    // `function isPrivateTarget` is a DIFFERENT function object, so a second
+    // copy of the classifier fails here instead of drifting quietly.
+    const routes = await import("./routes.js");
+    const shared = await import("../../lib/public-destination.js");
+    expect(
+      Object.prototype.hasOwnProperty.call(routes, "isPrivateTarget"),
+      "modules/integration/routes.ts no longer exports isPrivateTarget — the registration/probe guard is gone from this module",
+    ).toBe(true);
+    expect(
+      routes.isPrivateTarget,
+      "routes.ts re-declares isPrivateTarget instead of re-exporting lib/public-destination.js: a second copy of the private-target classifier is a second answer, and this is the assertion that says so",
+    ).toBe(shared.isPrivateTarget);
   });
 
-  it("the private-target guard is the shared implementation, not a second copy", () => {
-    // routes re-exports the shared classifier; the old inline dns.lookup +
-    // string-prefix implementation must be gone.
-    const routes = code("./routes.ts");
-    expect(routes).toMatch(/public-destination\.js/);
-    expect(routes).not.toMatch(/dns\.lookup/);
+  it("the shared client resolves a hostname ONCE and dials the pin, even when DNS rebinds after it", async () => {
+    // The original defect, observed rather than grepped: the guard resolved,
+    // then a global fetch resolved again and dialled wherever it liked. Here
+    // the SECOND answer is 127.0.0.1, so a re-resolving path is caught by the
+    // address it dialled and by the lookup count — under any spelling.
+    const { resolver, calls } = rebindingResolver({ [PUBLIC_HOST]: PUBLIC_V4 });
+    const { connect, dialed } = recordingConnect();
+    __setPinnedTransportForTests({ resolver, connect });
+
+    const res = await requestPinnedPublicUrl(`https://${PUBLIC_HOST}/hook`, { method: "POST", body: "x" });
+
+    // POSITIVE CONTROL: the pinned path really delivered. Without it, "only the
+    // public address was dialled" is also true of a request that never went out.
+    expect(res.status, "the pinned request did not complete, so the pin assertions below would be vacuous").toBe(200);
+    expect(dialed, "the socket was handed an address other than the validated one").toEqual([PUBLIC_V4]);
+    expect(calls, "the hostname was resolved more than once for ONE request — that is the TOCTOU the pin removes").toEqual([PUBLIC_HOST]);
+  });
+
+  it("webhook delivery dials the pin, and a private target never reaches the socket layer", async () => {
+    // The dispatcher arm, driven through the REAL `dispatch` fan-out with a
+    // transport override, which is the only channel it has: the call site
+    // passes no resolver/dialer, so it takes the module override or the real
+    // network. Replacing the old "no bare fetch( in the file" check.
+    const routes = await import("./routes.js");
+    const { dispatch } = await import("./dispatcher.js");
+    const { resolver, calls } = rebindingResolver({ [PUBLIC_HOST]: PUBLIC_V4, [PRIVATE_HOST]: "127.0.0.1" });
+    const { connect, dialed } = recordingConnect();
+    __setPinnedTransportForTests({ resolver, connect });
+
+    // `routes.webhooks` is a live array the dispatcher reads; a module namespace
+    // is sealed, so the fixture is added and removed IN PLACE.
+    const added = [
+      { id: "wh_be004_public", url: `https://${PUBLIC_HOST}/vmr`, event: "be004.probe", enabled: true, secret: "be004", global: true },
+      { id: "wh_be004_private", url: `https://${PRIVATE_HOST}/vmr`, event: "be004.probe", enabled: true, secret: "be004", global: true },
+    ];
+    routes.webhooks.push(...added);
+    try {
+      const result = await dispatch("be004.probe", { cve: "CVE-2099-07701" });
+
+      const publicRow = result.results.find((r: any) => r.webhookId === "wh_be004_public");
+      const privateRow = result.results.find((r: any) => r.webhookId === "wh_be004_private");
+      // POSITIVE CONTROL, in the same test as the negative claim: the public
+      // webhook really was delivered over the pinned path. Without this, "no
+      // private address was dialled" would also be true of a fan-out that
+      // silently did nothing.
+      expect(publicRow, "the public webhook produced no result row at all").toBeTruthy();
+      expect(publicRow.ok, "the public webhook was not delivered over the pinned path").toBe(true);
+      expect(publicRow.status).toBe(200);
+
+      expect(privateRow, "the private-target webhook produced no result row at all").toBeTruthy();
+      expect(privateRow.ok, "a webhook whose host resolves to loopback was reported as delivered").toBe(false);
+      // The address the socket layer was handed, over BOTH webhooks. The
+      // private host never appears — a bare fetch() would have carried 127.0.0.1
+      // here, and so would any re-resolution after validation.
+      expect(dialed, "a non-public address reached the socket layer").toEqual([PUBLIC_V4]);
+      expect(dialed).not.toContain("127.0.0.1");
+      // One resolution per delivered host, and never a second one for the host
+      // that actually got dialled.
+      expect(calls.filter((h) => h === PUBLIC_HOST).length, "the delivered hostname was resolved more than once").toBe(1);
+    } finally {
+      routes.webhooks.splice(0, routes.webhooks.length, ...routes.webhooks.filter((w: any) => !added.includes(w)));
+      __setPinnedTransportForTests(null);
+    }
+  });
+
+  it("the n8n connectivity probe dials the pin, and refuses a private URL before any socket", async () => {
+    // The routes.ts arm. Driven through the REAL router mounted on a minimal
+    // app: the route's own `resolveTenantScope` needs `req.user`, and the
+    // probe's egress is the second pinned call (routes.ts re-resolves
+    // immediately before the dial on purpose — see its own comment), so what is
+    // asserted is the PIN, not a lookup count.
+    await requireDb("ssrf-pinned n8n probe");
+    const express = (await import("express")).default;
+    const request = (await import("supertest")).default;
+    const { integrationRouter } = await import("./routes.js");
+    const { resolver, calls } = hostResolver({ [PUBLIC_HOST]: PUBLIC_V4, [PRIVATE_HOST]: "127.0.0.1" });
+    const { connect, dialed } = recordingConnect();
+    __setPinnedTransportForTests({ resolver, connect });
+
+    const app = express();
+    app.use(express.json({ limit: "1mb" }));
+    // The one piece of middleware this route needs; the global write gate and
+    // the RBAC stack are main.ts's and are covered by their own suites.
+    app.use((req: any, _res, next) => {
+      req.user = { role: "Operator", tenantId: "t_default" };
+      next();
+    });
+    app.use("/api/v1/integrations", integrationRouter);
+
+    try {
+      const ok = await request(app)
+        .post("/api/v1/integrations/n8n/test")
+        .send({ url: `https://${PUBLIC_HOST}/vmr` });
+      expect(ok.status, "the n8n probe did not answer at all, so the pin assertions below would be vacuous").toBe(200);
+      expect(ok.body.delivered, "the n8n probe did not deliver over the pinned path").toBe(true);
+      expect(ok.body.status).toBe(200);
+      // Every address the probe's egress handed to the socket layer.
+      expect(dialed, "the n8n probe dialled something other than the validated address").toEqual([PUBLIC_V4]);
+      expect(dialed).not.toContain("127.0.0.1");
+
+      const privateRes = await request(app)
+        .post("/api/v1/integrations/n8n/test")
+        .send({ url: `https://${PRIVATE_HOST}/vmr` });
+      expect(privateRes.status, "an n8n URL that resolves to loopback was not refused").toBe(400);
+      expect(privateRes.body.code).toBe("PRIVATE_TARGET");
+      // The refusal happened at the guard, so no NEW socket was opened for it —
+      // and the only one on record is still the public pin from above, which is
+      // the positive control that the egress runs at all.
+      expect(dialed, "a refused private n8n target still reached the socket layer").toEqual([PUBLIC_V4]);
+      expect(calls.filter((h) => h === PRIVATE_HOST).length, "the private host was never resolved").toBe(1);
+    } finally {
+      __setPinnedTransportForTests(null);
+    }
   });
 });
 

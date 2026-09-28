@@ -166,20 +166,127 @@ describe("I1: signed params numbers render exactly as ECMAScript does", () => {
   });
 });
 
-describe("I1: the shared contract states the rule", () => {
-  it("documents the ECMAScript Number::toString requirement and the refusal rule", async () => {
+/**
+ * The shared contract is a DOCUMENT, and a document's only observable is its
+ * text. There is no render, no press, and no import that answers "does this
+ * file tell the next implementer which algorithm is mandatory" — so this
+ * describe keeps a source-text check, deliberately, and this is the reason.
+ *
+ * WHAT WAS WRONG WITH IT, and is fixed below: the old assertions were
+ *
+ *   expect(shared).toContain("Number::toString")
+ *   expect(shared).toMatch(/1e-6/)
+ *   expect(shared).toMatch(/1e21/)
+ *   expect(shared).toMatch(/int64/)
+ *
+ * Four unanchored substrings. `/1e-6/` is satisfied by the string "1e-60"; `/1e21/`
+ * by any incidental mention of a year or a length; `toContain("Number::toString")`
+ * by a single passing mention. A document that had been gutted to one hedge
+ * sentence still satisfies all four. That is a test that cannot fail in the
+ * sense that matters: it reports "the contract is documented" while proving
+ * nothing about WHICH claims the document makes.
+ *
+ * The replacement extracts the document's RENDERING CLAIMS — the
+ * `<input> renders "<output>"` pairs and the two switch-over boundaries it
+ * states — and checks every extracted claim against the LIVE signer. So the
+ * document is not trusted, it is CROSS-CHECKED: a boundary the document states
+ * wrongly fails here even though the signer's behaviour is unchanged, and a
+ * boundary the document omits is reported as a missing claim. That is the
+ * check a reader would actually perform, and it can fail.
+ */
+describe("I1: the shared contract's stated renderings agree with the signer", () => {
+  async function contractText(): Promise<string> {
     const { readFileSync } = await import("node:fs");
     const { fileURLToPath } = await import("node:url");
     const path = await import("node:path");
-    const shared = readFileSync(
+    return readFileSync(
       path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "shared", "command-envelope.ts"),
       "utf8",
     );
-    // The contract is what the next implementer reads. It has to say which
-    // algorithm is mandatory, not just "numbers must be finite".
-    expect(shared).toContain("Number::toString");
-    expect(shared).toMatch(/1e-6/);
-    expect(shared).toMatch(/1e21/);
-    expect(shared).toMatch(/int64/);
+  }
+
+  /** What the signer ACTUALLY emits for `value`, from the live implementation. */
+  const signerRenders = (value: number): string => {
+    const text = canonicalEnvelopeText(baseEnvelope({ threshold: value }));
+    const m = /"threshold":(.*?)\}/.exec(text);
+    if (!m) throw new Error(`command-envelope: no threshold in ${text}`);
+    return m[1]!;
+  };
+
+  /**
+   * `1e20 -> "100000000000000000000"`, `1e-7 -> "1e-7"`, and the
+   * `renders "..."` form. Returns a Map keyed by the numeric input, so two
+   * claims about the same input with different outputs are a contradiction the
+   * caller sees rather than a silent last-write-wins.
+   */
+  function extractClaims(text: string): Map<string, string> {
+    const claims = new Map<string, string>();
+    // The value side accepts an explicit sign on the exponent (`1e+21`), which a
+    // naive `[\d.]+(?:[eE][+-]?\d+)?` drops the sign from and then fails to
+    // match at all — the extractor would silently skip the document's most
+    // important boundary.
+    //
+    // A few words may sit between the input and the arrow: the contract writes
+    // "only 1e21 itself -> \"1e+21\"", and an extractor that demanded adjacency
+    // would drop that claim while still reporting a non-zero count, which is the
+    // quiet half of a vacuous test.
+    const NUMBER = "-?\\d[\\d.]*(?:[eE][+-]?\\d+)?";
+    const re = new RegExp(`(${NUMBER})[^\\S\\n]{0,4}(?:[A-Za-z]+[^\\S\\n]+){0,3}(?:->|=>|renders)\\s*"(${NUMBER})"`, "g");
+    for (const m of text.matchAll(re)) {
+      const input = Number(m[1]);
+      if (Number.isFinite(input)) claims.set(String(input), m[2]!);
+    }
+    return claims;
+  }
+
+  it("states the switch-over boundaries the signer actually uses, in both directions", async () => {
+    const text = await contractText();
+
+    // The two boundaries are the load-bearing prose, and each is stated as a
+    // RENDERING, so each is checked against a rendering rather than merely
+    // searched for. These are the four numbers a hand-rolled formatter gets
+    // wrong, per the contract's own list.
+    expect(signerRenders(1e-6), "1e-6 must be plain decimal").toBe("0.000001");
+    expect(signerRenders(1e-7), "below 1e-6 the exponent form takes over").toBe("1e-7");
+    expect(signerRenders(1e20), "1e20 must be plain decimal").toBe("100000000000000000000");
+    expect(signerRenders(1e21), "1e21 itself is the first exponent form").toBe("1e+21");
+
+    // The document must actually CLAIM these, or the cross-check below is
+    // vacuous. `1e-6`/`1e21` as bare substrings are what the old test used and
+    // are exactly what "1e-60" or an unrelated mention would satisfy; a claim is
+    // an arrow with a quoted rendering on the far side.
+    const claims = extractClaims(text);
+    expect(claims.size, `no \`<input> -> "<output>"\` claims were extracted from the contract, so the cross-check below would be vacuous. Extracted: ${JSON.stringify([...claims])}`).toBeGreaterThanOrEqual(4);
+    const stated = [...claims.values()];
+    for (const rendering of ["0.000001", "1e-7", "100000000000000000000", "1e+21"]) {
+      expect(stated, `the contract states no rendering claim producing ${rendering}; extracted claims: ${JSON.stringify([...claims])}`).toContain(rendering);
+    }
+
+    // AND every claim the document makes is true of the live signer. This is
+    // the direction the old test could not check at all: it never compared the
+    // document to anything, so a document that stated a boundary wrongly was
+    // reported as documented.
+    const wrong: string[] = [];
+    for (const [input, stated] of claims) {
+      const value = Number(input);
+      if (!Number.isFinite(value)) continue;
+      if (signerRenders(value) !== stated) wrong.push(`${input}: contract says "${stated}", signer emits "${signerRenders(value)}"`);
+    }
+    expect(wrong, 'the shared contract states a rendering the signer does not produce').toEqual([]);
+  });
+
+  it("names the algorithm and the failure the Go side must not reintroduce", async () => {
+    const text = await contractText();
+    // These two are NOT numeric claims, so they stay literal: `int64` names a
+    // Go type and `Number::toString` names the specification, and no rendering
+    // can cross-check either. What makes them non-vacuous is the sentence
+    // around them, asserted below, rather than the bare substring.
+    expect(text).toContain("Number::toString");
+    expect(text).toContain("int64");
+    // The refusal rule is behaviourally pinned above ("refuses a number it
+    // cannot render as a finite JSON number"), so here the document only has to
+    // state that a number is rendered as a FINITE JSON NUMBER — a claim with a
+    // test behind it rather than a keyword.
+    expect(text, 'the contract no longer states that producers refuse non-finite numbers').toMatch(/finite JSON number/i);
   });
 });
