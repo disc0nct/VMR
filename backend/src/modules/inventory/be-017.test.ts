@@ -1,0 +1,146 @@
+/**
+ * BE-017 - a scanner-driven reopen must not be able to overturn an operator's
+ * terminal decision.
+ *
+ * `reopenCorrelationFinding()` is called from the correlation path with a row the
+ * CALLER read earlier in the same ingest. It checked that read's status and then
+ * wrote `status:'open'` by id alone, with no status in the write predicate - so
+ * an operator who dismissed / false-positived / risk-accepted the finding inside
+ * that window had the decision erased by the next inventory, with no refusal and
+ * no audit, and the finding re-entered the open remediation/SLA queue.
+ *
+ * The write is now a compare-and-set against the CURRENT row. The interesting
+ * property is therefore a NEGATIVE one ("an operator decision survives a rescan"),
+ * so every case here is paired: the same function, the same call, once with the
+ * decision standing and once with nothing in between. A negative claim alone
+ * would pass just as well if the reopen never worked at all.
+ */
+import { describe, it, expect } from 'vitest';
+import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { isSqliteUrl } from '../../lib/db.js';
+import { reopenCorrelationFinding, FINDING_REOPENABLE_CAS, FINDING_REOPENABLE_STATUSES } from './routes.js';
+
+const uid = (): string => Math.random().toString(36).slice(2, 10);
+let tenantId = '';
+const deviceIds: string[] = [];
+const vulnIds: string[] = [];
+const findingIds: string[] = [];
+
+async function ensureTenant(): Promise<boolean> {
+  if (!(await isDbAvailable())) return false;
+  if (!tenantId) {
+    const t = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    if (!t) return false;
+    tenantId = t.id;
+  }
+  return true;
+}
+
+async function seed(status: string, tag: string): Promise<{ finding: any; vuln: any; device: any }> {
+  const device = await prisma.device.create({
+    data: { id: `be017_dev_${tag}_${uid()}`, tenantId, hostname: `be017-${tag}`, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'be017' } as any,
+  });
+  deviceIds.push(device.id);
+  const vuln = await prisma.vulnerability.create({
+    data: { id: `be017_vuln_${tag}_${uid()}`, cveId: `CVE-2099-BE017${tag.toUpperCase()}`, cvss: 7.5, fixedVersion: '3.0.14', aliases: 'be017pkg' } as any,
+  });
+  vulnIds.push(vuln.id);
+  const isS = isSqliteUrl();
+  const finding = await prisma.finding.create({
+    data: {
+      tenantId, deviceId: device.id, vulnerabilityId: vuln.id, status,
+      riskScore: 70, slaDue: new Date(Date.now() + 86400000),
+      evidenceJson: (isS ? JSON.stringify({ software: { name: 'be017pkg', version: '3.0.2' } }) : { software: { name: 'be017pkg', version: '3.0.2' } }) as any,
+    } as any,
+  });
+  findingIds.push(finding.id);
+  return { finding, vuln, device };
+}
+
+const statusOf = async (id: string): Promise<string> => String((await prisma.finding.findUnique({ where: { id } }))?.status || 'missing');
+
+async function cleanup(): Promise<void> {
+  for (const id of findingIds.splice(0)) { try { await prisma.finding.deleteMany({ where: { id } }); } catch { /* best effort */ } }
+  for (const id of vulnIds.splice(0)) { try { await prisma.vulnerability.deleteMany({ where: { id } }); } catch { /* best effort */ } }
+  for (const id of deviceIds.splice(0)) { try { await prisma.device.deleteMany({ where: { id } }); } catch { /* best effort */ } }
+}
+
+const SOFTWARE = { name: 'be017pkg', version: '3.0.2', vendor: 'test' };
+
+describe('BE-017: a rescan reopen is a compare-and-set, not an unconditional write', () => {
+  it('the CAS predicate is the selection set, and it excludes every operator decision', () => {
+    // If these two lists could drift apart, the write would fire on a status the
+    // selection refused (or stop firing on one it allowed) and the two would
+    // disagree in the only direction that matters: a write.
+    expect([...FINDING_REOPENABLE_CAS].sort()).toEqual([...FINDING_REOPENABLE_STATUSES].sort());
+    for (const closed of ['dismissed', 'false_positive', 'risk_accepted']) {
+      expect(FINDING_REOPENABLE_CAS).not.toContain(closed);
+    }
+  });
+
+  it('POSITIVE CONTROL: a settled finding whose state did NOT change is reopened', async () => {
+    if (!(await ensureTenant())) return;
+    try {
+      const { finding, vuln, device } = await seed('failed', 'pos');
+      // The caller's read, then the reopen - nothing in between.
+      const read: any = await prisma.finding.findUnique({ where: { id: finding.id } });
+      const reopened = await reopenCorrelationFinding(read, vuln, SOFTWARE, device);
+      expect(reopened).toBe(true);
+      expect(await statusOf(finding.id)).toBe('open');
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('REFUSES to reopen a finding an operator dismissed in the window', async () => {
+    if (!(await ensureTenant())) return;
+    try {
+      const { finding, vuln, device } = await seed('failed', 'dis');
+      // The caller's read happens FIRST, exactly as in the correlation path...
+      const read: any = await prisma.finding.findUnique({ where: { id: finding.id } });
+      expect(String(read.status)).toBe('failed');
+      // ...and the operator closes it before the write lands.
+      await prisma.finding.update({ where: { id: finding.id }, data: { status: 'dismissed' } });
+
+      const reopened = await reopenCorrelationFinding(read, vuln, SOFTWARE, device);
+      expect(reopened).toBe(false);
+      expect(await statusOf(finding.id)).toBe('dismissed');
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('REFUSES for false_positive and risk_accepted too - not just dismissed', async () => {
+    if (!(await ensureTenant())) return;
+    try {
+      for (const [closed, tag] of [['false_positive', 'fp'], ['risk_accepted', 'ra']] as const) {
+        const { finding, vuln, device } = await seed('verified_fixed', tag);
+        const read: any = await prisma.finding.findUnique({ where: { id: finding.id } });
+        await prisma.finding.update({ where: { id: finding.id }, data: { status: closed } });
+        const reopened = await reopenCorrelationFinding(read, vuln, SOFTWARE, device);
+        expect(reopened, closed).toBe(false);
+        expect(await statusOf(finding.id), closed).toBe(closed);
+        await cleanup();
+      }
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('a reopen that loses the race does not rewrite the risk/SLA/evidence it computed', async () => {
+    // The refusal has to be a REFUSAL, not a partial write: the risk score, the
+    // SLA date and the evidence blob all travel with the status, so a lost CAS
+    // that still stamped them would leave a dismissed finding carrying a
+    // freshly-computed remediation deadline.
+    if (!(await ensureTenant())) return;
+    try {
+      const { finding, vuln, device } = await seed('failed', 'partial');
+      const read: any = await prisma.finding.findUnique({ where: { id: finding.id } });
+      const slaBefore = read.slaDue ? new Date(read.slaDue).toISOString() : null;
+      await prisma.finding.update({ where: { id: finding.id }, data: { status: 'dismissed' } });
+
+      expect(await reopenCorrelationFinding(read, vuln, SOFTWARE, device)).toBe(false);
+      const after: any = await prisma.finding.findUnique({ where: { id: finding.id } });
+      expect(String(after.status)).toBe('dismissed');
+      expect(after.slaDue ? new Date(after.slaDue).toISOString() : null).toBe(slaBefore);
+      // The evidence still describes the state the operator saw, with no
+      // `reopenedAt` stamp on it.
+      const ev = typeof after.evidenceJson === 'string' ? JSON.parse(after.evidenceJson || '{}') : (after.evidenceJson || {});
+      expect(ev.reopenedAt).toBeUndefined();
+    } finally { await cleanup(); }
+  }, 30000);
+});

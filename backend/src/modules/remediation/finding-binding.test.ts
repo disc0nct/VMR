@@ -269,6 +269,15 @@ describe('a task rebound to a foreign finding cannot drive that finding', () => 
   it('a rollback does not reopen the foreign finding', async () => {
     if (!(await isDbAvailable())) return;
     const id = await misboundTask();
+    // AG-018: a rollback inverts an OBSERVED pre-execution state, and the
+    // server only ever observes one from the host's own software inventory. A
+    // host that has never reported this package has no baseline, so the route
+    // refuses (422 ROLLBACK_NO_BASELINE) rather than deriving an inverse from
+    // the REQUESTED `targetVersion` - which is the version it just installed.
+    // This test is about the mis-bound finding, so the host is given the
+    // pre-existing inventory row that makes a rollback possible at all, and the
+    // undo below is a real one.
+    await prisma.software.create({ data: { deviceId: fx.devA1, name: pkg('a'), version: '1.0' } as any });
     await approveAndDispatch(opA, id);
     await request(app).post(`/api/v1/remediations/${id}/result`).set('Authorization', opA).send({ exitCode: 0, stdout: 'installed', preHash: 'sha256:a', postHash: 'sha256:b' });
     // Put the foreign finding in a state the rollback WOULD reopen.
