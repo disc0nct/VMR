@@ -1,5 +1,4 @@
 import { defineConfig } from "vitest/config";
-
 // Backend test config — same contract as the repo-root config, plus
 // TEST-INPUT PROVISIONING: globalSetup runs tests/provision-isolated-db.mjs,
 // which migrates + seeds a throwaway database and stages the hash-checked MSU
@@ -50,6 +49,12 @@ export default defineConfig({
       "**/node_modules/**",
       ".git/**",
       "**/e2e.playwright/**",
+      // A nested git worktree under this workspace is a DIFFERENT CHECKOUT, not a source
+      // directory, and nothing excluded its test files. Measured on this box: 2184 of 3136
+      // files a root-config collection gathered lived under .worktrees/. See the ROOT
+      // vitest.config.js for the full account of what that caused. Locked by
+      // tests/worktree-collection.test.ts.
+      "**/.worktrees/**",
       // never run compiled output — src/ is the source of truth (cwd-independent globs)
       "**/dist/**",
       "**/dist-scripts/**",

@@ -1,5 +1,4 @@
 import { defineConfig } from "vitest/config";
-
 export default defineConfig({
   test: {
     // Sequential: parallel workers fork the audit hash-chain (two processes
@@ -37,6 +36,25 @@ export default defineConfig({
       "**/node_modules/**",
       ".git/**",
       "**/e2e.playwright/**",
+      // NESTED GIT WORKTREES ARE NOT PART OF THIS CHECKOUT. The include below is
+      // "**/*.{test,spec}.?(c|m)[jt]s?(x)", and a nested worktree at .worktrees/<name>/
+      // is a full copy of the repository, so its test files match that pattern perfectly.
+      // Nothing excluded them. MEASURED on this checkout with three lanes live:
+      // **2184 of 3136 collected files were under .worktrees/** - most of the "suite"
+      // was other checkouts. Three consequences, none of which announce themselves:
+      //   1. a run EXECUTES STALE COPIES of suites from another checkout, so green can
+      //      be reporting a commit that is not the one under test;
+      //   2. the result depends on WHICH WORKTREES EXIST AT THE TIME, so two runs of the
+      //      same command on the same commit collect different file counts and a flake
+      //      becomes uninterpretable;
+      //   3. observed directly, it CRASHES - a test file inside a half-removed worktree
+      //      read a repo file relative to itself and died with ENOENT on
+      //      ".worktrees/gate/docker-compose.yml".
+      // This is very likely WHY no CI job runs a root vitest (see AGENTS.md): the gate was
+      // not merely unrun, it was unrunnable-in-principle on a machine with worktrees.
+      // The "**/" prefix is the depth-agnostic form; a bare ".worktrees/**" matches only
+      // at the root. Locked by backend/tests/worktree-collection.test.ts.
+      "**/.worktrees/**",
       // never run compiled output — src/ is the source of truth (cwd-independent globs)
       "**/dist/**",
       "**/dist-scripts/**",
