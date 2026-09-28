@@ -31,6 +31,8 @@ import { fileURLToPath } from "node:url";
 import { Alert, Chip } from "@heroui/react";
 import { createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../lib/hook-host";
 import { QueryParamsReader } from "../lib/filter-query";
+import { capabilityFor, isRoleOnlyRefusal, minRoleFor } from "./rbac";
+import { owningTooltip, tooltipReason } from "../lib/a11y-model";
 import {
   isFallbackCandidate,
   isLocateVersionFailureMirror,
@@ -255,7 +257,7 @@ describe("the Resolve fallback control appears exactly when the server would acc
     }
   });
 
-  it("shows a disabled control (with the role reason) to a Viewer instead of nothing", async () => {
+  it("shows a disabled control (with the DERIVED role reason) to a Viewer instead of nothing", async () => {
     USER.current = { email: "viewer@vmr.local", role: "Viewer" };
     const host = mount();
     await pump(host);
@@ -263,7 +265,29 @@ describe("the Resolve fallback control appears exactly when the server would acc
     const btn = resolveButton(host);
     expect(btn, "a read-only role gets no affordance at all").not.toBeNull();
     expect(btn.props.disabled).toBe(true);
-    expect(treeHasText(host.tree(), "Requires Operator role to resolve fallback")).toBe(true);
+    /* FE-040. This asserted the literal "Requires Operator role to resolve
+       fallback" — a hand-written restatement of the minimum, which is the
+       defect the row is about. Nothing is transcribed here: the sentence is
+       READ OFF THE TREE and each of its three load-bearing parts is checked
+       against the table. The `does` clause is a per-row override by design
+       (FE-010), so it is deliberately not compared — transcribing it beside
+       the code is the habit this replaces. */
+    const drawn = tooltipReason(owningTooltip(host.tree(), btn));
+    expect(drawn, "the disabled control carries no explanation at all").not.toBe("");
+
+    // POSITIVE CONTROL: the same table composes a sentence for this refusal
+    // and composes NONE for the role that is allowed, so the three checks
+    // below cannot all pass because the derivation stopped running.
+    const refused = capabilityFor("Viewer", "resolve_fallback");
+    expect(refused.allowed, "Viewer must be refused fallback-resolve").toBe(false);
+    expect(refused.reason, "the table composes no sentence for a refused role").not.toBe("");
+    expect(capabilityFor("Operator", "resolve_fallback").reason, "a permitted role gets no refusal").toBe("");
+
+    expect(drawn, `the refusal does not name the action: ${drawn}`).toMatch(/^Resolve fallback: \S/);
+    expect(drawn, `the refusal does not carry the table's minimum: ${drawn}`).toContain(`Requires the ${minRoleFor("resolve_fallback")} role`);
+    expect(drawn, `the refusal does not name the reader: ${drawn}`).toContain("you are signed in as Viewer");
+    expect(isRoleOnlyRefusal(drawn), `the refusal names a role and nothing else: ${drawn}`).toBe(false);
+    expect(minRoleFor("resolve_fallback"), "the fallback-resolve route is Operator+ (an in-route bulkRoleOrder check)").toBe("Operator");
   });
 });
 

@@ -389,7 +389,14 @@ describe("dashboard: a finding's own state decides the Remediate it is offered",
     // it — not off a literal in this file. It is a full sentence here ("Dispatches
     // a …"), where the REFUSAL clause is a noun phrase the one composed sentence
     // wraps ("Dispatch remediation: dispatches a …") — two registers on purpose.
-    const why = tooltipReason(owningTooltip(host.tree(), live) ?? {});
+    // FE-044: `tooltipReason(owningTooltip(…) ?? {})` used to sit here, and
+    // `{}` is a subtree with no `Tooltip.Content` — the `absent` arm, whose
+    // text is "" for the same reason a blank explanation's is. Asserting the
+    // Tooltip EXISTS first turns "no explanation" into a named failure instead
+    // of a string that could have been empty for either of two reasons.
+    const liveTip = owningTooltip(host.tree(), live);
+    expect(liveTip, "the enabled Remediate has no Tooltip at all").toBeTruthy();
+    const why = tooltipReason(liveTip);
     expect(why, "the enabled Remediate explains nothing").toBeTruthy();
     expect(why).toContain(OP);
     expect(why).toMatch(/Dispatches a .* task to HOST-1/i);

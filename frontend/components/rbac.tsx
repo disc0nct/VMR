@@ -103,7 +103,47 @@ const PERM_MAP: Record<string, string[]> = {
   // carries, and nav-backend-contract.test.ts set-compares both against it.
   manage_users: USERS_ROLES,
   create_user: USERS_ROLES,
-  rollback: ["Operator", "TenantAdmin", "SuperAdmin"],
+  // ── The remediation QUEUE's nine actions (FE-040) ──────────────────────
+  // The queue page asked ONE question — `can("approve")` — and used the answer
+  // for nine controls whose server minimums are THREE different values. Every
+  // row below is a MIRROR of a specific route in
+  // `backend/src/modules/remediation/routes.ts`, grouped by which of the two
+  // gates that route actually uses:
+  //
+  //  (a) No route-level check at all, so the gate is main.ts's WRITE_ROLES
+  //      (SuperAdmin/TenantAdmin/Analyst/Operator) and the minimum is ANALYST:
+  //        approve (:1659), reject (:1805), dispatch (:2812, `dispatchTaskCore`),
+  //        verify (:3517), retry (:3439), rollback (:3255).
+  //
+  //  (b) NARROWER than the global write gate by an in-route
+  //      `bulkRoleOrder(role) < 3` check, so the minimum is OPERATOR:
+  //        cancel_remediation (`cancelTaskById`, :1829), resolve_fallback
+  //        (`/:id/fallback-resolve`, :4015), bulk_remediation
+  //        (`POST /remediations/bulk`, :1957 — approve/reject/delete/dispatch,
+  //        one request for up to 100 tasks).
+  //
+  // `cancelTaskById` states the reasoning itself: "WRITE_ROLES alone would let
+  // an Analyst cancel live remediation through the API even though the console
+  // hides the button from them". The console did NOT hide it — the button was
+  // gated on `approve`, which is Analyst+, so the server's own stated
+  // assumption was false and an Analyst earned a 403 from a LIVE control.
+  // That is the direction this file exists to prevent: the console being
+  // WIDER than the server, which reaches the operator as a failed action
+  // rather than as a missing one.
+  //
+  // `rollback` USED to read Operator+ here, and nothing consulted it — the key
+  // was declared and no page asked it, which is the restated-expression defect
+  // from the other direction and the reason a wrong minimum could survive: a
+  // grep for the rule finds it and reads as coverage. The route carries no
+  // in-route check, so the correct mirror is Analyst+, and an Operator+ row
+  // would hide a control the server allows.
+  rollback: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  cancel_remediation: ["Operator", "TenantAdmin", "SuperAdmin"],
+  resolve_fallback: ["Operator", "TenantAdmin", "SuperAdmin"],
+  bulk_remediation: ["Operator", "TenantAdmin", "SuperAdmin"],
+  reject_remediation: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  verify_remediation: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  retry_remediation: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   delete_device: ["Operator", "TenantAdmin", "SuperAdmin"],
   view_audit: ["Auditor", "Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   // Mirrors backend report routes: requireRole('SuperAdmin','TenantAdmin',
@@ -283,6 +323,12 @@ export const ACTION_LABEL: Record<string, string> = {
   create_user: "Create user",
   manage_users: "Manage user accounts",
   rollback: "Roll back remediation",
+  cancel_remediation: "Cancel remediation",
+  resolve_fallback: "Resolve an offline package fallback",
+  bulk_remediation: "Run a bulk remediation action",
+  reject_remediation: "Reject remediation",
+  verify_remediation: "Verify a remediation",
+  retry_remediation: "Retry a failed remediation",
   delete_device: "Delete device",
   view_audit: "View the audit trail",
   export_reports: "Export reports",
@@ -317,6 +363,12 @@ export const ACTION_DOES: Record<string, string> = {
   create_user: "adds an account that can sign in to this console",
   manage_users: "reads every account in this console, and can change a role, disable one or delete it",
   rollback: "orders the host to reinstall the version it was patched away from",
+  cancel_remediation: "stops this task before it reaches the host, and returns its finding to the open queue",
+  resolve_fallback: "pins the failed locate/version package into an offline bundle you can dispatch yourself",
+  bulk_remediation: "runs approve, reject, dispatch or delete over up to 100 queued tasks in one request",
+  reject_remediation: "closes the queued task without running it, and writes your reason to the audit trail",
+  verify_remediation: "re-checks the host against the finding and records the evidence that it is fixed",
+  retry_remediation: "clones the failed task into a fresh one that can be approved and dispatched again",
   delete_device: "removes the device and every finding recorded against it",
   view_audit: "reads the audit trail, which every role may already do",
   export_reports: "writes a findings CSV to your download folder",

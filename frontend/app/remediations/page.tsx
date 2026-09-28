@@ -1,12 +1,14 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
-import { useRole } from "../../components/rbac";
+import { capabilityFor, type Capability, useRole } from "../../components/rbac";
+import { reasonText } from "../../lib/unavailable-action";
 import {
   Alert,
   AlertDialog,
@@ -110,9 +112,75 @@ const STATUS_ICONS: Record<string, LucideIcon | IconType> = {
   cancelled: FaBan,
 };
 
+type QueueBtnVariant = "primary" | "secondary" | "danger" | "ghost";
+
+/**
+ * The refused shape of ONE queue action: a real disabled control — honest,
+ * because it really is disabled — plus exactly ONE separately named focusable
+ * target carrying the DERIVED sentence.
+ *
+ * The same two rules as `lib/unavailable-action.tsx`, and for the same reason:
+ * a `title` attribute on a disabled `<button>` is never shown to a keyboard
+ * (the control takes no focus and fires no pointer event), so it explains
+ * nothing at the moment it is needed. A row of these is nine DIFFERENT
+ * sentences, each naming its own action and its own table minimum.
+ *
+ * A plain render helper, not a component, deliberately: the hooks host invokes
+ * the page and ONE declared seam, so a component boundary here would hide the
+ * control and its explanation from every structural assertion.
+ */
+function refusedAction(
+  cap: Capability,
+  label: string,
+  control: ReactNode,
+  variant: QueueBtnVariant = "ghost",
+  iconOnly = true,
+) {
+  return (
+    <Tooltip>
+      <Tooltip.Trigger>
+        <span className="opacity-50" tabIndex={0}>
+          <Button variant={variant} isIconOnly={iconOnly} disabled aria-label={label}>{control}</Button>
+        </span>
+      </Tooltip.Trigger>
+      <Tooltip.Content>{reasonText(label, cap)}</Tooltip.Content>
+    </Tooltip>
+  );
+}
+
 export default function RemediationsPage() {
-  const { can, is, role } = useRole();
-  const canAct = can("approve"); // Operator+ approves/dispatches/verifies/rolls back
+  const { is, role } = useRole();
+  /* FE-040. `canAct = can("approve")` stood in for NINE controls whose server
+     minimums are three different values, and the comment above it named a
+     fourth. Both halves were wrong, in opposite directions:
+
+       too WIDE   Cancel task, Resolve fallback and the entire bulk bar are
+                  Operator+ on the server (an in-route `bulkRoleOrder < 3`),
+                  and `approve` is Analyst+, so an Analyst was offered all
+                  three as live controls and earned a 403 from each. The
+                  server's own comment on `cancelTaskById` says the console
+                  hides that button from an Analyst; it did not.
+       too NARROW every refusal drawn here said "Requires Operator role",
+                  including for Approve/Reject/Dispatch/Verify/Rollback/Retry,
+                  whose real minimum is Analyst — so the sentence told a
+                  read-only operator to ask for a role one tier above the one
+                  that would have worked.
+
+     The page now asks the table ONE QUESTION PER ACTION. The minimum comes
+     from `minRoleFor(action)` and the sentence from `capabilityFor`, so
+     neither can drift from PERM_MAP any more than the settings page's can.
+     `reasonText` composes the head from the CONTROL's own name, so a row of
+     refused controls reads as nine different sentences rather than one. */
+  const cap = (action: string, does?: string) => capabilityFor(role, action, does);
+  const capApprove = cap("approve", "authorises this queued task so the agent may run it on the host");
+  const capReject = cap("reject_remediation", "closes this queued task without running it, and records your reason");
+  const capDispatch = cap("dispatch", "sends this task to the host's agent, which applies the change");
+  const capCancel = cap("cancel_remediation", "stops this task before it reaches the host, and reopens its finding");
+  const capVerify = cap("verify_remediation", "re-checks the host against the finding and records the evidence that it is fixed");
+  const capRollback = cap("rollback", "orders this host to reinstall the version it was patched away from");
+  const capRetry = cap("retry_remediation", "clones this failed task into a fresh one you can dispatch again");
+  const capFallback = cap("resolve_fallback", "pins the failed package into an offline bundle you can dispatch yourself");
+  const capBulk = cap("bulk_remediation", "runs this action over every selected task in one request");
   // Global auto-remediation switch (same setting the Policies page owns —
   // mirrored here because this is where operators live). SuperAdmin-only.
   const [autoRem, setAutoRem] = useState(false);
@@ -799,7 +867,14 @@ export default function RemediationsPage() {
             {selected.size > 0 && (
               <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
                 <span className="mono text-2xs text-text-primary font-medium">{selected.size} selected</span>
-                {canAct ? (
+                {/* FE-040: one question for the BULK endpoint, which is
+                    `POST /remediations/bulk` and is Operator+ — so the whole
+                    bar moved from `can("approve")` (Analyst+) to
+                    `bulk_remediation`. An Analyst used to get four live
+                    buttons here and a 403 from each. The refusal is the
+                    DERIVED sentence rather than the two words it used to be,
+                    and it names the bar rather than a role. */}
+                {capBulk.allowed ? (
                   <>
                     {(statusFilter === "All" || statusFilter === "pending_approval") && (
                       <Button variant="primary" className="button--approve" loading={bulkBusy} onClick={() => bulkAct("approve")}><Check size={14} className="shrink-0" />Approve</Button>
@@ -820,7 +895,16 @@ export default function RemediationsPage() {
                     )}
                   </>
                 ) : (
-                  <span className="mono text-2xs text-text-muted">Bulk actions need Operator role</span>
+                  <Tooltip>
+                    <Tooltip.Trigger>
+                      <span className="inline-flex" tabIndex={0}>
+                        <Button variant="secondary" disabled aria-label="Bulk actions">
+                          <Trash2 size={14} className="shrink-0" />Bulk actions
+                        </Button>
+                      </span>
+                    </Tooltip.Trigger>
+                    <Tooltip.Content>{reasonText("Bulk actions", capBulk)}</Tooltip.Content>
+                  </Tooltip>
                 )}
                 <Button variant="secondary" onPress={() => setSelected(new Set())}><X size={14} className="shrink-0" />Clear selection</Button>
               </div>
@@ -976,165 +1060,139 @@ export default function RemediationsPage() {
                           <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
                           <Table.Cell className="sticky right-0 bg-surface">
                             <div className="flex gap-1 flex-wrap">
-                              {!canAct ? (
-                                t.status === "pending_approval" ? (
-                                  <>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to approve</Tooltip.Content>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Reject"><X size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to reject</Tooltip.Content>
-                                    </Tooltip>
-                                  </>
-                                ) : t.status === "scheduled" ? (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Dispatch now"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
-                                  </Tooltip>
-                                ) : t.status === "dispatched" || t.status === "executing" ? (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Cancel task"><Ban size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role to cancel</Tooltip.Content>
-                                  </Tooltip>
-                                ) : t.status === "success" ? (
-                                  <>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="primary" isIconOnly disabled aria-label="Verify"><BadgeCheck size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to verify</Tooltip.Content>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
-                                    </Tooltip>
-                                  </>
-                                ) : (t.status === "verified" || t.status === "failed") ? (
-                                  <>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
-                                    </Tooltip>
-                                    {t.status === "failed" && isFallbackCandidate(t) ? (
-                                      <Tooltip>
-                                        <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="secondary" size="sm" disabled aria-label="Resolve fallback">Resolve fallback</Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>Requires Operator role to resolve fallback</Tooltip.Content>
-                                      </Tooltip>
-                                    ) : null}
-                                  </>
-                                ) : silentOver60 ? (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Retry dispatch"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
-                                  </Tooltip>
-                                ) : (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role</Tooltip.Content>
-                                  </Tooltip>
-                                )
-                              ) : t.status === "pending_approval" ? (
+                              {/* FE-040: no single gate for the row. Each
+                                  control below asks the table ITSELF, so a
+                                  role that may dispatch but not cancel gets a
+                                  live Dispatch and a refused Cancel, rather
+                                  than both or neither. */}
+                              {t.status === "pending_approval" ? (
                                 <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="primary" isIconOnly aria-label="Approve" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}><Check size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Approve</Tooltip.Content>
-                                  </Tooltip>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="secondary" isIconOnly aria-label="Reject" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}><X size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Reject</Tooltip.Content>
-                                  </Tooltip>
+                                  {capApprove.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="primary" isIconOnly aria-label="Approve" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}><Check size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Approve</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capApprove, "Approve", <Check size={14} className="shrink-0" />, "primary")}
+                                  {capReject.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="secondary" isIconOnly aria-label="Reject" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}><X size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Reject</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capReject, "Reject", <X size={14} className="shrink-0" />, "secondary")}
                                 </>
                               ) : t.status === "scheduled" ? (
                                 <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="primary" isIconOnly aria-label="Dispatch now" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Dispatch now</Tooltip.Content>
-                                  </Tooltip>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Cancel — prevents dispatch (queued work will not start)</Tooltip.Content>
-                                  </Tooltip>
+                                  {capDispatch.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="primary" isIconOnly aria-label="Dispatch now" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Dispatch now</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capDispatch, "Dispatch now", <Send size={14} className="shrink-0" />, "primary")}
+                                  {capCancel.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Cancel — prevents dispatch (queued work will not start)</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capCancel, "Cancel task", <Ban size={14} className="shrink-0" />)}
                                 </>
                               ) : t.status === "dispatched" || t.status === "executing" ? (
                                 silentOver60 ? (
                                   <span className="flex items-center gap-1.5">
                                     <span className="mono text-2xs text-vermilion self-center">agent silent &gt;60s</span>
-                                    <Tooltip>
-                                      <Tooltip.Trigger>
-                                        <Button variant="secondary" isIconOnly aria-label="Retry dispatch" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
-                                      </Tooltip.Trigger>
-                                      <Tooltip.Content>Re-dispatch immediately</Tooltip.Content>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <Tooltip.Trigger>
-                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
-                                      </Tooltip.Trigger>
-                                      <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
-                                    </Tooltip>
+                                    {capDispatch.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="secondary" isIconOnly aria-label="Retry dispatch" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Re-dispatch immediately</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capDispatch, "Retry dispatch", <Send size={14} className="shrink-0" />, "secondary")}
+                                    {capCancel.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capCancel, "Cancel task", <Ban size={14} className="shrink-0" />)}
                                   </span>
                                 ) : (
                                   <span className="flex items-center gap-1.5">
                                     <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
-                                    <Tooltip>
-                                      <Tooltip.Trigger>
-                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
-                                      </Tooltip.Trigger>
-                                      <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
-                                    </Tooltip>
+                                    {capCancel.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capCancel, "Cancel task", <Ban size={14} className="shrink-0" />)}
                                   </span>
                                 )
                               ) : t.status === "success" ? (
                                 <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="primary" isIconOnly aria-label="Verify" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}><BadgeCheck size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Verify</Tooltip.Content>
-                                  </Tooltip>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Rollback</Tooltip.Content>
-                                  </Tooltip>
-                                </>
-                              ) : t.status === "verified" ? (
-                                <Tooltip>
-                                  <Tooltip.Trigger>
-                                    <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
-                                  </Tooltip.Trigger>
-                                  <Tooltip.Content>Rollback</Tooltip.Content>
-                                </Tooltip>
-                              ) : t.status === "failed" ? (
-                                <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="secondary" isIconOnly aria-label="Retry" loading={busyId === t.id + "retry"} onClick={() => act(t.id, "retry")}><RotateCcw size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Retry as a fresh task (failed tasks stay terminal)</Tooltip.Content>
-                                  </Tooltip>
-                                  {isFallbackCandidate(t) ? (
+                                  {capVerify.allowed ? (
                                     <Tooltip>
                                       <Tooltip.Trigger>
-                                        <Button variant="secondary" size="sm" aria-label="Resolve fallback" loading={fallbackBusyId === t.id} onPress={() => resolveFallback(t)}>Resolve fallback</Button>
+                                        <Button variant="primary" isIconOnly aria-label="Verify" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}><BadgeCheck size={14} className="shrink-0" /></Button>
                                       </Tooltip.Trigger>
-                                      <Tooltip.Content>Resolve an offline package bundle for this locate/version failure (third-party bytes - needs tenant opt-in)</Tooltip.Content>
+                                      <Tooltip.Content>Verify</Tooltip.Content>
                                     </Tooltip>
-                                  ) : null}
+                                  ) : refusedAction(capVerify, "Verify", <BadgeCheck size={14} className="shrink-0" />, "primary")}
+                                  {capRollback.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Rollback</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capRollback, "Rollback", <Undo2 size={14} className="shrink-0" />)}
+                                </>
+                              ) : t.status === "verified" ? (
+                                capRollback.allowed ? (
                                   <Tooltip>
                                     <Tooltip.Trigger>
                                       <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
                                     </Tooltip.Trigger>
                                     <Tooltip.Content>Rollback</Tooltip.Content>
                                   </Tooltip>
+                                ) : refusedAction(capRollback, "Rollback", <Undo2 size={14} className="shrink-0" />)
+                              ) : t.status === "failed" ? (
+                                <>
+                                  {capRetry.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="secondary" isIconOnly aria-label="Retry" loading={busyId === t.id + "retry"} onClick={() => act(t.id, "retry")}><RotateCcw size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Retry as a fresh task (failed tasks stay terminal)</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capRetry, "Retry", <RotateCcw size={14} className="shrink-0" />, "secondary")}
+                                  {isFallbackCandidate(t) ? (
+                                    capFallback.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="secondary" size="sm" aria-label="Resolve fallback" loading={fallbackBusyId === t.id} onPress={() => resolveFallback(t)}>Resolve fallback</Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Resolve an offline package bundle for this locate/version failure (third-party bytes - needs tenant opt-in)</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capFallback, "Resolve fallback", "Resolve fallback", "secondary", false)
+                                  ) : null}
+                                  {capRollback.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Rollback</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capRollback, "Rollback", <Undo2 size={14} className="shrink-0" />)}
                                 </>
                               ) : (
                                 <span className="mono text-2xs text-text-muted">—</span>
