@@ -465,64 +465,65 @@ Push-Location frontend; npm run build; $feOk = ($LASTEXITCODE -eq 0); Pop-Locati
 if (-not $feOk) { Write-Host "  Frontend build FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "  Frontend build OK" -ForegroundColor Green
 
-# Agent binaries (optional, never fails the start): build all 3 into agent/dist if Go is present
+# Agent binaries. ONE build implementation: scripts/build-agents.ps1 builds,
+# VERIFIES and stages all four flavors, and this launcher delegates to it.
+#
+# This block used to be a second implementation of the same thing. It restated
+# the win7 module identity as two regex replacements over the modern go.mod
+# (which also rewrote the numbers inside go.mod's own comment, so the generated
+# file contradicted itself), copied the modern go.sum and leaned on
+# GOFLAGS=-mod=mod instead of resolving the graph properly, piped every byte of
+# compiler output to Out-Null, and verified NOTHING. That last part was the
+# expensive one: it printed "Win7 agent OK (..., Go 1.20 build)" purely on a
+# zero exit code, so pointing it at a modern Go made it print that line in
+# green for a Go 1.27 binary - which Windows 7 cannot load, and which
+# agentBinaryFile() would still hand to every host below build 10240. A success
+# message that cannot fail is worse than no message.
+#
+# The three outcomes are kept apart deliberately, and none of them is gray:
+#   0  every flavor built, verified and staged
+#   3  the Win7 flavor was DECLINED - legacy toolchain absent, nothing attempted
+#   1  something FAILED - a build, or a verification that rejected an artifact
+# "Start continues" either way: the launcher cannot know whether this operator
+# has a Windows 7 fleet, and denying them their console over an optional legacy
+# flavor would break every operator without the legacy toolchain. What IS
+# enforced in code, rather than in prose, is the half that matters - a declined
+# or failed Win7 build takes any stale binary out of agent\dist, so the mirror
+# can never keep serving a Win7 host an artifact nobody just built.
 if (Test-Cmd go) {
-  $AgentOk = $true
+  # The build script reports its verdict on a parseable line, NOT only through
+  # its exit status. A script invoked with `&` from inside another script does
+  # not update the caller's $LASTEXITCODE (verified: it does at the top level of
+  # a shell, and it does not from inside a script), so an exit-status-only
+  # contract left this branch scoring every run as a failure - and would have
+  # scored a clean build as a success just as silently. `&` captures pipeline
+  # output at any depth. A missing or unparseable line means no verdict was
+  # reached, which is read as failure rather than guessed at.
+  $AgentOutcome = "failed"
+  $AgentStaged = 0
   try {
-    $AgentSrc = Join-Path $VmrRoot "agent\supervisor"
-    $AgentDist = Join-Path $VmrRoot "agent\dist"
-    Push-Location $AgentSrc
-    New-Item -ItemType Directory -Path $AgentDist -Force | Out-Null
-    $OldGoos = $env:GOOS
-    $OldGoarch = $env:GOARCH
-    $env:GOOS = "linux"; $env:GOARCH = "amd64"
-    & go build -o (Join-Path $AgentDist "vmr-agent-linux-amd64") . 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { $AgentOk = $false }
-    if ($AgentOk) {
-      $env:GOOS = "linux"; $env:GOARCH = "arm64"
-      & go build -o (Join-Path $AgentDist "vmr-agent-linux-arm64") . 2>&1 | Out-Null
-      if ($LASTEXITCODE -ne 0) { $AgentOk = $false }
+    $Status = (& (Join-Path $VmrRoot "scripts\build-agents.ps1")) -join "`n"
+    $Line = @($Status -split "`n" | Where-Object { $_ -like "VMR_AGENT_BUILD_STATUS:*" }) | Select-Object -Last 1
+    if ($Line -and $Line -match 'outcome=(\w+)\s+staged=(\d+)\s+exit=(\d+)') {
+      $AgentOutcome = $Matches[1]
+      $AgentStaged = [int]$Matches[2]
+    } else {
+      Write-Host "  Agent build produced no parseable status line; treating as FAILED." -ForegroundColor Red
     }
-    if ($AgentOk) {
-      $env:GOOS = "windows"; $env:GOARCH = "amd64"
-      & go build -o (Join-Path $AgentDist "vmr-agent-windows-amd64.exe") . 2>&1 | Out-Null
-      if ($LASTEXITCODE -ne 0) { $AgentOk = $false }
-    }
-    if ($null -eq $OldGoos) { Remove-Item Env:\GOOS -ErrorAction SilentlyContinue } else { $env:GOOS = $OldGoos }
-    if ($null -eq $OldGoarch) { Remove-Item Env:\GOARCH -ErrorAction SilentlyContinue } else { $env:GOARCH = $OldGoarch }
-    Pop-Location
-  } catch { $AgentOk = $false; try { Pop-Location } catch {} }
-  # Windows 7 / Server 2008 R2 agent: SEPARATE artifact built with the legacy
-  # toolchain (Go 1.20 was the last to support Win7; modern Go emits PE headers
-  # that Win7 refuses to load). Never touches the modern windows-amd64 binary.
-  $LegacyGo = "C:\tools\go-1.20.14\bin\go.exe"
-  if (Test-Path $LegacyGo) {
-    try {
-      $TmpBuild = Join-Path $env:TEMP ("vmr-agent-win7-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-      New-Item -ItemType Directory -Path $TmpBuild -Force | Out-Null
-      Copy-Item (Join-Path $AgentSrc "*.go") $TmpBuild
-      $gm = Get-Content (Join-Path $AgentSrc "go.mod") -Raw -Encoding ASCII
-      $gm = $gm -replace 'go 1\.[0-9.]+', 'go 1.20' -replace 'golang.org/x/sys v[0-9.]+', 'golang.org/x/sys v0.17.0'
-      Set-Content (Join-Path $TmpBuild "go.mod") -Value $gm -NoNewline -Encoding ASCII
-      if (Test-Path (Join-Path $AgentSrc "go.sum")) { Copy-Item (Join-Path $AgentSrc "go.sum") $TmpBuild -Force }
-      Push-Location $TmpBuild
-      $env:GOOS = "windows"; $env:GOARCH = "amd64"
-      $env:GOFLAGS = "-mod=mod"  # allow Go 1.20 to re-resolve the downgraded x/sys into go.sum
-      & $LegacyGo build -trimpath -ldflags "-s -w" -o (Join-Path $AgentDist "vmr-agent-windows-amd64-win7.exe") . 2>&1 | Out-Null
-      if ($LASTEXITCODE -eq 0) { Write-Host "  Win7 agent OK (vmr-agent-windows-amd64-win7.exe, Go 1.20 build)" -ForegroundColor Green }
-      else { Write-Host "  Win7 agent build failed (modern agent unaffected - start continues)" -ForegroundColor Gray }
-      Remove-Item Env:\GOFLAGS -ErrorAction SilentlyContinue
-      Remove-Item Env:\GOOS -ErrorAction SilentlyContinue
-      Remove-Item Env:\GOARCH -ErrorAction SilentlyContinue
-      Pop-Location
-      Remove-Item $TmpBuild -Recurse -Force -ErrorAction SilentlyContinue
-    } catch { Write-Host "  Win7 agent build skipped (error - start continues)" -ForegroundColor Gray; try { Pop-Location } catch {} }
-  } else {
-    Write-Host "  Win7 agent skipped (legacy Go not at C:\tools\go-1.20.14 - start continues)" -ForegroundColor Gray
+  } catch {
+    Write-Host "  Agent build raised: $($_.Exception.Message)" -ForegroundColor Red
+    $AgentOutcome = "failed"
   }
-  if ($AgentOk) { Write-Host "  Agent binaries OK (agent\dist)" -ForegroundColor Green }
-  else { Write-Host "  Agent build skipped (Go build failed - start continues)" -ForegroundColor Gray }
-} else { Write-Host "  Agent build skipped (Go not on PATH - start continues)" -ForegroundColor Gray }
+  if ($AgentOutcome -eq "ok") {
+    Write-Host "  Agent binaries OK - $AgentStaged flavors built, verified and staged (agent\dist)" -ForegroundColor Green
+  } elseif ($AgentOutcome -eq "declined") {
+    Write-Host "  Win7 agent DECLINED: the legacy toolchain is not installed, so the flavor was never attempted." -ForegroundColor Yellow
+    Write-Host "  This is NOT a build failure, and it is NOT a success either - no Win7 agent was produced." -ForegroundColor Yellow
+    Write-Host "  $AgentStaged of 4 flavors staged. Windows 7 / Server 2008 R2 hosts receive no patching until the legacy toolchain is installed." -ForegroundColor Yellow
+  } else {
+    Write-Host "  Agent build FAILED (see the output above). No unverified artifact was staged." -ForegroundColor Red
+  }
+} else { Write-Host "  Agent build DECLINED (Go not on PATH - nothing was attempted; start continues)" -ForegroundColor Yellow }
 
 Write-Host "[5/5] Starting backend and frontend (compiled production builds from step 4)..." -ForegroundColor Yellow
 # P2 Task 30: who holds each port RIGHT NOW, recorded before anything starts. A
