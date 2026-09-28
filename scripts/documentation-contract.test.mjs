@@ -1150,6 +1150,165 @@ test('the declared Node floor and every image base tag cover the floor the lockf
 });
 
 // ---------------------------------------------------------------------------
+// 12c. The .bat is a SHIM, and its verdict survives the hop (OP-017).
+//
+// The specific drift this catches is not hypothetical in this repository: a
+// duplicated `stop-windows` in a .bat was a real drift bug here, and the
+// original run-windows.bat was a SECOND, independent copy of the launcher that
+// printed "Starting VMR in PRODUCTION mode" while never setting NODE_ENV — two
+// copies, two security postures. It is now a shim that forwards to
+// run-windows.ps1.
+//
+// Nothing executed the shim, so nothing could tell whether the forwarding still
+// holds. The shim's job is exactly one thing — carry the launcher's verdict to
+// whoever double-clicked it — and that is EXECUTED here against a stub launcher
+// with a known exit code, in a disposable fake root. A reintroduced second
+// implementation, a dropped `%ERRORLEVEL%`, or a success banner printed
+// unconditionally all fail this.
+// ---------------------------------------------------------------------------
+test('run-windows.bat forwards the launcher verdict instead of announcing its own', { skip: onWindows ? false : notWindows }, (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'vmr-doc-contract-bat-'));
+  // Drive the shim against a launcher with a KNOWN verdict. The real
+  // run-windows.ps1 is deliberately not used: this is about whether the verdict
+  // survives the hop, and the real launcher's verdict is covered by the tests
+  // above. Nothing in this sandbox can install, build or start anything.
+  const runShim = (launcherExit, extraArgs = []) => {
+    const dir = mkdtempSync(join(tmpdir(), 'vmr-doc-contract-batrun-'));
+    try {
+      copyFileSync(join(repo, 'run-windows.bat'), join(dir, 'run-windows.bat'));
+      writeFileSync(
+        join(dir, 'run-windows.ps1'),
+        [
+          'Write-Host "STUB-LAUNCHER-BEGAN"',
+          `exit ${launcherExit}`,
+          '',
+        ].join('\r\n'),
+      );
+      const r = spawnSync('cmd.exe', ['/c', join(dir, 'run-windows.bat'), ...extraArgs], {
+        cwd: dir,
+        encoding: 'latin1',
+        timeout: 120000,
+        // The shim's `pause` is interactive-only and would hang the suite; it
+        // already honours this, and honouring it is part of what is under test.
+        env: { ...process.env, VMR_NONINTERACTIVE: '1' },
+      });
+      return { status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  try {
+    // POSITIVE CONTROL FIRST: prove the stub launcher is really being executed.
+    // If the shim did not reach it, every assertion below would pass for the
+    // wrong reason.
+    const ok = runShim(0);
+    assert.match(ok.out, /STUB-LAUNCHER-BEGAN/, `the shim did not execute run-windows.ps1:\n${ok.out.trim().slice(0, 400)}`);
+    assert.equal(ok.status, 0, `the shim did not return the launcher's exit 0 (got ${ok.status}):\n${ok.out.trim().slice(0, 400)}`);
+    assert.doesNotMatch(ok.out, /DID NOT START/i, 'a successful run printed the failure banner');
+
+    const failed = runShim(1);
+    assert.match(failed.out, /STUB-LAUNCHER-BEGAN/, 'the failing run never reached the launcher either');
+    assert.equal(
+      failed.status,
+      1,
+      `the shim returned ${failed.status} when the launcher returned 1. This is the exact drift: a ` +
+        `launcher that refuses to start - or comes up without passing its readiness gate - was reported ` +
+        `as a successful start to whoever double-clicked the .bat.\n${failed.out.trim().slice(0, 400)}`,
+    );
+    assert.match(
+      failed.out,
+      /DID NOT START/i,
+      `the shim exited nonzero but printed no failure banner, so a double-clicked window still shows ` +
+        `nothing actionable:\n${failed.out.trim().slice(0, 400)}`,
+    );
+    assert.doesNotMatch(
+      failed.out,
+      /VMR is up/i,
+      'the shim announced a running stack while the launcher had failed',
+    );
+    t.diagnostic(`shim exit 0 -> ${ok.status}, shim exit 1 -> ${failed.status}`);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12d. The toolchain contract is CHECKED, not just restated (OP-021, partial).
+//
+// OP-021's root cause is that several operational documents were updated
+// independently and no check compares any of them to the manifests. This closes
+// the part of that row whose file this lane owns: run-windows.ps1 states a
+// "Requires: Node X+, Go Y+" line in prose, and that line is now compared to the
+// two manifests that make it true - the root lockfile (Node) and go.mod (Go).
+//
+// SCOPE, stated plainly because a silently narrow check is worse than none: the
+// same staleness still exists in AGENTS.md ("Go 1.25 module", against go.mod's
+// `go 1.27`) and docs/install.md ("Go 1.25", "Node 20"). Neither file belongs to
+// this lane, so this test does not pretend to cover them; they are reported in
+// the row's Status cell for the lane that owns them. Extending the same
+// derivation to those files is a one-line change per file once it is in scope.
+// ---------------------------------------------------------------------------
+test("the launcher's stated toolchain floor is the one the manifests actually require", (t) => {
+  const goMod = read('agent/supervisor/go.mod');
+  const goFloor = /^go\s+(\d+)\.(\d+)/m.exec(goMod);
+  assert.ok(goFloor, 'agent/supervisor/go.mod declares no `go` directive, so there is no Go floor to check the prose against');
+  const go = `${goFloor[1]}.${goFloor[2]}`;
+
+  // Node: the same derivation the image check above uses, so the two cannot
+  // disagree about what "the floor" is.
+  const lock = JSON.parse(read('package-lock.json'));
+  let nodeFloor = [0, 0, 0];
+  const unparsed = [];
+  for (const pkg of Object.values(lock.packages)) {
+    const range = pkg?.engines?.node;
+    if (!range) continue;
+    const low = minSatisfying(range);
+    if (low === null) unparsed.push(range);
+    else if (vCmp(low, nodeFloor) > 0) nodeFloor = low;
+  }
+  assert.deepEqual(unparsed, [], `unparsed engines.node ranges: ${unparsed.join('; ')}`);
+  const node = `${nodeFloor[0]}.${nodeFloor[1]}`;
+
+  const launcher = read('run-windows.ps1');
+  const requires = /^#\s*Requires:\s*(.+)$/m.exec(launcher);
+  assert.ok(requires, 'run-windows.ps1 no longer states a "Requires:" toolchain line, so its silence cannot be checked');
+  const stated = requires[1];
+
+  // The stated floor must be AT LEAST the manifest floor, and must name it. A
+  // floor below the manifests is the defect; a floor above them is merely
+  // conservative and is allowed, so this does not fail on a deliberate bump.
+  // A major-only claim ("Node 20+") is read as 20.0.0, which is exactly how it
+  // reads to npm and to the operator: 20.x includes versions below 22.19.
+  const nodeStated = /Node\s+(\d+)(?:\.(\d+))?\+/.exec(stated);
+  assert.ok(nodeStated, `the "Requires:" line names no Node floor: "${stated}"`);
+  const statedNode = [Number(nodeStated[1]), nodeStated[2] === undefined ? 0 : Number(nodeStated[2]), 0];
+  assert.ok(
+    vCmp(statedNode, nodeFloor) >= 0,
+    `run-windows.ps1 tells an operator to install Node ${statedNode[0]}.${statedNode[1]}, but the locked ` +
+      `dependency graph needs ${node}. An operator who follows the launcher verbatim installs a runtime that ` +
+      `cannot load the backend (src/lib/msu-egress.ts imports undici at module load).`,
+  );
+  const goStated = new RegExp(`Go\\s+(\\d+)\\.(\\d+)\\+`).exec(stated);
+  assert.ok(goStated, `the "Requires:" line names no Go floor: "${stated}"`);
+  const statedGo = [Number(goStated[1]), Number(goStated[2]), 0];
+  const manifestGo = [Number(goFloor[1]), Number(goFloor[2]), 0];
+  assert.ok(
+    vCmp(statedGo, manifestGo) >= 0,
+    `run-windows.ps1 states Go ${statedGo[0]}.${statedGo[1]}+ but agent/supervisor/go.mod requires ` +
+      `${go}.`,
+  );
+  t.diagnostic(`run-windows.ps1 Requires: "${stated}" vs manifests node ${node}, go ${go}`);
+
+  // POSITIVE CONTROL: a stated floor BELOW the manifests must be rejected, or
+  // the two comparisons above cannot fail.
+  assert.ok(
+    vCmp([20, 0, 0], nodeFloor) < 0 && vCmp([1, 25, 0], manifestGo) < 0,
+    'the comparator does not reject a below-floor claim, so the assertions above are vacuous',
+  );
+});
+
+// ---------------------------------------------------------------------------
 // 13. The ledger's summary is DERIVED from its rows, never typed (BE-053).
 // ---------------------------------------------------------------------------
 // The ledger states its own rule at the top: the per-row Status column is
