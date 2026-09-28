@@ -34,6 +34,19 @@ import (
 // missing from "the agent" when in fact the real gate has `self_update_windows`. The gate that
 // matters is `commandAllowedActions` in command_envelope.go, and that is what this file compares.
 //
+// WHAT IT DOES NOT COVER, stated here because an undeclared blind spot is the defect this
+// repository keeps paying for. It covers three producers of an action name: the canonical
+// union in `shared/types.ts`, the /remediations admission enum, and - since the posture
+// extension below - the signed command envelopes in `modules/posture/routes.ts`. It does NOT
+// cover the FRONTEND, and the reason is measured rather than assumed: the frontend's
+// occurrences of action names are test fixtures and operator-authored policy config
+// (`policies/page.tsx` shows `allowActions: ["pkg_update"]` as an example payload), not a
+// fourth declaration of the vocabulary. A guard that claimed to cover the UI would be
+// asserting against strings in test files, which is the source-text trap this campaign has
+// already paid for once. If the frontend ever grows a real action dispatch table, THIS file
+// is where it must be added - and the reason it is named here is so that decision is made
+// deliberately rather than by omission.
+//
 // DECLARED ASYMMETRIES, because a test that forbids every difference is replaced by one that
 // permits every difference. Each entry below states the asymmetry AND why it is legitimate, so a
 // future reader can tell an intended gap from an accidental one.
@@ -53,10 +66,33 @@ var sharedOnlyActions = map[string]string{
 	"self_update_linux": "the same, for the linux artifact",
 }
 
+// THE CHARACTER CLASSES BELOW INCLUDE DIGITS, and that is not decoration.
+//
+// The first version of this file used a `[a-z_]` class for every action literal. Measured
+// against a probe action named `posture_audit_v2`, that pattern matched NOTHING: the class
+// excludes the digit, the closing quote could never follow it, and the guard reported a clean
+// pass over an action it had never seen. Every action name in the repository today happens to
+// be letters and underscores, so the omission was invisible - which is what makes it the
+// dangerous kind. A guard that silently ignores the value it is looking for is not a weak
+// guard; it is a guard that certifies whatever it was not shown.
+//
+// A companion defect, found in the same breath and arguably worse: `go test` CACHES results,
+// and its cache only tracks files opened inside the module. This test reads shared/types.ts and
+// the backend routes from two levels up, which is outside agent/supervisor, so mutating either
+// file left the cached PASS in place and the run reported `ok vmr-agent (cached)` - a green
+// verdict for a check that had not executed. The cache is defeated by `-count=1`, which is what
+// AGENTS.md, .github/workflows/ci.yml and every gate in this campaign already pass, so the
+// shipped commands are safe. A developer running a bare `go test` would get a stale pass, and
+// the honest thing is to say so where the reader of this file meets it rather than leave it as
+// folklore.
 var (
 	sharedUnionRe = regexp.MustCompile(`(?s)action:\s*\n((?:\s*\|[^;]+;)+)`)
 	serverEnumRe  = regexp.MustCompile(`action:\s*z\.enum\(\[([^\]]*)\]\)`)
-	quotedRe      = regexp.MustCompile(`["']([a-z_]+)["']`)
+	// `[a-z0-9_]`, not `[a-z_]`: an action name containing a digit must still be seen.
+	quotedRe = regexp.MustCompile(`["']([a-z0-9_]+)["']`)
+	// An action name written into a signed posture command. Both quote styles, because a
+	// single-quote-only pattern goes to zero on a reformatted line and zero is a vacuous pass.
+	postureActionRe = regexp.MustCompile(`action:\s*["']([a-z0-9_]+)["']`)
 )
 
 // repoRoot walks up from the package directory to the repository root, matching how
@@ -160,6 +196,56 @@ func TestActionVocabularyIsConsistentAcrossLanguages(t *testing.T) {
 			"  The canonical union is the type every caller is checked against, so an action the "+
 			"  system really dispatches must appear in it - otherwise any code typed against the "+
 			"  union is wrong about the domain.", undeclared)
+	}
+
+	// (2b) THE POSTURE MODULE IS A SECOND PRODUCER, and the first version of this guard did not
+	// look at it. That is an UNDECLARED blind spot, and it is worse than a missing check would
+	// be: the file claimed to compare "the canonical union" against the gate, so a reader would
+	// reasonably take it as covering every place the vocabulary is written down. It does not.
+	//
+	// backend/src/modules/posture/routes.ts signs its OWN command envelopes
+	// (issuePostureCommand({... action: 'posture_audit' ...})), so it writes an action name
+	// onto the wire exactly as /remediations does - by a different route, past a different
+	// validator, toward a host that would refuse an ungated name. AG-015 names "posture" as one
+	// of the loci that restate the vocabulary, so leaving it out made this file a partial guard
+	// wearing a total one's name.
+	//
+	// The pattern accepts BOTH quote styles. It was MEASURED before the guard was written: the
+	// file holds exactly two occurrences today, both posture_audit, neither inside a comment. A
+	// single-quote-only pattern would have dropped to zero the first time somebody reformatted
+	// to double quotes, and zero is a silent vacuous pass rather than a failure - which is why
+	// the non-empty assertion below exists.
+	posture := map[string]bool{}
+	for _, m := range postureActionRe.FindAllStringSubmatch(readRepoFile(t, "backend/src/modules/posture/routes.ts"), -1) {
+		posture[m[1]] = true
+	}
+	// POSITIVE CONTROL: an extraction that found nothing would make the loop below vacuous.
+	if len(posture) == 0 {
+		t.Fatalf("no action literal found in backend/src/modules/posture/routes.ts - either the " +
+			"module stopped dispatching signed commands, or postureActionRe no longer matches its " +
+			"source. Either way the check below would prove nothing.")
+	}
+	var ungatedPosture, undeclaredPosture []string
+	for a := range posture {
+		if !agent[a] {
+			ungatedPosture = append(ungatedPosture, a)
+		}
+		if !shared[a] {
+			undeclaredPosture = append(undeclaredPosture, a)
+		}
+	}
+	if len(ungatedPosture) > 0 {
+		sort.Strings(ungatedPosture)
+		t.Fatalf("the posture module signs command(s) carrying action(s) the agent's gate does "+
+			"not admit: %v\n  issuePostureCommand would build and sign an envelope the host "+
+			"refuses at decodeCommandEnvelope, so the audit never runs and the request is left "+
+			"in `running` with no outcome - the same shape AG-037 was, reached by another route.",
+			ungatedPosture)
+	}
+	if len(undeclaredPosture) > 0 {
+		sort.Strings(undeclaredPosture)
+		t.Fatalf("the posture module dispatches action(s) absent from shared/types.ts: %v\n"+
+			"  These are dispatched today, so the canonical union cannot describe them.", undeclaredPosture)
 	}
 
 	// (3) The declared asymmetries must still be REAL. An entry that names a gap which has since

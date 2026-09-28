@@ -44,6 +44,12 @@ The server's `createSchema.action` enum is an **admission list**: a subset
 of the gate. Everything it accepts must be executable by the agent,
 because a value it accepts becomes a task that is dispatched to a host.
 
+The **posture module is a second producer**. `modules/posture/routes.ts`
+signs its own command envelopes (`issuePostureCommand`), so it writes an
+action name onto the wire by a different route and past a different
+validator. Its names are held to the same rule: anything it signs must be
+in the gate and in the union.
+
 ## What was rejected, and why
 
 **Making `shared/types.ts` the enforcement point.** Rejected: a TypeScript
@@ -105,9 +111,10 @@ exemption is a permanent one.
 
 Answer each with yes or no, from the diff alone:
 
-1. Does any action name appear in `createSchema.action` that is absent
-   from `commandAllowedActions`, and absent from `declaredAsymmetries`
-   above? **Yes means the change is wrong.**
+1. Does any action name appear in `createSchema.action`, or in a command
+   the posture module signs, that is absent from `commandAllowedActions`
+   and absent from `declaredAsymmetries` above? **Yes means the change is
+   wrong.**
 2. Does any action name appear in `commandAllowedActions` that is absent
    from the `action` union in `shared/types.ts`? **Yes means the canonical
    declaration is wrong about the domain.**
@@ -117,6 +124,10 @@ Answer each with yes or no, from the diff alone:
    fixed.**
 4. Does the change rely on `allowList` to decide what an agent may
    execute? **Yes means it is reading the wrong map.**
+5. Does the change add a producer of action names — a new module that
+   signs a command, or a new admission list — and leave it out of the Go
+   contract? **Yes means the guard has become a partial one wearing a
+   total one's name.**
 
 ## How we would know this stopped being true
 
@@ -124,6 +135,14 @@ Answer each with yes or no, from the diff alone:
 (2), and fails if a declared asymmetry is no longer real. It must run in
 Go, because a vitest process cannot execute Go and therefore cannot see
 the agent at all.
+
+**Run it with `-count=1`.** `go test` caches results and only tracks files
+opened inside the module, and this test reads `shared/types.ts` and the
+backend routes from outside it. Without `-count=1` a mutation to either
+leaves the cached pass in place and the run reports `ok vmr-agent
+(cached)` — a green verdict for a check that did not execute. `AGENTS.md`,
+`.github/workflows/ci.yml` and every gate in this campaign already pass
+`-count=1`, so the shipped commands are safe; a bare `go test` is not.
 
 `backend/src/modules/remediation/action-vocabulary-refusal.test.ts` is
 the observable half: it asserts over HTTP that `reboot` is refused with a
