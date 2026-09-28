@@ -47,6 +47,27 @@ let agentDistBefore = null;
  */
 
 export default async function setupIsolatedTestDb() {
+  // VMR_PROVISION_MODE=none exists for ONE consumer: a test that must observe the
+  // suite's behaviour when there is NO database. `tests/e2e-gate-locked.test.ts`
+  // runs `tests/e2e/t01-t10.e2e.test.ts` in a child process with no DATABASE_URL to
+  // prove the release-blocking 10/10 gate still FAILS instead of quietly reporting
+  // 10/10 against the in-memory fallback.
+  //
+  // Without this, that child run **re-provisions test.db from the migration
+  // history** (globalSetup runs in the child too), so `isDbAvailable()` is true,
+  // the gate never trips, and the lock measures nothing. A first draft set only
+  // DATABASE_URL='' and got a green child run - the provisioner ignores it.
+  //
+  // It is deliberately a separate, explicit token rather than a value of `mode`:
+  // 'ci' and 'local' both provision, and a test that cannot get a database must
+  // be unmistakable in the environment it runs in. VMR_PROVISION_MODE was already
+  // READ by provision-isolated-db.mjs:626 and branched on NOWHERE, so this makes
+  // an existing dead knob live instead of adding a second one.
+  if ((process.env.VMR_PROVISION_MODE || '').toLowerCase() === 'none') {
+    delete process.env.DATABASE_URL;
+    return;
+  }
+
   const result = await provisionIsolatedTestDb({
     mode: process.env.CI ? 'ci' : 'local',
     log: (m) => console.log(m),
