@@ -1,6 +1,14 @@
 # VMR - Windows Native Run (PowerShell, no Docker/WSL/Linux/Python)
-# Requires: Node 20+, Go 1.27+ (only if building agent; Go 1.20.14 at
+# Requires: Node 22.19+, Go 1.27+ (only if building agent; Go 1.20.14 at
 # C:\tools\go-1.20.14 for the Win7 legacy artifact)
+#
+# The Node floor is not a preference: backend/package.json depends on undici
+# 8.10.2, whose own engines.node is ">=22.19.0", and backend/src/lib/msu-egress.ts
+# imports it at module load. A Node 20 host can install this tree and then fail
+# to LOAD the backend. package.json engines names the same floor, both
+# Dockerfiles pin the matching base image, and
+# scripts/documentation-contract.test.mjs re-derives it from package-lock.json
+# instead of trusting this sentence.
 #
 # TWO MODES - read before you rely on either one:
 #
@@ -379,7 +387,17 @@ if ($BusyPorts.Count -gt 0) {
   exit 1
 }
 
-if (-not (Test-Cmd node)) { Write-Host "Node not found - install Node 20+ https://nodejs.org" -ForegroundColor Red; exit 1 }
+if (-not (Test-Cmd node)) { Write-Host "Node not found - install Node 22.19+ https://nodejs.org" -ForegroundColor Red; exit 1 }
+# Refuse a runtime this repository's dependencies do not support, before an
+# install/build that would only fail later at MODULE LOAD (msu-egress.ts imports
+# undici at import time). The floor is the one the documentation contract
+# re-derives from package-lock.json, not a number typed here.
+$NodeMajorMinor = (node -p "process.versions.node.split('.').slice(0,2).join('.')" 2>$null)
+if ($NodeMajorMinor -and ([version]$NodeMajorMinor -lt [version]"22.19")) {
+  Write-Host "Node $(node --version) is below the supported floor 22.19 (undici 8.10.2 requires >=22.19.0)." -ForegroundColor Red
+  Write-Host "Install Node 22.19 or newer from https://nodejs.org and re-run." -ForegroundColor Red
+  exit 1
+}
 Write-Host "[1/5] Node $(node --version)" -ForegroundColor Green
 
 Write-Host "[2/5] Installing dependencies..." -ForegroundColor Yellow

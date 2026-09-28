@@ -110,6 +110,24 @@
 # The backend additionally refuses a production deployment whose JWT/ENROLL/
 # VAULT/WEBHOOK secrets are missing, short, placeholders or shipped defaults
 # (backend/src/lib/deploy-contract.ts).
+# --- THE IMAGE BUILD CONTRACT (P2 Task 38) ------------------------------------
+# Every image builds from the REPOSITORY ROOT, not from ./backend or ./frontend.
+# The only tracked lockfile in this repository is the root package-lock.json
+# (AGENTS.md: the per-workspace lockfiles are gitignored), so a context narrowed
+# to a child directory cannot see it. Both Dockerfiles therefore COPY the root
+# manifests and run `npm ci`, which is the lockfile-bound install: given no
+# lockfile it exits NONZERO, where `npm install` exits 0 and floats to whatever
+# the registry serves that day. Before this, CI's root `npm ci` governed nothing
+# about the contents of the images it deployed.
+#
+#   docker compose build            # ./backend and ./frontend, both locked
+#
+# scripts/documentation-contract.test.mjs re-derives this from the real files: it
+# resolves each declared build context, requires the root lockfile and every
+# workspace manifest to be reachable inside it, requires the install instruction
+# to be the lockfile-bound form, and refuses a `node:` base image whose tag is
+# below the highest engines.node the lockfile actually contains.
+# ---------------------------------------------------------------------------
 services:
   postgres:
     image: postgres:16-alpine
@@ -198,7 +216,7 @@ services:
   # restart: "no" is load-bearing. A failed migration must stop the stack, not
   # be retried into a loop that looks like progress.
   migrate:
-    build: { context: ./backend, dockerfile: Dockerfile }
+    build: { context: ., dockerfile: backend/Dockerfile }
     restart: "no"
     environment:
       DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-}@postgres:5432/vmr
@@ -213,7 +231,7 @@ services:
     volumes: [./backend:/app, /app/node_modules, /app/dist-scripts]
 
   backend:
-    build: { context: ./backend, dockerfile: Dockerfile }
+    build: { context: ., dockerfile: backend/Dockerfile }
     restart: unless-stopped
     ports: ["3001:3001"]  # same PORT serves HTTPS instead of HTTP when TLS_CERT_PATH/TLS_KEY_PATH are set
     environment:
@@ -304,8 +322,11 @@ services:
 
   frontend:
     build:
-      context: ./frontend
-      dockerfile: Dockerfile
+      # OP-010: the ROOT context, because the only tracked lockfile is the root
+      # package-lock.json. A ./frontend context cannot see it, so the image used
+      # to run `npm install` and float to whatever the registry served that day.
+      context: .
+      dockerfile: frontend/Dockerfile
       # NEXT_PUBLIC_* is baked at build time — pass it as a build arg, not runtime env.
       # The value comes from the deployment contract, never from a second scheme.
       args:

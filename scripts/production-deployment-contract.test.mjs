@@ -309,6 +309,99 @@ test('compose production defaults are refused before a container can claim a pro
   }
 });
 
+// OP-009 (the reachable half). The installer writes VAULT_MASTER_KEY and
+// WEBHOOK_SECRET into .env, and the test above proves it. What NOTHING proved
+// is that docker-compose.yml PASSES THEM to the backend container - the original
+// compose file forwarded JWT_SECRET and ENROLL_TOKEN_SECRET and not the other
+// two, so the documented `docker compose --profile full --profile tls up` booted
+// an otherwise-correct production stack and then died on the first vault-backed
+// setting with `VAULT_MASTER_KEY is required in production`, long after the
+// operator believed the install had succeeded.
+//
+// The environment is not a hand-written fixture: it is compose's OWN backend
+// service, with the operator's generated secrets substituted into it. So a
+// variable compose stops forwarding disappears here exactly as it would in the
+// container.
+test('the compose backend service forwards every secret the production preflight requires', (t) => {
+  const compose = loadCompose();
+
+  // Named explicitly so a regression names the variable instead of a preflight
+  // message. The preflight owns WHICH secrets matter; this list owns only the
+  // claim under test, which is that compose forwards all of them.
+  const MUST_FORWARD = ['JWT_SECRET', 'ENROLL_TOKEN_SECRET', 'VAULT_MASTER_KEY', 'WEBHOOK_SECRET'];
+  const declared = compose.services?.backend?.environment ?? {};
+  const notForwarded = MUST_FORWARD.filter((k) => !(k in declared));
+  assert.deepEqual(
+    notForwarded,
+    [],
+    `docker-compose.yml does not pass ${notForwarded.join(', ')} to the backend service, so a compose ` +
+      `deployment boots without it and the production preflight refuses the stack at the first ` +
+      `vault-backed setting - after the operator has been told the install worked.`,
+  );
+
+  // A real production deployment: the operator's https origins, generated
+  // secrets, and the container TLS paths (the repo's ./tls is bind-mounted
+  // read-only at /tls).
+  const env = serviceEnv(compose, 'backend', {
+    ...OPERATOR_PRODUCTION,
+    TLS_CERT_PATH: '/tls/vmr.crt',
+    TLS_KEY_PATH: '/tls/vmr.key',
+  });
+  for (const key of MUST_FORWARD) {
+    assert.ok(
+      String(env[key] ?? '').length >= 16,
+      `compose resolves ${key} to an empty/short value, so it forwards a name and not a secret`,
+    );
+  }
+
+  if (!needTsx(t)) return;
+  const result = preflight(env);
+  assert.equal(result.failed, false, `preflight child failed: ${result.stderr}`);
+  // Scoped to SECRETS on purpose. The preflight also checks that the TLS files
+  // exist ON THE HOST, and this suite runs on a host where /tls does not exist -
+  // the repository's ./tls is bind-mounted read-only at /tls INSIDE the
+  // container, so those two findings are the host/container split, not a defect
+  // in what compose forwards. Asserting an empty problem list here would be
+  // asserting a thing that is only true inside a running container.
+  const secretProblems = result.problems.filter((p) => MUST_FORWARD.some((k) => p.message.includes(k)));
+  assert.deepEqual(
+    secretProblems,
+    [],
+    `compose forwards every secret by name, but the preflight still cannot find one: ${JSON.stringify(secretProblems)}`,
+  );
+  const nonTls = result.problems.filter((p) => !/TLS_(FILE|CERT)_MISSING/.test(p.code));
+  assert.deepEqual(
+    nonTls,
+    [],
+    `a fully-configured production deployment is refused for a reason other than the host's missing ` +
+      `/tls mount: ${JSON.stringify(nonTls)}`,
+  );
+  assert.equal(result.production, true, 'this environment must be judged as production, or the check above proved nothing');
+
+  // POSITIVE CONTROL, IN THE SAME TEST. The preflight must be capable of
+  // reporting the refusal, or "no problems" is silence rather than agreement.
+  // Each secret is removed from the environment that just PASSED, one at a time,
+  // and each removal must produce a problem naming it.
+  //
+  // WEBHOOK_SECRET is required CONDITIONALLY - only while an automation webhook
+  // is configured (deploy-contract.ts: the message carries "(N8N_WEBHOOK_URL is
+  // configured)"). The control therefore turns the feature ON first. Without
+  // that, the control fails for a reason that has nothing to do with compose,
+  // and the honest conclusion - that this secret is required for an ENABLED
+  // feature, which is exactly what the ledger asked for - would be lost.
+  const NEEDS_FEATURE_ON = { WEBHOOK_SECRET: { N8N_WEBHOOK_URL: 'https://automation.example/hook' } };
+  for (const key of ['VAULT_MASTER_KEY', 'WEBHOOK_SECRET', 'JWT_SECRET', 'ENROLL_TOKEN_SECRET']) {
+    const without = preflight({ ...env, ...(NEEDS_FEATURE_ON[key] ?? {}), [key]: '' });
+    assert.equal(without.failed, false, `preflight child failed: ${without.stderr}`);
+    assert.ok(
+      without.problems.some((p) => p.message.includes(key)),
+      `removing ${key} from a production environment produced no complaint ` +
+        `(${JSON.stringify(without.problems)}), so the preflight does not actually require it and the ` +
+        `assertion above is vacuous`,
+    );
+  }
+});
+
 test('the development quick start is explicit, loopback-only and never production', (t) => {
   const compose = loadCompose();
   const env = serviceEnv(compose, 'backend', { VMR_DEPLOY_MODE: 'development' });

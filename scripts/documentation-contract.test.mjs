@@ -52,7 +52,7 @@ import {
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { dirname, join, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -865,6 +865,447 @@ test('every decision record points at code and at a test that exist', (t) => {
       t.diagnostic(`${file} ${field}: ${paths.join(', ')}`);
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// 12b. The CONTAINER BUILD contract (OP-010, OP-011).
+//
+// Two production claims live in files nothing else in this repository executes:
+//   * the images install the SAME dependency graph CI tested, and
+//   * the images run on a runtime that graph actually supports.
+// Both were false and nothing noticed. docker-compose.yml built from ./backend
+// and ./frontend, whose contexts cannot see the root package-lock.json - the one
+// lockfile this repository tracks - so both Dockerfiles ran a bare
+// `npm install`, which EXITS 0 with no lockfile and floats to whatever the
+// registry serves that day. And every image was `node:20-alpine` while a DIRECT
+// dependency (undici 8.10.2) declares engines.node ">=22.19.0" and is imported
+// at module load, so a Node 20 image could not load the backend at all.
+//
+// The floor below is DERIVED from package-lock.json, not typed here, so it cannot
+// drift from the graph it describes. The lockfile form is EXECUTED, not asserted:
+// `npm ci` and `npm install` are each run against a directory with no lockfile
+// and their exit codes compared, which is the observable that separates them.
+// ---------------------------------------------------------------------------
+
+/** The service definitions compose actually declares, or {} when it is unreadable. */
+function composeServices() {
+  return yaml.load(read('docker-compose.yml'))?.services ?? {};
+}
+
+/**
+ * Numeric three-part version compare.
+ *
+ * Written out rather than using `>` on the arrays: JS relational operators
+ * coerce an array to a STRING, so `[22,19,0] > [8,6,0]` evaluates "22,19,0" >
+ * "8,6,0", which is FALSE. That bug shipped in the first version of this check
+ * and it silently derived a floor of 8.6.0 from a graph that demands 22.19.0 —
+ * the check would have accepted a `node:8` image. The positive control below
+ * would not have caught it, because it compared the same way.
+ */
+function vCmp(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The LOWEST node version that satisfies an `engines.node` range, or null when
+ * the range is not a shape this understands.
+ *
+ * null is NOT treated as "no floor" - an unparsed range is reported and fails the
+ * caller. A silently skipped range is the absence defect: the check would
+ * compute a floor from the packages it happened to understand and report the
+ * result as if it covered the whole graph.
+ */
+function minSatisfying(range) {
+  if (typeof range !== 'string' || range.trim() === '') return [0, 0, 0];
+  const toTriple = (raw) => {
+    const head = raw.trim().replace(/^v/, '').split('-')[0];
+    return head
+      .split('.')
+      .map((part) => {
+        const digits = part.replace(/[^0-9]/g, '');
+        return digits === '' ? 0 : Number.parseInt(digits, 10);
+      })
+      .concat([0, 0])
+      .slice(0, 3);
+  };
+  let best = null;
+  for (const alternative of range.split('||')) {
+    const tokens = alternative.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    let low = [0, 0, 0];
+    for (const token of tokens) {
+      const m = /^(\^|~|>=|<=|>|<|=)?\s*(.+)$/.exec(token);
+      if (!m) return null; // e.g. a hyphen range or an exotic operator
+      const candidate = toTriple(m[2]);
+      // An `||` alternative needs ALL of its comparators satisfied, so that
+      // alternative's floor is the HIGHEST of their lower bounds.
+      if (vCmp(candidate, low) > 0) low = candidate;
+    }
+    if (best === null || vCmp(low, best) < 0) best = low;
+  }
+  return best;
+}
+
+test('every image builds from a context that CONTAINS the one tracked lockfile, and installs from it', (t) => {
+  const services = composeServices();
+  const built = Object.entries(services).filter(([, s]) => s && s.build);
+  assert.ok(built.length >= 2, `only ${built.length} built service(s) parsed from docker-compose.yml - the extraction proved nothing`);
+
+  /** Everything the context must be able to reach, resolved the way docker does. */
+  const contextProblems = (ctxDir) => {
+    const problems = [];
+    if (!existsSync(ctxDir)) return [`build context ${ctxDir} does not exist`];
+    if (!existsSync(join(ctxDir, 'package-lock.json'))) {
+      problems.push('the context does not contain package-lock.json, so no image built from it can install the tracked graph');
+    }
+    for (const ws of ['backend', 'frontend', 'shared']) {
+      if (!existsSync(join(ctxDir, ws, 'package.json'))) problems.push(`the context cannot see ${ws}/package.json`);
+    }
+    return problems;
+  };
+
+  for (const [name, svc] of built) {
+    const ctx = String(svc.build.context ?? '.');
+    // The Docker daemon resolves a relative context against the compose file's
+    // directory, which is the repository root.
+    const ctxDir = resolve(repo, ctx);
+    assert.deepEqual(
+      contextProblems(ctxDir),
+      [],
+      `${name} builds from context "${ctx}" (${ctxDir}). The one tracked lockfile is the root ` +
+        `package-lock.json, so a context narrowed to a child directory cannot install the graph CI tested.`,
+    );
+    // It must be the ROOT lockfile, not some other file that happens to be there.
+    assert.equal(
+      join(ctxDir, 'package-lock.json'),
+      join(repo, 'package-lock.json'),
+      `${name} resolves a package-lock.json that is not the tracked root one`,
+    );
+
+    const dfPath = join(ctxDir, String(svc.build.dockerfile ?? 'Dockerfile'));
+    assert.ok(existsSync(dfPath), `${name}: its dockerfile (${dfPath}) does not exist`);
+    const dockerfile = readFileSync(dfPath, 'utf8');
+    assert.match(
+      dockerfile,
+      /COPY\s+[^\n]*package-lock\.json/,
+      `${name}: ${dfPath} never COPYs package-lock.json, so its dependency install is not lockfile-bound whatever it says`,
+    );
+
+    // Every dependency-install instruction must be the lockfile-bound form. This
+    // is the one place a Dockerfile is inspected as text, and it is justified:
+    // there is no runtime here to drive, and the claim being made is about the
+    // recipe. The claim that the two forms really do differ is EXECUTED in the
+    // test below rather than asserted from a manual.
+    const installs = [...dockerfile.matchAll(/^\s*RUN\s+(.*)$/gm)]
+      .map((m) => m[1])
+      .filter((line) => /\bnpm\s+(ci|install)\b/.test(line));
+    assert.ok(installs.length > 0, `${name}: ${dfPath} runs no npm dependency install at all`);
+    for (const line of installs) {
+      assert.doesNotMatch(
+        line,
+        /\bnpm\s+install\b/,
+        `${name}: ${dfPath} installs with \`npm install\`, which exits 0 with NO lockfile and floats to ` +
+          `whatever the registry serves that day. Use \`npm ci\`, which fails closed without one.`,
+      );
+    }
+    t.diagnostic(`${name}: context=${ctx} dockerfile=${svc.build.dockerfile ?? 'Dockerfile'} install=lockfile-bound`);
+  }
+
+  // POSITIVE CONTROL, IN THIS TEST. The context predicate above must REJECT the
+  // shape these services used to have, or "the context contains the lockfile"
+  // is a check that cannot fail. ./backend is a real directory in this checkout
+  // that genuinely lacks the lockfile, so this is a live discrimination and not
+  // a fabricated fixture.
+  const childCtx = join(repo, 'backend');
+  assert.ok(existsSync(childCtx), 'the positive control needs the real ./backend directory');
+  assert.ok(
+    contextProblems(childCtx).length > 0,
+    `a ./backend build context PASSED the check - it does not contain package-lock.json, so the ` +
+      `predicate cannot distinguish a lockfile-bound context from a floating one and the assertions above prove nothing`,
+  );
+});
+
+test('`npm ci` is lockfile-bound and `npm install` is not - EXECUTED, not asserted from a manual', (t) => {
+  // The claim the Dockerfile check rests on is an OBSERVABLE, so it is observed.
+  // Two throwaway directories, each with a manifest and no lockfile, each
+  // installed with one of the two forms. Neither touches this checkout.
+  const probe = (installer) => {
+    const dir = mkdtempSync(join(tmpdir(), 'vmr-doc-contract-lockprobe-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), '{"name":"vmr-lock-probe","version":"1.0.0","private":true}\n');
+      const r = spawnSync('npm', [installer, '--no-audit', '--no-fund', '--loglevel=error'], {
+        cwd: dir,
+        encoding: 'utf8',
+        timeout: 120000,
+        // On Windows `npm` is npm.cmd, which spawnSync cannot exec without a
+        // shell; without this the probe reports status null (ENOENT) for BOTH
+        // installers and the "npm ci fails closed" claim is proved by nothing.
+        shell: process.platform === 'win32',
+      });
+      return { status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const install = probe('install');
+  const ci = probe('ci');
+  t.diagnostic(`npm install (no lockfile) exit=${install.status}; npm ci (no lockfile) exit=${ci.status}`);
+  assert.equal(ci.status !== 0, true, `\`npm ci\` exited 0 with no package-lock.json - if it had succeeded it ` +
+    `would not be the lockfile-bound form, and the Dockerfile check above would be enforcing nothing. Output: ${ci.out.trim().slice(0, 300)}`);
+  assert.equal(install.status, 0, `the \`npm install\` control did not exit 0 with no lockfile - the probe ` +
+    `cannot demonstrate that the install form floats. Output: ${install.out.trim().slice(0, 300)}`);
+});
+
+test('the declared Node floor and every image base tag cover the floor the lockfile demands', (t) => {
+  const lock = JSON.parse(read('package-lock.json'));
+  assert.ok(lock.packages && typeof lock.packages === 'object', 'package-lock.json has no packages map');
+
+  // DERIVE the floor from the real graph rather than typing a number that can
+  // drift. Reported, never silently skipped.
+  let floor = [0, 0, 0];
+  let driver = 'none';
+  const unparsed = [];
+  for (const [path, pkg] of Object.entries(lock.packages)) {
+    const range = pkg?.engines?.node;
+    if (!range) continue;
+    const low = minSatisfying(range);
+    if (low === null) {
+      unparsed.push(`${path || '<root>'}@${pkg.version}: ${range}`);
+      continue;
+    }
+    if (vCmp(low, floor) > 0) {
+      floor = low;
+      driver = `${path}@${pkg.version} (${range})`;
+    }
+  }
+  // An unparsed range would mean the derived floor covers only the ranges this
+  // parser happened to understand, and the verdict below would be reported as if
+  // it covered the whole graph.
+  assert.deepEqual(unparsed, [], `these engines.node ranges are not shapes the floor derivation understands, so ` +
+    `the derived floor is not a floor for the whole graph: ${unparsed.join('; ')}`);
+  t.diagnostic(`derived node floor ${floor.join('.')} — demanded by ${driver}`);
+
+  // POSITIVE CONTROL: the derivation must actually bite. If it always returned
+  // [0,0,0] every comparison below would pass for the wrong reason.
+  assert.ok(
+    floor[0] >= 22,
+    `the derived floor is ${floor.join('.')} - a Node 20 claim cannot be checked by a derivation that never rises`,
+  );
+  assert.equal(
+    vCmp(minSatisfying('>=20'), floor) < 0,
+    true,
+    'the comparator does not reject a Node 20 floor, so the acceptance checks below cannot fail',
+  );
+  assert.deepEqual(
+    minSatisfying('>=22.19.0'),
+    floor,
+    'the comparator does not read the range the lockfile actually contains',
+  );
+
+  const declared = JSON.parse(read('package.json')).engines?.node;
+  assert.ok(declared, 'the root package.json declares no engines.node');
+  const declaredFloor = minSatisfying(declared);
+  assert.ok(
+    declaredFloor && vCmp(declaredFloor, floor) >= 0,
+    `package.json engines.node is "${declared}" (floor ${declaredFloor?.join('.')}) but the locked graph needs ` +
+      `${floor.join('.')} - the declared floor is below a dependency's own declared requirement.`,
+  );
+  t.diagnostic(`package.json engines.node = ${declared} (floor ${declaredFloor.join('.')})`);
+
+  // Every image. A `node:` tag is parsed as a version, so `node:20-alpine` is
+  // 20.0.0 and is rejected, and so is `node:22-alpine` (22.0.0 < 22.19.0) - the
+  // floor has to be pinned to a minor, not gestured at with a major.
+  const images = [];
+  for (const df of ['backend/Dockerfile', 'frontend/Dockerfile']) {
+    const text = read(df);
+    for (const m of text.matchAll(/^\s*FROM\s+(\S+)/gm)) {
+      const ref = m[1];
+      const nodeTag = /^node:(.+)$/.exec(ref);
+      if (!nodeTag) {
+        images.push(`${df}: ${ref} (not a node: image - checked by nothing here)`);
+        continue;
+      }
+      const tagFloor = minSatisfying(`>=${nodeTag[1]}`);
+      assert.ok(
+        tagFloor && vCmp(tagFloor, floor) >= 0,
+        `${df} is FROM ${ref}, i.e. node ${tagFloor?.join('.')}, but the locked graph needs ${floor.join('.')} ` +
+          `(undici@8.10.2 declares engines.node ">=22.19.0" and src/lib/msu-egress.ts imports it at module load).`,
+      );
+      images.push(`${df}: ${ref} -> node ${tagFloor.join('.')}`);
+    }
+  }
+  // POSITIVE CONTROL: the extraction must have found the FROM lines, or the
+  // loop above examined nothing.
+  assert.ok(images.length >= 2, `only ${images.length} FROM line(s) parsed - no image was checked`);
+  assert.equal(
+    images.filter((i) => i.includes('-> node')).length,
+    images.length,
+    `at least one image is not a node: image and this check does not cover it: ${images.join('; ')}`,
+  );
+  for (const line of images) t.diagnostic(line);
+});
+
+// ---------------------------------------------------------------------------
+// 12c. The .bat is a SHIM, and its verdict survives the hop (OP-017).
+//
+// The specific drift this catches is not hypothetical in this repository: a
+// duplicated `stop-windows` in a .bat was a real drift bug here, and the
+// original run-windows.bat was a SECOND, independent copy of the launcher that
+// printed "Starting VMR in PRODUCTION mode" while never setting NODE_ENV — two
+// copies, two security postures. It is now a shim that forwards to
+// run-windows.ps1.
+//
+// Nothing executed the shim, so nothing could tell whether the forwarding still
+// holds. The shim's job is exactly one thing — carry the launcher's verdict to
+// whoever double-clicked it — and that is EXECUTED here against a stub launcher
+// with a known exit code, in a disposable fake root. A reintroduced second
+// implementation, a dropped `%ERRORLEVEL%`, or a success banner printed
+// unconditionally all fail this.
+// ---------------------------------------------------------------------------
+test('run-windows.bat forwards the launcher verdict instead of announcing its own', { skip: onWindows ? false : notWindows }, (t) => {
+  const sandbox = mkdtempSync(join(tmpdir(), 'vmr-doc-contract-bat-'));
+  // Drive the shim against a launcher with a KNOWN verdict. The real
+  // run-windows.ps1 is deliberately not used: this is about whether the verdict
+  // survives the hop, and the real launcher's verdict is covered by the tests
+  // above. Nothing in this sandbox can install, build or start anything.
+  const runShim = (launcherExit, extraArgs = []) => {
+    const dir = mkdtempSync(join(tmpdir(), 'vmr-doc-contract-batrun-'));
+    try {
+      copyFileSync(join(repo, 'run-windows.bat'), join(dir, 'run-windows.bat'));
+      writeFileSync(
+        join(dir, 'run-windows.ps1'),
+        [
+          'Write-Host "STUB-LAUNCHER-BEGAN"',
+          `exit ${launcherExit}`,
+          '',
+        ].join('\r\n'),
+      );
+      const r = spawnSync('cmd.exe', ['/c', join(dir, 'run-windows.bat'), ...extraArgs], {
+        cwd: dir,
+        encoding: 'latin1',
+        timeout: 120000,
+        // The shim's `pause` is interactive-only and would hang the suite; it
+        // already honours this, and honouring it is part of what is under test.
+        env: { ...process.env, VMR_NONINTERACTIVE: '1' },
+      });
+      return { status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  try {
+    // POSITIVE CONTROL FIRST: prove the stub launcher is really being executed.
+    // If the shim did not reach it, every assertion below would pass for the
+    // wrong reason.
+    const ok = runShim(0);
+    assert.match(ok.out, /STUB-LAUNCHER-BEGAN/, `the shim did not execute run-windows.ps1:\n${ok.out.trim().slice(0, 400)}`);
+    assert.equal(ok.status, 0, `the shim did not return the launcher's exit 0 (got ${ok.status}):\n${ok.out.trim().slice(0, 400)}`);
+    assert.doesNotMatch(ok.out, /DID NOT START/i, 'a successful run printed the failure banner');
+
+    const failed = runShim(1);
+    assert.match(failed.out, /STUB-LAUNCHER-BEGAN/, 'the failing run never reached the launcher either');
+    assert.equal(
+      failed.status,
+      1,
+      `the shim returned ${failed.status} when the launcher returned 1. This is the exact drift: a ` +
+        `launcher that refuses to start - or comes up without passing its readiness gate - was reported ` +
+        `as a successful start to whoever double-clicked the .bat.\n${failed.out.trim().slice(0, 400)}`,
+    );
+    assert.match(
+      failed.out,
+      /DID NOT START/i,
+      `the shim exited nonzero but printed no failure banner, so a double-clicked window still shows ` +
+        `nothing actionable:\n${failed.out.trim().slice(0, 400)}`,
+    );
+    assert.doesNotMatch(
+      failed.out,
+      /VMR is up/i,
+      'the shim announced a running stack while the launcher had failed',
+    );
+    t.diagnostic(`shim exit 0 -> ${ok.status}, shim exit 1 -> ${failed.status}`);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12d. The toolchain contract is CHECKED, not just restated (OP-021, partial).
+//
+// OP-021's root cause is that several operational documents were updated
+// independently and no check compares any of them to the manifests. This closes
+// the part of that row whose file this lane owns: run-windows.ps1 states a
+// "Requires: Node X+, Go Y+" line in prose, and that line is now compared to the
+// two manifests that make it true - the root lockfile (Node) and go.mod (Go).
+//
+// SCOPE, stated plainly because a silently narrow check is worse than none: the
+// same staleness still exists in AGENTS.md ("Go 1.25 module", against go.mod's
+// `go 1.27`) and docs/install.md ("Go 1.25", "Node 20"). Neither file belongs to
+// this lane, so this test does not pretend to cover them; they are reported in
+// the row's Status cell for the lane that owns them. Extending the same
+// derivation to those files is a one-line change per file once it is in scope.
+// ---------------------------------------------------------------------------
+test("the launcher's stated toolchain floor is the one the manifests actually require", (t) => {
+  const goMod = read('agent/supervisor/go.mod');
+  const goFloor = /^go\s+(\d+)\.(\d+)/m.exec(goMod);
+  assert.ok(goFloor, 'agent/supervisor/go.mod declares no `go` directive, so there is no Go floor to check the prose against');
+  const go = `${goFloor[1]}.${goFloor[2]}`;
+
+  // Node: the same derivation the image check above uses, so the two cannot
+  // disagree about what "the floor" is.
+  const lock = JSON.parse(read('package-lock.json'));
+  let nodeFloor = [0, 0, 0];
+  const unparsed = [];
+  for (const pkg of Object.values(lock.packages)) {
+    const range = pkg?.engines?.node;
+    if (!range) continue;
+    const low = minSatisfying(range);
+    if (low === null) unparsed.push(range);
+    else if (vCmp(low, nodeFloor) > 0) nodeFloor = low;
+  }
+  assert.deepEqual(unparsed, [], `unparsed engines.node ranges: ${unparsed.join('; ')}`);
+  const node = `${nodeFloor[0]}.${nodeFloor[1]}`;
+
+  const launcher = read('run-windows.ps1');
+  const requires = /^#\s*Requires:\s*(.+)$/m.exec(launcher);
+  assert.ok(requires, 'run-windows.ps1 no longer states a "Requires:" toolchain line, so its silence cannot be checked');
+  const stated = requires[1];
+
+  // The stated floor must be AT LEAST the manifest floor, and must name it. A
+  // floor below the manifests is the defect; a floor above them is merely
+  // conservative and is allowed, so this does not fail on a deliberate bump.
+  // A major-only claim ("Node 20+") is read as 20.0.0, which is exactly how it
+  // reads to npm and to the operator: 20.x includes versions below 22.19.
+  const nodeStated = /Node\s+(\d+)(?:\.(\d+))?\+/.exec(stated);
+  assert.ok(nodeStated, `the "Requires:" line names no Node floor: "${stated}"`);
+  const statedNode = [Number(nodeStated[1]), nodeStated[2] === undefined ? 0 : Number(nodeStated[2]), 0];
+  assert.ok(
+    vCmp(statedNode, nodeFloor) >= 0,
+    `run-windows.ps1 tells an operator to install Node ${statedNode[0]}.${statedNode[1]}, but the locked ` +
+      `dependency graph needs ${node}. An operator who follows the launcher verbatim installs a runtime that ` +
+      `cannot load the backend (src/lib/msu-egress.ts imports undici at module load).`,
+  );
+  const goStated = new RegExp(`Go\\s+(\\d+)\\.(\\d+)\\+`).exec(stated);
+  assert.ok(goStated, `the "Requires:" line names no Go floor: "${stated}"`);
+  const statedGo = [Number(goStated[1]), Number(goStated[2]), 0];
+  const manifestGo = [Number(goFloor[1]), Number(goFloor[2]), 0];
+  assert.ok(
+    vCmp(statedGo, manifestGo) >= 0,
+    `run-windows.ps1 states Go ${statedGo[0]}.${statedGo[1]}+ but agent/supervisor/go.mod requires ` +
+      `${go}.`,
+  );
+  t.diagnostic(`run-windows.ps1 Requires: "${stated}" vs manifests node ${node}, go ${go}`);
+
+  // POSITIVE CONTROL: a stated floor BELOW the manifests must be rejected, or
+  // the two comparisons above cannot fail.
+  assert.ok(
+    vCmp([20, 0, 0], nodeFloor) < 0 && vCmp([1, 25, 0], manifestGo) < 0,
+    'the comparator does not reject a below-floor claim, so the assertions above are vacuous',
+  );
 });
 
 // ---------------------------------------------------------------------------
