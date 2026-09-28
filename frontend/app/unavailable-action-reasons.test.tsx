@@ -44,11 +44,29 @@
  *
  * None of these holds of a page that threw before its first render, of a
  * fixture that painted no rows, or of a tree that came back empty.
+ *
+ * ── Why the table sweep iterates the GATE ────────────────────────────────
+ *
+ * It used to iterate `Object.keys(ACTION_DOES)` — the human-readable
+ * description of what each action does, which is NOT the gate. The gate is
+ * `PERM_MAP`, and a capability that has a row there and no row in ACTION_DOES
+ * is exactly the drift this file exists to prevent: `actionDoes` then answers
+ * its fallback, "changes the fleet — see the <action> action", so the console
+ * tells a reader the action would change the fleet and nothing else.
+ *
+ * That was not hypothetical. `posture_remediate` and the four `view_*` page
+ * gates were all in that state, and the Posture page is LIVE: every refused
+ * control on it painted the fallback sentence. Nor could the sweep see a clause
+ * for a capability that does not exist — a fabricated `not_a_real_capability`
+ * row in both tables left this whole gate green at 60 files / 905 tests. The
+ * sweep now iterates `MIN_ROLE_FOR` (derived from PERM_MAP), the coverage test
+ * set-compares both tables against it in BOTH directions, and a self-test
+ * proves the comparison notices a hole and an orphan on the live tables.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Link from "next/link";
 import { Button as HeroButton, Switch, Table, Tooltip } from "@heroui/react";
-import { ACTION_DOES, ACTION_LABEL, capabilityFor, isRoleOnlyRefusal, minRoleFor, roleCan } from "../components/rbac";
+import { ACTION_DOES, ACTION_LABEL, MIN_ROLE_FOR, capabilityFor, isRoleOnlyRefusal, minRoleFor, roleCan } from "../components/rbac";
 import * as a11y from "../lib/a11y-model";
 import { createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../lib/hook-host";
 import { QueryParamsReader } from "../lib/filter-query";
@@ -141,7 +159,7 @@ const finding = (id: string, cve: string, over: Record<string, unknown> = {}) =>
 function ok<T>(v: T) { return { ok: true, status: 200, json: async () => v, text: async () => JSON.stringify(v) } as any; }
 
 /** Dashboard + the EOL page: the same lifecycle reads. */
-function stubLifecycle(devices?: any[]) {
+function stubLifecycle(devices?: any[], exceptions: any[] = []) {
   api.mockImplementation(async (p0: string) => {
     const p = String(p0);
     if (p === "/devices") return devices
@@ -149,7 +167,7 @@ function stubLifecycle(devices?: any[]) {
       : { devices: [device("dev-a", HOST_A), device("dev-b", HOST_B)], total: 2, online: 1, offline: 1, source: "db" };
     if (p.startsWith("/lifecycle/summary")) return { fleetPctEol: 100, meanDaysPastEol: 210, kevOnEol: 0, exceptionCoverage: 0, byState: { eol: 2 }, generatedAt: "2026-09-26T00:00:00.000Z" };
     if (p.startsWith("/lifecycle/horizons?within=")) return [];
-    if (p === "/lifecycle/exceptions") return { exceptions: [] };
+    if (p === "/lifecycle/exceptions") return { exceptions };
     if (p === "/lifecycle/feed") return { updatedAt: "2026-09-26T00:00:00.000Z", status: "ok", detail: "ok", rows: 0, products: {}, staleProducts: [], runId: "lf_0" };
     if (p.startsWith("/findings")) return { findings: [finding("f1", CVE_A)], total: 1 };
     if (p.startsWith("/remediations?")) return { tasks: [], total: 0 };
@@ -332,6 +350,21 @@ function namesTheAction(action: string, reason: string): boolean {
   return action.toLowerCase().split(/[^a-z0-9+]+/).filter((w) => w.length > 3).some((w) => said.includes(w));
 }
 
+/**
+ * The keys of `keys` that `table` does not cover — the WHOLE of the
+ * label/clause coverage claim, as one expression.
+ *
+ * It is a named function rather than an inline `filter` because a comparison
+ * that reports [] for everything would make "nothing is uncovered" true
+ * forever, and that is the failure this file already shipped once: the sweep
+ * iterated ACTION_DOES and therefore never compared it to PERM_MAP at all. The
+ * companion self-test punches a hole in a COPY of the real table and adds a
+ * fabricated key, and requires this to notice both.
+ */
+function uncovered(keys: readonly string[], table: Record<string, unknown>): string[] {
+  return keys.filter((k) => !table[k]);
+}
+
 /* ------------------------------------------------------------------ *
  * The derived sentence, pinned ONCE, on its own.
  *
@@ -367,12 +400,90 @@ describe("FE-010 — the composed refusal names the action, not just the role", 
     expect(reasonText("Reset settings", capabilityFor("Viewer", "manage_settings"))).toContain("Requires the SuperAdmin role");
   });
 
+  it("the two tables cover PERM_MAP in BOTH directions, so a capability cannot ship uncovered", () => {
+    /* WHY THIS IS A SEPARATE TEST, AND WHY IT HAD TO BE ADDED.
+     *
+     * The sweep below used to iterate `Object.keys(ACTION_DOES)` — the
+     * DESCRIPTION table, not the GATE. That made it structurally blind to the
+     * one drift this file exists to prevent: a capability in PERM_MAP with no
+     * clause, or a clause describing a capability that does not exist. Neither
+     * end of that comparison was ever made, and the drift was not
+     * hypothetical: PERM_MAP carried five rows (`posture_remediate` and the four
+     * `view_*` page gates) that ACTION_DOES did not, and `posture_remediate` is
+     * LIVE — the Posture page painted the fallback sentence, "changes the fleet
+     * — see the posture remediate action", instead of naming what the action
+     * would have done.
+     *
+     * PROOF THAT THE OLD SWEEP COULD NOT SEE IT (the positive control, run
+     * before the fix): add a fabricated capability to ACTION_LABEL and
+     * ACTION_DOES with no PERM_MAP row behind it — `not_a_real_capability:
+     * "Do a thing nobody can do"` — and the WHOLE frontend gate stayed green,
+     * 60 files / 905 tests / exit 0. A description of a permission nobody holds
+     * passed every gate in the repo.
+     *
+     * `MIN_ROLE_FOR` is read rather than PERM_MAP itself because it is DERIVED
+     * from PERM_MAP (`Object.fromEntries(Object.entries(PERM_MAP)…)`), so its
+     * key set IS the gate's key set by construction and this test cannot fall
+     * out of step with a row added to the table.
+     */
+    const gate = Object.keys(MIN_ROLE_FOR);
+    // Direction 1 — the one the old sweep could not see. A capability with no
+    // label and no clause degrades to `actionDoes`'s fallback string, and a
+    // reader is told the action "changes the fleet".
+    expect(uncovered(gate, ACTION_LABEL), "PERM_MAP rows with no operator-facing label").toEqual([]);
+    expect(uncovered(gate, ACTION_DOES), "PERM_MAP rows with no consequence clause").toEqual([]);
+    // Direction 2 — the fabricated-capability direction the positive control
+    // exercised. A label and a clause for a permission nobody holds is a second
+    // answer to a question PERM_MAP does not answer. `roleCan` fails it closed
+    // so the sentence would never be drawn, but it is still a table row that
+    // reads as a permission and is not one.
+    expect(uncovered(Object.keys(ACTION_DOES), MIN_ROLE_FOR), "ACTION_DOES describes capabilities PERM_MAP does not grant").toEqual([]);
+    expect(uncovered(Object.keys(ACTION_LABEL), MIN_ROLE_FOR), "ACTION_LABEL names capabilities PERM_MAP does not grant").toEqual([]);
+  });
+
+  it("SELF-TEST — the coverage comparison sees a gap in either direction, on the LIVE tables", () => {
+    /* Without this, the four empty-array expectations above could all be true
+     * because the comparison had stopped comparing: a predicate that returned
+     * [] for everything would report "nothing uncovered" forever, and that is
+     * the exact failure the sweep had already made once. So the comparison is
+     * run here against the REAL tables with a hole punched in one and a
+     * fabricated capability added to the other — the two mutations the old
+     * sweep demonstrably could not see — and required to notice both.
+     */
+    const gate = Object.keys(MIN_ROLE_FOR);
+    // POSITIVE CONTROL: the gate read is not empty and not degenerate, so the
+    // mutations below have somewhere to land.
+    expect(gate.length, "PERM_MAP exposes no capabilities, so this self-test proves nothing").toBeGreaterThan(10);
+    expect(Object.keys(ACTION_DOES).length, "ACTION_DOES is empty, so the orphan direction proves nothing").toBeGreaterThan(10);
+
+    // Direction 1: remove one clause from a COPY and the comparison must name it.
+    const holed: Record<string, string> = { ...ACTION_DOES };
+    const victim = gate[gate.length - 1];
+    delete holed[victim];
+    expect(uncovered(gate, holed), "the comparison cannot see a removed consequence clause, so it proves nothing").toEqual([victim]);
+    // …and the real table has no such hole, which is the claim under test.
+    expect(uncovered(gate, ACTION_DOES), "the live comparison disagrees with itself between these two lines").toEqual([]);
+
+    // Direction 2: the fabricated capability the old sweep swallowed. This is
+    // the positive control, re-run as a permanent assertion.
+    const fabricated: Record<string, string> = { ...ACTION_DOES, not_a_real_capability: "does a thing nobody can do" };
+    expect(uncovered(Object.keys(fabricated), MIN_ROLE_FOR), "the comparison cannot see a clause for a capability that does not exist").toEqual(["not_a_real_capability"]);
+    expect(uncovered(Object.keys(ACTION_DOES), MIN_ROLE_FOR), "the live comparison disagrees with itself between these two lines").toEqual([]);
+  });
+
   it("is never role-only, for any action in the table, for any refused role", () => {
     // A table-wide sweep, so a NEW action added to PERM_MAP cannot ship with a
     // reason that names nobody and nothing. The positive control is the count
     // of actions actually exercised — a sweep over an empty table would pass.
-    const actions = Object.keys(ACTION_DOES);
-    expect(actions.length, "the consequence table is empty, so this sweep proves nothing").toBeGreaterThan(10);
+    //
+    // THE ITERATION IS OVER THE GATE. This was `Object.keys(ACTION_DOES)`, so
+    // the sweep's universe was the description table and a PERM_MAP row the
+    // description had never heard of was never visited — which is how
+    // `posture_remediate` stayed live while painting the fallback sentence. It
+    // reads MIN_ROLE_FOR, which rbac.tsx derives from PERM_MAP, so the row set
+    // and the sentence set cannot come apart.
+    const actions = Object.keys(MIN_ROLE_FOR);
+    expect(actions.length, "the gate table is empty, so this sweep proves nothing").toBeGreaterThan(10);
     const roles = ["Analyst", "Auditor", "Viewer", null];
     let refused = 0;
     for (const action of actions) {
@@ -391,7 +502,16 @@ describe("FE-010 — the composed refusal names the action, not just the role", 
         expect(cap.reason, `${action}/${role} does not carry the table's minimum`).toContain(`Requires the ${minRoleFor(action)} role`);
       }
     }
-    // Non-vacuity: the sweep actually exercised refusals.
+    // Non-vacuity: the sweep actually exercised refusals, and it exercised them
+    // for the newly-covered rows specifically — a table whose new rows were all
+    // permitted for these four roles would pass the count on the old rows alone.
+    const coveredByThisFix = ["posture_remediate", "view_lifecycle", "view_policies", "view_integrations", "view_settings", "lifecycle_exception"];
+    for (const action of coveredByThisFix) {
+      expect(actions, `${action} is not in the sweep's universe at all`).toContain(action);
+      const cap = capabilityFor("Viewer", action);
+      expect(cap.allowed, `${action} is permitted to a Viewer, so the sweep refuses nothing for it`).toBe(false);
+      expect(cap.reason, `${action} refused to a Viewer with the fallback sentence`).not.toContain("changes the fleet");
+    }
     expect(refused, "the sweep refused nobody, so it proved nothing").toBeGreaterThan(10);
   });
 
@@ -680,6 +800,130 @@ describe("FE-010 — the findings queue's refusals are per-subject, not per-role
     expect(triage, "an Operator has no Triage control on the row").toBeTruthy();
     expect(isDisabledElement(triage!), "an Operator's Triage control is disabled").toBe(false);
     expect(reasonsOn(host.tree()).filter((r) => /Requires the/.test(r.reason)), "a write role was shown a permission refusal").toEqual([]);
+  });
+});
+
+describe("FE-010 — the EOL pending exception is gated on the LIFECYCLE gate, not the remediation one", () => {
+  /* WHY THIS TEST EXISTS, AND WHY THE ANSWER IS NOT THE OBVIOUS ONE.
+   *
+   * `app/eol/page.tsx` used to read
+   *
+   *     const canApprove = can("approve"); // Operator+ — matches backend WRITE_ROLES
+   *
+   * The comment was RIGHT and the code was WRONG. `PERM_MAP.approve` is
+   * Analyst+ — that is the remediation queue's approve route. But both controls
+   * this line gated are `POST /lifecycle/exceptions` and
+   * `POST /lifecycle/exceptions/:id/approve`, and lifecycle carries its OWN
+   * `WRITE_ROLES` (backend/src/modules/lifecycle/routes.ts:287 —
+   * SuperAdmin/TenantAdmin/Operator, NO Analyst) which both routes sit behind.
+   * The route manifest already calls them "(Operator+)" (:41, :42).
+   *
+   * So an Analyst was offered a LIVE Approve on a pending accepted-risk
+   * exception — a signed action to accept an unsupported host — and a 403 from
+   * the server. The console was WIDER than the server, which is the mirror
+   * image of the defect this whole table exists to prevent.
+   *
+   * The brief for this lane expected "an Analyst gets a live control, a Viewer
+   * does not". That expectation is FALSE against the server, so this test pins
+   * the true answer: an OPERATOR gets the live control, an ANALYST does not,
+   * and a Viewer does not. `nav-backend-contract.test.ts` is the other half —
+   * it set-compares the row against the two route registrations themselves, so
+   * the mirror cannot rot if the backend moves.
+   */
+  const PENDING = {
+    id: "exc-1",
+    deviceId: "dev-a",
+    state: "accepted-risk",
+    owner: "analyst@vmr.local",
+    expiresAt: "2026-12-01T00:00:00.000Z",
+    daysLeft: 42,
+    active: false,
+    expired: false,
+  };
+  const mountEolAs = async (role: string) => {
+    stubLifecycle(undefined, [PENDING]);
+    USER.current = { email: `${role.toLowerCase()}@vmr.local`, role };
+    const host = mount(EolPage);
+    await pump(host);
+    return host;
+  };
+  /** The live Approve the page draws when the role holds the lifecycle gate. */
+  const liveApprove = (tree: unknown) =>
+    controlsIn(tree, CONTROLS).find((x) => accessibleName(x) === "Approve" && !isDisabledElement(x));
+  /** The pending row is on screen — `nodeText` walks `props.children` only. */
+  const paintedRow = (host: any) => treeHasText(host.tree(), /analyst@vmr\.local/);
+
+  it("an Operator gets the live control and the write leaves the page; an Analyst and a Viewer get the derived refusal", async () => {
+    /* ── POSITIVE CONTROL, IN THIS BODY, FIRST. Same page, same fixture, same
+       assertions' only difference is the role. Without it, "an Analyst is
+       refused" would also be true of a page that offered nobody anything.
+       The painted text is the exception's OWN `owner`, which exists only
+       inside the pending-approvals card — `nodeText` walks `props.children`
+       and not a Card's `title` prop, so the card's own heading is not text
+       here and the row's subject is. ─────────────────────────────────────── */
+    const operator = await mountEolAs("Operator");
+    expect(paintedRow(operator), "the EOL page painted no pending exception row").toBe(true);
+    expect(treeHasText(operator.tree(), new RegExp(HOST_A)), "the pending row painted no host").toBe(true);
+    const approve = liveApprove(operator.tree());
+    expect(approve, "an Operator was refused the lifecycle exception the server lets them approve").toBeTruthy();
+    // …and pressing it really writes. This is what makes the negative half
+    // below a claim about a gate rather than about a page that renders nothing.
+    operator.act(() => approve!.props.onClick());
+    await pump(operator);
+    expect(
+      api.mock.calls.map((c) => `${(c[1] as { method?: string } | undefined)?.method ?? "GET"} ${c[0]}`),
+      "an Operator's Approve never reached POST /lifecycle/exceptions/exc-1/approve",
+    ).toContain("POST /lifecycle/exceptions/exc-1/approve");
+
+    /* ── THE NEGATIVE CLAIM. An Analyst is write-tier everywhere the backend's
+       GLOBAL gate decides, and is still refused HERE — which is the whole
+       point, and is why the assertion is not `minRoleFor("approve")`. ─────── */
+    const analyst = await mountEolAs("Analyst");
+    expect(paintedRow(analyst), "the Analyst run painted no pending exception row").toBe(true);
+    expect(liveApprove(analyst.tree()), "an Analyst was offered a live Approve on a route lifecycle gates to Operator").toBeFalsy();
+    // The refusal is on the control, it is the table's own composed sentence,
+    // and it names the LIFECYCLE minimum rather than the remediation one.
+    const why = reasonFor(analyst.tree(), "Approve exception for");
+    expect(why, "the refused Analyst Approve carries no reason at all").toBeTruthy();
+    expect(isRoleOnlyRefusal(why!.reason), `"${why!.reason}" names only a role`).toBe(false);
+    expect(why!.reason, "the refusal does not carry the lifecycle minimum").toContain(`Requires the ${minRoleFor("lifecycle_exception")} role`);
+    expect(why!.reason, "the refusal names the remediation minimum instead of the lifecycle one").not.toContain(`Requires the ${minRoleFor("approve")} role`);
+    expect(why!.reason, "the refusal does not name the reader").toContain("you are signed in as Analyst");
+    // The same table row, quoted whole rather than by substring, so a hand-written
+    // sentence at the call site cannot pass this.
+    expect(why!.reason).toBe(
+      `Approve exception for ${HOST_A}: records the exception against ${HOST_A} and stops the fleet report counting it as an unapproved end-of-life host. ` +
+        `Requires the ${minRoleFor("lifecycle_exception")} role — you are signed in as Analyst.`,
+    );
+
+    /* ── THE SECOND CALL SITE. `canApprove` gates two controls, not one, and
+       they are drawn by two different branches of the render — the pending-
+       approvals card's Approve above, and the inventory row's "Request an
+       exception" here. Both POST to `/lifecycle/exceptions*`, so both were
+       403-ing for an Analyst, and a test that only reached the first would
+       have left the second as a live control beside a proven-dead twin. ────── */
+    const requestName = `Request an exception for ${HOST_A}`;
+    expect(
+      controlsIn(operator.tree(), CONTROLS).map(accessibleName),
+      "an Operator was refused the row's request-an-exception control",
+    ).toContain(requestName);
+    expect(reasonFor(operator.tree(), "Request an exception for"), "an Operator was shown a permission refusal on the row control").toBeNull();
+    expect(controlsIn(analyst.tree(), CONTROLS).map(accessibleName), "the Analyst's row draws no request control at all").toContain(requestName);
+    const rowWhy = reasonFor(analyst.tree(), "Request an exception for");
+    expect(rowWhy, "the Analyst's refused row control carries no reason").toBeTruthy();
+    expect(rowWhy!.reason, "the row refusal does not carry the lifecycle minimum").toContain(`Requires the ${minRoleFor("lifecycle_exception")} role`);
+    expect(rowWhy!.reason, "the row refusal names the reader").toContain("you are signed in as Analyst");
+
+    /* ── And the truly read-only role, so "refused" is not a one-role fact: the
+       console also refuses the row's Request-an-exception control to an
+       Operator's counterpart role, and a Viewer sees neither. ────────────── */
+    const viewer = await mountEolAs("Viewer");
+    expect(paintedRow(viewer), "the Viewer run painted no pending exception row").toBe(true);
+    expect(liveApprove(viewer.tree()), "a Viewer was offered a live Approve").toBeFalsy();
+    const viewerWhy = reasonFor(viewer.tree(), "Approve exception for");
+    expect(viewerWhy, "the refused Viewer Approve carries no reason").toBeTruthy();
+    expect(viewerWhy!.reason).toContain(`Requires the ${minRoleFor("lifecycle_exception")} role`);
+    expect(viewerWhy!.reason).toContain("you are signed in as Viewer");
   });
 });
 

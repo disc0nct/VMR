@@ -487,6 +487,77 @@ describe("posture_remediate mirrors the gate the posture POSTs actually sit behi
   });
 });
 
+describe("lifecycle_exception mirrors the two lifecycle exception POSTs, which are gated NARROWER than the global write gate", () => {
+  /* THE ROW THIS EXISTED TO BE ABOUT.
+   *
+   * `app/eol/page.tsx` gated its "Approve" button and its "Request an
+   * exception" control on `can("approve")` — the REMEDIATION queue's row, which
+   * is Analyst+ because that route sits behind main.ts's global WRITE_ROLES. But
+   * both controls POST to `/lifecycle/exceptions*`, and lifecycleRouter carries
+   * its OWN `WRITE_ROLES` that omits Analyst, which both registrations sit
+   * behind. An Analyst was therefore offered a live control that 403s.
+   *
+   * The previous comment in the page said "Operator+ — matches backend
+   * WRITE_ROLES for exceptions", i.e. the comment was RIGHT and the code under
+   * it was wrong. The comment is now gone (a corrected comment is still a second
+   * copy) and the answer lives in PERM_MAP as its own row, checked here against
+   * the routes rather than against prose.
+   */
+  const POSTS: Ref[] = [
+    R("modules/lifecycle/routes.ts", "lifecycleRouter", "/exceptions"),
+    R("modules/lifecycle/routes.ts", "lifecycleRouter", "/exceptions/:id/approve"),
+  ];
+
+  it("both POSTs carry a route-level gate, and it is not main.ts's global gate", () => {
+    for (const ref of POSTS) {
+      const gate = routeGate(ref.rel, ref.router, "post", ref.path);
+      expect(gate, `${ref.router}.post('${ref.path}') carries no route-level gate — the row must be re-derived, not assumed`).not.toBeNull();
+      expect(gate, `${ref.router}.post('${ref.path}') parsed an empty gate, which would make the comparison below vacuous`).not.toEqual([]);
+      // An Analyst appearing here would make the console NARROWER than the
+      // server — a control the server allows, hidden. That is the other
+      // direction of the same drift, and it is a product bug, not a security one.
+      expect((gate as string[]).includes("Analyst"), `${ref.path} now admits an Analyst; PERM_MAP.lifecycle_exception and the EOL page must both be re-decided`).toBe(false);
+    }
+  });
+
+  it("the row is set-equal to that gate, in BOTH directions, for both routes", () => {
+    for (const ref of POSTS) {
+      const gate = routeGate(ref.rel, ref.router, "post", ref.path) as string[];
+      for (const role of ALL_ROLES) {
+        expect(canViewPage(role, "lifecycle_exception"), `${ref.router}.post('${ref.path}') admits ${role}`).toBe(gate.includes(role));
+      }
+    }
+  });
+
+  it("the two role arrays really are different, so the row is not main.ts's WRITE_ROLES again", () => {
+    // The whole reason this is a separate row rather than `approve`. If the two
+    // arrays were equal, every assertion above would be satisfied by any row
+    // that equals main.ts's global gate, and the EOL page's original bug would
+    // be back with a green test beside it.
+    const globalWrite = constRoleList(readSource("main.ts"), "WRITE_ROLES");
+    const lifecycleWrite = constRoleList(readSource("modules/lifecycle/routes.ts"), "WRITE_ROLES");
+    expect(globalWrite.length, "main.ts's WRITE_ROLES parsed empty, which would make this comparison vacuous").toBeGreaterThan(0);
+    expect(lifecycleWrite.length, "lifecycle's WRITE_ROLES parsed empty, which would make this comparison vacuous").toBeGreaterThan(0);
+    expect([...lifecycleWrite].sort(), "lifecycle's WRITE_ROLES is now main.ts's — re-decide whether this row is still needed").not.toEqual([...globalWrite].sort());
+    expect(lifecycleWrite, "lifecycle's WRITE_ROLES now admits an Analyst").not.toContain("Analyst");
+    expect(globalWrite, "main.ts's WRITE_ROLES no longer admits an Analyst, so `approve` is no longer the right row for EOL either — re-verify this whole finding").toContain("Analyst");
+    // And the row the EOL page used to ask, stated positively, so this test
+    // fails if somebody "fixes" the EOL gate back to `approve` and the array
+    // comparison above has not caught it.
+    expect(canViewPage("Analyst", "approve"), "`approve` is no longer Analyst+, so the EOL page's original gate was accidentally right").toBe(true);
+    expect(canViewPage("Analyst", "lifecycle_exception"), "the row is not narrower than `approve`, so the EOL page's original gate was harmless").toBe(false);
+  });
+
+  it("the route manifest's own '(Operator+)' description agrees with the gate", () => {
+    // A second, independent witness: the backend's self-description. If the gate
+    // moved and this string did not, the extractor would still pass and the
+    // manifest would be lying to the next reader.
+    const src = readSource("modules/lifecycle/routes.ts");
+    expect(src, "the lifecycle manifest no longer describes the exception routes").toMatch(/Create a per-device EOL exception \(Operator\+\)/);
+    expect(src, "the lifecycle manifest no longer describes the approve route").toMatch(/Second-human quorum approval \(Operator\+\)/);
+  });
+});
+
 describe("the Users console is gated by the ROUTER, and both of its rows match it", () => {
   it("the gate is a real, non-empty registration inside modules/users/routes.ts", () => {
     // The extraction target itself is asserted, so "the gate parsed empty" can

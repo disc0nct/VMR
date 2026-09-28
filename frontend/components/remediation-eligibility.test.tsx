@@ -143,6 +143,24 @@ function deadRemediateCount(host: any): number {
 }
 
 /**
+ * The dead Remediate control whose accessible name mentions `needle`.
+ *
+ * Addressed by SUBJECT, not by "the first dead one", so a sweep cannot be
+ * satisfied by a different row's refusal. `deadRemediateReasonFor` delegates
+ * here so the two lookups cannot disagree about which control they mean.
+ */
+function deadRemediateFor(host: any, needle: string): any {
+  const controls = remediateControls(host);
+  const dead = controls.find((c) => !c.live && String(c.el.props["aria-label"]).includes(needle));
+  if (!dead) {
+    throw new Error(
+      `no disabled Remediate control naming ${needle}; controls: ${JSON.stringify(controls.map((c) => [c.live, c.el.props["aria-label"]]))}`,
+    );
+  }
+  return dead.el;
+}
+
+/**
  * The reason sentence a SPECIFIC dead control carries.
  *
  * Read from the control's own `title`, which is where
@@ -153,9 +171,7 @@ function deadRemediateCount(host: any): number {
  * nothing.)
  */
 function deadRemediateReasonFor(host: any, needle: string): string {
-  const dead = remediateControls(host).find((c) => !c.live && String(c.el.props["aria-label"]).includes(needle));
-  if (!dead) throw new Error(`no disabled Remediate control naming ${needle}; controls: ${JSON.stringify(remediateControls(host).map((c) => [c.live, c.el.props["aria-label"]]))}`);
-  return String(dead.el.props.title ?? "");
+  return String(deadRemediateFor(host, needle).props.title ?? "");
 }
 
 /**
@@ -251,19 +267,52 @@ describe("dashboard: a finding's own state decides the Remediate it is offered",
     expect(deadRemediateReason(host)).toMatch(/already verified fixed/i);
   });
 
-  it("pressing the ineligible row's control does not create a task — the button is genuinely dead, not merely labelled", async () => {
+  it("the ineligible row's control is dead STRUCTURALLY, not merely labelled", async () => {
     const host = await mountDashboard();
-    // The positive control first: the eligible control DOES reach the create
-    // helper, so the negative below is measuring the gate and not a dead page.
-    host.act(() => liveRemediateFor(host, OP).props.onPress());
-    await settle(host);
-    expect(remediateMock.submit).toHaveBeenCalledTimes(1);
 
-    const dead = remediateControls(host).find((c) => !c.live);
-    expect(dead, "the ineligible row rendered no disabled control").toBeTruthy();
-    if (dead) host.act(() => dead.el.props.onClick?.());
+    /* ── POSITIVE CONTROL, IN THIS BODY, FIRST. The eligible control really
+       does reach the create helper through the same press surface, so the
+       absence asserted below is the gate refusing this row rather than a
+       Remediate that does nothing on any row. ───────────────────────────── */
+    const live = liveRemediateFor(host, OP);
+    expect(live.props.disabled, "the eligible row's control is not live, so the negative below measures nothing").not.toBe(true);
+    host.act(() => live.props.onPress());
     await settle(host);
-    expect(remediateMock.submit).toHaveBeenCalledTimes(1);
+    expect(remediateMock.submit, "the LIVE control's press never reached the create helper, so the dead press below would prove nothing").toHaveBeenCalledTimes(1);
+
+    /* ── The dead control, addressed by this fixture's own subject. ────────── */
+    const dead = deadRemediateFor(host, PKG_OP);
+    expect(dead.props.disabled, "the ineligible row's control is not disabled").toBe(true);
+
+    /* ── THE CLAIM, and it is the one the previous version of this test could
+       not make. That test was named "pressing the ineligible row's control does
+       not create a task — the button is genuinely dead, not merely labelled"
+       and then wrote
+
+           if (dead) host.act(() => dead.el.props.onClick?.());
+
+       `unavailableAction` renders `<Button disabled title={why}>` with NO
+       press prop at all, so `dead.el.props.onClick` is `undefined` and the
+       optional-chained call is a guaranteed no-op: the assertion that followed
+       was true of a control that was live, dead, or absent. "Not merely
+       labelled" is a STRUCTURAL claim, and it is made here as one — the control
+       is disabled AND there is no handler of any kind behind it for a pointer,
+       a key, or a programmatic call to reach. ───────────────────────────── */
+    const HANDLERS = ["onClick", "onPress", "onKeyDown", "onKeyUp", "onMouseDown", "onPointerDown"] as const;
+    const wired = HANDLERS.filter((h) => typeof dead.props[h] === "function");
+    expect(wired, `the DISABLED control for ${PKG_OP} carries a live handler (${wired.join(", ")}) — it is labelled dead, not dead`).toEqual([]);
+
+    /* ── …and the observable consequence of that structural fact, driven over
+       EVERY handler the element exposes. With the assertion above in the same
+       body this is no longer a no-op dressed as evidence: if a handler were
+       ever attached behind the `disabled` prop, the line above is already red,
+       and this one is the end-to-end statement of the same fact. ─────────── */
+    for (const h of HANDLERS) {
+      const fn = dead.props[h];
+      if (typeof fn === "function") host.act(() => (fn as () => void)());
+    }
+    await settle(host);
+    expect(remediateMock.submit, "something reached the create helper from a control that is disabled and carries no handler").toHaveBeenCalledTimes(1);
   });
 
   it("an in_progress row is refused too, naming the live work rather than a permission", async () => {

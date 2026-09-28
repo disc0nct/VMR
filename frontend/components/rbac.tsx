@@ -216,6 +216,32 @@ const PERM_MAP: Record<string, string[]> = {
   // Analyst is the minimum, so that is what minRoleFor returns and what the
   // explanation beside the refused control is now built from.
   posture_remediate: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+
+  // `lifecycle_exception` is a MIRROR, and it is the first row here that is
+  // NARROWER than main.ts's global write gate for a WRITE — which is the point
+  // of recording it rather than reusing `approve`.
+  //
+  // `POST /lifecycle/exceptions` (lifecycle/routes.ts :347) and
+  // `POST /lifecycle/exceptions/:id/approve` (:458) BOTH sit behind
+  // `requireRole(...WRITE_ROLES)` resolved against LIFECYCLE'S OWN `WRITE_ROLES`
+  // (:287 — SuperAdmin/TenantAdmin/Operator, NO Analyst), not main.ts's
+  // four-role array. The route manifest already calls both "(Operator+)"
+  // (:41, :42). So a lifecycle exception is an accepted-risk record about a
+  // host that is past vendor support: the server treats accepting that risk as
+  // an Operator's call, and this row is that call.
+  //
+  // The EOL page used to ask the generic `approve` row for this, which is
+  // Analyst+ because THAT is what the remediation approve route allows. So an
+  // Analyst was offered a LIVE "Approve" on a pending accepted-risk exception,
+  // and a live "Request an exception", and earned a 403 from each. That is the
+  // console being WIDER than the server — the mirror image of the defect this
+  // table exists to prevent, and the one that reaches the user as a failed
+  // action rather than as a hidden one.
+  //
+  // `nav-backend-contract.test.ts` set-compares this row against both route
+  // registrations in BOTH directions, so a backend change here is a named
+  // failure rather than a drift nobody can see.
+  lifecycle_exception: ["Operator", "TenantAdmin", "SuperAdmin"],
 };
 
 /**
@@ -264,6 +290,20 @@ export const ACTION_LABEL: Record<string, string> = {
   manage_settings: "Change platform settings",
   preview_auto_remediation: "Preview auto-remediation",
   trigger_scan: "Trigger a fleet scan",
+  posture_remediate: "Posture remediation",
+  lifecycle_exception: "End-of-life exception",
+  // The four PAGE READ GATES. No control in the console refuses them today — a
+  // nav entry the role may not follow simply is not drawn — so these labels and
+  // clauses are currently unreachable from the UI. They are here because the
+  // coverage rule is "every key of PERM_MAP", and a rule carrying a
+  // hand-maintained exemption list would itself be a second table to keep in
+  // step. They are real descriptions, not placeholders: if a read gate ever
+  // grows a refused control the sentence is already right, where
+  // `actionDoes`'s fallback would have said only "changes the fleet".
+  view_lifecycle: "View the lifecycle console",
+  view_policies: "View the policies console",
+  view_integrations: "View the integrations console",
+  view_settings: "View the platform settings",
 };
 
 export const ACTION_DOES: Record<string, string> = {
@@ -284,6 +324,12 @@ export const ACTION_DOES: Record<string, string> = {
   manage_settings: "rewrites the platform settings this console owns, fleet-wide",
   preview_auto_remediation: "lists the remediation tasks auto-remediation WOULD create, without creating them",
   trigger_scan: "makes every enrolled host run a vulnerability scan now",
+  posture_remediate: "asks the host's agent to fix a failing posture check, and records what it did",
+  lifecycle_exception: "records a time-boxed acceptance that this host is past vendor support, so the fleet report stops counting it as an unapproved risk",
+  view_lifecycle: "reads the fleet's end-of-life posture, the release feed and the exceptions already recorded",
+  view_policies: "reads the policies this console enforces and the windows they apply",
+  view_integrations: "reads the outbound dispatch targets, their webhooks and their delivery logs",
+  view_settings: "reads the fleet-wide switches, the package mirrors and the agent bootstrap configuration",
 };
 
 /**
