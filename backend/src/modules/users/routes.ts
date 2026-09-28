@@ -22,6 +22,46 @@ function usersRequireDb(): never {
 }
 
 const ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator', 'Auditor', 'Viewer'];
+
+/**
+ * BE-018 — the last-SuperAdmin invariant, as a function of the DATABASE STATE
+ * INSIDE THE WRITE'S OWN TRANSACTION rather than a count taken on the way in.
+ *
+ * WHAT WAS ACTUALLY WRONG. Both handlers counted first and wrote later:
+ * `const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } })`
+ * ran OUTSIDE the transaction, and the write that followed was an unconditional
+ * `update`/`delete` by primary key. Two SuperAdmins demoting or deleting each
+ * other at the same time both observed 2, both passed `supers <= 1`, and both
+ * wrote — leaving the platform with ZERO SuperAdmins and no way back in. The
+ * count and the write were never in the same unit of work, so nothing could
+ * make them agree.
+ *
+ * WHY TWO CHECKS AND NOT ONE. The first (before the write) refuses the obvious
+ * case cheaply, without opening a transaction that is going to be refused
+ * anyway. The second (after the write) is the one that actually closes the
+ * race, and it works because it is a *fresh read in the same transaction*:
+ * under PostgreSQL READ COMMITTED a statement takes a new snapshot, so if a
+ * concurrent demotion committed while this one was running, the post-write
+ * count SEES it and this transaction rolls itself back. SQLite serializes
+ * writers outright, so the second writer cannot even get there.
+ *
+ * The outcome under a lost race is a 409 for BOTH callers, never a zero-admin
+ * platform. That is deliberately the conservative side: re-pressing the button
+ * converges, and a lockout does not.
+ *
+ * The refusal is a `VmrError`, so `withDurableWrite` rolls the whole
+ * transaction back (the session-version bump included) and re-throws with its
+ * own 409 instead of flattening it into a retryable 503.
+ */
+async function assertAnotherSuperadminRemains(tx: any, targetId: string, message: string): Promise<void> {
+  const others = await tx.user.count({ where: { id: { not: targetId }, role: 'SuperAdmin' } });
+  if (others < 1) throw new VmrError('CONFLICT', message);
+}
+
+/** True when this PATCH/DELETE is about to remove a SuperAdmin's role. */
+function removesSuperadminRole(current: any, data: any): boolean {
+  return !!current && current.role === 'SuperAdmin' && !!data.role && data.role !== 'SuperAdmin';
+}
 const createSchema = z.object({
   email: z.string().email(),
   password: z.string().min(8),
@@ -117,9 +157,11 @@ usersRouter.patch('/:id', asyncHandler(async (req, res, next) => {
     if (!existing) return res.status(404).json({ error: 'Not found' });
     // Last-SuperAdmin guard: demoting the only SuperAdmin would lock every
     // privileged operation out (same contract as the DELETE guard below).
+    // BE-018: this count is a FAST PATH only. The authoritative decision is made
+    // inside the write's own transaction, twice — see `assertAnotherSuperadminRemains`.
     if (existing.role === 'SuperAdmin' && parsed.data.role && parsed.data.role !== 'SuperAdmin') {
       const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
-      if (supers <= 1) return res.status(409).json({ error: 'Cannot demote the last SuperAdmin' });
+      if (supers <= 1) return res.status(409).json({ error: 'Cannot demote the last SuperAdmin', code: 'CONFLICT' });
     }
     const data: any = {};
     if (parsed.data.role) data.role = parsed.data.role;
@@ -153,10 +195,20 @@ usersRouter.patch('/:id', asyncHandler(async (req, res, next) => {
       async (tx: any) => {
         const current: any = await tx.user.findUnique({ where: { id: req.params.id } });
         if (!current) return null;
+        // BE-018: the invariant is decided HERE — same transaction as the write
+        // that could break it — and then RE-decided after that write, which is
+        // the check that actually sees a concurrent demotion commit.
+        const demotesSuperadmin = removesSuperadminRole(current, data);
+        if (demotesSuperadmin) {
+          await assertAnotherSuperadminRemains(tx, req.params.id, 'Cannot demote the last SuperAdmin');
+        }
         const updated = await tx.user.update({
           where: { id: req.params.id }, data,
           select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
         });
+        if (demotesSuperadmin) {
+          await assertAnotherSuperadminRemains(tx, req.params.id, 'Cannot demote the last SuperAdmin');
+        }
         return { updated, before: { role: current.role, enabled: current.enabled !== false, sessionVersion: current.sessionVersion ?? 1 } };
       },
       (_tx: any, value: any) => {
@@ -180,11 +232,26 @@ usersRouter.patch('/:id', asyncHandler(async (req, res, next) => {
 usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
   try {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
+    // BE-018: SELF-DELETE, refused. The comment on this block used to claim the
+    // route "prevent[ed] self-delete" while nothing below compared the
+    // authenticated principal with the target — a control that existed only as a
+    // sentence. `authRequired` re-resolves the current principal (BE-005), so
+    // `req.user.id` IS the row this token authenticated as, and a SuperAdmin who
+    // removes their own account both ends their own session mid-request and
+    // invalidates the audit trail's continuity on the identity that performed it.
+    // Deliberately NOT conditional on being the last SuperAdmin: the demote
+    // guard below covers that case, and a rule that only fired when a second
+    // admin happened to exist was a rule that mostly did not exist.
+    if ((req as any).user?.id && String((req as any).user.id) === String(req.params.id)) {
+      return res.status(409).json({ error: 'Cannot delete your own account — ask another SuperAdmin', code: 'CONFLICT' });
+    }
     const existing = await prisma.user.findUnique({ where: { id: req.params.id } });
     if (!existing) return res.status(404).json({ error: 'Not found' });
-    // prevent self-delete and deleting last SuperAdmin
+    // prevent deleting the last SuperAdmin. BE-018: fast path only; the
+    // authoritative decision is `assertAnotherSuperadminRemains` inside the
+    // transaction below, before AND after the delete.
     const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
-    if (existing.role === 'SuperAdmin' && supers <= 1) return res.status(409).json({ error: 'Cannot delete the last SuperAdmin' });
+    if (existing.role === 'SuperAdmin' && supers <= 1) return res.status(409).json({ error: 'Cannot delete the last SuperAdmin', code: 'CONFLICT' });
     // BE-013: the removal, the FK touch-up and the `user.deleted` event are ONE
     // transaction. The event names the identity that was destroyed, so it is the
     // ONLY durable answer to "who removed this account" once the row is gone —
@@ -197,8 +264,16 @@ usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
       async (tx: any) => {
         const current: any = await tx.user.findUnique({ where: { id: req.params.id } });
         if (!current) return null;
+        // BE-018: same two-sided decision as the demotion path, and the second
+        // read is the one that sees a concurrent delete commit.
+        if (current.role === 'SuperAdmin') {
+          await assertAnotherSuperadminRemains(tx, req.params.id, 'Cannot delete the last SuperAdmin');
+        }
         await tx.auditEvent.updateMany({ where: { actorId: current.id }, data: {} }); // keep FK happy (nullable)
         await tx.user.delete({ where: { id: req.params.id } });
+        if (current.role === 'SuperAdmin') {
+          await assertAnotherSuperadminRemains(tx, req.params.id, 'Cannot delete the last SuperAdmin');
+        }
         return { id: current.id, email: current.email, role: current.role };
       },
       (_tx: any, value: any) => {

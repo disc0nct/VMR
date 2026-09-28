@@ -747,24 +747,183 @@ const CRL_TTL_MS = 60_000;
 // serving (revoked stays revoked through a read outage).
 const CRL_FAIL_TTL_MS = 5_000;
 export function __resetCrlCacheForTests(): void { crlCache = null; }
-function readCrlCached(): string[] {
-  try {
-    const st = fs.statSync(crlPath());
-    const now = Date.now();
-    if (crlCache && crlCache.mtimeMs === st.mtimeMs && (now - crlCache.at) < CRL_TTL_MS) return crlCache.list;
-    const list: string[] = JSON.parse(fs.readFileSync(crlPath(), 'utf8'));
-    crlCache = { list: Array.isArray(list) ? list : [], mtimeMs: st.mtimeMs, at: now };
-    return crlCache.list;
-  } catch {
-    // Missing/unreadable CRL: serve last-known-good (revocations survive
-    // read outages; a fresh install with no file is correctly empty).
-    // Short window only — then the read is retried instead of going blind
-    // for the full TTL. Callers fail closed on identity separately.
-    const prev = crlCache;
-    if (prev && (Date.now() - prev.at) < CRL_FAIL_TTL_MS) return prev.list;
-    crlCache = { list: prev?.list ?? [], mtimeMs: prev?.mtimeMs ?? 0, at: Date.now() };
-    return crlCache.list;
+
+/**
+ * Test-only: back-date the cached revocation read.
+ *
+ * The failed-read window is FIVE SECONDS of wall clock, and the whole point of
+ * this lane's change is that the window is a BOUND rather than a self-extending
+ * one. A test cannot prove a five-second bound by sleeping through it without
+ * making the suite both slow and load-dependent, so the clock the reader
+ * compares against is moved instead of the reader. Refused outside a vitest
+ * runtime, exactly like the trust-material seams, so a production process can
+ * never reach it.
+ */
+export function __ageCrlCacheForTests(atMs: number): void {
+  if (process.env.NODE_ENV !== 'test' || process.env.VITEST !== 'true') {
+    throw new Error('__ageCrlCacheForTests is test-only');
   }
+  if (crlCache) crlCache = { ...crlCache, at: atMs };
+}
+
+/**
+ * BE-009 — the revocation answer is a THREE-STATE decision, not a boolean with
+ * a negative default.
+ *
+ * WHAT WAS ACTUALLY WRONG. `readCrlCached()` caught every stat/read/parse
+ * failure and returned a LIST: the last-known-good one for five seconds, and
+ * after that an EMPTY one. `isRevoked()` then wrapped even that in
+ * `catch { return false; }`. So a CRL that was unreadable, torn by a crash, or
+ * hand-edited into invalid JSON resolved to exactly the same answer as a CRL
+ * that legitimately contains no revocations — "not revoked". A security
+ * decision was being derived from something that did not happen: the read.
+ *
+ * THE THREE STATES, and why an ABSENT file is not one of the bad ones.
+ * `revokeDeviceCert` creates `crl.json` on its first write, so on a fresh
+ * install the file's absence genuinely means "nothing has ever been revoked"
+ * and treating it as empty is correct. What is NOT correct is a file that
+ * EXISTS and cannot be parsed, or one that cannot be read at all: that is an
+ * infrastructure fault, and it is reported as `unavailable` so the caller
+ * refuses instead of guessing.
+ *
+ * THE BOUND IS NOW A BOUND. A failed read no longer refreshes the cache
+ * timestamp, so the five-second last-known-good window really does expire and
+ * the read is retried. The previous form re-stamped `at` on every failure and
+ * therefore served the same stale list indefinitely — a limit that was reached
+ * silently, which is the same defect as no limit, one level down. `staleServed`
+ * reports that the bound was reached, so a deployment running on a stale list
+ * says so instead of looking healthy.
+ */
+export interface RevocationState {
+  /** The verdict. NEVER assert on this without also reading `source`. */
+  revoked: boolean;
+  /**
+   *   'crl'          a fresh read of the revocation list
+   *   'crl-stale'    the bounded last-known-good window was used
+   *   'unavailable'  the authority could not be read or parsed — NOT "clean"
+   */
+  source: 'crl' | 'crl-stale' | 'unavailable';
+  /** True when the answer came from last-known-good rather than a fresh read. */
+  staleServed: boolean;
+  /** How many serials the list behind this answer holds. */
+  serials: number;
+  /** Why the authority was unavailable. Set only when `source` is 'unavailable'. */
+  reason?: string;
+}
+
+function crlVerdict(list: string[], revoked: boolean): RevocationState {
+  return { revoked, source: 'crl', staleServed: false, serials: list.length };
+}
+
+function readCrlState(): { list: string[]; state: RevocationState } {
+  const file = crlPath();
+  let raw: string;
+  let mtimeMs: number;
+  try {
+    const st = fs.statSync(file);
+    mtimeMs = st.mtimeMs;
+    const now = Date.now();
+    if (crlCache && crlCache.mtimeMs === mtimeMs && (now - crlCache.at) < CRL_TTL_MS) {
+      return { list: crlCache.list, state: crlVerdict(crlCache.list, false) };
+    }
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e: any) {
+    // Absent is a legitimately empty list (see the note above); anything else
+    // is a fault and goes to the bounded fallback.
+    if (e?.code === 'ENOENT') {
+      crlCache = { list: [], mtimeMs: 0, at: Date.now() };
+      return { list: [], state: crlVerdict([], false) };
+    }
+    return lastKnownGoodOrUnavailable(e);
+  }
+  let list: string[];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error('CRL is not a JSON array');
+    list = parsed.map((entry) => String(entry));
+  } catch (e: any) {
+    // A file that exists and is not a revocation list is a TORN or hand-edited
+    // CRL. Serving last-known-good is right; reporting "not revoked" BECAUSE the
+    // parse failed is exactly the defect this exists to remove.
+    return lastKnownGoodOrUnavailable(e);
+  }
+  crlCache = { list, mtimeMs, at: Date.now() };
+  return { list, state: crlVerdict(list, false) };
+}
+
+/**
+ * The bounded fallback: last-known-good inside the window, and it says so
+ * (`crl-stale`); outside the window, or with no last-known-good at all, it
+ * reports `unavailable` rather than inventing an empty list. The cache
+ * timestamp is deliberately NOT refreshed here.
+ */
+function lastKnownGoodOrUnavailable(error: any): { list: string[]; state: RevocationState } {
+  const prev = crlCache;
+  const withinWindow = !!prev && (Date.now() - prev.at) < CRL_FAIL_TTL_MS;
+  if (withinWindow) {
+    return {
+      list: prev!.list,
+      state: { revoked: false, source: 'crl-stale', staleServed: true, serials: prev!.list.length },
+    };
+  }
+  return {
+    list: [],
+    state: {
+      revoked: false,
+      source: 'unavailable',
+      staleServed: false,
+      serials: 0,
+      reason: `revocation list unreadable: ${String(error?.message || error).slice(0, 120)}`,
+    },
+  };
+}
+
+/** The revocation answer for one serial, WITH the state that produced it. */
+export function revocationStateFor(serial: string): RevocationState {
+  const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
+  const { list, state } = readCrlState();
+  if (state.source === 'unavailable') return state;
+  const target = norm(serial);
+  const revoked = list.some((s) => norm(String(s)) === target);
+  if (state.source === 'crl-stale') return { ...state, revoked };
+  return crlVerdict(list, revoked);
+}
+
+/**
+ * Revocation across SEVERAL identifiers, as ONE answer.
+ *
+ * A device is recorded in the revocation list under more than one identifier —
+ * the certificate fingerprint on the mTLS/EST path, the device id on the
+ * enrollment path — and the old gate asked about both. Two separate questions
+ * must not become two verdicts, so an unavailable authority on EITHER identifier
+ * makes the whole answer unavailable, and a positive hit on EITHER is a
+ * revocation.
+ */
+export function revocationStateForAny(candidates: Array<string | null | undefined>): RevocationState {
+  const targets = candidates.map((s) => (s ? String(s) : '')).filter((s) => s.length > 0);
+  if (targets.length === 0) return { revoked: false, source: 'crl', staleServed: false, serials: 0 };
+  let staleServed = false;
+  let knownSerials = 0;
+  for (const target of targets) {
+    const state = revocationStateFor(target);
+    if (state.source === 'unavailable') return state;
+    if (state.staleServed) { staleServed = true; knownSerials = Math.max(knownSerials, state.serials); }
+    if (state.revoked) return { ...state, staleServed, serials: knownSerials || state.serials };
+  }
+  return { revoked: false, source: staleServed ? 'crl-stale' : 'crl', staleServed, serials: knownSerials };
+}
+
+/**
+ * Boolean form, kept for the callers that genuinely only need the answer.
+ *
+ * IT STILL FAILS OPEN, and that is now a NAMED state rather than a silent one:
+ * `revocationStateFor` reports `unavailable`, which the device gate in main.ts
+ * turns into a retryable 503. A caller of THIS function cannot see the
+ * difference, so it is the wrong tool for an authorization decision — new code
+ * should use the tri-state.
+ */
+export function isRevoked(serial: string): boolean {
+  return revocationStateFor(serial).revoked === true;
 }
 /**
  * Revoke a device cert by appending its serial to the CRL.
@@ -780,10 +939,12 @@ function readCrlCached(): string[] {
  *      callers wrapped this in `try {} catch {}`. The revocation was dropped on
  *      the floor with no error anywhere, and the device certificate stayed
  *      valid.
- *   2. a crash or full disk mid-write left a TORN crl.json. readCrlCached's
+ *   2. a crash or full disk mid-write left a TORN crl.json. The reader's
  *      catch then served an EMPTY list - `crlCache = { list: prev?.list ?? [] }`
  *      - so every previously-revoked serial silently re-validated for the whole
  *      CRL_TTL window. A revocation list that fails open is worse than no list.
+ *      (BE-009: that read is now `readCrlState`, which reports the torn file as
+ *      `unavailable` instead of an empty list — see the note there.)
  *
  * The write is therefore atomic, and a failure PROPAGATES. A caller that cannot
  * durably record a revocation must not be allowed to pretend it did.
@@ -802,14 +963,5 @@ export function revokeDeviceCert(serial: string): void {
   // Atomic + parent dir created + errors thrown. Never a torn list, never a
   // silently dropped revocation.
   writeTrustAtomic(crlPath(), JSON.stringify(crl, null, 2) + '\n', 0o644);
-  crlCache = null; // invalidate so the next isRevoked sees the revocation
-}
-
-export function isRevoked(serial: string): boolean {
-  const norm = (s: string) => s.replace(/^0+/, '').toLowerCase();
-  try {
-    const crl = readCrlCached();
-    const target = norm(serial);
-    return crl.some((s) => norm(String(s)) === target);
-  } catch { return false; }
+  crlCache = null; // invalidate so the next revocation read sees the revocation
 }
