@@ -46,7 +46,8 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { repairFindingDuplicates, runSqliteMigrations, RepairError, REPAIR_MARKER } from "../scripts/repair-finding-duplicates.js";
 import { runProviderGate, runProviderGateCli } from "../scripts/provider-gate.js";
 import {
@@ -147,6 +148,30 @@ const LIVE_SIDECARS = ["-journal", "-wal", "-shm"] as const;
  */
 const LIVE_SENTINEL = "VMR TEST SENTINEL - not a database. Created by tests/migration-provider.test.ts and removed when it finishes.\n";
 
+/**
+ * The LIVE database's real path, located from THIS FILE and never from `process.cwd()`.
+ *
+ * Both live-database sites below used `join(process.cwd(), "prisma", "dev.db")`, and this suite
+ * is collected by the repo-root vitest config as well as by backend's own - so from the root
+ * that spelled `<repoRoot>/prisma/dev.db`, a path that does not exist.
+ *
+ * The consequence is worse than a failure, because neither site fails:
+ *
+ *   - `fingerprintLiveDatabase` returns `null` when the file is absent, so "the live database
+ *     was not written" compared `null` with `null` and PASSED. That guard - the one that
+ *     catches a gate deleting a 118 MB dev.db - is silently disarmed by a wrong directory,
+ *     and `AGENTS.md`'s rule that `dev.db` is only ever hashed, never opened for writing, is
+ *     exactly the property it was there to protect.
+ *   - `refuses to touch the live database` planted its SENTINEL at the wrong path, into a
+ *     `prisma/` directory that does not exist there, so the one case guarding the data-loss bug
+ *     went red on an ENOENT rather than on the guard.
+ *
+ * A guard that cannot see its subject is not a guard. Same rule, same reason, as
+ * `stale-test-db.ts`'s `PRISMA_DIR`.
+ */
+const BACKEND_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const LIVE_DATABASE = join(BACKEND_ROOT, "prisma", "dev.db");
+
 const SCOPE_AT = new Date("2026-09-01T00:00:00.000Z").toISOString();
 
 /** One finding in that group, at a fixed instant so ordering is deterministic. */
@@ -198,7 +223,7 @@ function fingerprintSync(path: string): string {
 async function fingerprintLiveDatabase(): Promise<string | null> {
   const { createHash } = await import("node:crypto");
   const { readFileSync } = await import("node:fs");
-  const live = join(process.cwd(), "prisma", "dev.db");
+  const live = LIVE_DATABASE;
   if (!existsSync(live)) return null;
   return createHash("sha256").update(readFileSync(live)).digest("hex");
 }
@@ -541,7 +566,7 @@ describe("Task 16: the provider gate tells BLOCKED from FAILED", () => {
     // refused. A refusal that still destroys the file is not a refusal, and a
     // test named "refuses to touch the live database" that does not check the
     // file is still there is a test that asserts the opposite of its name.
-    const live = join(process.cwd(), "prisma", "dev.db");
+    const live = LIVE_DATABASE;
     // A clean checkout has no dev.db, and EVERY CI runner is a clean checkout,
     // so demanding one that is not there made this assertion - the one guarding
     // a real data-loss bug - fail for a reason that has nothing to do with the

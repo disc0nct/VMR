@@ -19,7 +19,7 @@
 | --- | --- | --- | --- |
 | `FE` | Frontend | `FE-001`–`FE-033` (includes remediation-phase additions) | `FE-045` |
 | `BE` | Backend/API/ORM | `BE-001`-`BE-040` | `BE-057` |
-| `WK` | Workers | `WK-001`-`WK-031` (with merged alias rows) | `WK-034` |
+| `WK` | Workers | `WK-001`-`WK-031` (with merged alias rows) | `WK-035` |
 | `AG` | Agent | `AG-001`-`AG-030` (with merged alias rows) | `AG-035` |
 | `OP` | Operations | `OP-001`-`OP-024` (with merged alias rows) | `OP-028` |
 
@@ -33,10 +33,10 @@ The former `OP-001` allocator was stale. Task 11 assigns operations IDs through 
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 20 | 0 | 20 | 0 | 0 |
 | P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 105 | 65 | 40 | 0 | 0 |
-| P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 60 | 32 | 28 | 0 | 0 |
+| P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 61 | 32 | 29 | 0 | 0 |
 | P3 | Maintainability, documentation, or cosmetic polish. | 3 | 2 | 1 | 0 | 0 |
 
-Confirmed canonical rows: **188**. **99 open, 89 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted. **P0 is 17/18** - `BE-052` is the open one. **Five P0s have now been found this session by looking rather than by being told** (`BE-044`, `BE-046`, `BE-052`, `BE-053`, and `BE-052` was itself found by mutation). `BE-053` is the durable lesson: a `git add -A` shipped a **revert of the durable-write boundary** inside a commit titled `docs(audit)`, so a configured primary that throws consulted the memory fallback again and a device create answered **201 with `source: "fallback"`** where 503 `DB_UNAVAILABLE` was required - caught by the gate, not by reading. Blast radius was measured rather than assumed: every commit from this session was audited for files outside its subject and `67abbf8` is the **sole** offender with exactly one unintended file. **THE SUMMARY TABLE'S `Open` AND `Fixed` COLUMNS WERE TRANSPOSED** in all four severity rows - a reader saw "17 open P0s" where there is 1 - and the numbers themselves were correct, which is why a numeric cross-check passed while the table still lied. `scripts/documentation-contract.test.mjs` check 13 now derives the summary from the rows; the header labels are asserted as well, because a transposition is invisible to a numbers-only check. `FE-038` remains the sharpest expression of the absence class: a predicate distinguished a fact from an unknown from **no data at all**, because a fabricated `{total: 0}` would claim "no open task" for every row.
+Confirmed canonical rows: **189**. **99 open, 90 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted. **P0 is 17/18** - `BE-052` is the open one. **Five P0s have now been found this session by looking rather than by being told** (`BE-044`, `BE-046`, `BE-052`, `BE-053`, and `BE-052` was itself found by mutation). `BE-053` is the durable lesson: a `git add -A` shipped a **revert of the durable-write boundary** inside a commit titled `docs(audit)`, so a configured primary that throws consulted the memory fallback again and a device create answered **201 with `source: "fallback"`** where 503 `DB_UNAVAILABLE` was required - caught by the gate, not by reading. Blast radius was measured rather than assumed: every commit from this session was audited for files outside its subject and `67abbf8` is the **sole** offender with exactly one unintended file. **THE SUMMARY TABLE'S `Open` AND `Fixed` COLUMNS WERE TRANSPOSED** in all four severity rows - a reader saw "17 open P0s" where there is 1 - and the numbers themselves were correct, which is why a numeric cross-check passed while the table still lied. `scripts/documentation-contract.test.mjs` check 13 now derives the summary from the rows; the header labels are asserted as well, because a transposition is invisible to a numbers-only check. `FE-038` remains the sharpest expression of the absence class: a predicate distinguished a fact from an unknown from **no data at all**, because a fabricated `{total: 0}` would claim "no open task" for every row.
 
 **These figures are derived from the per-row Status column, not maintained by hand.** An earlier version of this table disagreed with the rows beneath it: it claimed P0 was 10/10 while all six canonical P0 rows still read `open`, and it mis-stated the P1 and P2 totals. The rows are the record. The table is a report of them. See "A process failure worth recording" below.
 
@@ -229,8 +229,6 @@ Raised after the original audit, by an independent frontend security/quality rev
 
 The frontend review's central observation is worth stating once, because it explains why eight rows appeared at once: **the P0 wave changed what the backend emits, and the frontend was never updated.** `frontend` vitest specs mock the API layer, so they stayed green (21/21 at the time) while the two sides disagreed on every field below. Verifying each side in isolation is not a boundary check.
 
-| ID | Severity | Subsystem | Status | File | Flow | Root Cause | Fix Commit | Verification |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `FE-025` | P0 | Frontend | **fixed** | frontend/app/remediations/page.tsx | Operator reads a remediation result's provenance chip. | The console tested `attestation === "agent" \|\| "server"`, but P0 changed the backend to emit `device` / `none` / `operator-claimed`. `attested` was therefore permanently false: **every** `success` row rendered "Unverified" — including results the server verified against a device Ed25519 proof — and the "Pending verify" branch was dead code. | `a09a723` | 26-case cross-boundary contract test importing the server's real `attestationFor()`; RED on the old semantics with `expected 'Unverified' not to be 'Unverified'`. |
 | `FE-026` | P0 | Frontend | **fixed** | frontend/app/remediations/page.tsx | Operator dispatches an AWX dry-run-configured task. | The handler flashed "Dispatch started." unconditionally. The backend returns `dispatched:false, simulated:true, resultKind:'dry_run'`, and the console read `simulated` and `resultKind` **zero** times, so a dry run — which by design never executes — was presented as a live dispatch and then sat in "agent silent >60s" forever. | `a09a723` | Same contract test; RED with `expected 'live' to be 'simulated'` and `'live' to be 'refused'` for `DRY_RUN_UNAVAILABLE`. |
 | `FE-027` | P1 | Frontend | **fixed** | frontend/app/remediations/page.tsx, frontend/components/remediation-proof.tsx | An auditor distinguishes a device-signed receipt from an operator post. | `resultProof`, `proofVerifiedAt` and `resultReceiptId` were read **nowhere** in `frontend/`, so the P0 result-proof control was invisible. | `a09a723` | Contract test asserts the three provenance facts are distinct rather than collapsed to one label; RED `expected 1 to be 3`. |
@@ -287,10 +285,8 @@ The frontend review's central observation is worth stating once, because it expl
 | `FE-043` | P2 | Frontend | **fixed** | frontend/components/maintenance-calendar.test.ts:498; frontend/components/maintenance-calendar.tsx:16-19,37,87 | A test asserted the next maintenance-window occurrence was `27 Sep`, which was true only while today was before 27 Sep. On **2026-09-28** it failed with `expected '…' to contain '27 Sep'` / received `Sun 04 Oct, Sun 11 Oct, …`. | **A test that is correct only on the day it was written, and can never be green again.** `cronNextOccurrences(w, 4)` walked from `new Date()`, so the assertion was a fact about the calendar that changed every day - and no edit to the component or the test could fix it. This is the mirror image of the "test that cannot fail" class: a test that fails for a reason that has nothing to do with the code, and it made the **whole frontend gate red** on a day with **zero frontend files changed**. Two of the file's assertions were affected, and both hardcoded dates (`04 Oct`, `27 Sep`) that were only mutually consistent with the then-current clock. | `b4df3d8` | `MaintenanceCalendar` takes an optional **`now`** prop, defaulted so production is unchanged (`cronNextOccurrences` already accepted a `from: Date` - the seam existed and was simply not reachable from the component). The expected dates are now **derived from the pinned clock** rather than written as literals, because pinning the clock while leaving `04 Oct` hardcoded is the same defect one level down - measured: re-pinning to 2027-03-07 turned **two** tests red with `expected '04 Oct' to be '07 Mar'`. Two bugs in that derivation were found by re-pinning rather than by reading: a hardcoded `-04:00` DST offset, and a search that started at `from + 1 day` so a Sunday-morning clock made the "before" and "next" dates the same. **Proven stable across five clocks** - 2026-09-28, 2026-11-01T06:30Z, 2026-12-25, 2027-03-07, 2027-07-04T23:00Z - the last two crossing DST and the second landing on a Sunday morning. A sixth, unrelated gate caught a fourth defect: `Date.parse` returns a **number** and `localDayLabel` takes a `Date`, so the suite was **982/982 green while `tsc --noEmit` reported four TS2345s** - vitest does not typecheck, so only the type gate can see it, which is why CI runs both and why neither is inferred from the other. |
 | `FE-041` | P2 | Frontend | **fixed** | frontend/lib/hook-host.ts; frontend/lib/hook-host.unrendered.test.tsx; frontend/app/p2-batch.test.tsx; frontend/app/reports/export-scope.test.tsx; frontend/app/reports/period-contract.test.tsx | The hook host's element tree is **unrendered**: a component that delegates to a sub-component (`EolPosture -> EmptyStateCompact`, `FindingStream -> EmptyState`, `EvidenceDiff -> the shared diff`) has **no inner text in the tree at all**, and `nodeText` on it returns the empty string. Found while converting `widgets.test.tsx`, where a `toContain("No end-of-life hosts")` over `EmptyStateCompact` was passing vacuously until the tree was dumped. The row was filed with the direction unestablished and the exposure unbounded. **This row replaces the original `FE-041` entry rather than sitting beside it**, because two rows sharing an id means one is uncounted and the summary silently goes wrong; the original text is preserved in the row's own history and its rejected direction is recorded below. | Any `toContain` over a delegating element is **a test that cannot fail**, and the failure is silent, because an empty string makes "not present" trivially true. The exposure was repo-wide and the count unknown, so the direction this row originally proposed - a `nodeText` that REFUSES for an unrendered subtree - was itself a guess, and it was wrong. | The repository has no jsdom and no @testing-library, so `lib/hook-host.ts` runs the real component and returns a real element tree, and `nodeText` answers `""` for any subtree holding a component element the host never invoked. **The finding's own proposed fix was measurably unsafe, and establishing that IS the finding.** The lane instrumented every text read in the suite with the caller's stack frame and aggregated by call site: **14,598 reads** (14,175 `nodeText`, 375 `allText`, 48 `hasText`), of which **4,109 returned `""` - 459 provably empty** (pure host markup, so `""` is a fact) **and 3,650 unprovable.** Of those, **21 of 23 call sites are `findNode`/`walk` search predicates, where an empty answer is the correct and necessary result for every non-matching element**, and 21 of 23 are **self-proving**: the same call in the same tree returned non-empty text 8-3,850 times in the same run. A throwing `nodeText` would have broken 3,650 correct answers across 15 files. | `338c41a` | `nodeText` is **UNCHANGED - verified byte-identical to base (330 characters)**, and the diff to `hook-host.ts` is purely additive (0 deletions). The refusal ships as siblings: `renderedText(node)` throws `UnrenderedSubtree` for a **selected** subtree, and `provesTextAbsent(root, want)` refuses an absence claim when the tree paints nothing readable. Both discriminate on `unrenderedSubtreeReason`: `null` when the read is non-empty, `null` when the empty is pure host markup, refuse otherwise - decidable from the tree alone, with no component registry. Three sites converted: `period-contract`'s `kpiTile` (the `: ""` fallback is what satisfies every `not.toContain` aimed at it), `export-scope`'s `maybeControl`, and `p2-batch` - the one genuinely unguarded negative claim, whose positive control read a **prop**, so it proved nothing about `nodeText`. **Zero** of the 423 `allText`/`hasText` reads returned `""`, so no `expect(treeHasText(...)).toBe(false)` is vacuous by way of an empty tree. **Stated limits, so a green suite is not read as evidence the exposure was large:** a **childless** component element is refused too (`<Chip/>` paints nothing, and nothing in the tree distinguishes it from `<Chip label="High"/>`) - the discriminator is "cannot prove", not "is wrong"; and the refusal fires **9 times across the whole suite, all 9 in the new test file, 0 in the other 61** - the converted guards are hardening, not currently-red-catching, which follows directly from the 21 self-proving sites. Two sites were **deliberately not converted** (`disabled-focus.test.ts:191`, `accessible-actions.test.tsx:373`): the only two that never saw text, and converting either turns a documented, deliberately-unasserted state red. **The lane caught a real bug in its own discriminator** - React `Fragment`/`Provider` carry a **symbol** type and are transparent for text, so `typeof type !== "string"` was refusing `<>{[]}</>`, a false negative in the same direction as the original defect. Revert proofs: neutering both discriminator branches -> **6 of 11 red** ("expected function to throw"), the survivors being exactly the must-NOT-refuse controls, which is the signature of a real negative control; restoring the type check alone -> the Fragment test red alone; repointing the `p2-batch` needle -> that control red alone. Gates: `tsc` exit 0, `eslint` 0 errors, **993 tests / 62 files, +11 tests and +1 file all green** over the base's 982. |
 | `FE-044` | P3 | Frontend | **open** | frontend/lib/a11y-model.ts (`tooltipReason`) | `tooltipReason` has the same `? nodeText(x) : ""` shape FE-041 just measured, and its empty string flows into "its explanation says nothing" - a **false POSITIVE** direction, not a vacuous pass. | Not a green-pass hazard, so it escaped every sweep aimed at tests that cannot fail. An operator is told an element has no explanation when the real reason is that this host never rendered it. Found by the FE-041 lane and **deliberately not filed by it** (out of its scope), so the row is mine. Direction unestablished: a refusal here needs a different discriminator from FE-041's, because an explanation that genuinely is absent must remain expressible. | not-applicable-before-fix | [evidence block](#fe-044-evidence-block) |
-| `OP-027` | P2 | Operations | **fixed** | .github/workflows/deployment-contract.yml; backend/tests/ungated-deployment-suites.test.ts | Three gate suites existed in the repository and were executed by **no CI job and no documented command anyone ran**: `scripts/compose-exposure.test.mjs`, `scripts/compose-bootstrap.contract.test.mjs`, `scripts/setup-onprem-idempotency.test.sh`. | **`compose-exposure` is the security-relevant one.** 13 behavioural assertions that no infrastructure port is reachable from off-host in ANY compose profile, that no data service ships a default credential, that a required-variable form is not used to hide a credential, and that an installed production stack authenticates every data service with a generated secret. It is a `node:test` file, so the root vitest config excludes it **by NAME** (`scripts/!(*.contract).test.mjs`) - and no workflow named it either, so it ran nowhere at all. `compose-bootstrap` is a 18-test vitest suite that parses docker-compose.yml and then **executes each declared healthcheck against real listeners**; it was collected by the root config and by no job, and that was not an oversight but a necessity until `WK-033` fixed the nested-worktree collection that made a root run unrunnable. `setup-onprem-idempotency` **executes the real installer** in throwaway sandboxes with every privileged command stubbed and every invocation logged; a `.sh` file matches no vitest include and no `node --test` pattern, so no JS runner can collect it by accident. **A test file is not coverage - check the runner, not the filename.** | `cfd509d` | Three steps added to the existing ubuntu `deployment-contract` job, which already runs the two sibling deployment gates and needs no Docker, port or database. The `compose-exposure` step asserts `pass >= 13 AND skipped == 0` rather than trusting a zero exit code, because a suite that discovered no tests would otherwise report success - the same rule the neighbouring steps already apply. **Measured on this box, all three now execute:** compose-exposure **13 pass / 0 skipped**; `setup-onprem-idempotency` under Git Bash **54 passed, 0 failed**; compose-bootstrap collected by the real config. Locked by `backend/tests/ungated-deployment-suites.test.ts`, which **runs the gate's own command** and asserts the real exit status, so a step naming a command that stops working fails in the repo rather than silently in CI. **Revert proof:** deleting the compose-exposure step -> the test goes red with *"the deployment-contract job never names scripts/compose-exposure.test.mjs"*; workflow restored byte-identical (blob `8981d40b5174`, empty `git diff`). Writing that test also **de-duplicated the vitest-config parser** into `backend/tests/worktree-glob-config.ts`: the first version of the new test restated the `include:\s*\[([^\]]*)\]` regex that `WK-033` had already established is wrong (a comment defeats a `[^\]]*` class, so it returned an EMPTY include list and the test failed for a reason unrelated to its subject). One derivation, imported, with the two known failure modes asserted where its consumers can find them. |
-| `AG-034` | P1 | Agent | **open** | shared/types.ts:19-29; agent/supervisor/main.go:78-89; backend/src/modules/remediation/routes.ts (createSchema `action` enum) | The canonical action vocabulary is restated in three places, and **the drift between them is real, unguarded, and the comment describing it is itself wrong.** | Measured, not read: `shared/types.ts` declares **22** actions, the agent's `allowList` has **21**, and the backend's `createSchema` enum is a third list again. Concretely, **`offline_pkg_install` is in the agent's allowList and in the server's enum (25 references in `routes.ts`) but NOT in `shared/types.ts`** - so the type that claims to be the protocol union cannot express an action the system actually dispatches, and any code typed against it is wrong about the domain. In the other direction, **`self_update_windows` and `self_update_linux` are declared in `shared/types.ts` but the agent would refuse them.** **The comment that documents the drift is wrong too:** `shared/types.ts:19` claims `drift table: shared 22 x agent 21 x backend 20`, while `routes.ts` says `Aligned with shared/types.ts (22) x agent allow-list (20)`. The agent has 21. A count in a comment about drift is the one number nobody re-derives, so it rotted in three of the three places that state it. | not-applicable-before-fix | **A guard already exists for the pair that matters most and covers the rest not at all.** `agent/supervisor/dry_run_test.go:250` `TestAgentAllowListStaysASubsetOfTheVerifiedActionGate` pins `allowList` as a SUBSET of `commandAllowedActions` (the security-relevant direction: an action in the allowList but not the verified gate would mean main.go believes it is dispatchable while the envelope verifier refuses it). **No test anywhere references `shared/types.ts` from Go - the count is 0** - so the one declaration that calls itself canonical is enforced by nothing, and the cross-language contract that `AGENTS.md` says must be guarded in Go (the `redaction_contract_test.go` precedent, because a vitest process cannot execute Go) has no instrument at all here. The fix has two parts, and only one is mechanical: **(1)** decide the canonical set and reconcile all three lists - the safe direction is to make `shared/types.ts` the superset including `offline_pkg_install`, since it is real and dispatched, and to either add the two self-update aliases to the agent or drop them from the union; **(2)** add the drift guard, as a Go test (the only language that can see both sides) that parses the union out of `shared/types.ts` and compares it to `allowList` in BOTH directions with a stated justification for each asymmetry - the two `self_update_*` aliases and `posture_audit` are deliberate by design and must be declared, not silently tolerated. **Do not raise the silent-skip baseline and do not "fix" this by deleting the aliases** - a test that forbids every asymmetry would be replaced by one that permits every one. |
-| `WK-033` | P2 | Workers | **fixed** | vitest.config.js; backend/vitest.config.js; frontend/vitest.config.ts; backend/tests/worktree-collection.test.ts | The root vitest config collected and EXECUTED test files from nested git worktrees. Measured on this checkout with three lanes live: **2184 of 3136 collected files were under `.worktrees/`** - most of the "suite" was other checkouts. | The include is `**/*.{test,spec}.?(c|m)[jt]s?(x)`, and a worktree at `.worktrees/<name>/` is a full copy of the repository, so its suites match perfectly. **Nothing excluded them.** Three consequences, none of which announce themselves: (1) a run executes STALE COPIES from another checkout, so green can be reporting a commit that is not under test; (2) the collected set depends on WHICH WORKTREES EXIST AT THE TIME, so two runs of the same command on the same commit differ and a flake is uninterpretable; (3) observed directly, it CRASHES - `ENOENT ... .worktrees/gate/docker-compose.yml`, because a suite inside a half-removed worktree read a repo file relative to itself. **This is very likely WHY no CI job runs a root vitest** (AGENTS.md records the gate as executing in no automated lane): it was not merely unrun, it was unrunnable-in-principle on a box with worktrees. | `f8fc56e` | One `"**/.worktrees/**"` entry per config, in the depth-agnostic form (a bare `.worktrees/**` matches only at the root). The rule is on all THREE configs because remembering it in three places is what let it be missing from all three. Locked by `backend/tests/worktree-collection.test.ts`, which drives **`tinyglobby` - the engine vitest itself uses - with the real config's lists over the real tree**, so it measures collection rather than asserting on a string. **Two wrong instruments were written and rejected before that one, and the reasons are the finding:** (a) `picomatch`'s `isMatch` on the bare pattern reported that the rule matched NOTHING, including the paths it exists for - vitest feeds excludes to tinyglobby as `ignore` patterns over a real directory walk, and `isMatch` is not that; (b) a hand-rolled matcher failed for a third unrelated reason. A control on the wrong instrument is worse than none, because it produces a confident negative AND a rewrite of the fix. **Then the surviving parser failed a fourth way, and it is the one worth recording:** the explanatory comment in `vitest.config.js` QUOTES glob patterns, and one of the quoted strings is a bare doublestar-slash - which as an `ignore` pattern matches EVERY path. So a parser faithful to the source faithfully excluded the entire suite and reported `collected: 0` as correct. Comments are now blanked before the array is walked, by bracket balance rather than by a `[^\]]*` class. **Prose about a pattern is not a pattern.** Revert proof: deleting the entry from all three configs -> **2 tests fail**, naming `687 file(s) under .worktrees would be collected` and the missing form; all three restored byte-identical (SHA256 verified) and the 4th test re-asserted the restore. |
 | `OP-026` | P2 | Operations | **fixed** | backend/tests/stale-test-db.ts; backend/tests/stale-test-db.test.ts; backend/tests/global-setup-sweep-test-dbs.ts; backend/tests/stale-test-db-wiring.test.ts; backend/vitest.config.js; vitest.config.js | Every `VMR_TEST_DB=<name>` run creates `backend/prisma/<name>.db` and nothing ever removes it. Measured on this checkout: **106 files, 368 MB**, spanning the whole campaign. | The provisioner refuses to touch `dev.db`, which protects the LIVE database, and **nothing protected the operator's disk from the throwaway ones** - the same shape as the MSU mirror reaper (`tests/msu-mirror-reaper.mjs`), which exists because per-worker mirrors accumulated with no owner. Correctly gitignored (`test.db*` matches `test-*.db`), so this is disk, not repository, rot. **A second, worse defect sat inside the fix:** a sweeper that is never called is the absence class pointed at itself - correct, well-tested, and removing nothing. | `d1c852a` | `sweepStaleTestDatabases` decides from **age**, never from a name it merely recognises - a name-based rule would delete a `dev.db` belonging to a run in flight, which is the mistake the MSU reaper's own decision record warns about. The never-sweep list is an **allowlist by shape** (`^test(-.+)?\.db$`) rather than an exclusion list, because an exclusion list must be extended every time a precious name appears and the day someone forgets, a sweep takes the live database. Sidecars (`-wal`/`-shm`/`-journal`) are judged with their parent so none is orphaned, and a file that cannot be removed is **collected and the sweep continues**, because stopping at the first locked file strands everything after it. The default age (24 h) is asserted in a test, so lowering it is a deliberate act. The directory is resolved from `import.meta.url`, **not `process.cwd()`**: a cwd-relative default silently sweeps nothing the moment it is invoked from the repo root, and an empty result is indistinguishable from a clean checkout. **Wiring:** `global-setup-sweep-test-dbs.ts` is the first `globalSetup` entry in BOTH vitest configs and reaps once per invocation, printing the **names** it removed - for a sweeper whose safety argument is "never dev.db", the operator's ability to see dev.db's absence from the list is the evidence. **An unreadable directory is reported rather than silently treated as "nothing to do"** (a test caught exactly that: the hook's failure path printed nothing). Never throws, because a cleanup that can fail a green suite is worse than none. **Revert proofs:** removing the age check -> **4 tests fail**, incl. *"a 1-minute-old database was removed - a run in flight would lose its database"*; unregistering the hook -> the registration test names the unregistration; **deleting the report line -> the observability test fails, and removing the `length > 0` guard so it always prints -> the "says nothing when there was nothing to do" test fails** (a sweep that always reports trains the reader to ignore the one run that removed 106 files); **named- instead of default-exporting the hook -> 5 tests fail, including one that runs a real child vitest.** That last one is the load-bearing discovery: **vitest 4.1.11 does not ignore a named `setup` export from a globalSetup module, it refuses the file** (`invalid globalSetup file ... Must`) and aborts the entire run before any test executes - so the first version of this fix would have taken the whole backend suite down, and the original registration check ("the module exports a function") **passed on that broken version**. It is the polarity-reversed twin of the recorded "a hook Vitest no longer calls is green forever" incident, so the check now asserts the `default` export specifically and one case runs a real child vitest, which is the only instrument that can fail for this mistake. Measured effect: **106 files / 368 MB -> 64 / 88.9 MB** (the remainder are under 24 h old and go on later runs), `dev.db` intact. |
+| `WK-034` | P2 | Workers | **fixed** | vitest.config.js; backend/tests/worktree-collection.test.ts; backend/tests/postgres-migration-wiring.test.ts; backend/tests/migrate-postgres.test.ts; backend/tests/migration-provider.test.ts | `WK-033`'s conclusion about the root vitest gate was **measurably wrong**, and it was wrong in the direction that matters. `WK-033` closed the nested-worktree leak and then claimed that leak was "very likely WHY no CI job runs a root vitest ... unrunnable-in-principle on a box with worktrees." On a checkout with **no `.worktrees/` present at all**, `npx vitest list --config vitest.config.js` exited **1** with **five** collection errors. Measured before: **4 Playwright + 1 ENOENT**. Measured after: **exit 0, 3635 listed tests, 0 collection errors.** | Two independent causes remained, and both are the classes this campaign keeps re-meeting. **(1) A hard-coded id wearing the costume of a rule.** `frontend/vitest.config.ts` spells the Playwright exclusion `tests/**`; the root config spelled it `frontend/tests/e2e.spec.ts` - ONE file, selected because it matched the include pattern. The other four were collected and each threw `Playwright Test did not expect test.describe() to be called here`, because every file in `frontend/tests/` imports `@playwright/test`, which is not a dependency of this workspace. **`WK-033` edited that very array and left the singleton in place**, so the row's own lesson ("remembering a rule in three places is exactly what let it be missing from all three") applied one level down and was not applied. **(2) `process.cwd()` as a repository locator, in four suites the ROOT config collects.** The same file has two answers depending on which config collected it, which is a definition of "a suite the root config cannot run": `postgres-migration-wiring.test.ts` -> `ENOENT ... '.../qp/Dockerfile'`, a file this repository has never had (only `backend/Dockerfile` and `frontend/Dockerfile` exist), an error that names a missing file rather than the assumption that produced it; `migrate-postgres.test.ts` -> **26 tests failed**, `ENOENT ... scandir '.../qp/prisma/postgres-migrations'`; and `migration-provider.test.ts` -> **the leak guard silently disarmed**: `fingerprintLiveDatabase()` returned `null` for both the before and the after, so "the live database was not written" compared `null` with `null` and PASSED, on the very path that recorded a 118 MB `dev.db` deletion. **A guard that cannot see its subject is not a guard** - and a sweeper that finds nothing merely removes nothing, while a leak guard that finds nothing permits the leak. | `5896480` | The root config uses the DIRECTORY rule the frontend config already used, and a new case in `worktree-collection.test.ts` measures it with the REAL exclude list over the REAL tree, its **positive control re-collecting the five specs with that one rule removed** - because "no Playwright spec is collected" is trivially satisfiable by excluding the repository, which is the same positive-control rule WK-033's own cases follow. The four suites derive repository paths from `import.meta.url`, the rule `tests/stale-test-db.ts` already states for the identical hazard ("a cwd-relative default silently sweeps nothing the moment it is invoked from the repo root, and an empty result is indistinguishable from a clean checkout") - that sentence was written about a sweeper and applies unchanged to a guard. `migration-provider.test.ts` keeps its documented clean-checkout behaviour; only the path it looks at changed, so on any checkout that HAS a live `dev.db` the guard is armed again, and **the residual "no `dev.db` therefore nothing to compare" vacuity is pre-existing, unchanged, and explicitly not claimed fixed.** **Revert proofs**, each observed red then restored byte-exactly (Copy-Item, SHA256 verified both ways, `git diff --check` clean): restoring the singleton -> **1 failed / 4 passed**, naming *"the root config collected a Playwright spec ... expected [ ...(4) ] to deeply equal []"*; restoring `process.cwd()` in the wiring suite -> **`ENOENT ... '.../qp/Dockerfile'`, 1 failed file, no tests**; restoring it in the other two -> **27 failed tests, 2 failed files**. Gates: backend `npx vitest run --fileParallelism false` -> **270 files passed, 0 failed**; `tsc -p tsconfig.check.json --noEmit` exit 0; the five touched files re-run from `backend/` -> 5 passed, so the cwd change widens rather than moves. **NOT CLAIMED: this does not put the root gate into CI.** `tests/stale-test-db-wiring.test.ts` (spawns a child vitest from `process.cwd()`) and `tests/p0-provider-foundation.test.ts` (`cwd: process.cwd()` for a migrate invocation) are unmeasured from the root, and AGENTS.md's "no CI job runs a root vitest" remains accurate. |
 
 ### Cross-fix conflict resolved during integration (not a new row)
 
@@ -478,7 +474,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Regression test strategy: From a clean checkout with ignored assets absent, run the full backend suite and E2E job, assert DB-backed readiness and deterministic fixture creation, and verify no writes to `dev.db` and no fixture remains after cleanup.
 - Merged lane evidence: OP-C006 (The CI E2E job lacks a deterministic database-backed release gate): `.github/workflows/ci.yml:28,67-104`; `backend/vitest.config.js:17-20,39`; `backend/package.json:8,11-15`; `README.md:100-124`; `AGENTS.md:23-28`; `frontend/tests/e2e.spec.ts:44-90`; `backend/src/seed.ts:114-117`. Flow: Pull-request/push release confidence, the full backend suite (including T01-T10), the E2E job's production build, and the Playwright smoke. Proof: The normal backend job runs the complete Vitest suite at `.github/workflows/ci.yml:28`; the backend include glob at `backend/vitest.config.js:39` includes `tests/e2e/t01-t10.e2e.test.ts`, so T01-T10 is already exercised as part of that suite. The E2E job runs `npm run build` at `.github/workflows/ci.yml:85`, and `backend/package.json:8` maps that script to the production TypeScript emit. The remaining defect is bootstrap/data determinism: the E2E job never sets `DATABASE_URL`, creates an isolated database, or provisions ignored DB/MSU fixtures; on a clean checkout, `npx prisma migrate deploy` at `.github/workflows/ci.yml:83` fails before the backend can boot, rather than naturally falling back to memory. If a database is supplied, the clean seed still creates no CVEs (`backend/src/seed.ts:114-117`), and the Playwright test only creates remediation when a finding already exists (`frontend/tests/e2e.spec.ts:44-77`) while requiring an existing audit event (`frontend/tests/e2e.spec.ts:83-90`). Root cause: The `e2e` job owns a separate stack bootstrap but does not provision an isolated database/fixture state; its browser smoke is not a complete release-level E2E gate because its data assumptions are conditional. Blast radius: On a clean CI checkout the migration step can fail for missing database configuration. With a manually supplied database, the browser flow can exercise incomplete or non-deterministic data and cannot serve as a complete release gate. This does not claim a false-green memory-mode E2E run, nor does it erase the separate full-suite/T01-T10 and E2E production-build coverage. Fix: Provision an isolated database and deterministic DB/MSU fixtures in the E2E job (or use an explicit disposable-DB bootstrap); run provider-specific migration and seed, assert DB-backed readiness, create deterministic findings/audit/remediation fixtures, and retain the full backend suite (including T01-T10) and E2E production emit as separate gates. Keep Playwright as an additional browser gate, not a substitute, and clean up unconditionally. Regression: From a clean checkout with ignored assets absent, assert that the full backend suite includes and executes T01-T10, and that the E2E migration fails clearly without an explicit database while the production emit remains covered by the E2E job. Run Playwright against deterministic fixtures, assert no writes to `dev.db`, and verify that a missing `DATABASE_URL` fails at migration with a nonzero result rather than entering a memory fallback. This finding's fixture-provisioning portion is cross-referenced to BE-002 rather than counted as a second fixture-hermeticity defect.
 - Lane source links: [2026-09-24-baseline.md](2026-09-24-baseline.md); [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
 - Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-003` evidence block
@@ -503,8 +498,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Resolve once, reject every non-public address, and connect through an IP-pinned HTTP agent while preserving the Host/SNI header; re-check the connected peer address. Normalize IPv4-mapped IPv6 and all reserved ranges with a maintained IP library. Keep redirects disabled and apply the same guard to every adapter/fetch path.
 - Regression test strategy: Unit-test IPv4-mapped loopback/private/link-local and mixed DNS answers. Add a deterministic resolver/fetch seam that changes the second resolution to a private address and assert the request is refused. Run the existing integration honesty, dispatcher, and error-shape suites plus the new SSRF cases.
 - Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-005` evidence block
 - Exact file and line: `backend/src/middleware/auth.ts:69-90`; `backend/src/modules/auth/routes.ts:201-226,254-264,306-317`; `backend/src/modules/users/routes.ts:50-91`.
@@ -514,9 +507,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Authentication is stateless and blacklist-only; no session version, user-status lookup, role-change invalidation, or cookie-token revocation path exists.
 - Recommended fix: Add a durable session/token-version record or reload the user on protected requests and compare a token version. Rotate the version on password, role, disable, and delete changes. Revoke the token extracted from the cookie on logout, or make cookie sessions opaque and server-side revocable. Apply the same current-state check to MFA and agent JWT fallback.
 - Regression test strategy: Create a user/token, demote, disable, and delete the user in isolated fixtures, then call a protected write and `/me` with the old token; assert 401/403. Test cookie-only logout followed by reuse of the cookie token and assert rejection. Run the auth session, revocation, RBAC, and enrollment suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-006` evidence block
 - Exact file and line: `backend/src/lib/tenant.ts:25-52`; `backend/src/modules/vuln/routes.ts:238-244,591-700,706-745`; `backend/src/modules/remediation/routes.ts:467-482,507-528`; `backend/src/modules/lifecycle/routes.ts:105-115,177-191`; `backend/src/modules/report/routes.ts:146-183,249-265,508-555`; `backend/src/modules/scan/routes.ts:88-98`; `backend/src/modules/integration/routes.ts:121-143,397-484`; `backend/src/modules/integration/dispatcher.ts:162-167`.
@@ -526,9 +516,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Null is overloaded as both “platform view” and “unknown caller tenant,” and the integration ownership model treats an absent webhook owner as an intentional global match. Conditional predicates and truthy tenant checks therefore fail open instead of requiring an explicit platform decision.
 - Recommended fix: Return a typed scope result (`platform`, `tenant`, or `unresolved`); make unresolved non-platform requests match an impossible predicate and return a controlled 503/404. Require an explicit platform role/flag for unscoped queries. Stamp webhook ownership transactionally and require an explicit `global: true` SuperAdmin contract; fail closed when ownership is unresolved. Apply the same rule to n8n finding lookup and every list, aggregate, export, and mutation guard.
 - Regression test strategy: Use isolated tenant A/B fixtures and a request whose tenant claim is unknown while the DB is reachable; assert every affected endpoint returns an empty/404/503 result and never includes tenant B. Add a webhook test proving an unresolved caller cannot create an unowned matcher, a dispatcher test proving unowned webhooks receive only explicitly global events, and a mocked n8n test proving an unresolved caller cannot select or exfiltrate a foreign finding. Run scoped-stats, webhook-scope, n8n/error-shape, lifecycle summary, remediation counts, report export, scan fleet, and tenant-window suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-007` evidence block
 - Exact file and line: `backend/src/modules/inventory/routes.ts:2273-2327`.
@@ -538,9 +525,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The create route predates or bypasses the tenant-aware device write contract and has no caller-derived tenant or existence/authorization check.
 - Recommended fix: Resolve the caller’s tenant, reject unresolved non-platform callers, and stamp the target tenant explicitly; permit a target tenant only for an explicit SuperAdmin operation. Create the corresponding Agent row and `device.created` audit in the same transaction, with a tenant-consistency constraint/test.
 - Regression test strategy: Create a device as an isolated non-default tenant Operator and assert it is stamped with that tenant, visible to that tenant and not the default tenant, and has a matching audit. Add a SuperAdmin explicit-target case and an unresolved-tenant case. Run device-delete/fleet and tenant-window tests.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-008` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:58-69,846-872,945-958,1111-1125,2663-2720,2792-2794`; `backend/prisma/schema.sqlite.prisma:254-282`; `backend/prisma/schema.prisma:254-282`.
@@ -550,9 +534,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The task model treats `findingId` as an unconstrained label rather than a relation whose device/tenant must match the task target.
 - Recommended fix: On create, load the finding and require `finding.deviceId === deviceId` and compatible tenant ownership; reject missing/mismatched IDs. Add a database relation/foreign key where the lifecycle permits it, or a transactionally enforced association. Carry the validated finding identity into every later transition and make promotion conditional on the task’s device/tenant as well as status.
 - Regression test strategy: In isolated tenant A/B fixtures, create a task for device A with finding B and assert 404/400 with no task. Add approval/result/verify/rollback interleavings and assert the foreign finding remains unchanged. Run tenant-stamp, finding-status-flow, routes, and suggest-finding suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-009` evidence block
 - Exact file and line: `backend/src/main.ts:218-255,354-358`; `backend/src/lib/pki.ts:220-255`; `backend/src/modules/remediation/routes.ts:2986-2994`.
@@ -563,9 +544,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Return a tri-state revocation result and fail closed with 503/401 according to the credential contract when the authoritative source is unavailable. Cache only cryptographically authenticated/last-known-good data with a defined maximum outage budget, distinguish a genuinely empty CRL from a read error, and make the DP client fail closed. Apply the same helper to offline-bundle auth.
 - Regression test strategy: Use an isolated temporary CA directory and inject missing, malformed, and unreadable CRL/DP states. Assert a known-revoked serial cannot authenticate, a clean serial is accepted only when the source is healthy, and source failure returns the documented unavailable/denied response. Run verify-cert, mTLS/agent route, and offline-fallback tests.
 - Merged lane evidence: AG-C006 (`MTLS_CA_PATH` alone enables request-but-not-require mode, and revocation-source failures are treated as not revoked): `backend/src/main.ts:218-255,316-334,354-358,581-595`; `backend/src/lib/mtls.ts:60-80,100-109,298-326,366-424`; `backend/src/lib/pki.ts:220-255`. Flow: An operator sets only `MTLS_CA_PATH` during migration, without the explicit global/tenant enforcement flags; a transport client certificate is requested but not required by the TLS layer, and the device gate can continue to accept the documented fingerprint or device-path JWT fallback. Separately, a CRL or CRL-DP source outage can be treated as not revoked. Proof: `mtlsServerOptions()` explicitly returns `requestCert:true` and `rejectUnauthorized:false` at `backend/src/lib/mtls.ts:60-68`. The existing enforcement controls are present: `isMtlsEnforcedForTenant()` at `backend/src/lib/mtls.ts:366-371` and `mtlsEnforceDeniesDevice()` at `:416-424` are consulted by the device gate at `backend/src/main.ts:316-334`, which denies non-certificate device credentials for enforced tenants subject to the documented legacy exemption. The residual is the CA-only migration configuration, where those predicates are false and the gate's fingerprint/JWT paths remain available. Revocation helpers catch checker errors and return false at `backend/src/lib/mtls.ts:100-109,298-326`; `readCrlCached()` falls back to the last-known-good/empty list at `backend/src/lib/pki.ts:220-255`; the main gate's CRL-DP path continues on checker errors at `backend/src/main.ts:218-255,354-358`; and startup can fall back to no client-certificate request at `backend/src/main.ts:581-595`. Root cause: The transport request mode, optional enforcement configuration, and revocation-source availability are separate decisions. A CA-only deployment is not distinguished clearly enough from an enforced deployment, and revocation-source errors are not fail-closed or subject to an explicit bounded stale policy. Blast radius: In a CA-only migration deployment, an observer/replayer able to present the accepted fingerprint or device-path JWT can reach device APIs without a verified client certificate. During a CRL/DP outage, a certificate whose serial is absent from the stale/file fallback can continue heartbeat, inventory, posture, or result traffic. This finding does not claim that an enforced tenant accepts fingerprint/JWT fallback: the existing gate and predicates at the cited lines deny that path when enforcement is enabled, aside from the documented legacy exemption. Fix: Retain the existing enforced-tenant gate. Make request-only migration mode an explicit, observable configuration separate from `MTLS_ENFORCE`/tenant enforcement, and refuse production boot/readiness when the intended mode or required trust material is ambiguous. Define the CRL/DP outage policy explicitly and fail closed, or document and bound an operator-approved stale-cache window; do not silently treat checker failures as a clean revocation result. Regression: The server should retain regression coverage for enforced tenants: fingerprint and device-path JWT are denied, valid bound certificates are accepted, and the legacy exemption is limited to its documented build family. Add CA-only migration-mode cases proving `MTLS_CA_PATH` alone remains request-only, then inject missing/malformed/stale CRL and DP outages and assert the documented bounded response. The Go agent should exercise certificate, fingerprint, and enrollment/renewal paths against each mode and prove it does not assume migration mode is enforced.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md); [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-010` evidence block
 - Exact file and line: `backend/src/modules/auth/routes.ts:353-390`; `backend/src/lib/pki.ts:81-115`; strict comparison path `backend/src/modules/agent/est.ts:102-166`.
@@ -575,9 +553,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: There are two enrollment implementations with different validation depth; the regular route calls the lower-level issuer instead of the shared strict validator.
 - Recommended fix: Make regular enrollment and EST share one CSR validation/issuance path: require the supported key type and minimum strength, exact device-ID subject binding, self-signature, and an enrollment-token/device-row binding. Reject before signing and issue only after the device row is durably created/claimed.
 - Regression test strategy: Generate valid, weak-RSA, ECDSA, wrong-CN, and malformed CSRs in isolated tests. Assert regular enrollment matches EST rejection behavior, while a correctly bound RSA CSR succeeds and persists the expected device/fingerprint. Run enroll-online, agent route, and EST-adjacent tests.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-011` evidence block
 - Exact file and line: `backend/src/modules/auth/routes.ts:293-303,385-429`.
@@ -587,9 +562,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Security-sensitive success responses are emitted after best-effort writes without a durable receipt or an explicit unavailable state.
 - Recommended fix: Treat enrollment as a transaction/state machine: resolve/create the device and agent row, persist the certificate fingerprint/expiry, and return success only after commit; otherwise roll back/return 503 with a retry token. Require a committed user update before acknowledging MFA disable and include the current persisted state in the response.
 - Regression test strategy: Force `isDbAvailable()` false and inject a failure between device and agent creation; assert non-2xx, no orphan success response, and no partial durable row. For MFA, force the update to throw/no-op and assert the endpoint does not claim disablement. Run enroll-online, session/cookie, and targeted auth tests.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-012` evidence block
 - Exact file and line: `backend/src/lib/db.ts:19-29,39-45`; representative write callers `backend/src/modules/policy/routes.ts:62-94,97-127,130-145,165-203`; `backend/src/modules/vuln/routes.ts:591-700,706-745`; `backend/src/modules/remediation/routes.ts:932-985`; `backend/src/modules/scan/routes.ts:88-145`; `backend/src/modules/posture/routes.ts:268-319,327-389,396-429`; `backend/src/modules/inventory/routes.ts:887-1697,1811-1925,2114-2265,2283-2367`; `backend/src/modules/intel/routes.ts:62-112,155-188`.
@@ -601,8 +573,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Regression test strategy: Inject a Prisma exception after the first write in isolated tests for policy create/update/delete, single finding triage, bulk finding triage, remediation create/approve/reject, scan trigger, posture approval, inventory ingest/heartbeat/create/update, and intel import/refresh. Assert no 2xx success or memory-only durable claim, no false 404 for a durable row, and a retryable DB error. Add a no-`DATABASE_URL` demo test to preserve the explicit fallback contract. Run the affected module suites and `backend/src/lib/db.test.ts`; the focused 31-file/153-test batch is recorded in §8.
 - Merged lane evidence: WK-C001 (Ingest worker accepts a fallback/partial ingest as durable success): `backend/src/worker/ingest-queue.ts:285-301`; `backend/src/modules/inventory/routes.ts:882-887,1683-1698`; `backend/src/lib/db.ts:19-29`. Flow: An asynchronous inventory POST is acknowledged with a job ID, then the database becomes unavailable while the worker is processing it. The worker is expected either to retry the job or expose a durable failure; instead a non-null fallback result is treated as completion. Proof: `processInventoryJob()` wraps the database pipeline in `withDb()`, whose fallback returns an in-memory `{ accepted: true, source: 'fallback' }` object when a fallback-known device exists. `processOneJob()` treats every non-null result as success, unlinks the payload, and appends `done`. The same lenient wrapper also catches a mid-pipeline database exception. No code path distinguishes a fallback result from a committed Prisma ingest. Root cause: The asynchronous queue uses a read/operation helper with memory failover for a write-critical job and uses a null/non-null result as the transaction receipt. Blast radius: Inventory software, findings, scan completion, and auto-remediation triggers can be absent while the agent receives a terminal `done`/202 workflow. The demonstrated fallback boundary is the fallback-known device set; a production outage that returns null instead causes retries/dead-lettering, not success. Fix: Make the worker path fail closed on a configured database outage; return a typed `committed`/`retryable` result, use `withDbWrite` or an equivalent transactionally verified path, and delete the payload only after durable completion is recorded. Record a durable failure/retry reason for fallback results. Regression: In an isolated test, enqueue a job for a fallback-known device, force `isDbAvailable()` false after enqueue, and assert that the job remains pending/retries and that no `done` event is written. Add a second test that injects a Prisma exception after the first write and verifies no false terminal success. OP-C001 (Production database outage falls open while health remains green): `backend/src/lib/prisma.ts:6-30,35-45`; `backend/src/lib/db.ts:19-30`; `backend/src/main.ts:128-132,549-575`; `backend/src/seed.ts:6-11`. Flow: Starting or operating the backend with a missing/unreachable database, then relying on `/health`, deployment automation, or seed status to decide whether the stack is usable. Proof: Prisma initialization/connect failure is caught and converted to an in-memory fallback. `withDb()` deliberately invokes its fallback when the database is unavailable or a query fails. The production guard checks only JWT/enroll secrets, TLS files, and a public URL; it never requires a successful database connection. Both health handlers return a success-shaped response without a database/readiness check. `seed.ts` prints a warning and exits 0 when the database is unavailable. A safe live health read returned `status=ok` but no database or readiness field; that observation is not a claim that the current database is down, but it demonstrates the response cannot express database readiness. Root cause: A demo-mode memory fallback is not gated by `NODE_ENV`; the health contract is liveness-only; seed treats an unavailable production database as a successful no-op. Blast radius: Production deployments can advertise ready while affected reads/writes use volatile fallback state, lose persistence, fork/truncate the in-memory audit chain, or make setup/CI report success without a seeded database. The impact is limited to paths that use the fallback; it is not proof that every write route fails identically. Fix: Make production boot fail unless a configured database is reachable and migrated, or require an explicit, loudly logged non-production memory-fallback flag. Split liveness from readiness: `/live` may remain process-only, while `/ready` must check the database and return non-2xx when unavailable. Make seed return nonzero when a requested production seed cannot reach its database. Regression: In an isolated process with `NODE_ENV=production` and an unreachable database, assert nonzero exit/no listener and readiness failure. Then stop the database after a valid boot and assert the readiness endpoint fails and a write returns the documented database-unavailable response. Repeat with a valid isolated DB and confirm a 200 readiness response.
 - Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md); [2026-09-24-workers.md](2026-09-24-workers.md); [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-013` evidence block
 - Exact file and line: `backend/src/modules/audit/routes.ts:245-274`; representative best-effort callers `backend/src/modules/remediation/routes.ts:413-418,1227-1231` and `backend/src/modules/inventory/routes.ts:2390-2395`.
@@ -612,9 +582,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Audit durability is treated as best effort even though the append-only hash chain is a security/audit invariant; memory fallback is used for non-demo modes as well.
 - Recommended fix: Make durable append mandatory for security-relevant writes when a database is configured. Use an outbox/transactional event record or return a durable-audit failure that prevents the business write. Keep memory fallback only for explicit demo mode, with a visible degraded status and bounded loss policy.
 - Regression test strategy: Inject an `appendDb()` failure after a successful route mutation and assert the route does not claim a fully successful operation, the event is not presented as durable, and a retry/outbox path converges. Verify a clean append remains in the database chain. Run audit chain/enrichment and remediation error/status suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-014` evidence block
 - Exact file and line: `backend/src/lib/idempotency.ts:29-56,59-96`; `backend/src/modules/remediation/routes.ts:884-890,945-963`.
@@ -624,9 +591,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Idempotency is implemented as an advisory lookup after the side effect rather than as a unique claim/transactional reservation.
 - Recommended fix: Insert/reserve the composite key in the same transaction as the business write, use the unique constraint as the arbiter, and return the stored response for the winner/loser. Define behavior for payload-hash conflicts and expired keys. Apply the same helper to every write endpoint that advertises idempotency.
 - Regression test strategy: Start two identical create requests behind a barrier after the check and assert one task, one idempotency row, and one audit/dispatch side effect. Add different-payload conflict and expired-key cases. Run remediation routes/pagination/error tests and the idempotency-specific coverage if present.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-015` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:1023-1050,1172-1207,1289-1314,1411-1431,2540-2574`.
@@ -636,9 +600,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Status checks are performed before writes, and the JSON approval/terminal transitions have no database-level version or unique operation key. The local mutex is not a distributed synchronization mechanism.
 - Recommended fix: Use conditional updates that include the expected status and version/updatedAt, re-read on count zero, and make retry creation unique per source task. Store approvals in normalized rows with a unique actor/task key or use an explicit optimistic version. Apply the same compare-and-set contract to reject/delete and publish side effects only for the winning transition.
 - Regression test strategy: Add barriers between each read and write, including two independent route instances/process-like mutexes. Assert a dispatched task cannot be rejected/deleted, two retries create one clone, and two distinct approvals remain after an overwrite/crash simulation. Run approval, reject-scheduled, cancel, retry, routes, and terminal-guard suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-016` evidence block
 - Exact file and line: `backend/src/modules/lifecycle/routes.ts:361-389,404-441`; `backend/src/modules/posture/routes.ts:327-389`.
@@ -648,9 +609,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A JSON text column is used as a mutable set with no portable atomic merge, revision, or normalized unique constraint. SQLite/PostgreSQL JSON representation differences make an in-memory merge especially unsuitable as the only consistency mechanism.
 - Recommended fix: Normalize approval rows with unique `(resourceId, actorId)` constraints and insert them transactionally, or add a revision/updatedAt CAS and retry merge. Make exception replacement and posture first/second approval one transaction/state transition. Emit audit/side effects only after the winning commit.
 - Regression test strategy: Run two isolated approval calls against one fixture with a barrier after read, and separately simulate a process crash between read/write. Assert both distinct approvals are retained exactly once and a rejected/changed row cannot be revived. Run lifecycle `backend/src/modules/lifecycle/exceptions.test.ts` and `backend/src/modules/posture/posture-lifecycle.test.ts` plus a multi-replica regression.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-017` evidence block
 - Exact file and line: `backend/src/modules/inventory/routes.ts:46-79`; canonical reopen policy `backend/src/lib/statuses.ts:7-12,27-28`.
@@ -660,9 +618,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A read-time status decision is converted into an unconditional write; the canonical status set is used for selection but not for compare-and-set enforcement.
 - Recommended fix: Update with `where:{id,status:{in:['verified_fixed','failed']}}` and inspect count; re-read on a lost race. Keep operator-closed statuses in the predicate even when a future caller changes the reopen policy. Add a database/state transition helper shared with other reopen writers.
 - Regression test strategy: Add a hook after the existing-row read, dismiss the row, then run reopen; assert the row remains operator-closed and no audit/remediation side effect occurs. Add the reverse ordering and a verified/failed success case. Run correlation resolver, software-prune, and finding-status-flow suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-018` evidence block
 - Exact file and line: `backend/src/modules/users/routes.ts:50-75,80-91`.
@@ -672,9 +627,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The invariant is implemented as an application-level count followed by an independent write, with no transaction/serializable predicate and no explicit self-delete rule.
 - Recommended fix: Enforce the last-admin invariant in one transaction or database constraint/trigger, use a conditional update/delete that includes the current role/count, and explicitly reject self-delete unless a separately authenticated break-glass workflow succeeds. Add audit/session invalidation on the same transition.
 - Regression test strategy: Run two concurrent demotions/deletions against two SuperAdmin fixtures and assert one succeeds while the invariant remains. Test self-delete, demote-to-last, and password/role changes. Run `backend/src/modules/users/last-superadmin.test.ts` plus auth revocation coverage.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-019` evidence block
 - Exact file and line: `backend/src/modules/policy/routes.ts:165-203`; `backend/src/modules/remediation/routes.ts:1518-1522,2030-2047`; `backend/src/modules/remediation/awx.ts:155-195`.
@@ -684,9 +636,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: AWX is treated as a generic dispatch adapter, while authorization is performed only on the API task/policy and not on the final numeric template, inventory target, or variable set. The playbook value is also passed as an untyped hint rather than a server-side allow-listed contract.
 - Recommended fix: Resolve the target device server-side, ignore caller host/limit overrides except an explicitly authorized fleet operation, allow-list numeric template IDs and approved variable keys, and construct extra variables from a typed task contract. Treat `vmr_playbook` only as an allow-listed hint; do not claim or rely on arbitrary playbook selection.
 - Regression test strategy: Mock `triggerAwxJob()` and submit a foreign hostname/limit, a different numeric template ID, and extraVars overrides. Assert the AWX request contains only the bound device, approved template, and approved variables. Add a tenant-A task/tenant-B hostname case and a configured-template test documenting whether `vmr_playbook` is consumed; do not assert arbitrary playbook selection without such a template. Run `backend/src/modules/remediation/awx.test.ts`, policy trigger, schedule, and error-shape suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-020` evidence block
 - Exact file and line: `backend/src/modules/remediation/awx.ts:187-212`; `backend/src/modules/remediation/routes.ts:2047-2062`; `backend/src/modules/policy/routes.ts:194-203`.
@@ -696,9 +645,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Transport/launch success is inferred from a resolved promise and ignored `ok` field rather than an explicit launch receipt.
 - Recommended fix: Treat `ok:false` or a non-2xx status as a launch failure. Return a typed retryable/blocked result, do not persist a fake AWX job ID, and invoke the documented agent fallback only under an explicit policy. Require a positive AWX job identifier and status before `dispatched:true`.
 - Regression test strategy: Mock AWX responses 401/409/500, `{ok:false}`, timeout, and success. Assert only the success case returns `dispatched:true` with a persisted job ID; failure cases return an honest error/retry state and do not create false audit/dispatch events. Run `backend/src/modules/remediation/awx.test.ts`, policy, schedule, and error-shape suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-021` evidence block
 - Exact file and line: `backend/src/modules/settings/routes.ts:337-373`; `backend/src/modules/inventory/routes.ts:887-1697,1858-1923`; `backend/src/modules/report/evidence.ts:75-113,115-156`.
@@ -708,9 +654,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Business invariants span multiple tables/files, but route boundaries and helper APIs do not define one commit/rollback unit or durable run state.
 - Recommended fix: Put database portions of reset and each ingest state machine in an explicit transaction with a run/status record; make filesystem evidence writes temp-plus-atomic-rename and record an S3/local durability state. Separate external side effects through an outbox after commit, and make retries idempotent by run ID.
 - Regression test strategy: Inject a failure after each step of fleet reset, inventory ingest, posture ingest, and evidence persistence. Assert the database is either wholly before/after the operation or visibly recoverable, no success audit is emitted for partial work, and a retry converges. Run reset, inventory, posture, report evidence, and auto-remediation suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-022` evidence block
 - Exact file and line: `backend/src/modules/report/routes.ts:465-505,548-566,767-772,778-867`.
@@ -720,9 +663,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A global cron/snapshot helper was introduced without a tenant-keyed scheduler or an explicit platform-only contract, while the read path assumes the report table is globally safe.
 - Recommended fix: Make snapshot generation tenant-explicit: pass the resolved tenant through every computation, create one report per tenant under a durable job, and schedule it from tenant configuration. Scope reads by `tenantId` (with a separate explicit platform role for all-tenant view). Never synthesize a report under `default` as a fallback for an unresolved caller.
 - Regression test strategy: Create isolated tenant A/B compliance rows, invoke persist/read with each tenant token, and assert only the caller’s row/metrics are returned. Test manual persist, nightly helper input, unresolved tenant, and SuperAdmin explicit all-tenant access. Run report, fleet, matrix, totals, and export suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-023` evidence block
 - Exact file and line: `backend/src/modules/report/evidence.ts:169-198`; route guard `backend/src/modules/report/routes.ts:736-755`.
@@ -732,9 +672,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Authorization is checked on one identifier while file selection uses a loose substring predicate over a recursive filesystem walk.
 - Recommended fix: Compare the first path segment beneath `EVIDENCE_ROOT` to the exact validated device ID (or query a durable ownership index), reject symlinks/unexpected roots, and use a streaming ZIP with a hard file/byte cap. Never filter absolute paths with `includes`.
 - Regression test strategy: Create isolated evidence directories for `dev_1`, `dev_10`, and a foreign tenant; request `dev_1` and assert the ZIP contains only the exact directory. Add prefix, separator, symlink, and missing-device cases. Run `backend/src/modules/report/evidence.test.ts` and export/report route tests.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-024` evidence block
 - Exact file and line: `backend/src/main.ts:52-68,545`; representative unwrapped handlers `backend/src/modules/auth/routes.ts:172-216`; `backend/src/modules/lifecycle/routes.ts:105-171`; `backend/src/modules/inventory/routes.ts:722-775`; `backend/src/modules/remediation/routes.ts:428-499`.
@@ -744,9 +681,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Async route functions are registered directly on Express 4 and the application relies on scattered local try/catch blocks rather than a single rejected-promise boundary.
 - Recommended fix: Wrap every async handler at registration (or migrate to Express 5), ensure the wrapper calls `next(error)`, and add a process-level rejection policy that logs/metrics without silently converting request failures into process shutdown. Add a test that forces a route dependency to reject and asserts a JSON error response.
 - Regression test strategy: Select representative login, lifecycle, inventory, remediation, report, and integration routes; inject a rejected Prisma/fetch promise and assert `errorHandler` receives it and returns the standard envelope. Add a repeated-rejection test proving the server does not exit unexpectedly. Run middleware error-shape and each module route suite.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-025` evidence block
 - Exact file and line: `backend/src/modules/integration/routes.ts:182-185,200-203,314-316,371-373,486-487`; `backend/src/modules/lifecycle/routes.ts:506-517`; `backend/src/modules/settings/routes.ts:277-283`.
@@ -756,9 +690,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Error normalization is applied only at the global funnel; route-level catch blocks construct ad hoc response bodies.
 - Recommended fix: Replace raw string interpolation with `toErrorBody()`/`VmrError`, map known validation/upstream errors to stable codes, and log the full exception server-side with correlation IDs. Keep user-facing messages generic and bounded.
 - Regression test strategy: Force each cited route’s adapter/database/filesystem dependency to throw a sentinel containing a fake path/query and assert the response contains only the stable generic message/code. Run integration error-shape, lifecycle KB, settings package-mirror, and middleware error-shape tests.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `BE-026` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:441-482`; `backend/src/modules/report/routes.ts:613-644`; `backend/src/modules/posture/routes.ts:463-505,622-648`; `backend/src/modules/report/evidence.ts:169-198`; `backend/src/modules/agent/routes.ts:610-620,645-648`; `backend/src/modules/settings/routes.ts:250-298`; `backend/src/modules/scan/routes.ts:57-145`.
@@ -768,9 +699,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Resource limits are implemented per endpoint rather than through shared query, streaming, concurrency, and byte-budget policies. Several nominal page limits are applied after the expensive read, and fleet-wide work is treated as a special branch without a fleet budget.
 - Recommended fix: Push `take`/`skip` or keyset bounds into every database query, use stable keyset cursors for fleet exports, stream ZIPs/uploads and hash files incrementally, cap concurrent artifact operations, and set response byte/time budgets. Apply an explicit maximum fleet size and batched/concurrency budget to `confirmAll:true`, or require a job queue with a durable fleet run record. Return explicit truncation/pagination metadata rather than silently dropping rows.
 - Regression test strategy: Seed more rows/files/active devices than each route limit, measure query counts/heap/response size and duration, and assert the database read, archive buffer, and fleet work remain bounded while every page/target is retrievable. Add a `confirmAll:true` test with more than 500 active devices proving the documented cap/batching behavior. Add concurrent manifest/stage/bundle tests and verify limits are enforced before loading data. Run remediation/report/posture/agent/settings/scan cap and pagination suites.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `BE-027` evidence block
 - Exact file and line: `backend/prisma/migrations/20260908200000_finding_unique_device_vuln/migration.sql:1-11`.
@@ -780,9 +708,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The migration comment and executable migration diverged; the schema change was treated as self-cleaning without a data migration.
 - Recommended fix: Add a reviewed, provider-appropriate duplicate-resolution migration that selects the authoritative row, merges or preserves required evidence, handles foreign/task references, and records counts before creating the unique index. Make cleanup and index creation one reviewed migration/transaction where supported, and test both duplicate and clean databases.
 - Regression test strategy: Create an isolated SQLite database with two findings for the same device/vulnerability and apply all migrations; assert the migration completes, preserves the intended row/evidence, and the unique invariant rejects a third duplicate. Add a clean-database migration test and inspect the migration status on a disposable PostgreSQL path when provider-specific history exists.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-028` evidence block
 - Exact file and line: `backend/src/main.ts:138,361-493,495-509,538`; `backend/src/modules/auth/routes.ts:241-303,306-317,436-490`.
@@ -792,9 +717,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The broad `agentPath` regex is used as an authentication bypass for a prefix, while the application mounts a multi-purpose authRouter under that prefix. Route-local MFA helpers validate token authenticity but not authorization, and the verify-cert comment does not match the actual mount/gate ordering.
 - Recommended fix: Mount only the intended enrollment handlers at `/api/v1/enroll` (or introduce an explicit enrollment-only router), and make the global gate's pre-auth match an exact route/method allow-list. Require the normal authenticated read gate for `GET /me` (any valid authenticated role, not a mutation role), require the normal write-role gate for MFA setup/enable/disable, preserve intentional pre-auth behavior for login/logout/enrollment/enrollment validation as designed by each route, retain the route-level authenticated write-role gate for `enroll-token`, and require explicit enrollment/device/admin authorization for `verify-cert`. Add an invariant test that enumerates every alias-reachable authRouter method and asserts each route's intended auth class.
 - Regression test strategy: Add isolated Supertest coverage for every alias-reachable authRouter path: anonymous MFA setup/enable/disable must not reach the handler; `Viewer`/`Auditor` tokens must receive 403; anonymous `/enroll/verify-cert` must receive the documented 401/403; `/enroll/me` must follow the normal authenticated-read contract; Viewer/Auditor tokens remain valid for `/me`; valid enrollment paths must remain available. Run the auth session, RBAC, revocation, verify-cert, enrollment, and hardening-campaign suites, then repeat the safe live alias probe without issuing a successful mutation.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-029` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:2713-2720,2792-2795,2905-2907`.
@@ -804,9 +726,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The response derives the finding status from the local `verified` boolean instead of the persisted `findingRecord` and the conditional update count.
 - Recommended fix: Return the actual persisted finding status and preserve `verifiedFixedSkipped` when the guarded update loses or is skipped. Better, make the status transition and response projection consume one committed result and test both KB and package verification branches.
 - Regression test strategy: Create a successful task linked to an operator-closed finding, force the verification evidence to be conclusive, and assert the response finding status remains the operator-closed value with an explicit skip reason while the task verdict may remain verified. Cover both KB and package paths and run `backend/src/modules/remediation/verify.test.ts`, `auto-verify.test.ts`, and `finding-status-flow.test.ts`.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-030` evidence block
 - Exact file and line: `backend/src/modules/lifecycle/routes.ts:506-517`; `backend/src/worker/msrc-refresh.ts:22-24,73-102`.
@@ -816,9 +735,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The worker uses an untyped all-zero return for an unavailable dependency, and the route treats every resolved stats object as a successful refresh.
 - Recommended fix: Return a typed unavailable/DB-unavailable result or throw a retryable error from the worker, and have the route return 503 or an explicit `ok:false` response. Emit `ok:true` only after a database-backed run has either completed its bounded work or honestly reported a valid empty pending set.
 - Regression test strategy: Mock `isDbAvailable()` false and assert the route never returns HTTP 200 with `ok:true`; with a database available, seed a `*` Windows patch and assert the worker-created `msrc`/`msrc-none` rows and truthful stats. Run `backend/src/worker/msrc-refresh.test.ts` and `backend/src/modules/lifecycle/kb-fetch.test.ts`.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-031` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:690-815`; `backend/src/lib/tenant.ts:25-52`
@@ -828,9 +744,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Tenant resolution returns an untyped null value and the bulk route treats null as permission to skip ownership comparison; finding-derived task stamping is not a substitute for caller authorization.
 - Recommended fix: Use a typed tenant scope, fail closed for unresolved non-platform callers, and require the finding's device/tenant to match the authorized scope before any task or coalescing update. Keep default-tenant fallback only for an explicit platform operation.
 - Regression test strategy: Create tenant-A and tenant-B findings and invoke bulk-create with an isolated unresolved-tenant token; assert no tenant-B task, no default-tenant task, and a controlled 4xx/503 response. Add a correctly resolved tenant-B case that still creates exactly one task.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-032` evidence block
 - Exact file and line: `backend/src/modules/lifecycle/routes.ts:467-482`; `backend/src/lib/lifecycle-sync.ts:42-65,76-120`
@@ -840,9 +753,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The route treats a read-only `withDb` callback as if it enclosed the whole state machine, while the evaluator owns direct Prisma writes and has no run record or atomic commit boundary.
 - Recommended fix: Move the complete evaluator into a transactional/service boundary with a durable run status, make retries idempotent, and keep external side effects after the committed state transition. Do not report a successful evaluation until the device and finding state are committed.
 - Regression test strategy: Inject a failure after the vulnerability update and after a finding update in an isolated database; assert no success response, a recoverable run record, and a retry that converges to one coherent lifecycle state. Add a normal case that proves all writes commit together.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-033` evidence block
 - Exact file and line: `backend/src/modules/report/routes.ts:11-28,672-733`; `backend/src/modules/report/evidence.ts:169-198`
@@ -852,9 +762,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The degraded fallback models missing ownership as a successful synthetic owner instead of an explicit unavailable state, and separate read/write routes trust that sentinel.
 - Recommended fix: Return a typed unavailable result and fail closed for evidence ownership when the database cannot be consulted, or require a signed, tenant-bound artifact index that remains authoritative offline. Keep demo fixtures on a separate explicit namespace.
 - Regression test strategy: Use an isolated fixture with two tenants, force `isDbAvailable()` false, and assert both evidence GET and POST return a controlled 503 without reading or writing either tenant's files. Add a healthy-DB foreign-pair case to preserve the existing 404 behavior.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `BE-034` evidence block
 - Exact file and line: `backend/src/modules/lifecycle/routes.ts:503-537`; `backend/src/lib/msu-fetch.ts:215-239`
@@ -864,9 +771,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The route contract calls the operation asynchronous but returns the job completion promise instead of a job-accepted snapshot and a separately pollable durable job identity.
 - Recommended fix: Return immediately with a durable job ID and initial snapshot, persist progress/terminal state, and make polling/retry independent of the initiating request. Preserve the existing two-fetch concurrency limit.
 - Regression test strategy: Use a delayed fake downloader and assert the initiating request returns an accepted snapshot before completion, the status route reports downloading/ready/error, and a timeout or client disconnect does not lose the job.
-- Lane source links: [2026-09-24-backend.md](2026-09-24-backend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-001` evidence block
 - Exact file and line: `frontend/app/findings/page.tsx:596-611, 1864-1869`; `frontend/components/evidence-diff.tsx:64-72, 121-138`; backend evidence contract `backend/src/modules/report/evidence.ts:97-111` and `backend/src/modules/report/routes.ts:672-690`.
@@ -888,9 +792,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Action eligibility is duplicated in route components and is based on role/package shape rather than one lifecycle/task-state predicate. The server’s non-bulk create path does not provide the same closed-status guard as the bulk path.
 - Recommended fix: Define one shared `canCreateRemediationForFinding` predicate using the canonical status vocabulary and live task state. Hide or disable the action with an explicit reason for settled/operator-closed rows, and add a defense-in-depth status/ownership check to the single-task backend create route.
 - Regression test strategy: Table-driven UI tests for `open`, `triaged`, `in_progress`, `failed`, `verified`, `verified_fixed`, `dismissed`, `false_positive`, and `risk_accepted`; assert only actionable states render/enable Remediate. Add a backend/API regression proving a single-task create for a closed finding is refused.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `368e814` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `368e814`; the row's Verification cell records the revert-proof.
 
 #### `FE-003` evidence block
 - Exact file and line: `frontend/app/devices/[id]/page.tsx:407-425, 578-590, 1385-1410`; backend rollback pre-state guard `backend/src/modules/remediation/routes.ts:2385-2407`.
@@ -900,7 +801,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The device page models rollback as a page-level action rather than a target-specific task operation.
 - Recommended fix: Require an explicit task selection when more than one rollbackable task exists; show action, package/CVE, status, and task ID in the confirmation. Default only when exactly one target is eligible, and pass/display the selected ID in the request/audit feedback.
 - Regression test strategy: Render a device with two success tasks and two non-success tasks; assert no default target is used, selection is required, and the chosen ID is sent. Add a negative test for a task without a rollback pre-state.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
 - Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
 - Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
@@ -912,9 +812,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The page conflates optimistic UI state with persisted state and has no pending snapshot/rollback contract.
 - Recommended fix: Keep the last server value, snapshot it before mutation, disable repeat presses while pending, and restore the snapshot plus authoritative reload on failure. Use a typed mutation result rather than a fire-and-forget helper.
 - Regression test strategy: Mock each settings PUT to return 500/403/network failure and assert the chip/switch returns to the prior value, the error is danger-styled, and a subsequent reload uses server truth. Add a success test that reconciles to the server response.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-005` evidence block
 - Exact file and line: `frontend/app/eol/page.tsx:268-304`; backend default page contract `backend/src/modules/vuln/routes.ts:200-216`.
@@ -924,9 +821,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The export derives an aggregate from a bounded list endpoint instead of a server aggregate or a complete paginated walk.
 - Recommended fix: Add a tenant-scoped server-side KEV-per-device aggregate for the export, or page until exhausted and show an explicit cap/truncation marker if the API cannot provide exact totals. Never label a partial count as an exact audit field.
 - Regression test strategy: Seed more than 500 findings with KEV rows on multiple devices, export through the endpoint/UI adapter, and assert every device’s count is exact. Add a fallback test proving truncation is never silent.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `FE-006` evidence block
 - Exact file and line: `frontend/app/findings/page.tsx:987-1061`; `frontend/app/remediations/page.tsx:637-663`; `frontend/app/devices/[id]/page.tsx:1041-1057`.
@@ -936,9 +830,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The layout assumes the tab list can shrink/wrap like ordinary flex content even though each tab has `whitespace-nowrap` and the parent does not provide overflow semantics.
 - Recommended fix: Put tab lists in an accessible horizontal-scroll region with visible focusable overflow affordance, or use a compact responsive select/wrap layout. Keep all statuses keyboard reachable and expose the selected state in the URL.
 - Regression test strategy: Add a Playwright viewport matrix at 390/768/1440 that measures each tab’s bounding box, scrolls/opens the list, and asserts every status is reachable by keyboard and pointer without body-level horizontal overflow.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-007` evidence block
 - Exact file and line: `frontend/app/eol/page.tsx:446-532`, especially header `:449-481`, exception/request cell `:514-529`, and final Findings cell `:531`.
@@ -948,9 +839,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Row rendering grew a second action without updating the header/cell contract.
 - Recommended fix: Add a distinct `Findings` header/column, or combine the actions under one explicitly labelled `Actions` cell. Keep the request button and findings link in separate, named cells if both are required.
 - Regression test strategy: Assert header count/labels match body cell semantics, and run an accessibility/table snapshot at desktop and mobile widths. Verify each link’s accessible name includes the host and action.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-008` evidence block
 - Exact file and line: `frontend/app/posture/page.tsx:68-170, 318-334, 336-387, 465-504`.
@@ -960,9 +848,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Loading, success, and error are represented by the same array/message shape rather than a discriminated request state; action messages do not carry a status.
 - Recommended fix: Add explicit loading/error/empty branches, preserve last-known data during refresh, and classify action messages as success/warning/danger at the call site or through a typed message object.
 - Regression test strategy: Mock delayed posture responses and assert skeleton/loading is shown before empty text; mock each action failure and assert a danger alert plus retained state. Add a refresh test proving cached rows remain visible.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-009` evidence block
 - Exact file and line: `frontend/app/posture/page.tsx:344-369` (and the skipped-host variant `:370-383`).
@@ -972,9 +857,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A card-level link and an action-level button were combined without a sibling action region or a single composite control contract.
 - Recommended fix: Make the card a non-interactive container with a separately labelled “Open device” link, or make the whole card a link and move the action outside it. Use one focusable control per action.
 - Regression test strategy: Add a DOM/axe regression asserting no interactive element is nested inside another, plus a Playwright keyboard test for Tab/Enter on the card link and action button independently.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-010` evidence block
 - Exact file and line: Representative instances: `frontend/app/findings/page.tsx:1403-1412, 1444-1452`; `frontend/app/settings/page.tsx:26-39, 683-705`; `frontend/app/posture/page.tsx:356-366`; `frontend/app/devices/[id]/page.tsx:527-539, 695-700`.
@@ -984,9 +866,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Tooltip trigger composition is being added as an extra interactive wrapper instead of using the installed HeroUI v3 trigger contract on the single interactive element.
 - Recommended fix: Use one focusable trigger per action, following the HeroUI v3 compound-component/accessibility pattern. Put the tooltip on the actual button/link or use a non-interactive focusable explanation only where the child is truly disabled; give every trigger a stable accessible name.
 - Regression test strategy: Add an accessibility-tree test for representative enabled, disabled, icon-only, and tooltip-wrapped actions. Assert exactly one named button/link per action and that keyboard focus opens the explanation.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-011` evidence block
 - Exact file and line: `frontend/app/findings/page.tsx:811-824, 397-460`.
@@ -996,9 +875,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: UI scroll preservation was treated as search throttling; there is no separate input/submitted-query state or debounce interval.
 - Recommended fix: Maintain a draft input and a debounced submitted query, or use the shared 350 ms pattern already used by `/devices`; cancel/ignore superseded work before starting a new fill.
 - Regression test strategy: Use fake timers and a mocked `fetchApi` to assert a burst of keystrokes produces one request after the debounce and only the final query is painted. Add a slow-response generation test.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-012` evidence block
 - Exact file and line: `frontend/app/findings/page.tsx:344-364, 891-912, 1063-1080`.
@@ -1008,9 +884,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Two controls independently own the same lower-bound query parameter with last-write-wins behavior.
 - Recommended fix: Define one combined predicate (for example, use the stricter lower bound and retain the upper severity bound), or make severity and risk minimum mutually exclusive with an explicit reset. Display the effective range.
 - Regression test strategy: Unit-test the URL builder for slider values combined with each severity, and assert the request contains the intended intersection and the UI exposes that effective range.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-013` evidence block
 - Exact file and line: `frontend/app/findings/page.tsx:471-486`; `frontend/app/eol/page.tsx:128-133, 336-338`; `frontend/app/remediations/page.tsx:89-97`.
@@ -1020,9 +893,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: URL-to-state readers are one-way, presence-only patches rather than a complete parser that replaces the current filter state on every query transition.
 - Recommended fix: Parse the complete supported query set on every `useSearchParams` transition, explicitly resetting omitted parameters. Use the same `QueryReader` pattern for remediations and keep the URL synchronized with user changes.
 - Regression test strategy: Add router-transition tests for filtered URL → bare URL and for two remediation status links without unmount. Assert controls, request parameters, and selected tab all match the current URL.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-014` evidence block
 - Exact file and line: `frontend/app/audit/page.tsx:187-209, 223-262, 508-513`; backend cap/pagination contract `backend/src/modules/audit/routes.ts:333-397`.
@@ -1032,8 +902,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The page adopted client-side filtering/pagination without carrying the server’s total/offset contract or a truncation indicator.
 - Recommended fix: Implement server-side action/target/date/search paging, preserve `total`, send offsets, and visibly state “showing 500 of N” when any client-side fallback remains. Keep window-scoped chain wording aligned with the returned page.
 - Regression test strategy: Mock 501+ events with a server `total`; assert the UI shows the true total or a truncation notice, searches beyond row 500 through the server, and never labels a partial window as complete.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
 - Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-015` evidence block
@@ -1044,9 +912,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The humanizer normalizes DOW 7, while the grid and occurrence walker do not share that normalization.
 - Recommended fix: Normalize cron DOW once in the parser (`7 → 0`) and use the normalized value everywhere. Reject unsupported list/range/step forms explicitly rather than silently parsing them as a single number.
 - Regression test strategy: Extract/export the parser/occurrence helper and test `0 2 * * 7` in a non-UTC timezone, Sunday grid placement, blackout skipping, and four returned occurrences. Add a malformed-cron test.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-016` evidence block
 - Exact file and line: `frontend/app/settings/page.tsx:16-42, 399-407, 418-455`; backend settings write gate `backend/src/modules/settings/routes.ts:69-103`.
@@ -1056,9 +921,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Permission gating was applied to some toggles but not all writes in the same settings section.
 - Recommended fix: Derive a per-setting capability and apply it to the control, explanatory text, and tooltip. Keep a separate backend authorization check, but do not rely on a 403 as the UI’s normal disabled-state implementation.
 - Regression test strategy: Render Settings as Operator, TenantAdmin, and SuperAdmin; assert every settings write control is disabled with a reason for the first two and enabled only for SuperAdmin. Mock the PUT and verify no request is issued when disabled.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-017` evidence block
 - Exact file and line: `frontend/app/policies/page.tsx:93-96, 173-187, 336-343`; frontend permission map `frontend/components/rbac.tsx:26-36`; backend delete contract `backend/src/modules/policy/routes.ts:130-145`.
@@ -1068,9 +930,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The page contains a second, stale role policy instead of using the shared permission map/backend contract.
 - Recommended fix: Remove the stale SuperAdmin-only branch, rely on `canDelete`, and make the confirmation copy reflect the API’s Operator+ contract. Add a tenant-scope regression for non-SuperAdmin deletion.
 - Regression test strategy: Role-matrix test for create/toggle/delete actions and confirmation text; mock a successful Operator delete and assert the row refreshes. Assert Viewer/Auditor remain blocked.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-018` evidence block
 - Exact file and line: `frontend/components/toast.tsx:24-45`; example callers `frontend/app/users/page.tsx:120-124, 289`, `frontend/app/findings/page.tsx:322-334, 727-743`, and `frontend/app/remediations/page.tsx:403-449`.
@@ -1080,9 +939,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Error semantics are inferred from a brittle English substring list instead of being carried as a typed status at the call site.
 - Recommended fix: Require an explicit status for action results, or centralize a typed `toastFromError` adapter and test the complete error vocabulary. Do not treat arbitrary prose as a security-relevant status signal.
 - Regression test strategy: Unit-test `PopupToast` with `Couldn’t`, `Cannot`, `Permission denied`, HTTP status text, and positive messages. Assert danger styling, assertive live behavior, and the longer TTL for all failure cases.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-019` evidence block
 - Exact file and line: `frontend/components/api.ts:92-112`; representative callers `frontend/app/users/page.tsx:98-108`, `frontend/app/integrations/page.tsx:119-129`, and `frontend/app/eol/page.tsx:142-151`.
@@ -1092,9 +948,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The central client collapses “valid JSON object,” “no content,” and “invalid body” into one fulfilled value while the route layer has no response schema boundary.
 - Recommended fix: Make JSON parsing failure reject with a typed API error, and expose an explicit `fetchNoContent`/raw response path for endpoints that legitimately return 204. Validate the minimum response shape at each route boundary.
 - Regression test strategy: Add `fetchApi` tests for 200 empty body, invalid JSON, 204, and valid JSON. Add route tests proving malformed users/integration responses produce an explicit error rather than false empty state.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-020` evidence block
 - Exact file and line: `frontend/app/integrations/page.tsx:119-129, 190-210, 225-261`.
@@ -1104,9 +957,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The control’s visibility is coupled to optional test data even though the action has a valid no-data fallback.
 - Recommended fix: Always render the CEF test control; show a picker only when findings exist and otherwise show the explicit synthetic-probe option. Add a loading/error state independent of the optional picker.
 - Regression test strategy: Render with `openFindings=[]`, a fetch failure, and a populated list. Assert the synthetic dispatch button remains available and sends the labeled `synthetic:true` payload only in the empty case.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-021` evidence block
 - Exact file and line: `frontend/app/reports/page.tsx:107-185, 489-510`; backend `backend/src/modules/report/routes.ts:613-645, 736-763`.
@@ -1116,9 +966,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Export UI treats backend scope/role requirements as universal and has no device-selection contract.
 - Recommended fix: Gate controls by the canonical role map and add a tenant-scoped device selector for bundle verification, or clearly make bundle download SuperAdmin-only. Validate response/content type before exposing success.
 - Regression test strategy: Role-matrix tests for CSV and bundle controls; mock a non-SuperAdmin bundle request without `deviceId` and assert the UI is either gated or sends the selected tenant-owned device ID. Assert foreign/unknown device IDs are not offered.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `FE-022` evidence block
 - Exact file and line: `frontend/app/reports/page.tsx:61-105, 263-302, 409-475`; backend `backend/src/modules/report/routes.ts:146-150, 508-530, 548-597`.
@@ -1128,9 +975,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The period control is wired to a request parameter whose summary implementation does not filter by that parameter, and the UI does not distinguish all-time summary from period-specific compliance.
 - Recommended fix: Either implement period-consistent filtering/aggregation across summary, compliance, and trends, or relabel the controls as all-time and expose period-specific metrics separately. Add a contract test that compares seeded before/after-cutoff data.
 - Regression test strategy: Seed findings/tasks on both sides of each cutoff, call 7d/30d/90d endpoints, and assert every period-labelled metric changes as documented. Add a frontend test that does not allow a period label without a period-specific response contract.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-023` evidence block
 - Exact file and line: `frontend/app/remediations/page.tsx:206-254, 319-345, 638-660`.
@@ -1140,9 +984,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The All count is coupled to the active page window rather than the server total/count aggregate.
 - Recommended fix: Use `serverTotal` for All (or add an exact All count to `/remediations/counts`) and keep the count independent of the current page.
 - Regression test strategy: Mock more than one page of tasks and assert the All badge remains the exact server total while the row pager still shows the page window.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `FE-024` evidence block
 - Exact file and line: `frontend/app/devices/[id]/page.tsx:786-799`; contrast with `frontend/app/posture/page.tsx:344-366`; backend posture route `backend/src/modules/posture/routes.ts:123-153` and global write gate `backend/src/main.ts:505-509`.
@@ -1152,9 +993,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The same action has different role contracts on two surfaces, and the device page does not consume the shared posture capability gate.
 - Recommended fix: Use the same `canAct` predicate as Posture, render a disabled/reason state for read-only roles, and add an explicit backend role requirement/documentation if the audit request is intended to be Operator+.
 - Regression test strategy: Render device detail as Viewer, Auditor, Analyst, and Operator; assert the control is absent/disabled with a reason for read-only roles and enabled only for the intended write tier. Mock the 403 path to verify no repeated request is generated by a disabled control.
-- Lane source links: [2026-09-24-frontend.md](2026-09-24-frontend.md)
-- Fix commit: `031f6df` (see the queue index row for the full rationale and the revert-proof).
-- Verification: RESOLVED. The `verified-lane-static` / focused-test basis recorded above is the point-in-time proof that the defect was real, and it is retained deliberately; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `031f6df`; the row's Verification cell records the revert-proof.
 
 #### `WK-002` evidence block
 - Exact file and line: `backend/src/worker/ingest-queue.ts:223-240,285-287,353-374,400-405`; `backend/src/worker/ingest-queue.ts:243-265`.
@@ -1165,8 +1003,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Add a durable `processingAt`/owner lease, a bounded execution timeout, heartbeat/renewal, and an atomic stale-lease reaper. On shutdown, stop claiming new work and either drain or requeue active jobs.
 - Regression test strategy: Use a fake pipeline that never settles, advance a fake clock past the lease, run the reaper, and assert the job is reclaimed or dead-lettered and a later job drains. Add a stop/restart test proving old active promises cannot overlap new claims.
 - Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-003` evidence block
 - Exact file and line: `backend/src/worker/ingest-queue.ts:297-301,184-193,199-218,243-280`.
@@ -1176,9 +1012,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The payload file and journal are not one atomic state transition, and the reader ignores rotated journals despite comments claiming the journal keeps history.
 - Recommended fix: Append/fsync the terminal journal record before deleting the payload, use an atomic state/rename protocol, and read/merge rotated journals (or maintain a durable terminal index) for status/replay.
 - Regression test strategy: Add a crash-point test after payload unlink but before journal append and assert replay reports the actual terminal state without reprocessing. Add a rotation test that writes a terminal entry, rotates the journal, and asserts `GET /devices/ingest/:jobId` still returns the terminal status.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-004` evidence block
 - Exact file and line: `backend/src/worker/auto-dispatch.ts:91-106`; terminal gate responses are produced at `backend/src/modules/remediation/routes.ts:1766-1772` and `backend/src/modules/remediation/routes.ts:1798-1806`.
@@ -1188,9 +1021,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Check/core-decision and worker state transition are separate, and the terminal branch uses an unconditional primary-key update.
 - Recommended fix: Replace the primary-key update with `updateMany({where:{id, status:'scheduled'}, ...})`; run breaker/finding/audit side effects only when count is 1, and re-read on count 0.
 - Regression test strategy: Add a test seam between the core response and worker update, dispatch the task manually in the seam, then assert the row remains `dispatched`, no `needs_attention` event is written, and the finding is not reopened.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-005` evidence block
 - Exact file and line: `backend/src/worker/auto-dispatch.ts:42-56,120-142,344-367`.
@@ -1200,9 +1030,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Error classification is incomplete and the “leave for next tick” branch has no attempt ceiling, backoff, or terminal observability.
 - Recommended fix: Classify 5xx/core exceptions as retryable with persisted attempt count and exponential backoff; distinguish deterministic validation/unknown errors as terminal/dead-letter, and emit a durable worker failure/needs-attention event.
 - Regression test strategy: Mock `dispatchTaskCore` to throw, run the worker with a fake clock, and assert bounded retries, a terminal/dead state after the cap, a durable error code, and that a later valid task still drains.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-006` evidence block
 - Exact file and line: `backend/src/worker/auto-dispatch.ts:304-333`, especially `backend/src/worker/auto-dispatch.ts:325-328`.
@@ -1212,9 +1039,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Orphan detection and demotion are not one compare-and-set operation, and a live task can appear between the two database calls.
 - Recommended fix: Use a transaction/serializable claim or a conditional update that atomically requires the current promoted status and zero live tasks; retry/re-read when the live-task count changes.
 - Regression test strategy: Add a hook between count and update, create a scheduled task in the hook, and assert reconciliation does not demote the finding and reports a conflict/retry rather than success.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-007` evidence block
 - Exact file and line: `backend/src/worker/task-timeouts.ts:154-184,197-210`; retry dispatch can occur through `backend/src/worker/auto-dispatch.ts:83-87` and `backend/src/modules/remediation/routes.ts:2004-2028`.
@@ -1224,9 +1048,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The retry relationship and the finding state transition are not atomically linked, and post-commit side effects are not revalidated against the newly created task.
 - Recommended fix: Establish the finding/retry invariant in one transaction, or re-read the live retry before demoting and use a conditional update that requires no live retry. Treat the old task and retry as one lifecycle unit.
 - Regression test strategy: Add a post-transaction hook, dispatch the retry before allowing timeout side effects, and assert the finding remains `in_progress`; add a crash-point test that verifies the boot reconciliation restores the invariant.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-008` evidence block
 - Exact file and line: `backend/src/modules/inventory/routes.ts:235-250,311-327`; `backend/src/worker/auto-dispatch.ts:269-290`; `backend/prisma/schema.sqlite.prisma:254-283` and `backend/prisma/schema.prisma:254-282` show indexes but no unique task key.
@@ -1236,9 +1057,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Application-level deduplication is used where a durable idempotency/claim key is required.
 - Recommended fix: Add a durable task idempotency key/unique constraint for the intended device/action/package/CVE scope, claim it transactionally, and handle the unique violation as the existing-task path. Preserve separate human retry tasks deliberately.
 - Regression test strategy: Run two `maybeAutoRemediate()` calls and two backlog-sweep processes behind a barrier against one finding; assert exactly one task is created and all callers converge on its ID. Add a multi-replica test using the same test database.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-009` evidence block
 - Exact file and line: `backend/src/worker/auto-dispatch.ts:156-215`, especially `backend/src/worker/auto-dispatch.ts:202-215`.
@@ -1248,9 +1066,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Offset pagination was used for a mutable, non-unique sort instead of a keyset cursor or durable candidate IDs.
 - Recommended fix: Use a stable `(riskScore,id)` keyset cursor with a persisted rotation boundary, or materialize candidate IDs and process them with an explicit visited set. Record skipped/blocked counts per run.
 - Regression test strategy: Insert/update/delete blocker rows between successive sweep ticks and assert every eligible fixture is eventually evaluated exactly once; add a test with more than `SWEEP_WINDOW` blockers and concurrent inserts.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-010` evidence block
 - Exact file and line: `backend/src/worker/scan-scheduler.ts:148-164,213-225`; `backend/prisma/schema.sqlite.prisma:241-252` and the PostgreSQL counterpart have no unique open-scan-per-device constraint.
@@ -1260,9 +1075,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The code uses an eventually consistent cleanup step as a substitute for an atomic one-inflight invariant.
 - Recommended fix: Claim a per-device scan slot transactionally (for example, a device scan lease/unique active marker), then create the row under that claim; make cleanup idempotent and audit the winner.
 - Regression test strategy: Run two scheduler calls with a barrier after each `count`; assert two rows can be observed before cleanup, exactly one remains after successful cleanup, and a heartbeat can collect a row before the loser cleanup without that delivered row being deleted.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-011` evidence block
 - Exact file and line: `backend/src/worker/scan-watchdog.ts:45-72`; `backend/src/modules/inventory/routes.ts:1619-1629`.
@@ -1272,9 +1084,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Inventory completion is a read-then-unconditional-write path rather than a conditional state transition.
 - Recommended fix: Change inventory completion to `updateMany` constrained by the still-live status and ideally the scan/cycle identifier; emit completion only when count is 1. Define which late report is allowed to reopen a failed cycle rather than silently overwriting it.
 - Regression test strategy: Add a test hook between inventory's `findMany` and update, run the watchdog in the hook, and assert the scan remains failed. Add the reverse ordering and assert exactly one terminal transition/audit wins.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-012` evidence block
 - Exact file and line: `backend/src/worker/offline-bundle-gc.ts:95-132,135-181`; `backend/src/modules/remediation/routes.ts:3050-3053,3179-3182` (resolver returns params and creates no task); `backend/src/modules/remediation/routes.ts:846-883,932-958` (later `POST /remediations` validates params and creates the task).
@@ -1284,9 +1093,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A point-in-time reference set is treated as a deletion lock across a resolver-return/GC/create handoff that has no durable ownership.
 - Recommended fix: Coordinate resolver return, GC, and later task creation with a bundle lease or atomic publish/delete protocol, add a grace period, and recheck the reference/active-fetch state immediately before deletion. Use atomic rename/tombstones rather than recursive deletion of a live directory.
 - Regression test strategy: Use a temporary bundle and mocked reference loader with no live task, call fallback-resolve and retain its returned params, run GC before task creation, then submit the later `POST /remediations`; assert the bundle is retained or task creation is blocked until GC completes. Add an active-download interleaving test.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-013` evidence block
 - Exact file and line: `backend/src/modules/posture/routes.ts:844-887,889-910`; result CAS is at `backend/src/modules/posture/routes.ts:752-770`; reject CAS is at `backend/src/modules/posture/routes.ts:418-429`.
@@ -1296,9 +1102,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A stale retry/recovery decision is not compare-and-set against the current row state.
 - Recommended fix: Claim with `updateMany({where:{id,status:'dispatched',updatedAt:{lte:snapshot}}})`; increment attempts transactionally and emit redelivery/exhaustion audit only for count 1. Apply the same CAS to requested audit expiry.
 - Regression test strategy: Add hooks after candidate read, land a successful/failed result and a reject separately, then run the sweeper and assert the later state/audit wins and no duplicate command is emitted.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-014` evidence block
 - Exact file and line: `backend/src/worker/posture-sweep.ts:18-23,23-97,100-118`.
@@ -1308,9 +1111,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Daily scheduling is treated as an implicit singleton, and per-stage failure is not represented in a durable outcome.
 - Recommended fix: Add a cross-process daily lease/overlap guard, persist start/end/status and per-stage counts, and make partial failures explicit. Coordinate the stuck and retention stages with the CAS/transaction fixes above.
 - Regression test strategy: Hold the first daily pass at a test hook, invoke a second pass, and assert only one owns the run. Inject a retention-stage error and assert the result/status reports failure rather than zeros.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-015` evidence block
 - Exact file and line: `backend/src/modules/posture/routes.ts:850-867,890-903`.
@@ -1320,9 +1120,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Offset paging over mutable status timestamps is treated as stable traversal.
 - Recommended fix: Use a keyset `(updatedAt,id)` cursor and claim rows with CAS, or persist a run ID/visited set. Add a bounded retry for rows moved during traversal.
 - Regression test strategy: Seed 401 stale rows, update a row between page reads, and assert every still-stale row is processed or explicitly reported as deferred; add a tie-timestamp test for stable ID ordering.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-016` evidence block
 - Exact file and line: `backend/src/worker/slaChecker.ts:25-59,68-124,126-151,161-167`.
@@ -1332,9 +1129,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Timer ownership and notification volume are not bounded independently of query page size.
 - Recommended fix: Add a module/distributed in-flight guard, durable alert/idempotency state or cooldown, stream/partition notifications, and chunk the EOL reference query. Expose skipped/failed counts.
 - Regression test strategy: Use a short interval and a deliberately slow dispatcher to prove overlapping calls collapse to one pass; add a large-overdue fixture and assert bounded memory/query batches while retaining complete coverage.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-017` evidence block
 - Exact file and line: `backend/src/worker/epss-refresh.ts:10,28-61,101-109`; cache behavior is in `backend/src/modules/intel/epss.ts:53-69,112-133`.
@@ -1344,9 +1138,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Configuration parsing, per-item failure scheduling, and cache access are not bounded or made durable.
 - Recommended fix: Make `off` take precedence, clamp/reject invalid batch sizes, persist a per-CVE next-attempt/backoff or failure cursor, and use a batch/cache strategy that does not rewrite the full file per item.
 - Regression test strategy: Set both `EPSS_REFRESH=off` and an interval and assert no timer; test 0/negative/oversized batch values; inject a persistent update failure and assert the row receives backoff and a later valid CVE is processed.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-018` evidence block
 - Exact file and line: `backend/src/worker/msrc-refresh.ts:22-57,71-100,114-128`; `backend/prisma/schema.sqlite.prisma:285-295` and PostgreSQL counterpart define indexes but no unique `(vulnerabilityId,source,pkg,fixedVersion)` key.
@@ -1356,9 +1147,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: In-memory exclusion is used as a multi-process singleton and duplicate detector.
 - Recommended fix: Add a durable mapping uniqueness constraint plus `upsert`, or claim a pending CVE with a database lease before external work. Emit per-CVE failure/backoff state and make duplicate writes benign/idempotent.
 - Regression test strategy: Run two refresh calls with a barrier between lookup and insert and assert one mapping row/one external call. Add a multi-process test using the same test database and a negative-cache race case.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-019` evidence block
 - Exact file and line: `backend/src/worker/msrc-refresh.ts:53-60,71-103`.
@@ -1368,9 +1156,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Poison filtering is not converted into a durable terminal/quarantined state, and selection is not cursor-based past invalid records.
 - Recommended fix: Validate/quarantine invalid records before slicing, persist a terminal `invalid-source` marker or error, and expose it in worker status/audit. Continue with valid rows in the same run where safe.
 - Regression test strategy: Seed one invalid and one valid `*` Patch with `limit:1`, run refresh, and assert the valid CVE is queried and the invalid row has an observable terminal reason rather than recurring silently.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-020` evidence block
 - Exact file and line: `backend/src/worker/lifecycle-feed.ts:249-265,306-329`.
@@ -1380,9 +1165,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Aggregate success is treated as whole-feed health; error accounting is not durable or complete.
 - Recommended fix: Persist per-product success/failure and a `degraded/error` aggregate when any required product fails; include failed count and last error in status/detail, and use a transaction or compare-and-set for the three status keys.
 - Regression test strategy: Mock one product failure and one success, then assert status is not plain `ok`, detail includes the failed product/count, and old rows remain. Add a cycle-write failure case.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-021` evidence block
 - Exact file and line: `backend/src/worker/lifecycle-feed.ts:249-316,367-375`; indirect import is `backend/src/modules/lifecycle/routes.ts:17`.
@@ -1392,9 +1174,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Import-side-effect scheduling is treated as singleton ownership without a distributed lease.
 - Recommended fix: Use a database/advisory lease for the timer-owned feed and persist a run ID with started/completed status. Allow read-only consumers to see the last successful run while a new run is active.
 - Regression test strategy: Invoke two timer-equivalent refreshes concurrently with a barrier and assert one lease owner/one external fetch sequence; add a slow-feed timer overlap test.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-022` evidence block
 - Exact file and line: `backend/src/worker/command-bus.ts:39-50,59-77`; NATS behavior is `backend/src/lib/nats.ts:71-84,92-99,109-139`.
@@ -1404,9 +1183,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Transport readiness, delivery acknowledgement, and subscription recovery are not represented; optional NATS is treated as a successful fire-and-forget path.
 - Recommended fix: Keep the local push as a safety path, await a readiness/connected state before treating NATS as authoritative, use durable/acknowledged subjects where required, and reconnect/resubscribe with backoff. Expose transport readiness in health/metrics.
 - Regression test strategy: Mock a NATS client whose `publish()` returns before a subscriber exists, call `publishCommand()` during bootstrap, and assert the local waiter still receives the command; terminate the subscription and assert automatic resubscription/recovery.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-023` evidence block
 - Exact file and line: `backend/src/worker/trivy-release.ts:127-140,166-186,257-274,280-291` (as filed, against the pre-P2-Task-23 revision).
@@ -1416,7 +1192,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Two independent asynchronous operations share mutable files and an executable with no ownership protocol.
 - Recommended fix: Serialize the whole watcher tick under a cross-process lock, stage every asset in a versioned temp directory, verify it, and atomically publish a complete mirror. Abort/clean temp files on shutdown and retry the next tick.
 - Regression test strategy: Mock slow engine and DB child operations, start two ticks/replicas, and assert no concurrent writes and only the last complete version is published. Inject a mid-sync failure and assert the prior complete mirror remains usable.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
 - Fix commit: `fix(worker): one owner at a time for the trivy mirror`
 - Verification: mutation-proven gate `backend/src/worker/trivy-mirror-ownership.test.ts`; decision `docs/decisions/2026-09-27-trivy-mirror-ownership.md`.
 - **Resolution, and the part the filed text had wrong.** The filed evidence described the engine sync and the DB sync as writing "the executable, DB archive, and metadata" against "the same archive" — adjacent writers, not the same writer. Measured against the shipped code, they are the SAME WRITER: `runMirrorSync` ends by calling `refreshDbSeed`, so `syncTrivyMirror` writes `<mirror>/.staging-db/`, `<mirror>/.staging-db/trivy-db.tar.gz` and `<mirror>/trivy-db.tar.gz` — byte-for-byte the three paths `syncTrivyDbIfStale` writes. The engine's ARTIFACT writes (`.staging-engine/*`, three binaries, `trivy-meta.json`) are genuinely disjoint, which is measured in the gate and is why the ownership claim is coarse on purpose: `makeStagingDir` opens by `rmSync`-ing the whole staging root, so distinct write paths do not imply non-interference. The two pre-existing single-flight guards (`dbInFlight`, `mirrorInFlight`) could not have caught this, because each guards its own ENTRYPOINT and the two entrypoints share a writer.
@@ -1433,9 +1208,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Child-process completion is treated as success without checking exit status, output, freshness, or archive validity.
 - Recommended fix: Reject nonzero/timeout results, write archives to temp files, verify size/hash and mtime, atomically rename, and emit `trivy.db_sync_failed` with backoff.
 - Regression test strategy: Mock `execFile` to invoke its callback with an error while an old cache exists and assert `{ok:false}`, no success audit, and no replacement archive. Repeat for tar failure and timeout.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-025` evidence block
 - Exact file and line: `backend/src/worker/trivy-release.ts:200-231,257-274`; the staged `trivy-windows-amd64.exe` is subsequently executed at `backend/src/worker/trivy-release.ts:258-262`.
@@ -1445,9 +1217,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The worker's comment says “verify, stage,” but the implementation verifies transport status only and has no trusted digest source.
 - Recommended fix: Fetch a signed/checksum manifest from a pinned trusted source, verify every archive/binary before extraction, restrict redirects/hosts, and atomically publish only verified assets. Treat verification failure as a hard worker error.
 - Regression test strategy: Mock a release asset with a valid HTTP response but altered bytes and assert no extraction, no metadata update, and no execution. Add redirect-to-untrusted-host and valid-checksum success cases.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `WK-026` evidence block
 - Exact file and line: `backend/src/main.ts:634-652`; representative timer registrations are `backend/src/worker/task-timeouts.ts:229-232`, `backend/src/worker/auto-dispatch.ts:346-367`, `backend/src/worker/scan-scheduler.ts:239-243`, `backend/src/worker/scan-watchdog.ts:101-104`, `backend/src/worker/epss-refresh.ts:105-109`, `backend/src/worker/posture-sweep.ts:115-118`, `backend/src/worker/offline-bundle-gc.ts:186-189`, `backend/src/worker/lifecycle-feed.ts:367-375`, and `backend/src/worker/ingest-queue.ts:383-405`.
@@ -1457,9 +1226,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Worker lifecycle is decentralized module side effects rather than an application-owned dependency with coordinated shutdown.
 - Recommended fix: Register worker handles and expose `stop/drain` functions; stop new claims, await bounded in-flight work, release/requeue leases, clear timers/subscriptions, then disconnect Prisma. Make shutdown idempotent and bounded separately from HTTP close.
 - Regression test strategy: Start each worker with a controllable in-flight operation, invoke the shutdown coordinator, assert no new claims, active work drains or is requeued, timers are cleared, and Prisma disconnect occurs last. Add a force-timeout test that verifies restart replay recovers every claimed job.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `WK-027` evidence block
 - Exact file and line: `backend/src/worker/ingest-queue.ts:325-350,353-374,383-405`.
@@ -1469,9 +1235,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The implementation assumes a single backend process even though the repository documents HA/N-replica operation and the campaign scope includes singleton ownership.
 - Recommended fix: Use an atomic filesystem claim/lease suitable for the deployment, or move job ownership to a database queue with compare-and-set; retain the in-process Set only as a fast local optimization. Document/enforce the supported topology if single-process is intentional.
 - Regression test strategy: Run two isolated worker module instances against one temporary queue directory and a shared test database, pause one after reading `pending`, and assert only one processes the device/job. Repeat with a crash/lease-expiry case.
-- Lane source links: [2026-09-24-workers.md](2026-09-24-workers.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `AG-001` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:892-930,2059-2069`; `backend/src/modules/inventory/routes.ts:2073-2092`; `agent/supervisor/main.go:1497-1513,4665-4688,2695-2723`; `agent/supervisor/packages.go:113-142`.
@@ -1493,7 +1256,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Dry-run is a persistence/UI concern rather than a signed command-protocol invariant, and the alternate AWX adapter is the only consumer that receives it.
 - Recommended fix: Include a signed `dryRun` field in the canonical envelope, branch before any provisioning or mutation, return a distinct simulated result, and make every adapter derive behavior from the signed field.
 - Regression test strategy: Go should use a fake executor seam for one dry-run per mutating family and assert no external command, download, service call, or file mutation occurs. The server should prove a malicious parameter named `dryRun:false` cannot override the signed envelope and that retry/rollback preserve the simulated result.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
 - Fix commit: `8028054` (see the queue index row for the full rationale and the revert-proof).
 - Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `8028054`; the row's Verification cell records the revert-proof.
 
@@ -1505,7 +1267,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Device authentication and result attestation are conflated; the server acts as a notary for unverified result bytes rather than requiring a device-held signing key or command-bound proof.
 - Recommended fix: Require a device-held result-signing key or cryptographically bound certificate proof bound to a server-issued command nonce, task, device, and action; verify it before terminal transition; never sign caller-supplied success as device-attested; retain an `unverified` state.
 - Regression test strategy: Go should produce valid, wrong-key, wrong-task, replayed, and unsigned result proofs. The server should reject a syntactically valid unsigned/forged success from a valid test identity, refuse uninstall deletion, and accept only a valid signed result.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
 - Fix commit: `7f9aecb` (see the queue index row for the full rationale and the revert-proof).
 - Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `7f9aecb`; the row's Verification cell records the revert-proof.
 
@@ -1517,9 +1278,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The code calls the token one-time in comments but implements a short-lived bearer token with no durable replay state.
 - Recommended fix: Persist a hashed `jti`/nonce with tenant, expiry, and consumed state; atomically consume it on first successful enrollment; allow only a bounded idempotent retry tied to the same transaction; alert on replay.
 - Regression test strategy: The server should submit one token sequentially and concurrently and assert one device/certificate issuance, with wrong-tenant, expired, malformed-CSR, and controlled-retry cases. The Go enrollment/identity path should prove a second certificate cannot be accepted under the consumed transaction identity.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-005` evidence block
 - Exact file and line: `backend/src/lib/pki.ts:43-74,130-150`; `agent/supervisor/main.go:4403-4418,4652-4658,4781-4823`.
@@ -1529,9 +1287,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Trust files are treated as disposable caches rather than durable key-lifecycle state; corruption is converted into trust rotation without a coordinated protocol.
 - Recommended fix: Fail startup closed on missing/malformed key material, use atomic fsync/rename and encrypted backups, introduce versioned key IDs and overlap rotation, and require a signed server-key transition.
 - Regression test strategy: The server should reject missing/corrupt CA and signing files rather than regenerate them and prove old/new key overlap behavior. The Go agent should reject an unauthorized key transition, accept a signed authorized transition, and continue using the old key until the new one is durably stored.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-007` evidence block
 - Exact file and line: `agent/supervisor/main.go:302-306,372-445,4646-4658`; `agent/supervisor/failover.go:41-50,152-193,298-325`; `backend/src/lib/net.ts:41-66`; `backend/src/modules/inventory/routes.ts:22-29,2229`; `backend/src/modules/agent/routes.ts:289-307,426-432`.
@@ -1541,7 +1296,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Origin authorization is delegated to URL syntax, redirect policy, and an untrusted server response rather than a pinned origin set; transport confidentiality is not tied to the advertised failover scheme.
 - Recommended fix: Disable redirects by default or allow only exact same-origin redirects; strip identity headers and never reuse a body across origins; accept only operator-configured certificate-pinned HTTPS origins; never advertise HTTP in a TLS pool; authorize server-list updates.
 - Regression test strategy: Go should use a loopback redirect and fake second origin and assert no fingerprint/body leaves the configured origin, including 301/302/307/308 and TLS-to-HTTP cases. The server should assert a TLS deployment never advertises HTTP and that a malicious server list is not persisted.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
 - Fix commit: `33cf0a4` (see the queue index row for the full rationale and the revert-proof).
 - Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `33cf0a4`; the row's Verification cell records the revert-proof.
 
@@ -1565,9 +1319,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
   because it reads as investigated.
 - Recommended fix: Disable public executable fallback in production or require a signed pinned checksum manifest and explicit allow-list; verify before extraction/execution, restrict redirects, cap bytes, and verify final architecture.
 - Regression test strategy: Go should serve altered bytes, a second-origin redirect, an oversized body, and a wrong architecture and assert no execution or persistent tool state. The server should prove a public fallback is either disabled in production or bound to the signed manifest and allow-list.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-010` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:58-76`; `agent/supervisor/main.go:2619-2685,2814-2819,3906-3964,4165-4180,4360-4379`.
@@ -1577,9 +1328,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The action-specific interpolation contract was hardened for patch installation but not repeated for WUA's separately constructed script, even though the caller already has an authorized script-execution capability.
 - Recommended fix: Apply a strict numeric KB grammar to every WUA path and pass a validated value through an argv/environment boundary into a fixed script; never interpolate untrusted text into a double-quoted PowerShell string.
 - Regression test strategy: Go should table-test quotes, `$()`, semicolons, pipes, backticks, empty values, and valid numeric forms and assert malicious forms never reach `exec.Command`; compare the result with the existing `script_run_sandboxed` authorization boundary. The server should reject non-numeric WUA KB values before task creation and preserve a valid numeric fixture.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-011` evidence block
 - Exact file and line: `agent/supervisor/main.go:2619-2685,4165-4180,4350-4379`; `agent/supervisor/agentlog.go:60-90`.
@@ -1589,9 +1337,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Temporary files use predictable shared-directory paths rather than a private no-follow directory, and the low-privilege contract has a privileged fallback.
 - Recommended fix: Create a 0700 agent-owned per-run directory, use random `CreateTemp` names and no-follow/exclusive semantics, fsync/rename atomically, clean up on every exit, and require an explicit low-privilege runner or mark the action unavailable.
 - Regression test strategy: Go should pre-create a predicted file/symlink on disposable Linux and Windows hosts and assert refusal/private creation, concurrent replacement, cleanup, and no-runuser fallback behavior. The server should reject a script task that lacks a supported runner capability instead of dispatching an unsafe fallback.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-012` evidence block
 - Exact file and line: `agent/supervisor/main.go:5303-5320,5410-5432,5435-5487,5828-5868`; `agent/supervisor/managers.go:436-463`; `agent/supervisor/posture.go:157-191`.
@@ -1601,9 +1346,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Transport-size limits are treated as extraction-size limits, and archive publication is not a bounded staging transaction.
 - Recommended fix: Enforce compressed and expanded byte/file/depth limits while streaming, reject suspicious headers, extract into a private staging directory, validate required files/modes, and atomically publish only after complete success.
 - Regression test strategy: Go should generate high-expansion, many-entry, traversal-shaped, and mid-extraction-failure fixtures and assert bounded work, cleanup, and no live-cache replacement. The server should prove manifest/archive size and digest limits are enforced before the agent receives a mirror or bundle.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-013` evidence block
 - Exact file and line: `agent/supervisor/main.go:486-577,2523-2539`; `backend/src/main.ts:102-119`.
@@ -1613,9 +1355,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Resource limiting and evidence retention are applied only at the final JSON boundary, not at command capture.
 - Recommended fix: Stream to a bounded head/tail ring buffer, enforce per-action byte/time budgets, preserve redacted partial evidence on timeout, and quarantine raw output only under strict access/retention controls.
 - Regression test strategy: Go should run helpers that emit beyond the cap and continuously until killed, asserting bounded memory/output, a timeout, and redacted head/tail evidence. The server should accept only bounded structured output and reject or truncate oversized result/evidence fields with a stable diagnosis.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-014` evidence block
 - Exact file and line: `backend/src/modules/remediation/timeouts.ts:8-40`; `backend/src/worker/task-timeouts.ts:70-110,127-170`; `agent/supervisor/main.go:570-577,2234-2282,3843-3905,4208-4306,5586-5615`.
@@ -1625,9 +1364,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Timeouts are duplicated constants rather than one end-to-end budget, and cancellation is not process-tree/lease aware.
 - Recommended fix: Define one per-action budget from download plus execution plus result transport, propagate cancellation/lease state, terminate the complete process tree/job object, and prevent retry until old execution is stopped or a durable lease expires.
 - Regression test strategy: Go should spawn slow grandchildren for every action budget and assert the tree is gone, partial output is retained, and no retry overlaps. The server should compare the shared budget manifest with agent constants, cancel the execution lease before retry creation, and classify timeout/old-process outcomes deterministically.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-015` evidence block
 - Exact file and line: `shared/types.ts:19-29`; `agent/supervisor/main.go:77-88,4661-4688`; `backend/src/modules/remediation/routes.ts:58-68`; `backend/src/modules/inventory/routes.ts:2073-2100`; `backend/src/modules/posture/routes.ts:170-188,670-725`; `frontend/components/format.ts:16-38`.
@@ -1637,9 +1373,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Action names are duplicated in TypeScript, Go, schema, posture, and UI rather than generated from one protocol definition; command collection has no fair claim/ack cursor.
 - Recommended fix: Define one versioned action registry with canonical names/aliases and generate/validate every layer; reject unsupported names before task creation; use a durable ordered claim with delivery acknowledgement and fair cursor; return an explicit unsupported-action result.
 - Regression test strategy: Go should generate a matrix covering every shared, backend, agent, posture, and UI name and assert explicit accept/normalize/reject behavior. The server should reject unsupported names before persistence and prove more than five poison rows cannot starve later valid tasks.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-016` evidence block
 - Exact file and line: `agent/supervisor/main.go:2726-2733,2774-2789,3862-3877,3955-3964`; `backend/src/modules/remediation/routes.ts:2180-2183,2238`; `frontend/app/devices/[id]/page.tsx:639-650`.
@@ -1649,9 +1382,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Reboot-required semantics are encoded as process exit/prose rather than a structured result field, and the agent normalizes away the machine-readable code.
 - Recommended fix: Preserve `rebootRequired` as a signed structured result field, keep raw installer code separately, parse/validate WUA output, and have server/UI use the field rather than infer it.
 - Regression test strategy: Go should emit synthetic WUSA 3010 and WUA reboot-required results and retain the field through the result path. The server should record `rebootRequired:true` for both while preserving raw code, and the device/remediation UI should render pending reboot consistently.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-017` evidence block
 - Exact file and line: `backend/src/modules/remediation/validation.ts:31-40,43-63,67-103,106-175`; `backend/src/modules/remediation/routes.ts:2402-2406,2452-2532`; `agent/supervisor/main.go:2192-2303,3843-4203,4206-4400`.
@@ -1661,9 +1391,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Rollback is represented as an ordinary action plus ad-hoc flags rather than a typed compensating operation with its own executor and dispatch policy.
 - Recommended fix: Define typed inverse operations such as patch uninstall, package downgrade, and service restore; capture actual pre-state; route every inverse through the same gates/leases; publish only after durable inverse creation; fail closed when no supported inverse exists.
 - Regression test strategy: Go should table-test every action family's success/failure fixture and assert the inverse handler and pre-state, including install-vs-uninstall mismatch detection and package serialization. The server should assert every inverse uses the common dispatch gates and cannot publish before durable task creation.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-018` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:1955-1956`; `backend/src/modules/remediation/validation.ts:43-63`; `agent/supervisor/main.go:2030-2087,2150-2165,3631-3733`.
@@ -1673,9 +1400,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: `preState` contains requested inputs, and no immutable pre-execution inventory/version record is bound to the task.
 - Recommended fix: Capture actual installed package identity/version/release before execution, persist it atomically with the task, generate the inverse only from that baseline, and reject incomplete baselines.
 - Regression test strategy: Go should seed installed A, task target B, execute, and assert rollback receives A and the host returns to A; cover no-old-version, release/epoch, package-removed, and crash-before-snapshot cases. The server should persist and validate the pre-execution baseline before allowing rollback publication.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-019` evidence block
 - Exact file and line: `agent/supervisor/main.go:2030-2087,2150-2165,3631-3733`; `agent/supervisor/collectors.go:441-457`; `backend/src/lib/version.ts:1-180`.
@@ -1685,9 +1409,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: RPM's version tuple is reduced to one field at collection time rather than represented according to the vendor dialect.
 - Recommended fix: Capture epoch, version, release, architecture, and package name in a canonical RPM identity, compare with the same dialect on agent/server, and preserve the complete tuple in evidence/rollback state.
 - Regression test strategy: Go should test RPM fixtures with epochs, releases, embedded epoch strings, and architecture suffixes through inventory, postcheck, and rollback. The server should compare the complete identity using its canonical dialect helper and reject lossy evidence.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-020` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:1809-1831`; `agent/supervisor/main.go:2510-2520,4660-4688`.
@@ -1697,9 +1418,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Mutual exclusion is a best-effort database read plus operator override, with no execution owner/lease at the host process.
 - Recommended fix: Claim a durable per-device execution lease transactionally before publishing; have the agent maintain a per-device FIFO/priority queue for package actions; return a busy/queued acknowledgement; make `ignoreMutex` separately authorized and audited with a host lock.
 - Regression test strategy: Go should deliver multiple package commands in one heartbeat and assert serialized execution, timeout handling, restart behavior, and `ignoreMutex` authorization. The server should race two schedule requests and assert one lease/one command.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-021` evidence block
 - Exact file and line: `backend/src/modules/remediation/routes.ts:1839-1882`; `backend/src/modules/remediation/precheck.ts:3-21`; `agent/supervisor/main.go:1529-1574,1711-1754`.
@@ -1709,9 +1427,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Scheduling prioritizes backward compatibility over a trustworthy host-measured precondition; injected values are labeled but not separated from measured values.
 - Recommended fix: Require a fresh device-signed measurement from the target volume for production dispatch; fail closed when unavailable; restrict synthetic values to an explicit lab/admin path; include staging overhead and per-volume estimates.
 - Regression test strategy: Go should return missing, empty, low, stale, and normal disk measurements and assert only measured values authorize execution. The server should reject unknown/stale/unsafe cases and prevent synthetic body values from authorizing production work.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-022` evidence block
 - Exact file and line: `agent/supervisor/main.go:4665-4720`; `backend/src/modules/inventory/routes.ts:2073-2075,2082-2100`; `backend/src/worker/task-timeouts.ts:119-170`.
@@ -1721,9 +1436,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Idempotency is a bounded in-memory observation rather than a durable task attempt/lease with result reconciliation.
 - Recommended fix: Persist command attempt IDs/execution leases, claim a task before delivery, journal started/completed attempts atomically, and reconcile uncertain outcomes before retrying; treat reboot/uninstall/script/package actions as non-idempotent unless proven otherwise.
 - Regression test strategy: Go should simulate process restart, 4097 IDs, crash before result, timeout, and late result, asserting uncertain outcomes are reconciled rather than blindly re-executed. The server should claim a durable attempt and suppress/redirect retry until the old execution lease is resolved.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-023` evidence block
 - Exact file and line: `agent/supervisor/main.go:2487-2550,4873-4926,5086-5201`; `backend/src/modules/inventory/routes.ts:2040-2062`; `backend/src/modules/remediation/routes.ts:2090-2098,2354-2358`.
@@ -1733,9 +1445,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Staging, installation, restart, and post-restart liveness are separate operations, but the protocol uses the staging result as the terminal rollout receipt.
 - Recommended fix: Use `staged`, `installing`, `restart_pending`, and `verified` states; report success only after the new process heartbeats with the expected hash; report swap/restart failures explicitly; retain the old binary until verification.
 - Regression test strategy: Go should inject failures at download, backup, rename, post-rename hash, helper start, service restart, and first new heartbeat and assert only final verified state is successful. The server should expose each intermediate state and refuse to mark a fleet rollout complete before the expected hash is observed.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-024` evidence block
 - Exact file and line: `agent/supervisor/main.go:2523-2539,4686-4688`; `agent/supervisor/agentlog.go:60-90,102-145`; `backend/src/modules/remediation/routes.ts:2145-2179,2280-2288,2335-2337,2871-2877`; `frontend/app/remediations/page.tsx:1141-1155`; `backend/src/modules/report/evidence.ts:75-113`.
@@ -1745,9 +1454,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Diagnostics are treated as harmless text even though task params and output are untrusted, potentially sensitive, and retained across local, server, evidence, and UI boundaries.
 - Recommended fix: Use structured allow-listed diagnostics, redact URLs/query strings/tokens/passwords/environment values before logging or persistence, cap by field and total bytes, separate sensitive evidence access, and apply retention/deletion policies.
 - Regression test strategy: Go should execute a fake remediation with sentinel tokens, URLs, and multiline output and assert logs/results retain only redacted bounded fields. The server should apply the same redaction to API JSON/evidence and the frontend should render only the safe structured diagnosis.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `AG-025` evidence block
 - Exact file and line: `backend/src/lib/agent-binary.ts:19-54`; `backend/src/modules/inventory/routes.ts:1982-2038`; `backend/src/modules/agent/routes.ts:468-479`; `backend/src/worker/qa-hardening.test.ts:15-31`.
@@ -1757,9 +1463,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A security/OS compatibility derivation is copied into the heartbeat module instead of imported from one library, and artifact resolution/hashing is separately duplicated.
 - Recommended fix: Import the canonical router everywhere, generate one cross-language action/artifact manifest, resolve exact file and digest once, and fail closed when host family is ambiguous.
 - Regression test strategy: Go should use a shared Win7/8/Server 2012/10/11, UBR, six-digit/custom, Linux-architecture, and unknown corpus and assert one selected artifact. The server should assert heartbeat, download, installer, and self-update all use the canonical function and digest.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-026` evidence block
 - Exact file and line: `agent/supervisor/main.go:5574-5617,5683-5705`.
@@ -1769,9 +1472,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A shell command language was assumed in a helper that deliberately uses direct argv execution.
 - Recommended fix: Express repository setup and package installation as separate validated argv calls, verify the repository step before installing, and return a typed provisioning failure to heartbeat/retry state.
 - Regression test strategy: Go should test dnf/yum argument lists with a fake executable and assert no `&&` token, first-step success/failure, and second-step invocation. The server should not report a scanner capability as healthy until the agent returns a verified provisioning result.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `AG-027` evidence block
 - Exact file and line: `agent/supervisor/collectors.go:1483-1528`; `backend/src/modules/remediation/routes.ts:1622-1657,1697-1715`; `agent/supervisor/main.go:3321-3397`.
@@ -1781,9 +1481,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Capability discovery, executor fallback candidates, and server gate vocabulary are independently maintained.
 - Recommended fix: Define versioned capability facts (`executable`, `module`, version, freshness) generated from the same candidate list used by execution; have the server gate accept healthy module-backed capability and report the exact probe failure.
 - Regression test strategy: Go should build fixtures with only `python -m pip`, only `py`, and only a `pip` binary and assert inventory and `handlePipUpdate()` agree. The server should accept the same capability facts, reject stale/broken interpreters, and return a precise manager diagnosis.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-028` evidence block
 - Exact file and line: `agent/supervisor/service_windows.go:91-124`; `agent/supervisor/main.go:2442-2550,5965-6076`.
@@ -1793,9 +1490,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Service control is a delayed process kill rather than an application lifecycle protocol.
 - Recommended fix: Add a process-wide context/cancel signal, stop accepting commands, wait for or requeue in-flight work within a grace period, terminate child trees, flush an uncertain result, and make service stop idempotent; apply the contract to Linux/systemd.
 - Regression test strategy: Go should inject stop/shutdown during fake long-running command, inventory, and posture work and assert bounded drain, no new claim, child handling, and exactly-once reconciliation. The server should treat an uncertain execution lease as unresolved and avoid automatic duplicate retry.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-029` evidence block
 - Exact file and line: `backend/src/modules/agent/est.ts:258-316,498-519`; `agent/supervisor/est.go:288-314,351-424,570-623`; `agent/supervisor/main.go:4722-4832`.
@@ -1805,9 +1499,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Rotation is a two-party state transition without a two-phase commit, acknowledgment, atomic pair write, or rollback to the old pin.
 - Recommended fix: Use two-phase issuance: issue a new pair, atomically persist/verify locally, acknowledge the new fingerprint, then atomically promote the server pin; retain old material until acknowledgment/recovery; use temp-file/fsync/rename and a durable identity journal.
 - Regression test strategy: Go should inject failure after each local write boundary, restart, and assert either the old pair is fully usable or the new pair is fully promoted, never mixed. The server should retain the old pin until acknowledgment, then promote atomically and test EST renewal, missing cert, and chain corruption.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `AG-030` evidence block
 - Exact file and line: `agent/supervisor/main.go:917-1027,4281-4289`; `AGENTS.md:37-38`; `agent/supervisor/kernel_purge_test.go:1-52`.
@@ -1817,7 +1508,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Unknown host state is collapsed into the safe-looking boolean `not running` rather than a fail-closed tri-state.
 - Recommended fix: Return `running`, `not-running`, or `unknown`; refuse purge/kernel-family mutation when unknown; require a second independent kernel identity source and operator/recovery checks.
 - Regression test strategy: Go should inject `uname` failure, empty output, timeout, and a normal release and assert unknown never reaches remove, running packages are refused, and superseded packages can be removed. The server should carry the tri-state evidence and block unsafe purge tasks when the agent reports unknown.
-- Lane source links: [2026-09-24-agent.md](2026-09-24-agent.md)
 - Fix commit: `a4deed7` (see the queue index row for the full rationale and the revert-proof).
 - Verification: RESOLVED. The evidence above is the point-in-time record of the defect as found and is retained deliberately as the proof that it was real; it is not rewritten. The current state is the Status column of the queue index, which is authoritative. The fix landed in `a4deed7`; the row's Verification cell records the revert-proof.
 
@@ -1830,8 +1520,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Recommended fix: Maintain provider-specific migration histories or a provider-aware migration runner, generate and review PostgreSQL migrations against `schema.prisma`, and pass an explicit migration path/schema in Docker/setup. Add a disposable PostgreSQL migration gate rather than treating the SQLite lock as portable.
 - Regression test strategy: From an empty disposable PostgreSQL volume, run the documented production deploy/seed path and assert all tables, indexes, and native JSON columns exist; then run an upgrade migration and assert the migration table is consistent. Run the separate SQLite path against a disposable file and assert its migrations still pass.
 - Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-003` evidence block
 - Exact file and line: `docker-compose.yml:1-6,53-75`; `setup-onprem.sh:167-169,178-216,259-267`; `backend/src/main.ts:549-567`; `README.md:36-43`; `docs/install.md:47-55,76-80`.
@@ -1841,9 +1529,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Dev-safe defaults, a production fail-closed boot policy, and the documented quick-start path were not made mutually consistent; there is no explicit dev profile or preflight that requires the production variables before starting.
 - Recommended fix: Split explicit development and production Compose profiles, or make production startup require a preflighted env file with non-default secrets and TLS. Make setup either provision a usable HTTPS pair by default for production or explicitly label its HTTP mode as development-only. Update the quick-start instructions to match the actual supported mode.
 - Regression test strategy: From a clean checkout, run the exact README command and the exact default setup command in disposable environments. Assert the documented mode either starts with the expected protocol or fails before container creation with an actionable message; assert a production profile never uses development secret defaults.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-004` evidence block
 - Exact file and line: `docker-compose.yml:70-75,96-102`; `setup-onprem.sh:121-169,200-238,317-358`; `backend/src/main.ts:560-575,596-601`; `backend/src/lib/net.ts:74-115`; `backend/.env.example:14-16`; `frontend/.env.example:3-8`; `README.md:78`; `docs/install.md:76-81`.
@@ -1853,9 +1538,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Protocol, public host, certificate names, CORS, baked frontend API URL, and agent URL generation are maintained independently rather than derived from one deployment contract.
 - Recommended fix: Define one public URL/scheme source, derive Compose build args and environment values from it, include the actual public host in SANs, use certificate-validating health checks, and either implement an explicit trusted-proxy mode or remove the proxy exception from documentation. Update CLI/agent defaults and migration instructions with the same source.
 - Regression test strategy: Run a disposable TLS deployment with both an IP and an FQDN, build the frontend, log in through a browser/API, test CORS, fetch a generated agent installer, and validate `/health` with normal certificate verification. Assert no HTTP public URL remains and that proxy mode is either tested or explicitly unsupported.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-005` evidence block
 - Exact file and line: `backend/package.json:13-14`; `.github/workflows/ci.yml:23-29,80-84`; `AGENTS.md:19,25`; `docs/superpowers/plans/2026-09-24-production-readiness-audit.md:141-150`; `.superpowers/sdd/2026-09-24-production-readiness-audit/progress.md:36-40`; correct contrasting command in `run-windows.ps1:81-94`.
@@ -1865,9 +1547,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Provider selection is implicit in a shared package script and duplicated in CI instead of being encoded in provider-specific commands.
 - Recommended fix: Add explicit `prisma:generate:sqlite`, `prisma:generate:postgres`, and provider-specific migration commands; use `migrate deploy` only in a controlled deployment path and reserve `migrate dev` for an explicitly local workflow. Make CI select the provider per job and assert the generated client/provider.
 - Regression test strategy: From a clean checkout, run every package script under a disposable SQLite DB and a disposable PostgreSQL DB. Assert generation targets the intended schema, migration commands cannot run without the expected provider/DB, and the CI commands match the documented command exactly.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-007` evidence block
 - Exact file and line: `setup-onprem.sh:68-82,187-224`; `docker-compose.yml:14-19,53-75`.
@@ -1877,9 +1556,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The installer assumes a fresh installation and treats env files as disposable generated output.
 - Recommended fix: Refuse a nonempty target unless an explicit force/upgrade mode is selected; preserve and validate existing secrets; rotate credentials through a database/storage-aware procedure; back up env/data before replacement; clone to a temporary directory and switch atomically only after validation.
 - Regression test strategy: In a disposable installation, run setup twice and assert the second run preserves data, credentials, and custom settings. Separately provide an existing external target and assert the script aborts without deleting it unless an explicit destructive acknowledgment is present.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-008` evidence block
 - Exact file and line: `docker-compose.yml:14-19,22-27,35-50,111-145`; `setup-onprem.sh:178-198,360-368`; `backend/src/seed.ts:24-30`; `README.md:46-51`.
@@ -1889,9 +1565,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Development-safe service defaults and bootstrap users are exposed through a path presented as on-prem/production, without a network-exposure or credential-rotation gate.
 - Recommended fix: Bind infrastructure ports to loopback or an internal network, require authentication/strong generated credentials, remove unused public service ports, and force a unique bootstrap password/change before production readiness. Keep lab-only services in an explicitly isolated profile.
 - Regression test strategy: Run `docker compose config` and a host/LAN port scan for a disposable deployment; assert no unauthenticated infrastructure port is reachable from an untrusted interface and that documented bootstrap credentials cannot be used after production setup.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-009` evidence block
 - Exact file and line: `backend/src/lib/vault.ts:24-35,61-68`; `backend/.env.example:98-109`; `docker-compose.yml:57-76`; `setup-onprem.sh:178-216`.
@@ -1901,9 +1574,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The production secret dependency set is not centralized or provisioned by the installer; documentation retained the old lab fallback contract.
 - Recommended fix: Generate independent high-entropy vault/webhook secrets during production setup, pass them through the top-level secret store, require them at boot for enabled features, and update the examples/runbook with rotation and backup requirements.
 - Regression test strategy: In a disposable production-mode environment, boot with and without each required secret and assert an actionable fail-closed result; with provisioned values, exercise vault and webhook flows and verify no plaintext is logged.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-010` evidence block
 - Exact file and line: `backend/Dockerfile:17-25`; `frontend/Dockerfile:7-11`; `docker-compose.yml:53-55,92-98`; root `package.json:6-23`; `package-lock.json:1-25`.
@@ -1913,9 +1583,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: The workspace/lockfile contract is not preserved when the build context is narrowed to a child directory.
 - Recommended fix: Build from the repository root with workspace-aware lockfile input, or copy the exact lock/workspace manifests into an intentionally designed context and use `npm ci`. Pin base images and add a CI image build that uses the same lock contract.
 - Regression test strategy: Modify a dependency resolution in a disposable branch, build both images with network access restricted after cache population, and assert installed versions exactly match the root lock graph. Run the production image build as a required CI step.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-011` evidence block
 - Exact file and line: root `package.json:21-23`; `backend/Dockerfile:1`; `frontend/Dockerfile:1`; `backend/package.json:39`; `package-lock.json:12900-12907`; `backend/src/lib/msu-egress.ts:1,61-67`.
@@ -1925,9 +1592,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A transitive/direct dependency floor was not propagated to the root engine, container images, or documentation.
 - Recommended fix: Either pin a Node-20-compatible `undici` line or raise the project/container floor to the dependency's actual requirement. Add a Node 20/22 build-and-start matrix if Node 20 remains supported.
 - Regression test strategy: Run `npm ci`, backend build, and a startup/import probe in each declared Node image. Assert no engine incompatibility and that the MSU egress module loads with the supported runtime.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-012` evidence block
 - Exact file and line: `backend/e2e-test.ps1:1,15-16,251`; documented invocation in `AGENTS.md:28` and `README.md:114-118`.
@@ -1939,8 +1603,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Regression test strategy: Run the script with a controlled failing assertion or mocked request error in a disposable environment; assert nonzero exit and preserved diagnostics, then assert a fully passing run exits zero.
 - Merged lane evidence: RT-C001 (E2E reports success while scan-trigger cmdlet errors remain uncounted): `backend/e2e-test.ps1:1,15-16,39-40,132-133,181-185,212-251`. Flow: An operator or release job trusts the E2E process exit code and final `E2E RESULT` line as proof that every scan/ingest step ran, even when PowerShell recorded a timed-out request and null dereference on stderr. Proof: The deterministic retry ran from `2026-09-25T04:47:38.4725665Z` to `2026-09-25T04:49:36.5782027Z` against the isolated ignored database. Stdout contains 36 `PASS` lines, zero `FAIL` lines, `PASS 16 E2E device cleaned up (deleted, 2454 findings removed)`, and `=== E2E RESULT: 36 passed, 0 failed ===`. The same run's stderr contains `The request was aborted: The operation has timed out.` at `backend/e2e-test.ps1:132` and two `Cannot index into a null array` errors at `:133`; stdout has no `PASS 9a` line even though later `PASS 9b`/`PASS 9c` lines and the final result appear. Temporary payload handling is at `:39-40`, MFA disable at `:181-185`, and device/process cleanup at `:212-251`; the isolated fixture query returned no device after the run. Root cause: `$ErrorActionPreference` is `Continue`, the `T` counter only sees explicit boolean assertions, and the final result path does not convert non-terminating cmdlet errors or missing assertion output into a failed run. Blast radius: Manual/automated release confidence, scan/ingest coverage claims, and cleanup reporting. The demonstrated boundary is an isolated test database; no live remediation or package mutation was performed. Fix: Use terminating/strict error handling for required E2E operations, assert every expected step (including scan 9a), and make the final result incorporate stderr/error records and a machine-readable error count. Preserve the existing isolated fixture cleanup paths and test them independently. Regression: run a controlled failing scan or assertion and assert nonzero process status with preserved diagnostics.
 - Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md); [2026-09-24-runtime.md](2026-09-24-runtime.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-013` evidence block
 - Exact file and line: `backend/e2e-test.ps1:5-11,18-25,36-45,212-251`; `scripts/rebuild.ps1:77-90`.
@@ -1950,9 +1612,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A live-server bootstrap layer is stacked on a rebuild operation that already owns the service, and resource cleanup is implemented as a normal tail path rather than an invariant.
 - Recommended fix: Make rebuild support a build-only/no-start mode or let E2E own exactly one process; wrap the entire flow in `try/finally`; use unique fixture IDs and guaranteed temp cleanup; prefer an isolated DB for destructive assertions.
 - Regression test strategy: Inject a failure before enrollment, after enrollment, during MFA, and during cleanup. Assert exactly one backend owner remains or is intentionally stopped, the fixture device/user/MFA state is absent, and no temporary enrollment payload remains.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-014` evidence block
 - Exact file and line: `backend/scripts/chain-check.ts:7-13,16-40`; `run-windows.ps1:103-105`; `backend/scripts/restore-windows.ps1:109-118`; canonical verifier behavior in `backend/src/modules/audit/routes.ts:482-493`.
@@ -1962,9 +1621,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A separate, weaker verifier duplicates the canonical chain logic and is treated as an operator check without a machine-readable failure contract.
 - Recommended fix: Reuse the canonical verifier, explicitly validate the stored link field, return nonzero for any mismatch or query error, and make restore/start workflows fail or block promotion when the check is not clean.
 - Regression test strategy: Against an isolated DB, mutate only a stored link field and then a hash, run `chain-check.ts`, and assert nonzero for both; run it on a valid chain and assert zero. This is separate from BE-001's full-chain timeout/performance risk and should not be merged with it without triage.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-015` evidence block
 - Exact file and line: `backend/scripts/backup-windows.ps1:19-35,56-95`; `run-windows.ps1:64-80`; `run-windows.bat:36-47`; `docs/install.md:158-164`; `docs/runbook.md:147-152`.
@@ -1974,9 +1630,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: `ShouldProcess` handling is split from the safety precondition, and the two Windows launchers implement retention independently.
 - Recommended fix: Implement a shared backup routine with an explicit preview branch before the hot-copy guard, group/prune main and sidecar files together, verify each copy, and make both launchers call the same implementation.
 - Regression test strategy: Run the documented `-WhatIf` command with a disposable listener and assert a non-writing successful preview. Run repeated pre-migration backups in a fixture directory and assert exactly seven complete timestamp groups remain.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-016` evidence block
 - Exact file and line: `backend/scripts/restore-windows.ps1:56-118`; `backend/scripts/backup-windows.ps1:70-93`.
@@ -1986,9 +1639,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Restore is implemented as an in-place merge rather than a validated, transactional snapshot installation.
 - Recommended fix: Validate archive paths, manifest membership, and hashes before touching live data; stage and verify the complete snapshot; use an atomic directory/database swap with rollback; run the fail-closed chain checker before declaring success.
 - Regression test strategy: Test an archive with a missing file, altered hash, path anomaly, and injected mid-copy failure. Assert nonzero exit and that the original live snapshot remains intact or is automatically rolled back.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-static-reachable` or `verified-probe` basis is recorded in the proof text and linked lane evidence; no hostile live mutation was used. The finding remains open until a fix and regression gate exist.
 
 #### `OP-017` evidence block
 - Exact file and line: `run-windows.ps1:178-207`; `run-windows.bat:83-101`; `stop-windows.ps1:1-14`; `scripts/rebuild.ps1:29-41,88-108`.
@@ -1998,9 +1648,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Process ownership and readiness are not represented by a shared, verified state machine; several failures are deliberately swallowed.
 - Recommended fix: Share a scoped stop routine, wait for port release and process exit, poll both backend and frontend readiness, retain process handles, and propagate any readiness/stop failure as a nonzero script result.
 - Regression test strategy: Use disposable child processes and controlled failures to simulate a delayed exit, port race, and frontend-only failure. Assert the scripts do not print success, start a duplicate owner, or return zero.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-018` evidence block
 - Exact file and line: `setup-onprem.sh:259-291,317-338`; `docker-compose.yml:83-103`.
@@ -2010,9 +1657,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: First-run migration is performed as an administrative command against an already-started application rather than as an explicit bootstrap phase with a defined ordering boundary.
 - Recommended fix: Add a dedicated one-shot migration service/job that depends on Postgres readiness, runs the provider-specific generate/migrate step (and seed as appropriate), and gates application startup on migration success. Then health-gate backend/frontend startup; do not use database-aware backend readiness as the precondition for the first migration.
 - Regression test strategy: In a disposable Compose project, delay Postgres and migration independently and assert that the migration job waits only for database readiness, the application does not start until migration exits successfully, and only then does health-gated application startup proceed. Inject a migration failure and assert the application is not started.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-019` evidence block
 - Exact file and line: `.gitignore:46-52` (raw bytes; the intended visual-artifact rules are encoded as UTF-16 fragments without a BOM).
@@ -2022,9 +1666,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: A file rewrite used mixed encodings, so Git's line-based ignore parser sees NUL-containing pattern lines instead of the intended names.
 - Recommended fix: Rewrite `.gitignore` as UTF-8 without BOM using a byte-safe editor, preserve the intended patterns, and add a repository check that asserts representative generated paths are ignored.
 - Regression test strategy: Run `git check-ignore -v --no-index` for every intended visual pattern and assert a matching `.gitignore` rule; inspect the file for NUL bytes.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-020` evidence block
 - Exact file and line: `README.md:23-27`; `docs/install.md:28-32`; `backend/src/main.ts:141,504-507`; `AGENTS.md:39`.
@@ -2034,9 +1675,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Documentation inherited a public-read development assumption after the production read gate became opt-in.
 - Recommended fix: Show a login/token/header sequence, or explicitly label the public-read override as development-only and never recommend it for production. Update both README and install docs from the same executable contract.
 - Regression test strategy: Run the exact documented command with a clean default environment and assert it either succeeds with a valid token or clearly states the required authentication step; assert unauthenticated access remains denied when public reads are off.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 #### `OP-021` evidence block
 - Exact file and line: `AGENTS.md:4,24-33`; `docs/superpowers/specs/2026-09-24-production-readiness-campaign-design.md:197-218`; `docs/superpowers/plans/2026-09-24-production-readiness-audit.md:141-150`; `agent/supervisor/go.mod:3-7`; `.github/workflows/ci.yml:54-65`; `run-windows.ps1:1-3`; `run-windows.bat:3-5`; `docs/install.md:3,7`; `setup-onprem.sh:12,294-300`; `backend/src/seed.ts:114-117`; `README.md:16-21,80-95`; `docs/runbook.md:154-158`; `backend/tests/e2e/t01-t10.e2e.test.ts:12`; `docker-compose.yml:30-34`; `backend/src/lib/nats.ts:22-30,56-102,109-139`; `backend/src/worker/command-bus.ts:20-77`; `backend/src/modules/remediation/routes.ts:2058-2069`; `backend/src/modules/scan/routes.ts:111-117`.
@@ -2046,9 +1684,6 @@ Each block below is self-contained for triage. Lane reports retain the longer ma
 - Root cause: Multiple operational documents were updated independently and were not included in a documentation/CI consistency check.
 - Recommended fix: Establish one generated/checked command-and-toolchain contract, update all documents together, and add a lightweight docs lint or CI grep for version/route/seed/test flags and the conditional NATS configuration contract.
 - Regression test strategy: On a clean checkout, compare documented Go/Node floors and commands with manifests/workflows; grep for stale route counts/seed wording/invalid test flags and fail CI on a match.
-- Lane source links: [2026-09-24-operations.md](2026-09-24-operations.md)
-- Fix commit: not-applicable-before-fix
-- Verification: `verified-lane-static` or the lane's existing focused-test/observation basis is recorded in the proof text; no fix is claimed.
 
 ## Deferred/Rejected Candidates
 
@@ -2057,7 +1692,6 @@ The following records are intentionally not in remediation queues. They are not 
 ### Lane-rejected candidates
 
 | Lane rejection ID | Candidate | Reason | Evidence |
-| --- | --- | --- | --- |
 | `FE-R001` | HeroUI v2 API usage / missing Provider | The repository uses HeroUI v3.2.4; v3 compound components do not require the old Provider pattern. Typecheck, lint, tests, and production build pass. | `frontend/package.json:14-15`; HeroUI v3 docs consulted; `frontend/components/ui.tsx:16-19`. |
 | `FE-R002` | Missing `middleware.ts` | Next 16 uses the `proxy.ts` convention; the current file is intentional and type/build checks pass. | `frontend/proxy.ts:6-8,37-39`; Next 16 documentation. |
 | `FE-R003` | Findings table cap is silently truncating all results | The findings page explicitly accumulates pages, exposes `serverTotal`, and displays a truncation message/cap. | `frontend/app/findings/page.tsx:232-242, 394-443, 1783-1785`. |
@@ -2128,7 +1762,6 @@ The six frontend questions remain follow-up questions rather than findings: repo
 Task 6's final review produced documentation-consistency corrections, not a complete semantic guarantee. The current claims below are deliberately honest; historical `PASS` rows remain historical and are not used as current proof.
 
 | Review record | Current disposition | Reason/evidence needed |
-| --- | --- | --- |
 | `T6-R5-01` bulk-create unresolved caller tenant | Confirmed as `BE-031` | Reachable route source proves the skipped ownership comparison and default/finding-tenant stamping. |
 | `T6-R5-02` fallback-resolve creates no task | Rejected as a defect; contract clarification retained | The route intentionally returns bundle params and can return 502; confirm product intent only if task creation is expected. |
 | `T6-R5-03` verify response after guarded update | Confirmed as existing `BE-029` | Direct response/update-count contradiction is in the backend evidence block. |
@@ -2205,7 +1838,6 @@ Historical Task 6 `PASS` rows and earlier allocator values are superseded for cu
 The current Task 11 validation, including this documentation-only review fix, was run from the worktree root against the seven permitted audit documents. The final synchronization commit changes three of those seven documents (canonical ledger, frontend, and workers); the results below are the exact captured results, and line-ending normalization warnings from Git are not whitespace errors.
 
 | Check | Command | Exact result |
-| --- | --- | --- |
 | Structure, queues, dispositions, citations | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_check.py` | `STRUCTURE=PASS ROWS=131 BLOCKS=131 QUEUES=131 DISPOSITIONS=131 REJECTED=58`; `CITATIONS=PASS FILES=144 RANGES=3114 BRACKET_PATH=PASS` |
 | Markdown table shape | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_table_check.py` | `TABLE_CHECK=PASS` (9/6/13/5/4/3/6 tables in ledger/frontend/backend/workers/agent/operations/runtime) |
 | Candidate and ID-reference consistency | `python C:\Users\disc0nect\AppData\Local\Temp\opencode\task11_id_check.py` | `ID_REFERENCES=PASS CANDIDATES=131 CANONICAL=131 BE_OFFSET=+2 MERGES=6 MERGED_DISPOSITIONS=6 TASK6_REFERENCES=8` |
@@ -2227,3 +1859,10 @@ The earlier root regression/timeout runs are retained as intermittent historical
 - Canonical ledger: `docs/audits/2026-09-24-production-readiness-findings.md`
 - Lane evidence: `docs/audits/2026-09-24-baseline.md`, `2026-09-24-frontend.md`, `2026-09-24-backend.md`, `2026-09-24-workers.md`, `2026-09-24-agent.md`, `2026-09-24-operations.md`, `2026-09-24-runtime.md`
 - Task report: `.superpowers/sdd/2026-09-24-production-readiness-audit/task-11-report.md`
+
+
+
+
+| `OP-027` | P2 | Operations | **fixed** | .github/workflows/deployment-contract.yml; backend/tests/ungated-deployment-suites.test.ts | Three gate suites existed in the repository and were executed by **no CI job and no documented command anyone ran**: `scripts/compose-exposure.test.mjs`, `scripts/compose-bootstrap.contract.test.mjs`, `scripts/setup-onprem-idempotency.test.sh`. | **`compose-exposure` is the security-relevant one.** 13 behavioural assertions that no infrastructure port is reachable from off-host in ANY compose profile, that no data service ships a default credential, that a required-variable form is not used to hide a credential, and that an installed production stack authenticates every data service with a generated secret. It is a `node:test` file, so the root vitest config excludes it **by NAME** (`scripts/!(*.contract).test.mjs`) - and no workflow named it either, so it ran nowhere at all. `compose-bootstrap` is a 18-test vitest suite that parses docker-compose.yml and then **executes each declared healthcheck against real listeners**; it was collected by the root config and by no job, and that was not an oversight but a necessity until `WK-033` fixed the nested-worktree collection that made a root run unrunnable. `setup-onprem-idempotency` **executes the real installer** in throwaway sandboxes with every privileged command stubbed and every invocation logged; a `.sh` file matches no vitest include and no `node --test` pattern, so no JS runner can collect it by accident. **A test file is not coverage - check the runner, not the filename.** | `cfd509d` | Three steps added to the existing ubuntu `deployment-contract` job, which already runs the two sibling deployment gates and needs no Docker, port or database. The `compose-exposure` step asserts `pass >= 13 AND skipped == 0` rather than trusting a zero exit code, because a suite that discovered no tests would otherwise report success - the same rule the neighbouring steps already apply. **Measured on this box, all three now execute:** compose-exposure **13 pass / 0 skipped**; `setup-onprem-idempotency` under Git Bash **54 passed, 0 failed**; compose-bootstrap collected by the real config. Locked by `backend/tests/ungated-deployment-suites.test.ts`, which **runs the gate's own command** and asserts the real exit status, so a step naming a command that stops working fails in the repo rather than silently in CI. **Revert proof:** deleting the compose-exposure step -> the test goes red with *"the deployment-contract job never names scripts/compose-exposure.test.mjs"*; workflow restored byte-identical (blob `8981d40b5174`, empty `git diff`). Writing that test also **de-duplicated the vitest-config parser** into `backend/tests/worktree-glob-config.ts`: the first version of the new test restated the `include:\s*\[([^\]]*)\]` regex that `WK-033` had already established is wrong (a comment defeats a `[^\]]*` class, so it returned an EMPTY include list and the test failed for a reason unrelated to its subject). One derivation, imported, with the two known failure modes asserted where its consumers can find them. |
+| `AG-034` | P1 | Agent | **open** | shared/types.ts:19-29; agent/supervisor/main.go:78-89; backend/src/modules/remediation/routes.ts (createSchema `action` enum) | The canonical action vocabulary is restated in three places, and **the drift between them is real, unguarded, and the comment describing it is itself wrong.** | Measured, not read: `shared/types.ts` declares **22** actions, the agent's `allowList` has **21**, and the backend's `createSchema` enum is a third list again. Concretely, **`offline_pkg_install` is in the agent's allowList and in the server's enum (25 references in `routes.ts`) but NOT in `shared/types.ts`** - so the type that claims to be the protocol union cannot express an action the system actually dispatches, and any code typed against it is wrong about the domain. In the other direction, **`self_update_windows` and `self_update_linux` are declared in `shared/types.ts` but the agent would refuse them.** **The comment that documents the drift is wrong too:** `shared/types.ts:19` claims `drift table: shared 22 x agent 21 x backend 20`, while `routes.ts` says `Aligned with shared/types.ts (22) x agent allow-list (20)`. The agent has 21. A count in a comment about drift is the one number nobody re-derives, so it rotted in three of the three places that state it. | not-applicable-before-fix | **A guard already exists for the pair that matters most and covers the rest not at all.** `agent/supervisor/dry_run_test.go:250` `TestAgentAllowListStaysASubsetOfTheVerifiedActionGate` pins `allowList` as a SUBSET of `commandAllowedActions` (the security-relevant direction: an action in the allowList but not the verified gate would mean main.go believes it is dispatchable while the envelope verifier refuses it). **No test anywhere references `shared/types.ts` from Go - the count is 0** - so the one declaration that calls itself canonical is enforced by nothing, and the cross-language contract that `AGENTS.md` says must be guarded in Go (the `redaction_contract_test.go` precedent, because a vitest process cannot execute Go) has no instrument at all here. The fix has two parts, and only one is mechanical: **(1)** decide the canonical set and reconcile all three lists - the safe direction is to make `shared/types.ts` the superset including `offline_pkg_install`, since it is real and dispatched, and to either add the two self-update aliases to the agent or drop them from the union; **(2)** add the drift guard, as a Go test (the only language that can see both sides) that parses the union out of `shared/types.ts` and compares it to `allowList` in BOTH directions with a stated justification for each asymmetry - the two `self_update_*` aliases and `posture_audit` are deliberate by design and must be declared, not silently tolerated. **Do not raise the silent-skip baseline and do not "fix" this by deleting the aliases** - a test that forbids every asymmetry would be replaced by one that permits every one. |
+| `WK-033` | P2 | Workers | **fixed** | See `WK-034` for the retraction of this row's original conclusion: the nested-worktree leak was real and is fixed, but it was NOT the reason no CI job ran a root vitest. vitest.config.js; backend/vitest.config.js; frontend/vitest.config.ts; backend/tests/worktree-collection.test.ts | The root vitest config collected and EXECUTED test files from nested git worktrees. Measured on this checkout with three lanes live: **2184 of 3136 collected files were under `.worktrees/`** - most of the "suite" was other checkouts. | The include is `**/*.{test,spec}.?(c|m)[jt]s?(x)`, and a worktree at `.worktrees/<name>/` is a full copy of the repository, so its suites match perfectly. **Nothing excluded them.** Three consequences, none of which announce themselves: (1) a run executes STALE COPIES from another checkout, so green can be reporting a commit that is not under test; (2) the collected set depends on WHICH WORKTREES EXIST AT THE TIME, so two runs of the same command on the same commit differ and a flake is uninterpretable; (3) observed directly, it CRASHES - `ENOENT ... .worktrees/gate/docker-compose.yml`, because a suite inside a half-removed worktree read a repo file relative to itself. **This is very likely WHY no CI job runs a root vitest** (AGENTS.md records the gate as executing in no automated lane): it was not merely unrun, it was unrunnable-in-principle on a box with worktrees. | `f8fc56e` | One `"**/.worktrees/**"` entry per config, in the depth-agnostic form (a bare `.worktrees/**` matches only at the root). The rule is on all THREE configs because remembering it in three places is what let it be missing from all three. Locked by `backend/tests/worktree-collection.test.ts`, which drives **`tinyglobby` - the engine vitest itself uses - with the real config's lists over the real tree**, so it measures collection rather than asserting on a string. **Two wrong instruments were written and rejected before that one, and the reasons are the finding:** (a) `picomatch`'s `isMatch` on the bare pattern reported that the rule matched NOTHING, including the paths it exists for - vitest feeds excludes to tinyglobby as `ignore` patterns over a real directory walk, and `isMatch` is not that; (b) a hand-rolled matcher failed for a third unrelated reason. A control on the wrong instrument is worse than none, because it produces a confident negative AND a rewrite of the fix. **Then the surviving parser failed a fourth way, and it is the one worth recording:** the explanatory comment in `vitest.config.js` QUOTES glob patterns, and one of the quoted strings is a bare doublestar-slash - which as an `ignore` pattern matches EVERY path. So a parser faithful to the source faithfully excluded the entire suite and reported `collected: 0` as correct. Comments are now blanked before the array is walked, by bracket balance rather than by a `[^\]]*` class. **Prose about a pattern is not a pattern.** Revert proof: deleting the entry from all three configs -> **2 tests fail**, naming `687 file(s) under .worktrees would be collected` and the missing form; all three restored byte-identical (SHA256 verified) and the 4th test re-asserted the restore. |

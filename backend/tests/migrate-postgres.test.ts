@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import {
@@ -11,7 +12,16 @@ import {
   verifyMigrationChecksums,
 } from "../scripts/migrate-postgres.js";
 
-const migrationRoot = join(process.cwd(), "prisma", "postgres-migrations");
+// The REAL migration history, located from THIS FILE. `process.cwd()` names a different
+// directory per invocation, and this suite is collected by the repo-root vitest config as well
+// as by backend's own, so the two answers disagree. MEASURED: `npx vitest run` from the repo
+// root failed 26 of this file's tests with
+//
+//     ENOENT: no such file or directory, scandir '<repoRoot>/prisma/postgres-migrations'
+//
+// while the identical run from backend/ passed. The path is right or the module is not where it
+// thinks it is - the same rule stale-test-db.ts and postgres-migration-wiring.test.ts follow.
+const migrationRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "prisma", "postgres-migrations");
 
 function checksum(text: string): string {
   return createHash("sha256").update(text).digest("hex");

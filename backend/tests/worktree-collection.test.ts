@@ -134,4 +134,43 @@ describe('nested git worktrees are never collected as suites', () => {
       ).toBeGreaterThan(0);
     }
   }, 120000);
+
+  it('the ROOT config collects no Playwright spec - the rule is the DIRECTORY, not one file', () => {
+    // The same defect class as the rule above, and the same instrument: the REAL exclude list
+    // over the REAL tree, with the same `dot: true` so a dot-directory cannot hide.
+    //
+    // `frontend/vitest.config.ts` has always spelled this rule as `tests/**`, because every file
+    // in that directory imports `@playwright/test` and vitest chokes on the import. The ROOT
+    // config spelled it `frontend/tests/e2e.spec.ts` - ONE file, chosen to match the include
+    // pattern, which is a hard-coded id wearing the costume of a rule. MEASURED on this
+    // checkout: the other four were collected, and each threw
+    //
+    //     Playwright Test did not expect test.describe() to be called here.
+    //
+    // so `npx vitest run` from the repo root was red for a reason no config comment mentions.
+    // WK-033 fixed the worktree leak in this same array and left the singleton in place: the
+    // "remembering a rule in three places" failure one level down, which is why this is a case
+    // and not a comment.
+    //
+    // BOTH directions in one walk. "No Playwright spec is collected" is trivially satisfiable
+    // by excluding the whole repository, so the same walk must also find them again with the one
+    // rule removed - a positive control, or the assertion above proves nothing.
+    const { include, ignore } = globsFor('vitest.config.js');
+    const isPlaywrightDir = (p: string) => p.replace(/\\/g, '/').startsWith('frontend/tests/');
+
+    const collected = globSync(include, { ignore, dot: true, cwd: REPO });
+    expect(
+      collected.filter(isPlaywrightDir),
+      'the root config collected a Playwright spec; every file in frontend/tests imports @playwright/test, which is not a dependency of this workspace',
+    ).toEqual([]);
+
+    const withoutTheRule = ignore.filter((p) => !p.startsWith('frontend/tests'));
+    const wouldCollect = globSync(include, { ignore: withoutTheRule, dot: true, cwd: REPO }).filter(
+      isPlaywrightDir,
+    );
+    expect(
+      wouldCollect.length,
+      'removing the frontend/tests rule collected nothing, so the assertion above is not pointed at the rule it claims to test',
+    ).toBeGreaterThan(0);
+  }, 120000);
 });
