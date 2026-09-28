@@ -934,30 +934,29 @@ test('the findings ledger summary is derived from its per-row Status column', ()
   // rows such as `| BE-002 | OP-C006 | Same finding |`), so only the over-wide direction is
   // forbidden. The known-broken ids are listed rather than tolerated silently, so removing one
   // from this list is a deliberate act and a new one cannot join them by accident.
-  const WIDTH_EXCEPTIONS = {
-    // Each entry names WHERE the split is, because "this row is wide" is not an actionable note.
-    // Every one of them is a literal `|` inside a code span in the prose, which markdown read as a
-    // column delimiter. `AG-015` was the twelfth and the only one this campaign wrote; it has been
-    // repaired and is deliberately NOT listed, which is what proves the list is pruned.
-    'WK-033': 'the vitest glob `**/*.{test,spec}.?(c|m)[jt]s?(x)` contains a pipe; the root-cause cell is split mid-glob',
-    'BE-028': 'a quoted vitest output line splits the verification cell after "1 passed"',
-    'BE-040': 'a quoted run summary splits the root-cause cell before "1 skipped (5)"',
-    'BE-049': 'the state sequence `running` -> `succeeded` | `failed` splits the verification cell',
-    'BE-043': 'a quoted value splits the verification cell between `chainValidOf: \'page\'` and `\'none\'`',
-    'FE-036': 'the type `string | null` splits the verification cell between the two alternatives',
-    'FE-041': 'prose containing a pipe splits the root-cause cell',
-    'BE-042': 'column names split the root-cause cell into the fragments `source\\` and `pkg\\`',
-    'BE-035': 'Windows paths split the verification cell into the fragments `vault\\`, `pki\\`, `Ed25519\\`, `CRL\\`',
-    'BE-047': 'a code expression splits the verification cell, leaving `j?.number` as a column',
-    'OP-022': 'prose containing a pipe shifts the fix-commit and verification cells right by two',
-    'FE-025': 'a double-escaped pipe shifts the root-cause and fix-commit cells right by one',
-  };
-  const headerWidth = text.split(/\r?\n/).find((l) => /^\|\s*ID\s*\|/.test(l)).split('|').length;
+  // ESCAPED PIPES ARE NOT DELIMITERS, and measuring width without accounting for that is a bug this
+  // check SHIPPED with. Markdown reads `\|` as a literal pipe inside a cell; a naive `split('|')`
+  // counts it as a column boundary. The first version of this guard used the naive split and
+  // reported twelve broken rows - of which **seven were false positives**: FE-025, BE-035, OP-022,
+  // BE-049, BE-042, BE-043 and FE-036 contain correctly escaped pipes, were never damaged, and a
+  // repair driven by that measurement would have mangled seven healthy rows. Only five were really
+  // split (BE-028, BE-047, BE-040, FE-041, WK-033) and all five are now repaired. The split below
+  // therefore ignores a pipe preceded by a backslash, which is both correct and what makes a
+  // repaired row measurable at all.
+  //
+  // The exception list is now EMPTY, and that is the intended end state rather than a loosened
+  // check: every row the guard ever flagged has been fixed, so nothing is exempt. The list and its
+  // self-pruning assertions are kept because a future split must be named somewhere, and a named
+  // exemption is a decision while a missing guard is an accident. Adding an entry here fails the
+  // suite until the prose says why; removing one fails until the row is repaired.
+  const WIDTH_EXCEPTIONS = {};
+  const splitCells = (line) => line.split(/(?<!\\)\|/);
+  const headerWidth = splitCells(text.split(/\r?\n/).find((l) => /^\|\s*ID\s*\|/.test(l))).length;
   const overWide = [];
   for (const line of text.split(/\r?\n/)) {
     const m = /^\|\s*`((?:FE|BE|WK|AG|OP)-\d{3})`\s*\|/.exec(line);
     if (!m) continue;
-    const width = line.split('|').length;
+    const width = splitCells(line).length;
     if (width > headerWidth && !(m[1] in WIDTH_EXCEPTIONS)) {
       overWide.push(`${m[1]} (${width} cells, header is ${headerWidth})`);
     }
@@ -969,14 +968,14 @@ test('the findings ledger summary is derived from its per-row Status column', ()
     `columns: ${overWide.join(', ')}. Escape it as \\| , or reword. Note that the summary checks ` +
     `above still pass on a split row, because they only read the first four cells.`,
   );
-  // The exception list must not rot: a listed id that is no longer over-wide has been repaired,
+  // The exception list must not rot: an entry whose row is no longer over-wide has been repaired,
   // and leaving it would make the exemption permanent and invisible.
   for (const [id, why] of Object.entries(WIDTH_EXCEPTIONS)) {
     const line = text.split(/\r?\n/).find((l) => new RegExp(`^\\|\\s*\`${id}\`\\s*\\|`).test(l));
     assert.ok(line, `WIDTH_EXCEPTIONS lists ${id}, which is not a canonical row any more`);
     assert.ok(
-      line.split('|').length > headerWidth,
-      `${id} is in WIDTH_EXCEPTIONS but is no longer over-wide (${line.split('|').length} cells, ` +
+      splitCells(line).length > headerWidth,
+      `${id} is in WIDTH_EXCEPTIONS but is no longer over-wide (${splitCells(line).length} cells, ` +
       `header ${headerWidth}) - it has been repaired, so delete the entry. Why it was listed: ${why}`,
     );
   }
