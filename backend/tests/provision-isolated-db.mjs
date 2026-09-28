@@ -292,16 +292,43 @@ function hashIfExists(file) {
 }
 
 /**
- * DATABASE_URL for the throwaway file. Prisma resolves a RELATIVE file: URL
- * against the SCHEMA's directory (backend/prisma/), so the in-repo case keeps
- * the relative form that vitest.config.js also publishes; a disposable root
- * (the provisioning regression's temp dir) needs an absolute path.
+ * DATABASE_URL for the throwaway file. ALWAYS ABSOLUTE, and that is a correction rather than a
+ * style choice.
+ *
+ * The previous version returned the relative form `file:./<name>.db` whenever the root was the
+ * in-repo `backend/prisma`, on the stated reasoning that "Prisma resolves a RELATIVE file: URL
+ * against the SCHEMA's directory". The resolution is right and the CONSEQUENCE was not: the schema
+ * is found through the generated client, which bakes a `relativePath` computed from wherever
+ * `prisma generate` last ran. That path is a RELATIVE path inside the generated client, so the
+ * database lands next to WHOSEVER schema the client currently points at - not necessarily the
+ * schema this function was called for.
+ *
+ * Measured 2026-09-28, and the failure is silent in the worst way. In a `git worktree` lane whose
+ * `node_modules` is a junction to a shared checkout, one lane's `prisma generate` rewrote the
+ * shared client's `relativePath` to a path relative to ITS worktree. Every other lane then
+ * provisioned successfully - `migrate deploy` exited 0 and reported 24 migrations applied - against
+ * a file in the OTHER worktree, while the verifier read the file it expected and found:
+ *
+ *   provision: the throwaway database has no readable _prisma_migrations table
+ *   (no such table: _prisma_migrations) - nothing applied the migration history
+ *
+ * Reproduced deliberately to confirm the cause rather than assume it: with the baked path pointing
+ * at this worktree the same command passes; re-pointing it at another worktree reproduces the
+ * error exactly. So the two facts - "24 migrations applied" and "no _prisma_migrations table" -
+ * were both true at once, about two different files.
+ *
+ * An absolute URL removes the ambiguity entirely: there is nothing left to resolve relative to
+ * anything. It costs nothing in the normal single-checkout case, where the relative form was a
+ * convenience for readability in `vitest.config.js` - and that readability is preserved there,
+ * because the config publishes its own string and does not call this function.
  */
 export function testDatabaseUrl({ dbPath, root = PRISMA_DIR }) {
-  if (path.resolve(root) === path.resolve(PRISMA_DIR)) {
-    return `file:./${path.basename(dbPath)}`;
-  }
-  return `file:${dbPath.replace(/\\/g, '/')}`;
+  // `root` is accepted and deliberately UNUSED. It is part of the call shape that
+  // `destructive-db.ts` and the e2e gate already pass, and dropping it from the signature broke
+  // three call sites at compile time for no benefit. Ignoring a parameter is worse than removing
+  // it, so this says so: there is no longer any root-conditional behaviour to configure.
+  void root;
+  return `file:${String(dbPath).replace(/\\/g, '/')}`;
 }
 
 /**

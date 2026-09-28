@@ -1,4 +1,21 @@
 import { defineConfig } from "vitest/config";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// The throwaway database's URL is ABSOLUTE here for the same reason it is in
+// backend/vitest.config.js, and the two MUST agree: the destructive gate refuses to run when the
+// DATABASE_URL it observes is not the one the provisioner says it created. A root run and a backend
+// run therefore resolve the same file, from `import.meta.url` rather than `process.cwd()` so the
+// answer does not depend on which directory the runner happened to start in.
+//
+// The relative form this replaces was resolved by Prisma against the generated client's baked
+// `relativePath`, which follows whichever checkout last ran `prisma generate`. Measured 2026-09-28:
+// `migrate deploy` reported 24 migrations applied to one file while the suite read another and
+// failed with `no such table: _prisma_migrations`.
+const here = path.dirname(fileURLToPath(import.meta.url));
+const prismaDir = path.join(here, "backend", "prisma");
+const testDbName = process.env.VMR_TEST_DB || "test.db";
+const testDbPath = path.resolve(prismaDir, testDbName);
 export default defineConfig({
   test: {
     // Sequential: parallel workers fork the audit hash-chain (two processes
@@ -8,9 +25,10 @@ export default defineConfig({
     // backend/tests/provision-isolated-db.mjs, which migrates + seeds a
     // throwaway database and stages the hash-checked MSU fixtures, so a clean
     // checkout (no dev.db, no test.db, no agent/dist/msu) still gets every
-    // input and suite fixtures never write to the live database. Relative
-    // SQLite paths resolve against backend/prisma (schema location), so this is
-    // cwd-independent. See backend/tests/provision-isolated-db.mjs.
+    // input and suite fixtures never write to the live database. The URL below is
+    // ABSOLUTE, so it is cwd-independent by construction rather than by relying on
+    // where Prisma happens to resolve a relative path. See
+    // backend/tests/provision-isolated-db.mjs.
     // Array form, sweep FIRST. Every entry must have a DEFAULT export: vitest 4.1.11 rejects a
     // globalSetup module that only named-exports `setup` with `invalid globalSetup file` and
     // aborts the run, which was measured rather than assumed. Teardowns returned from every
@@ -28,7 +46,7 @@ export default defineConfig({
       // Same VMR_TEST_DB lane parameterisation as backend/vitest.config.js — a
       // root run and a backend run must not disagree about which throwaway file
       // is in play.
-      DATABASE_URL: `file:./${process.env.VMR_TEST_DB || "test.db"}`,
+      DATABASE_URL: `file:${testDbPath.replace(/\\/g, "/")}`,
     },
     exclude: [
       // The whole Playwright directory, not the one file the include pattern happens to match

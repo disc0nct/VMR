@@ -1,4 +1,29 @@
 import { defineConfig } from "vitest/config";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// The throwaway database's URL is ABSOLUTE, and the reason is not tidiness.
+//
+// This used to publish the relative form `file:./<name>.db`, and `testDatabaseUrl()` in
+// tests/provision-isolated-db.mjs published the same string, so the two agreed and the destructive
+// gate's "is DATABASE_URL the database this lane provisioned?" check passed. Both are now
+// absolute, which keeps them in agreement AND removes a real failure mode:
+//
+// Prisma finds the schema through the generated client, and that client bakes a `relativePath`
+// computed from wherever `prisma generate` last ran. A RELATIVE `file:` URL is resolved against
+// that path, not against this config, so when the baked path pointed somewhere else the migrations
+// were applied to one file while the workers - and the verifier - read another. Measured
+// 2026-09-28: `migrate deploy` exited 0 reporting 24 migrations applied, and the run then failed
+// with `no such table: _prisma_migrations` on a database that demonstrably held all 24 rows when
+// read back by another route. Both statements were true, about two different files.
+//
+// Resolved from `import.meta.url` rather than `process.cwd()` on purpose: the root config and this
+// config both collect the same files, so a cwd-derived path has two answers for one file and the
+// suite is green in one lane and red in the other.
+const here = path.dirname(fileURLToPath(import.meta.url));
+const prismaDir = path.join(here, "prisma");
+const testDbName = process.env.VMR_TEST_DB || "test.db";
+const testDbPath = path.resolve(prismaDir, testDbName);
 // Backend test config — same contract as the repo-root config, plus
 // TEST-INPUT PROVISIONING: globalSetup runs tests/provision-isolated-db.mjs,
 // which migrates + seeds a throwaway database and stages the hash-checked MSU
@@ -41,7 +66,7 @@ export default defineConfig({
       // fixtures and the audit hash-chain. VMR_TEST_DB is a bare filename the
       // the provisioner creates; the default preserves the single-run path.
       // See tests/provision-isolated-db.mjs.
-      DATABASE_URL: `file:./${process.env.VMR_TEST_DB || "test.db"}`,
+      DATABASE_URL: `file:${testDbPath.replace(/\\/g, "/")}`,
     },
     exclude: [
       "frontend/tests/e2e.spec.ts",
