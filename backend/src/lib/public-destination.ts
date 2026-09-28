@@ -400,14 +400,58 @@ export async function resolvePublicDestination(
 /**
  * The URL guard used at registration/probe time. Answers a boolean and never
  * throws, so a caller cannot mistake an exception for a public target.
+ *
+ * A BOOLEAN IS NOT ENOUGH, and the reason is the whole point of this revision. The previous form
+ * caught EVERY throw and answered `true`, so a DNS timeout - a failure to determine anything - was
+ * reported to the operator as "url resolves to a private/loopback/link-local target". That is a
+ * confident SECURITY VERDICT about a check that never ran, and it is wrong in the direction that
+ * costs the most: a transient resolver fault tells an operator their webhook host is on a private
+ * network, when the truth is that the lookup did not complete.
+ *
+ * `PublicDestinationError` already carries the distinction in its `code`, and the `status` it
+ * exposes says whether the refusal is the caller's fault (400) or the server's own inability to
+ * complete a validated dial (502). So the answer is no longer a bare boolean:
+ *
+ *  - `SSRF_TARGET_NOT_PUBLIC`, `SSRF_URL_INVALID` - the guard actually ran and the target really is
+ *    refused. `private: true`, and the caller may say so.
+ *  - `SSRF_RESOLVE_FAILED`, `SSRF_DIAL_FAILED`, `SSRF_DIAL_ADDRESS_CHANGED` - the guard could NOT
+ *    reach a verdict. `private: false`, because nothing was proved, and `error` is returned so the
+ *    caller can report "could not verify" rather than "blocked as private".
+ *
+ * Returning `private: false` for an undetermined target is safe in the direction that matters: the
+ * caller still gets `error` set and the request is still refused - the boolean alone is never
+ * sufficient to admit a request.
  */
-export async function isPrivateTarget(raw: string, options: { resolver?: Resolver } = {}): Promise<boolean> {
+export async function inspectPublicTarget(
+  raw: string,
+  options: { resolver?: Resolver } = {},
+): Promise<{ private: boolean; error?: PublicDestinationError }> {
   try {
     await resolvePublicDestination(raw, { resolver: options.resolver ?? transportOverride?.resolver });
-    return false;
-  } catch {
-    return true;
+    return { private: false };
+  } catch (e) {
+    if (e instanceof PublicDestinationError) {
+      // The check RAN. Only an actual private/invalid verdict may be reported as private.
+      if (e.code === 'SSRF_TARGET_NOT_PUBLIC' || e.code === 'SSRF_URL_INVALID') {
+        return { private: true, error: e };
+      }
+      return { private: false, error: e };
+    }
+    // An untyped throw is still not a verdict about the target. Fail closed on the REQUEST by
+    // returning the error, and refuse to claim the target was proved private.
+    return { private: false, error: new PublicDestinationError('SSRF_RESOLVE_FAILED', String((e as Error)?.message || e), 502) };
   }
+}
+
+/**
+ * Boolean form, for callers that only need "did the guard prove this is not a public target?".
+ *
+ * `true` now means ONLY "the guard ran and refused it as private or invalid". A resolve or dial
+ * failure answers `false` - the target was never shown to be private - and callers that report a
+ * reason to an operator should prefer `inspectPublicTarget`, which returns the typed error.
+ */
+export async function isPrivateTarget(raw: string, options: { resolver?: Resolver } = {}): Promise<boolean> {
+  return (await inspectPublicTarget(raw, options)).private;
 }
 
 // --- the pinned dial ------------------------------------------------------
