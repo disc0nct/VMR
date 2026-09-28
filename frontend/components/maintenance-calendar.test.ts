@@ -110,8 +110,108 @@ const policy = (cron: string, over: Record<string, unknown> = {}) => ({
   configJson: { group: "servers", cron, timezone: "UTC", durationHours: 4, blackouts: [], ...over },
 });
 
-const render = (policies: unknown[], blackouts?: string[]) =>
-  createHookHost(MaintenanceCalendar, { policies, blackouts });
+/**
+ * THE CLOCK IS PINNED, AND THAT IS LOAD-BEARING.
+ *
+ * `cronNextOccurrences` walks from `new Date()` unless a `from` is supplied, so any test that
+ * asserts *which* occurrence comes next is asserting against the wall clock. One of these did:
+ * it expected the next Sunday to be `27 Sep`, which held only while today was before 27 Sep. On
+ * 28 Sep it failed with `Sun 04 Oct, Sun 11 Oct, ...` and **no edit to the component or the test
+ * could make it green again** - a test that is correct only on the day it was written.
+ *
+ * `NOW` is a Monday (2026-09-28T12:00:00Z) deliberately: it is the boundary the UTC-vs-local
+ * blackout tests below are ABOUT, so pinning it here makes those tests say what they mean instead
+ * of happening to be right.
+ *
+ * A test that does not care about the date may pass `now: undefined` to exercise the default.
+ */
+const NOW = new Date("2026-09-28T12:00:00Z");
+
+/**
+ * The dates the assertions below expect, DERIVED from the pinned clock.
+ *
+ * Hardcoding `04 Oct` next to a hardcoded `NOW` is the same defect one level down: the pair is
+ * only mutually consistent on the day it was written, and moving `NOW` without moving the
+ * literals fails the suite for a reason that has nothing to do with the code. Both were tried -
+ * pinning the clock to 2027-03-07 and re-running turned **two** tests red with `expected '04 Oct'
+ * to be '07 Mar'`.
+ *
+ * So the expectations are computed: the next Sunday at or after NOW, and the Sunday before it.
+ * The calendar renders local dates in the window's zone, so these are formatted in that zone
+ * rather than in UTC - the whole point of the two tests is the UTC/local distinction.
+ */
+function localDayLabel(d: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-GB", { timeZone, day: "2-digit", month: "short" }).format(d);
+}
+
+/** The `YYYY-MM-DD` LOCAL calendar day of an instant, in the window's zone. */
+function localDayKey(d: Date, timeZone: string): string {
+  // en-CA formats as YYYY-MM-DD, which is the shape the blackout list uses. Going through
+  // Intl rather than toISOString() is the whole point of the test: the OLD predicate used the
+  // UTC day, and that is the bug the two tests below are about.
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+/**
+ * A `Date` standing for a local day key, at midday UTC.
+ *
+ * `Date.parse` returns a NUMBER. Passing one where a `Date` is expected typechecks as an error
+ * - and it did: `vitest` does not typecheck, so the suite was 982/982 green while `tsc --noEmit`
+ * reported four TS2345s. Two gates, one of which cannot see the other; only the type gate can.
+ */
+function dayAtNoonUtc(dayKey: string): Date {
+  return new Date(`${dayKey}T12:00:00Z`);
+}
+
+/**
+ * The next `dow` (0=Sun) as a LOCAL calendar day key, starting the search from the day BEFORE
+ * `from` so the result is never earlier than `from` itself.
+ *
+ * Two bugs lived here and both were found by re-pinning the clock, not by reading it:
+ *
+ *  1. A first draft reconstructed the 23:30 local instant with a hardcoded `-04:00` offset, which
+ *     is right in September and **wrong across a DST boundary**; the label it produced stopped
+ *     matching the blackout key and the grid said nothing about the paused week. Only the
+ *     CALENDAR DAY is asserted, so no instant is reconstructed at all.
+ *  2. Searching from `from + 1 day` returns the FOLLOWING occurrence when `from` is already the
+ *     target weekday. With the clock on Sunday morning that made `SUNDAY_BEFORE_KEY` equal
+ *     `NEXT_SUNDAY_KEY`, and the `not.toContain` assertion could not hold - it was asserting a
+ *     date was absent from a list whose first element WAS that date. Searching from the day
+ *     before makes the pair well-defined for every clock, which is what "stable" has to mean.
+ */
+function nextDowKeyOnOrAfter(from: Date, dow: number, timeZone: string): string {
+  const DOWS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  for (let i = 0; i <= 8; i += 1) {
+    const d = new Date(from.getTime() + i * 24 * 60 * 60 * 1000);
+    const wd = new Intl.DateTimeFormat("en-US", { timeZone, weekday: "short" }).format(d);
+    if (DOWS.indexOf(wd) === dow) return localDayKey(d, timeZone);
+  }
+  throw new Error("no matching weekday within 8 days - the fixture clock is unusable");
+}
+
+const TZ = "America/New_York";
+/**
+ * The Sunday the walk reaches, and the Sunday before it - both as local day keys, both derived
+ * from the pinned clock.
+ *
+ * `NEXT_SUNDAY_KEY` is the Sunday on or after NOW. `SUNDAY_BEFORE_KEY` is the Sunday a week
+ * before THAT one, so the two are always distinct: the second blackout test needs a Sunday that
+ * has already fired, and asserting "absent from next 4" is only meaningful against a date the
+ * list could otherwise have contained.
+ */
+const NEXT_SUNDAY_KEY = nextDowKeyOnOrAfter(NOW, 0, TZ);
+const SUNDAY_BEFORE_KEY = localDayKey(
+  new Date(Date.parse(`${NEXT_SUNDAY_KEY}T12:00:00Z`) - 7 * 24 * 60 * 60 * 1000),
+  TZ,
+);
+
+const render = (policies: unknown[], blackouts?: string[], now: Date | undefined = NOW) =>
+  createHookHost(MaintenanceCalendar, { policies, blackouts, now });
 
 /* ================================================================== *
  * 1. One parser, one normalisation
@@ -472,20 +572,28 @@ describe("a policy the parser refuses is shown, not scheduled, and never crashes
 
 describe("a blackout is explained once, on the day it actually means", () => {
   it("a blacked-out local Sunday is named in the Sun column and is absent from Next 4", () => {
-    const host = render([policy("30 23 * * 0", { timezone: "America/New_York", blackouts: ["2026-09-27"] })]);
+    // The blacked-out Sunday is the one BEFORE the walk starts, so the walk's first
+    // occurrence is the FOLLOWING Sunday. Both dates come from the pinned clock.
+    const host = render([policy("30 23 * * 0", { timezone: TZ, blackouts: [SUNDAY_BEFORE_KEY] })]);
     host.render();
-    expect(treeHasText(host.tree(), "Paused for blackout 2026-09-27")).toBe(true);
+    expect(treeHasText(host.tree(), `Paused for blackout ${SUNDAY_BEFORE_KEY}`)).toBe(true);
     // The grid says why the week is missing, and the walker agrees: the first
-    // occurrence is the FOLLOWING Sunday (2026-10-04 local = 2026-10-05Z).
+    // occurrence is the FOLLOWING Sunday.
     const next = cellText(host.tree(), "servers", "next");
-    expect(next).toContain("04 Oct");
-    expect(next).not.toContain("27 Sep");
+    expect(next).toContain(localDayLabel(dayAtNoonUtc(NEXT_SUNDAY_KEY), TZ));
+    expect(next).not.toContain(localDayLabel(dayAtNoonUtc(SUNDAY_BEFORE_KEY), TZ));
   }, 180000);
 
   it("a blackout on the UTC day does not pause a window that runs the day before", () => {
     // 2026-09-28 is a Monday - and the UTC date of the Sunday 2026-09-27
     // firing. The grid has nothing to say about it (the window never runs on a
     // Monday), and the Next-4 column must not claim the Sunday is paused.
+    //
+    // The clock is pinned to Monday 2026-09-28T12:00Z, so "the next Sunday after
+    // now" is 2026-10-04 and the Sunday BEFORE it - the one that fires on the
+    // Monday UTC date - is 27 Sep. Before the pin this assertion read whatever the
+    // wall clock said, and it was asserting a FACT ABOUT THE CALENDAR that changed
+    // every day.
     const host = render([policy("30 23 * * 0", { timezone: "America/New_York", blackouts: ["2026-09-28"] })]);
     host.render();
 
@@ -495,7 +603,12 @@ describe("a blackout is explained once, on the day it actually means", () => {
     // against the blackout list, so this occurrence came out flagged as paused
     // for a Monday. A window that is going to fire is not paused.
     expect(markedBy(next, "amber")).toEqual([]);
-    expect(nodeText(next)).toContain("27 Sep");
+    // The Sunday before the walk starts fires on the Monday the blackout names, and
+    // is NOT among the next four - the walk begins after NOW. The amber assertion
+    // above is the claim; these two pin WHICH occurrences the walk was asked for,
+    // derived from the clock rather than written as literals.
+    expect(nodeText(next)).toContain(localDayLabel(dayAtNoonUtc(NEXT_SUNDAY_KEY), TZ));
+    expect(nodeText(next)).not.toContain(localDayLabel(dayAtNoonUtc(SUNDAY_BEFORE_KEY), TZ));
   }, 180000);
 });
 

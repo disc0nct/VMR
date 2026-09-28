@@ -16,6 +16,23 @@ type WindowPolicy = {
 type Props = {
   policies: any[]; // raw policy objects with type=maintenance_window
   blackouts?: string[]; // global blackout dates if separate
+  /**
+   * The clock the "Next 4" column walks from. Defaults to the wall clock, so
+   * production is unchanged - but a test that asserts WHICH occurrence comes next
+   * has to pin it, because the answer moves every day.
+   *
+   * This was not theoretical. `cronNextOccurrences(w, 4)` walks from `new Date()`,
+   * and a test asserted the next Sunday was `27 Sep`. That was true only while
+   * today was before 27 Sep; on 28 Sep the same assertion failed with
+   * `Sun 04 Oct, Sun 11 Oct, ...`, and no edit to the component or the test can
+   * make a wall-clock-dependent assertion true again. A test that is green only on
+   * the day it was written is the "tests that cannot fail" class pointed the other
+   * way: it fails for a reason that has nothing to do with the code.
+   *
+   * `cronNextOccurrences` already took a `from: Date` parameter - the seam
+   * existed and was simply not reachable from the component.
+   */
+  now?: Date;
 };
 
 const DAYS = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
@@ -34,7 +51,7 @@ function isBlackedOut(w: WindowPolicy, at: Date): boolean {
   return !!w.blackouts?.includes(localDateInZone(at, w.timezone));
 }
 
-export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Props) {
+export function MaintenanceCalendar({ policies, blackouts: globalBlackouts, now }: Props) {
   // Filter maintenance_window policies
   const windows: WindowPolicy[] = useMemo(() => {
     return (policies || []).filter((p:any)=> p.type==='maintenance_window').map((p:any)=> {
@@ -67,7 +84,7 @@ export function MaintenanceCalendar({ policies, blackouts: globalBlackouts }: Pr
     return groups.map(g => {
       const ws = windows.filter(w=> w.group===g);
       const perDow = windowsByDow(ws);
-      const upcoming = ws.slice(0, 2).map(w => ({ w, nexts: cronNextOccurrences(w, 4) }));
+      const upcoming = ws.slice(0, 2).map(w => ({ w, nexts: cronNextOccurrences(w, 4, now) }));
       return { group: g, perDow, windows: ws, upcoming };
     });
   }, [groups, windows]);
