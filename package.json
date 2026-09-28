@@ -19,7 +19,7 @@
     "intel:import": "node vmrctl.js intel-import"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "overrides": {
     "glob": "^10.5.0",

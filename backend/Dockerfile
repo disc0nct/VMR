@@ -1,4 +1,19 @@
-FROM node:20-alpine
+FROM node:22.19-alpine
+# OP-011: the floor is the DIRECT DEPENDENCY floor, not a habit. backend depends
+# on undici@8.10.2, whose own engines.node is ">=22.19.0", and src/lib/msu-egress.ts
+# imports it at MODULE LOAD (it is reached through the lifecycle routes), so a
+# node:20 image could not even load the backend. The image tag is pinned to the
+# same minor the root engines field now names, and
+# scripts/documentation-contract.test.mjs re-derives the floor from the lockfile
+# and refuses any image or engine floor below it.
+#
+# OP-010: the BUILD CONTEXT is the repository root (docker-compose.yml:
+# `build: { context: ., dockerfile: backend/Dockerfile }`), because the single
+# tracked lockfile is the ROOT package-lock.json and a context narrowed to ./backend
+# cannot see it. The old `COPY package.json ./` + `RUN npm install` had no lockfile
+# at all: npm install with no lockfile EXITS 0 and floats to whatever the registry
+# serves that day, so CI's root `npm ci` governed nothing about this image's
+# contents. `npm ci` is the lockfile-bound form (no lockfile => nonzero exit).
 # osslsigncode is NOT packaged for Alpine (verified 2026-09-13: no alpine
 # repo on Repology, no APKBUILD in aports community/testing) — build the
 # pinned 2.14 release from source. Same version validated on dev (Windows
@@ -14,9 +29,30 @@ RUN apk add --no-cache ca-certificates \
  && apk del .osslsigncode-build \
  && apk add --no-cache libcurl libcrypto3 libssl3
 WORKDIR /app
+# The dependency stage is the root workspace, so npm resolves THIS repo's one
+# lock graph. The workspace manifests are copied (not the sources) so the layer
+# is invalidated by a manifest change and nothing else.
+COPY package.json package-lock.json /vmr-workspace/
+COPY backend/package.json /vmr-workspace/backend/package.json
+COPY frontend/package.json /vmr-workspace/frontend/package.json
+COPY shared/package.json /vmr-workspace/shared/package.json
+WORKDIR /vmr-workspace
+RUN npm ci --no-audit --no-fund
+# The image's application directory stays /app (docker-compose.yml bind-mounts
+# ./backend over it and the entrypoint/CMD are written against it), so the hoisted
+# tree is copied in rather than the app being moved. backend/node_modules is
+# merged over the hoisted one: npm puts the few packages that conflict with
+# another workspace's range there, and node resolution from /app/dist needs them.
+# It is merged with `cp -a ... /.` rather than a second COPY because a missing
+# nested tree must not fail the build, and a second COPY onto the same directory
+# replaces rather than merges.
+RUN mkdir -p /app/node_modules \
+ && cp -a /vmr-workspace/node_modules/. /app/node_modules/ \
+ && if [ -d /vmr-workspace/backend/node_modules ]; then cp -a /vmr-workspace/backend/node_modules/. /app/node_modules/; fi \
+ && rm -rf /vmr-workspace
+WORKDIR /app
 COPY package.json ./
 COPY prisma ./prisma
-RUN npm install
 # Generate Prisma client for the postgresql datasource (schema.prisma uses postgresql)
 RUN npx prisma generate --schema=prisma/schema.prisma
 COPY tsconfig.json ./
