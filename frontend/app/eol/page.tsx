@@ -268,12 +268,26 @@ function readFeedHealth(value: unknown, now: number): FeedLine[] {
 export default function EolPage() {
   const auth = useAuth();
   const { can, role } = useRole();
-  const canApprove = can("approve"); // Operator+ — matches backend WRITE_ROLES for exceptions
+  /* DERIVED, never restated. `lifecycle_exception` is PERM_MAP's MIRROR of the
+     two `POST /lifecycle/exceptions` routes, which carry lifecycle's OWN
+     WRITE_ROLES (:287 — SuperAdmin/TenantAdmin/Operator, no Analyst) rather
+     than main.ts's four-role array. The minimum is not written down here on
+     purpose: the row in rbac.tsx is the copy, and a corrected comment is still
+     a second copy that can drift.
+
+     What this line USED to say was `// Operator+ — matches backend WRITE_ROLES
+     for exceptions`, above `can("approve")` — and the comment was RIGHT while
+     the code was wrong, because `approve` is the remediation queue's Analyst+
+     row. An Analyst was therefore offered a live "Approve" on a pending
+     accepted-risk exception, and a live "Request an exception", and earned a
+     403 from each. `nav-backend-contract.test.ts` set-compares the row against
+     both route registrations so the mirror cannot go stale quietly. */
+  const canApprove = can("lifecycle_exception");
   /* FE-010: a refusal that names only a ROLE. This page had two — the
      exception Approve button and the request-an-exception row control — and an
      operator who could press neither learned the same two words twice and
      nothing about what either would have done to the fleet. */
-  const refused = (does: string) => capabilityFor(role, "approve", does);
+  const refused = (does: string) => capabilityFor(role, "lifecycle_exception", does);
 
   const [summary, setSummary] = useState<any>(null);
   const [devices, setDevices] = useState<any[]>([]);
