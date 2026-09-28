@@ -192,16 +192,42 @@ func verifySignedArtifactForCommand(dryRun bool, artifacts []CommandArtifactV1, 
 
 var msiShaRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
+// msiStageEnv is the seam for the MSI staging path, so the claim worth
+// proving - that the file msiexec installs is inside an unpredictable 0700
+// directory - is observable on a host that has no installer and no way to run
+// one. The zero value is the production path: os.TempDir() as the parent, the
+// real public-fallback download, real msiexec.
+type msiStageEnv struct {
+	// TempBase is the parent of the private staging directory; os.TempDir()
+	// when empty. Only the parent is shared.
+	TempBase string
+	// Download fetches url to dst and returns the sha256 of the bytes written.
+	Download func(dst, url string) (string, error)
+	// Install runs the installer against a staged file.
+	Install func(staged string) (string, int)
+}
+
 // installMsiFromURL installs a server-mirrored app installer with msiexec
 // (the pkg_update equivalent of the wusa download path). The SHA-256 from the
 // signed task params is MANDATORY (fail closed — never download and execute
 // installer bytes without an integrity check) and only http(s) URLs are
 // fetched. AG-001 adds the stronger requirement: the URL must match a record in
 // the SIGNED artifact array, so a signed command cannot be turned into "fetch
-// whatever this param points at". On success the transient copy is deleted (the
-// server copy is durable iff the retention toggle is ON). Validation failures
-// return before any download or exec, so they are unit-testable offline.
+// whatever this param points at". On success the transient copy is deleted with
+// its staging directory (the server copy is durable iff the retention toggle is
+// ON). Validation failures return before any download or exec, so they are
+// unit-testable offline.
+//
+// This is the production entry point and the zero-value env; the staging seam
+// lives in installMsiFromURLWithEnv.
 func installMsiFromURL(msiURL string, params map[string]interface{}, artifacts ...[]CommandArtifactV1) (string, int) {
+	return installMsiFromURLWithEnv(msiURL, params, msiStageEnv{}, artifacts...)
+}
+
+// installMsiFromURLWithEnv is installMsiFromURL with the downloader and the
+// installer injected, so the staging contract is observable on a host that has
+// no MSI to install.
+func installMsiFromURLWithEnv(msiURL string, params map[string]interface{}, env msiStageEnv, artifacts ...[]CommandArtifactV1) (string, int) {
 	sha, _ := params["msiSha256"].(string)
 	sha = strings.ToLower(strings.TrimSpace(sha))
 	if !msiShaRe.MatchString(sha) {
@@ -217,11 +243,48 @@ func installMsiFromURL(msiURL string, params map[string]interface{}, artifacts .
 	if err := verifySignedArtifact(signed, msiURL, sha, 0); err != nil {
 		return "msi install refused: " + err.Error(), 1
 	}
+	// PRIVATE staging. The old path was
+	// os.TempDir()/vmr-pkg-<sha[:16]>.msi - a PURE FUNCTION of a server-supplied
+	// digest, in a shared directory, and the agent runs as SYSTEM here. That is
+	// the strongest shape of the AG-011 defect among the four privileged
+	// staging sites: no race to win, because the name is knowable the moment the
+	// digest is. Whether that is exploitable on Windows depends on symlink/
+	// junction semantics for the write and on the attacker being able to learn
+	// the digest, neither of which is established; the code-design defect is
+	// the certain part and this is its fix.
+	//
+	// Nothing depended on the old determinism: no manifest, cache key or
+	// signed name anywhere in the repo references this file, and the digest
+	// stays in the FILE name inside the private directory, so the staging path
+	// in a log still identifies its artifact.
+	dir, derr := privateStagingDir(env.TempBase)
+	if derr != nil {
+		return "msi install refused: " + derr.Error(), 1
+	}
+	// The whole directory goes on every exit path, including the download and
+	// digest failures below. The server copy is durable iff the retention
+	// toggle is ON, so nothing is lost by not keeping the transient copy.
+	defer os.RemoveAll(dir)
+	staged, perr := privateStagedPath(dir, "vmr-pkg-"+sha[:16]+".msi")
+	if perr != nil {
+		return "msi install refused: " + perr.Error(), 1
+	}
 	// Plain transport (public-fallback client): msiUrl is task-carried and may
 	// be an external vendor host where the VMR pin fails closed — integrity
 	// comes from the mandatory sha256 above, not the TLS pin.
-	staged := filepath.Join(os.TempDir(), "vmr-pkg-"+sha[:16]+".msi")
-	got, err := downloadFileHashed(staged, msiURL, 150*1024*1024)
+	download := env.Download
+	if download == nil {
+		download = func(dst, url string) (string, error) {
+			return downloadFileHashed(dst, url, 150*1024*1024)
+		}
+	}
+	install := env.Install
+	if install == nil {
+		install = func(staged string) (string, int) {
+			return runCmd(30*time.Minute, "msiexec", "/i", staged, "/quiet", "/norestart")
+		}
+	}
+	got, err := download(staged, msiURL)
 	if err != nil {
 		os.Remove(staged)
 		return fmt.Sprintf("msi download failed: %v", err), 1
@@ -230,7 +293,7 @@ func installMsiFromURL(msiURL string, params map[string]interface{}, artifacts .
 		os.Remove(staged)
 		return fmt.Sprintf("msi sha256 mismatch: want %s got %s", sha, got), 1
 	}
-	out, code := runCmd(30*time.Minute, "msiexec", "/i", staged, "/quiet", "/norestart")
+	out, code := install(staged)
 	// 3010 = installed + reboot required (still a success — rebooting fleet
 	// hosts is the operator's call; the pending-reboot collector surfaces it).
 	if code == 0 || code == 3010 {

@@ -10,6 +10,7 @@ package main
 
 import (
 	"net/http"
+	"path/filepath"
 	"net/http/httptest"
 	"runtime"
 	"strings"
@@ -54,20 +55,43 @@ func TestAllDistroOfflineKindsAccept(t *testing.T) {
 
 // --- B1: staged extensions ---
 
+// The staged name still carries the kind's extension and the digest prefix, so
+// a staging path in a log identifies its artifact - but it is now built INSIDE
+// a caller-supplied private directory, and an empty directory is REFUSED rather
+// than falling back to the shared temp dir. The old signature derived the path
+// from os.TempDir(), which is the AG-011 defect this ledger row closes.
 func TestAllDistroOfflineStagedPath(t *testing.T) {
 	sha := strings.Repeat("e", 64)
-	if p := offlineStagedPath(sha, "apk"); !strings.HasSuffix(p, ".apk") || !strings.Contains(p, sha[:16]) {
-		t.Fatalf("apk staged path wrong: %q", p)
+	dir := filepath.Join(t.TempDir(), "vmr-priv-fixed")
+	p := func(kind string) string {
+		got, err := offlineStagedPath(dir, sha, kind)
+		if err != nil {
+			t.Fatalf("offlineStagedPath(%q): %v", kind, err)
+		}
+		return got
 	}
-	if p := offlineStagedPath(sha, "arch"); !strings.HasSuffix(p, ".pkg.tar.zst") || !strings.Contains(p, sha[:16]) {
-		t.Fatalf("arch staged path wrong: %q", p)
+	if v := p("apk"); !strings.HasSuffix(v, ".apk") || !strings.Contains(v, sha[:16]) {
+		t.Fatalf("apk staged path wrong: %q", v)
+	}
+	if v := p("arch"); !strings.HasSuffix(v, ".pkg.tar.zst") || !strings.Contains(v, sha[:16]) {
+		t.Fatalf("arch staged path wrong: %q", v)
 	}
 	// deb/rpm unchanged.
-	if p := offlineStagedPath(sha, "deb"); !strings.HasSuffix(p, ".deb") {
-		t.Fatalf("deb staged path regressed: %q", p)
+	if v := p("deb"); !strings.HasSuffix(v, ".deb") {
+		t.Fatalf("deb staged path regressed: %q", v)
 	}
-	if p := offlineStagedPath(sha, "rpm"); !strings.HasSuffix(p, ".rpm") {
-		t.Fatalf("rpm staged path regressed: %q", p)
+	if v := p("rpm"); !strings.HasSuffix(v, ".rpm") {
+		t.Fatalf("rpm staged path regressed: %q", v)
+	}
+	// Every kind lands INSIDE the private directory, not beside it.
+	for _, kind := range []string{"apk", "arch", "deb", "rpm"} {
+		if got := filepath.Dir(p(kind)); got != dir {
+			t.Fatalf("kind %s staged outside the private dir: %q vs %q", kind, p(kind), dir)
+		}
+	}
+	// No staging directory at all is a refusal, not a shared-temp fallback.
+	if _, err := offlineStagedPath("", sha, "deb"); err == nil {
+		t.Fatal("an empty staging directory must be refused, not replaced with os.TempDir()")
 	}
 }
 

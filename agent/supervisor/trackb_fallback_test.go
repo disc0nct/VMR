@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -221,11 +222,23 @@ func TestTrackBValidateOfflineParams(t *testing.T) {
 
 func TestTrackBOfflineStagedPath(t *testing.T) {
 	sha := strings.Repeat("c", 64)
-	if p := offlineStagedPath(sha, "deb"); !strings.HasSuffix(p, ".deb") || !strings.Contains(p, sha[:16]) {
-		t.Fatalf("deb staged path wrong: %q", p)
+	dir := filepath.Join(t.TempDir(), "vmr-priv-fixed")
+	debPath, err := offlineStagedPath(dir, sha, "deb")
+	if err != nil {
+		t.Fatalf("offlineStagedPath(deb): %v", err)
 	}
-	if p := offlineStagedPath(sha, "rpm"); !strings.HasSuffix(p, ".rpm") || !strings.Contains(p, sha[:16]) {
-		t.Fatalf("rpm staged path wrong: %q", p)
+	if !strings.HasSuffix(debPath, ".deb") || !strings.Contains(debPath, sha[:16]) {
+		t.Fatalf("deb staged path wrong: %q", debPath)
+	}
+	if filepath.Dir(debPath) != dir {
+		t.Fatalf("deb staged outside the private dir: %q", debPath)
+	}
+	rpmPath, err := offlineStagedPath(dir, sha, "rpm")
+	if err != nil {
+		t.Fatalf("offlineStagedPath(rpm): %v", err)
+	}
+	if !strings.HasSuffix(rpmPath, ".rpm") || !strings.Contains(rpmPath, sha[:16]) {
+		t.Fatalf("rpm staged path wrong: %q", rpmPath)
 	}
 	if got := offlineShaMismatchMsg("wanthex", "gothex"); !strings.Contains(got, "wanthex") || !strings.Contains(got, "gothex") || !strings.Contains(got, "sha256 mismatch") {
 		t.Fatalf("mismatch message must name both digests, got %q", got)
