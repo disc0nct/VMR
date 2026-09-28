@@ -814,80 +814,43 @@ describe('a security-relevant mutation never commits without its durable audit',
   }, 60000);
 });
 
-describe('the frontend ActionResult vocabulary is the server taxonomy', () => {
-  /**
-   * `frontend/lib/action-result.ts` cannot import `lib/errors.ts` (separate
-   * workspace, separate build), so its code→status table is a declared copy. A
-   * copy is only acceptable while something proves the two agree.
-   *
-   * DIRECTION: this runs here, in the backend suite, for the same reason the Go
-   * redaction comparison runs in the Go suite — the backend owns the taxonomy
-   * and can read a tracked file in the frontend; a frontend test asserting the
-   * server's codes would have to parse the backend's source, which is the wrong
-   * way round. It is a data extraction of a declared object, not a regex over
-   * the repository, and a table that stops being a literal object fails loudly
-   * here rather than silently comparing nothing.
-   */
-  it('every code maps to the status the server answers it with, and vice versa', async () => {
-    const errors: any = await import('./errors.js');
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const file = path.resolve(__dirname, '..', '..', '..', 'frontend', 'lib', 'action-result.ts');
-    expect(fs.existsSync(file), `frontend contract missing at ${file}`).toBe(true);
-    const src = fs.readFileSync(file, 'utf8');
+/*
+ * REMOVED, and the claim is NOT unguarded: it moved.
+ *
+ * This block used to hold the other half of the cross-boundary check on
+ * `frontend/lib/action-result.ts`'s code->status table — it read that file as
+ * TEXT (`src.indexOf('const CODE_STATUS: Record<string, number> = {')`, then a
+ * regex per entry) and compared the numbers it parsed against
+ * `VmrError.CODE_STATUS`, and did the same for the inverse table.
+ *
+ * Two reasons it is gone rather than repaired:
+ *
+ *   1. The instrument is the one this campaign keeps having to throw away. It
+ *      compares a string it parsed out of a declaration, not the table the
+ *      console reads, and it cannot see a frozen table or a computed key — so it
+ *      fails on harmless edits and has to be taught a new declaration form every
+ *      time the declaration is legitimately reshaped. (Its own comment claimed it
+ *      was "a data extraction of a declared object, not a regex over the
+ *      repository". It was a regex, over a file, and the file it pinned had just
+ *      been made immutable and partly computed.)
+ *   2. The frontend is the only side that can do this comparison properly, and
+ *      it was the only side that was not doing it. A frontend test imports
+ *      `backend/src/lib/errors.ts` as a real module and compares the live
+ *      `ACTION_CODE_STATUS` object; importing a frontend module from HERE would
+ *      put a file outside the backend's `rootDir` into the program. So the check
+ *      moved rather than duplicated: two guards for one claim, one of them a
+ *      regex over source text, is how a repo arrives at a claim nothing holds.
+ *
+ * WHERE IT IS NOW: `frontend/lib/action-result.contract.test.ts` —
+ *   - every key the console classifies is a code `VmrError.CODE_STATUS` has;
+ *   - every STATUS it maps is the status the server answers with (this is what
+ *     makes those values load-bearing; nothing in-process ever read them before);
+ *   - the exact slack — the codes the console deliberately does not classify —
+ *     so a new server code cannot join that table unnoticed;
+ *   - the inverse table agrees with the forward one, over every status.
+ * It runs in the frontend CI job, which runs `npx vitest run`.
+ */
 
-    const start = src.indexOf('const CODE_STATUS: Record<string, number> = {');
-    expect(start, 'action-result.ts no longer declares CODE_STATUS as a literal object').toBeGreaterThan(-1);
-    const open = src.indexOf('{', start);
-    const close = src.indexOf('};', open);
-    expect(close, 'CODE_STATUS is not a single literal object any more').toBeGreaterThan(open);
-    const body = src.slice(open + 1, close);
-    const frontend: Record<string, number> = {};
-    for (const raw of body.split(',')) {
-      const part = raw.trim();
-      if (!part) continue;
-      const m = /^([A-Z_0-9]+):\s*([0-9]+)$/.exec(part);
-      expect(m, `unparseable CODE_STATUS entry: ${part}`).toBeTruthy();
-      frontend[m![1]] = Number(m![2]);
-    }
-    expect(Object.keys(frontend).length, 'CODE_STATUS parsed empty, which would compare nothing').toBeGreaterThan(0);
-
-    const server: Record<string, number> = errors.VmrError.CODE_STATUS;
-    const serverCodes = Object.keys(server).sort();
-    // The frontend table is a deliberate SUBSET (the codes a console mutation
-    // can see), so only require that everything it claims is real and correct.
-    for (const [code, status] of Object.entries(frontend)) {
-      expect(server[code], `${code} is not a server error code`).toBe(status);
-    }
-    // ...and that it is a real subset, not a stale rename: every non-warning
-    // code the mapper is expected to classify must be reachable.
-    for (const code of ['VALIDATION', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'DUPLICATE_OPEN_TASK', 'RATE_LIMITED', 'DB_UNAVAILABLE', 'INTERNAL', 'WINDOW_BLOCKED', 'FROZEN', 'PRECHECK_FAILED', 'NOT_APPLICABLE', 'TIMEOUT', 'AUTH_REQUIRED']) {
-      expect(frontend[code], `${code} is missing from the frontend table but exists on the server (${serverCodes.includes(code) ? 'server code' : 'unknown'})`).toBe(server[code]);
-    }
-
-    // The INVERSE table (`CANONICAL_CODE_BY_STATUS`), which exists because the
-    // forward map is many-to-one and therefore not derivable. Each entry must
-    // name a real code at the status it claims, or the mapper mislabels a real
-    // answer the moment a body arrives without a code.
-    const invStart = src.indexOf('const CANONICAL_CODE_BY_STATUS: Record<number, string> = {');
-    expect(invStart, 'action-result.ts no longer declares CANONICAL_CODE_BY_STATUS as a literal object').toBeGreaterThan(-1);
-    const invOpen = src.indexOf('{', invStart);
-    const invClose = src.indexOf('};', invOpen);
-    expect(invClose).toBeGreaterThan(invOpen);
-    const inverse: Record<number, string> = {};
-    for (const raw of src.slice(invOpen + 1, invClose).split(',')) {
-      const part = raw.trim();
-      if (!part) continue;
-      const m = /^([0-9]+):\s*'([A-Z_0-9]+)'$/.exec(part);
-      expect(m, `unparseable CANONICAL_CODE_BY_STATUS entry: ${part}`).toBeTruthy();
-      inverse[Number(m![1])] = m![2];
-    }
-    expect(Object.keys(inverse).length, 'the inverse table parsed empty, which would compare nothing').toBeGreaterThan(0);
-    for (const [status, code] of Object.entries(inverse)) {
-      expect(server[code], `canonical code ${code} for ${status} is not a server code`).toBe(Number(status));
-    }
-  });
-});
 
 describe('the classified mutation surface has no unwritten route', () => {
   /**

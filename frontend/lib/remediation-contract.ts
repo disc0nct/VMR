@@ -3,6 +3,9 @@ import {
   ATTESTATION_DEVICE,
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
+  CREATE_REFUSAL_CODES,
+  CREATE_REFUSAL_DUPLICATE,
+  CREATE_REFUSAL_NOT_REMEDIABLE,
   DRY_RUN_UNAVAILABLE_CODE,
   isOpenTaskStatus,
   isSimulatedDispatch,
@@ -34,6 +37,9 @@ export {
   ATTESTATION_DEVICE,
   ATTESTATION_NONE,
   ATTESTATION_OPERATOR_CLAIMED,
+  CREATE_REFUSAL_CODES,
+  CREATE_REFUSAL_DUPLICATE,
+  CREATE_REFUSAL_NOT_REMEDIABLE,
   DRY_RUN_UNAVAILABLE_CODE,
   OPEN_TASK_STATUSES,
   RESULT_ATTESTATIONS,
@@ -164,18 +170,28 @@ export function resultProofView(resultJson: any): ResultProofView {
 /**
  * What the server says when it refuses to queue a second task for a finding.
  *
- * The codes are NOT restated here: they are the two the backend registers in
- * `backend/src/lib/errors.ts` and emits from
- * `backend/src/lib/remediation-dedupe.ts`. This is the console's half of that
- * contract, for the same reason the rest of this file exists - the P0 wave
- * changed a server vocabulary and the console kept its own copy, so a
- * device-signed success rendered as "Unverified" while 21 mocked specs went
- * green. A frontend suite mocks the API, so nothing but a shared
- * declaration pins these two sides together.
+ * The codes are NOT restated here, and that is now true rather than aspirational:
+ * `CREATE_REFUSAL_DUPLICATE` / `CREATE_REFUSAL_NOT_REMEDIABLE` /
+ * `CREATE_REFUSAL_CODES` above are RE-EXPORTS of `shared/remediation-contract.ts`
+ * — the ROOT declaration. Two things re-state it, and it is worth being exact
+ * about which is which, because claiming more than this is the defect this file
+ * exists to fix:
+ *   - `backend/src/lib/remediation-contract.ts` MIRRORS it (the backend cannot
+ *     import `shared/`: its tsconfig pins rootDir=src), and
+ *     `backend/src/lib/remediation-dedupe.ts` — the emitter — derives from that
+ *     mirror, not from `shared/` directly.
+ *   - `backend/src/lib/errors.ts` still SPELLS both strings, in its `ErrorCode`
+ *     union and in `CODE_STATUS`. It is the authority for what the server can
+ *     emit, and it cannot reach `shared/` either; the mirror's agreement with it
+ *     is a COMPILE-TIME fact, because the mirror's literal union is what
+ *     `new VmrError(…)` is checked against.
+ *
+ * They were spelled out as literals in this file until the shared declaration
+ * existed, and a frontend suite mocks the API, so nothing but a shared
+ * declaration pins the console to the server.
+ * `frontend/lib/remediation-contract.contract.test.ts` is that pin: it drives the
+ * real emitter and reads the code off the refusal it returns.
  */
-export const CREATE_REFUSAL_DUPLICATE = "DUPLICATE_OPEN_TASK" as const;
-export const CREATE_REFUSAL_NOT_REMEDIABLE = "FINDING_NOT_REMEDIABLE" as const;
-export const CREATE_REFUSAL_CODES = [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE] as const;
 
 export type CreateRefusalKind = "duplicate" | "not-remediable" | "other";
 

@@ -5,9 +5,9 @@
  * a sibling-workspace import would fall outside `outDir`), so the vocabulary is
  * mirrored here exactly as `lib/result-proof.ts` and `lib/command-envelope.ts`
  * mirror their `shared/` originals. The mirror is only safe while it agrees
- * with the original, so `frontend/lib/remediation-contract.test.ts` (contract
- * test) asserts the two are identical AND drives the console with the values
- * THIS file produces — change one without the other and the build goes red.
+ * with the original, so `frontend/lib/remediation-contract.contract.test.ts`
+ * asserts the two are identical AND drives the console with the values THIS file
+ * produces — change one without the other and the build goes red.
  *
  * The remediation route derives every attestation and every dispatch/dry-run
  * response body from the functions below, so what the contract test feeds the
@@ -72,6 +72,28 @@ export type OpenTaskStatus = (typeof OPEN_TASK_STATUSES)[number];
 export function isOpenTaskStatus(status: unknown): boolean {
   return (OPEN_TASK_STATUSES as readonly string[]).includes(String(status));
 }
+
+/**
+ * SERVER MIRROR of `shared/remediation-contract.ts`'s `CREATE_REFUSAL_*` — the
+ * two codes a refused remediation create answers with.
+ *
+ * Mirrored for the reason at the top of this file. `lib/remediation-dedupe.ts`
+ * used to spell both strings itself, which put a fourth literal in the
+ * repository for two codes the console also had to spell; it now derives them
+ * from HERE, so the emitter and the console read one declaration each from the
+ * same two files.
+ *
+ * `frontend/lib/remediation-contract.contract.test.ts` set-compares these three
+ * against the shared declaration AND drives the real emitter, so a rename on
+ * either side is a red build rather than a console that quietly stops naming
+ * the open task.
+ *
+ * The status is not mirrored: `VmrError.CODE_STATUS` owns it, and the emitter
+ * reads the status off the `VmrError` it constructs.
+ */
+export const CREATE_REFUSAL_DUPLICATE = "DUPLICATE_OPEN_TASK" as const;
+export const CREATE_REFUSAL_NOT_REMEDIABLE = "FINDING_NOT_REMEDIABLE" as const;
+export const CREATE_REFUSAL_CODES = [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE] as const;
 
 /**
  * The body a SIGNED DRY RUN answers 200 with. `dispatched:false` +

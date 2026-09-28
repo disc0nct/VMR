@@ -151,6 +151,48 @@ export function isOpenTaskStatus(status: unknown): boolean {
   return (OPEN_TASK_STATUSES as readonly string[]).includes(String(status));
 }
 
+/**
+ * The two codes a REFUSED remediation create answers with, and the ROOT both
+ * sides re-state.
+ *
+ * "Root", not "only place": `backend/src/lib/errors.ts` still spells both
+ * strings, in its `ErrorCode` union and in `CODE_STATUS`, and it cannot import
+ * this file (rootDir). So the spelling exists in three files by construction —
+ * here, the server mirror, and the taxonomy — and what this declaration buys is
+ * that the two sides that must AGREE (the emitter and the console) share one
+ * name for the vocabulary instead of one each.
+ *
+ * The same shape as `OPEN_TASK_STATUSES` above, and for the same reason. The
+ * emitter is `backend/src/lib/remediation-dedupe.ts`, which reaches `VmrError`
+ * (server code), so the console cannot import it; both strings were therefore
+ * spelled out as literals in four files across the two workspaces, and this
+ * contract exists to stop a restated expression from drifting. A drift here is
+ * silent on BOTH sides: a create the server still refuses stops rendering as
+ * "approve or cancel the open task" and falls through to a generic failure
+ * sentence, which is the whole point of FE-002.
+ *
+ * The STATUS each one answers with is deliberately NOT restated here. That is
+ * `VmrError.CODE_STATUS` (`backend/src/lib/errors.ts`) and it is derived from
+ * the code when the error is constructed, so a second declaration of "409" here
+ * would be a second answer to a question that already has one, and one more
+ * place for it to be wrong. The SPELLING is held by
+ * `frontend/lib/remediation-contract.contract.test.ts`, which drives the real
+ * emitter and reads the code off the refusal it returns; the STATUS is held
+ * there as the literal the emitter actually answers with, because reading it
+ * back out of `VmrError.CODE_STATUS` inside that test would compare X with X —
+ * the emitter builds the error from the code and the constructor derives the
+ * status from the same table.
+ */
+export const CREATE_REFUSAL_DUPLICATE = "DUPLICATE_OPEN_TASK" as const;
+export const CREATE_REFUSAL_NOT_REMEDIABLE = "FINDING_NOT_REMEDIABLE" as const;
+
+/**
+ * The refused-create vocabulary, closed, and ordered as the create guard checks
+ * it: the open task first, then the terminal finding.
+ */
+export const CREATE_REFUSAL_CODES = [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE] as const;
+export type CreateRefusalCode = (typeof CREATE_REFUSAL_CODES)[number];
+
 /** Shape of a signed dry-run dispatch response (200). */
 export interface SignedDryRunDispatchResponse {
   task: unknown;

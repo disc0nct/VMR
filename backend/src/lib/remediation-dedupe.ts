@@ -1,6 +1,6 @@
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from './statuses.js';
 import { VmrError } from './errors.js';
-import { OPEN_TASK_STATUSES, isOpenTaskStatus } from './remediation-contract.js';
+import { CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE, OPEN_TASK_STATUSES, isOpenTaskStatus } from './remediation-contract.js';
 
 /**
  * FE-002 - ONE rule for "may this finding get another remediation task?".
@@ -56,9 +56,23 @@ import { OPEN_TASK_STATUSES, isOpenTaskStatus } from './remediation-contract.js'
  */
 export { OPEN_TASK_STATUSES, isOpenTaskStatus };
 
-/** Machine codes the refusals answer with (registered in lib/errors.ts). */
-export const DUPLICATE_OPEN_TASK_CODE = 'DUPLICATE_OPEN_TASK' as const;
-export const FINDING_NOT_REMEDIABLE_CODE = 'FINDING_NOT_REMEDIABLE' as const;
+/**
+ * Machine codes the refusals answer with (registered in lib/errors.ts).
+ *
+ * DERIVED, not restated. These used to be the two literals
+ * `export const DUPLICATE_OPEN_TASK_CODE = 'DUPLICATE_OPEN_TASK' as const;`
+ * sitting in this file, which meant the same two strings were spelled out here,
+ * in `lib/errors.ts`'s taxonomy, and twice in the console - four files, no
+ * shared declaration, and nothing that could fail if one side renamed. They now
+ * come from the server mirror of `shared/remediation-contract.ts`, the same
+ * declaration the console reads, set-compared against it (together with the
+ * refusal this module actually returns) by
+ * `frontend/lib/remediation-contract.contract.test.ts`.
+ *
+ * The old names are kept because `modules/remediation/routes.ts` imports them.
+ */
+export const DUPLICATE_OPEN_TASK_CODE = CREATE_REFUSAL_DUPLICATE;
+export const FINDING_NOT_REMEDIABLE_CODE = CREATE_REFUSAL_NOT_REMEDIABLE;
 
 export type DuplicateGuardDb = {
   remediationTask: { findFirst(args: any): Promise<any> };
