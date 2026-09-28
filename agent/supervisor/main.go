@@ -6490,44 +6490,223 @@ func persistConfig(cfg Config) {
 	}
 }
 
+// identityJournalName is the durable record of a promotion that has been
+// staged but not yet finished. Its presence at the start of a write means a
+// previous run was interrupted between staging and promotion.
+const identityJournalName = "identity.pending.json"
+
+// identityPendingSuffix marks a staged (not yet promoted) identity file. A
+// staged file carries NO live name, so a crash can never leave a reader looking
+// at a half-written device.crt.
+const identityPendingSuffix = ".vmrpending"
+
+// identityPromoteHook is a TEST-ONLY seam: when non-nil it runs before each
+// promotion, so a test can fail a specific rename and assert what a restart
+// recovers. nil in production.
+var identityPromoteHook func(step int, name string) error
+
 // persistIdentitySet durably writes a device identity set - the device key, the
 // issued cert, the CA chain, the cert pin, the Ed25519 result key and its
 // fingerprint - as ONE unit.
 //
-// AG-003: these files are not independent. A device that has a cert but no
-// result key can enroll and heartbeat but can never report a SUCCESS; a device
-// with a result key and no cert cannot dial. So every file is staged and
-// fsynced FIRST and only a complete set is moved into place, with the result
-// key last - a failure part-way through therefore leaves the device WITHOUT the
-// ability to prove results (fail-closed) rather than with a half identity.
+// AG-029: the doc comment here used to claim "every file is staged and fsynced
+// FIRST and only a complete set is moved into place", and the code did not do
+// that. It called writeFileAtomic per file in a loop, so:
+//
+//   - a failure or crash part-way through left a MIXED set on disk - the new
+//     cert beside the old result key - which is the half identity the comment
+//     promised could not happen;
+//   - worse, the `cleanup()` closure removed the files it had ALREADY renamed
+//     into place. A failure on the last file deleted the device's working key,
+//     cert, chain and result key, turning a partial write into a total loss of
+//     identity on a device the server has already rebound to a new pin.
+//
+// The protocol is now the one the comment described:
+//
+//  1. finish any promotion a previous run left unfinished (roll FORWARD);
+//  2. stage EVERY file under a non-live name, fsynced;
+//  3. write a durable journal naming every staged file;
+//  4. rename them all into place;
+//  5. delete the journal.
+//
+// A crash before step 3 leaves the old identity untouched and only garbage
+// temps, which step 1 clears. A crash during step 4 leaves a journal, so the
+// next write completes the remaining renames - roll FORWARD, because the server
+// has already rebound Device.certFingerprint to the new value and the old pair
+// is dead whether or not this device finished writing it.
 func persistIdentitySet(dataDir string, files map[string][]byte) error {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return err
 	}
+	// (1) An interrupted promotion is completed, never abandoned.
+	recoverIdentityPromotion(dataDir)
+
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
 	}
-	sort.Strings(names)
-	// The result key is written LAST on purpose (see the doc comment).
-	sort.SliceStable(names, func(i, j int) bool {
-		return resultKeyLastRank(names[i]) > resultKeyLastRank(names[j])
-	})
-	staged := make([]string, 0, len(names))
-	cleanup := func() {
-		for _, p := range staged {
-			_ = os.Remove(p)
-		}
-	}
+	promoteOrderLast(names)
+
+	// (2) Stage every file. A staging failure removes only the temps THIS call
+	// created, which are not live files and were never readable as an identity.
+	var staged []string
 	for _, name := range names {
-		path := filepath.Join(dataDir, name)
-		if err := writeFileAtomic(path, files[name], 0600); err != nil {
-			cleanup()
+		p, err := stageIdentityFile(dataDir, name, files[name], 0600)
+		if err != nil {
+			removeAll(staged)
 			return err
 		}
-		staged = append(staged, path)
+		staged = append(staged, p)
+	}
+
+	// (3) The journal is what makes step 4 recoverable. It must be durable
+	// BEFORE the first rename, or a crash in between is indistinguishable from
+	// a crash before staging.
+	journal := identityJournal{Staged: map[string]string{}}
+	for _, p := range staged {
+		name := filepath.Base(p)
+		journal.Staged[strings.TrimSuffix(name, identityPendingSuffix)] = name
+	}
+	if err := writeFileAtomic(filepath.Join(dataDir, identityJournalName), mustJSON(journal), 0600); err != nil {
+		removeAll(staged)
+		return fmt.Errorf("identity set: write promotion journal: %w", err)
+	}
+
+	// (4) Promote.
+	if err := promoteStagedIdentity(dataDir, names, staged); err != nil {
+		// The journal stays on purpose: it is the receipt that lets the NEXT
+		// write finish this promotion. Deleting it here is what would strand
+		// the device with a mixed set.
+		return err
+	}
+	// (5) Done.
+	if err := os.Remove(filepath.Join(dataDir, identityJournalName)); err != nil && !os.IsNotExist(err) {
+		log.Printf("identity set: promotion finished but the journal could not be removed (%v) - the next write will find it and finish again", err)
 	}
 	return nil
+}
+
+// identityJournal is the on-disk form of a pending promotion: final name ->
+// staged file name, both relative to the data dir.
+type identityJournal struct {
+	Staged map[string]string `json:"staged"`
+}
+
+// promoteStagedIdentity renames each staged file onto its live name, in the
+// given order. A failure part-way leaves the journal in place and the caller
+// reports it; the set is completed by recoverIdentityPromotion.
+func promoteStagedIdentity(dataDir string, names, staged []string) error {
+	for i, p := range staged {
+		name := names[i]
+		if identityPromoteHook != nil {
+			if err := identityPromoteHook(i, name); err != nil {
+				return fmt.Errorf("identity set: promote %s: %w", name, err)
+			}
+		}
+		if err := os.Rename(p, filepath.Join(dataDir, name)); err != nil {
+			return fmt.Errorf("identity set: promote %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// recoverIdentityPromotion completes or discards whatever a previous call left
+// behind, and is called at the START of every identity write.
+//
+// Two cases, and the difference matters:
+//
+//   - a journal exists: a promotion was staged and possibly half-applied.
+//     Roll FORWARD - rename every staged file the journal still names. The
+//     server has already rebound the device to the new fingerprint, so the old
+//     pair is unusable, and finishing is the only recovery that leaves the
+//     device enrolled. Files already promoted are simply absent from the
+//     staging area and are skipped, which is what makes this idempotent.
+//   - no journal: any leftover staging temp is garbage from a crash BEFORE the
+//     journal was durable, so the live identity was never touched. Remove it,
+//     or a later run would mistake it for work in progress.
+func recoverIdentityPromotion(dataDir string) {
+	journalPath := filepath.Join(dataDir, identityJournalName)
+	raw, err := os.ReadFile(journalPath)
+	if err != nil {
+		clearOrphanedIdentityTemps(dataDir)
+		return
+	}
+	var journal identityJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		// An unparseable journal cannot be acted on safely. Refuse to guess:
+		// remove it and the temps, which returns the device to whatever is
+		// live, and say so loudly.
+		log.Printf("identity set: promotion journal is unreadable (%v) - discarding it and its staging files; the live identity is untouched but may be a mix from an interrupted promotion", err)
+		clearOrphanedIdentityTemps(dataDir)
+		_ = os.Remove(journalPath)
+		return
+	}
+	// Deterministic order, and the result key last, matching the promotion
+	// order so a half-recovered set is as close as it can get to the intended
+	// one.
+	names := make([]string, 0, len(journal.Staged))
+	for name := range journal.Staged {
+		names = append(names, name)
+	}
+	promoteOrderLast(names)
+	for _, name := range names {
+		staged := filepath.Join(dataDir, journal.Staged[name])
+		if _, err := os.Stat(staged); err != nil {
+			continue // already promoted by the interrupted run
+		}
+		if err := os.Rename(staged, filepath.Join(dataDir, name)); err != nil {
+			// Keep the journal: the next attempt retries this rename.
+			log.Printf("identity set: could not finish promoting %s on recovery (%v) - leaving the journal for the next write", name, err)
+			return
+		}
+	}
+	if err := os.Remove(journalPath); err != nil && !os.IsNotExist(err) {
+		log.Printf("identity set: recovery finished but the journal could not be removed (%v)", err)
+	}
+	clearOrphanedIdentityTemps(dataDir)
+}
+
+// clearOrphanedIdentityTemps removes staging files that no journal accounts
+// for. They can only exist from a crash before the journal was durable, so the
+// live identity was never touched by them.
+func clearOrphanedIdentityTemps(dataDir string) {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), identityPendingSuffix) {
+			_ = os.Remove(filepath.Join(dataDir, e.Name()))
+		}
+	}
+}
+
+// stageIdentityFile writes data to a NON-LIVE name inside dataDir and returns
+// it. It is writeFileAtomic without the final rename: nothing can read a staged
+// file as an identity, which is what makes step 4's window survivable.
+func stageIdentityFile(dataDir, name string, data []byte, perm os.FileMode) (string, error) {
+	if name == "" || name != filepath.Base(name) || name == "." || name == ".." {
+		return "", fmt.Errorf("identity set: refusing to stage %q as a file name", name)
+	}
+	staged := filepath.Join(dataDir, name+identityPendingSuffix)
+	if err := writeFileAtomic(staged, data, perm); err != nil {
+		return "", fmt.Errorf("identity set: stage %s: %w", name, err)
+	}
+	return staged, nil
+}
+
+func removeAll(paths []string) {
+	for _, p := range paths {
+		_ = os.Remove(p)
+	}
+}
+
+func mustJSON(v interface{}) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
 }
 
 // resultKeyLastRank orders the identity set so the result key and its
@@ -6539,6 +6718,26 @@ func resultKeyLastRank(name string) int {
 	default:
 		return 0
 	}
+}
+
+// promoteOrderLast sorts identity file names into promotion order: alphabetical
+// for determinism, and the result key LAST.
+//
+// The comparator here is the opposite of what it was, and that is a real
+// correction rather than a style change. The previous form sorted DESCENDING by
+// rank (`rank(i) > rank(j)`), so the result key and its fingerprint - the only
+// members with rank 1 - were promoted FIRST, directly contradicting the
+// comment three lines above it that said "the result key is written LAST on
+// purpose". The declared intent is fail-closed: a device with a cert but no
+// result key can enroll and heartbeat but can never report a SUCCESS, so a
+// half-finished promotion must be unable to produce a device that claims
+// results it cannot prove. It is the ONE ordering the promotion and the recovery
+// must share, so it is one function.
+func promoteOrderLast(names []string) {
+	sort.Strings(names)
+	sort.SliceStable(names, func(i, j int) bool {
+		return resultKeyLastRank(names[i]) < resultKeyLastRank(names[j])
+	})
 }
 
 // writeFileAtomic durably writes data to path via tmp+fsync+rename with the
