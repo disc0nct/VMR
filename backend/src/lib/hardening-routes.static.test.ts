@@ -58,6 +58,18 @@
  * the comment says so and says whether one is possible. No twin has been
  * invented for the sake of symmetry.
  *
+ * ONE OF THESE HAS NOW BEEN RETIRED IN FAVOUR OF ITS TWIN
+ * -------------------------------------------------------
+ * `fix53 verify-cert guard` (the enrollment IP limiter on `POST /verify-cert`,
+ * a route the BE-028 row names) was removed on 2026-09-28 — after the twin was
+ * built AND MEASURED against this exact revert: dropping the middleware argument
+ * from the mount left this file green and turned
+ * `src/modules/auth/auth-route-class.test.ts` red with "the eleventh probe must
+ * be limited: expected 200 to be 429". Its slot at the bottom of the file
+ * records that measurement instead of being deleted, so what this file used to
+ * assert is still readable. That is the exit the file was designed for: a
+ * disposition reading "NO TWIN" is a standing invitation to go build one.
+ *
  * WHAT THESE TESTS ARE STILL WORTH
  * -------------------------------
  * A grep lock does catch one real class: a wholesale deletion or a refactor that
@@ -72,7 +84,8 @@
  * none of them can detect much.
  *
  * NO PRODUCTION FILE IS MODIFIED BY THIS SUITE, and it is not part of any fix —
- * it is the documentation of record for what these eight assertions are worth.
+ * it is the documentation of record for what these seven assertions are worth,
+ * and for the eighth it no longer makes.
  * ============================================================================
  */
 import { describe, it, expect } from 'vitest';
@@ -374,44 +387,40 @@ describe('fix40/41 seed + triage index', () => {
 });
 
 // ---------------------------------------------------------------------------
-// DISPOSITION: NO TWIN.
+// DISPOSITION: RETIRED — the behavioural twin now exists, and it was measured
+// failing where this grep stayed green.
 //
-//   Only the enroll-IP-guard half of the original assertion is carried over. The
-//   original's second pattern, `/JWT-gated/`, was NOT brought along: it matches a
-//   PROSE COMMENT at `src/modules/auth/routes.ts:894` and cannot fail for any
-//   reason except someone retyping a comment — deleting the comment destroys the
-//   documented intent and breaks no test, and keeping it breaks no test. Another
-//   lane owns auth's source greps; this one would only re-report what they say.
+// This block asserted that `enrollIpGuard` is mounted on `POST /verify-cert` by
+// matching the two tokens anywhere in `src/modules/auth/routes.ts`, in either
+// order. Dropping the middleware argument from that one mount left every
+// substring in place — the blindness this file's own header describes, and the
+// one its previous disposition called "the cheapest of the missing twins".
 //
-//   `/verify-cert.*enrollIpGuard|enrollIpGuard.*verify-cert/s` is satisfied by
-//   both tokens appearing anywhere in `src/modules/auth/routes.ts` in either
-//   order. The mount under test is
-//   `authRouter.post('/verify-cert', asyncHandler(enrollIpGuard), ...)` at :899.
-//   `enrollIpGuard` is defined at :73 and is ALSO mounted on three other paths
-//   (:857 on the auth mount's `/enroll`, :889 and :890 on the enrollment-only
-//   `enrollRouter`). Dropping the middleware argument from the `/verify-cert`
-//   mount — leaving a JWT-gated fingerprint oracle that a stolen low-priv token
-//   can enumerate without limit, which is the whole reason :899 carries the
-//   guard, and which the code's own comment at :893-898 spells out — leaves every
-//   substring in place.
+// It is now retired, not because the twin is nicer, but because the twin was
+// MEASURED against this exact revert:
 //
-//   NEAREST RELATIVE: `src/modules/auth/ratelimit-headers.test.ts` :: "enroll
-//   guard 429 carries Retry-After header" proves the SAME middleware limits
-//   10/5min per IP and answers 429 with `Retry-After` — on `POST
-//   /api/v1/enroll`, a different mount. `src/modules/auth/verify-cert.test.ts`
-//   covers the route's CRL semantics and never touches the limiter.
+//   revert: `authRouter.post('/verify-cert', asyncHandler(enrollIpGuard), …)`
+//           →  `authRouter.post('/verify-cert', asyncHandler(…))`
+//   result: `fix53 verify-cert guard` — GREEN (both tokens still in the file)
+//           `auth-route-class.test.ts` — RED:
+//             "the eleventh probe must be limited: expected 200 to be 429"
 //
-//   POSSIBLE? Yes, and it is the cheapest of the missing twins. `/verify-cert`
-//   is behind the global write gate (src/main.ts:608-611), so: call
-//   `__resetEnrollLimiterForTests()` (exported, auth/routes.ts:70) in a
-//   `beforeEach` so the shared process bucket does not leak into other files,
-//   POST `/api/v1/auth/verify-cert` ten times with a valid write-role JWT
-//   asserting each is NOT 429, then assert the 11th is 429 with
-//   `X-RateLimit-Limit: 10`. That fails the moment the mount loses its argument.
+// TWIN: `src/modules/auth/auth-route-class.test.ts` :: "ten authorised probes
+// are served and the eleventh is refused with X-RateLimit-Limit: 10". It drives
+// the real route with a real write-role JWT and reads the real responses, and it
+// lives in the same file as the BE-028 authentication-class lock because
+// `/verify-cert` is one of the routes that row names: its answers distinguish
+// unknown device from revoked from mismatched, so a JWT-gated oracle is a
+// fingerprint-enumeration primitive unless it is rate limited.
+//
+// The NEAREST RELATIVES named by the retired disposition are unchanged and
+// still cover their own halves: `src/modules/auth/ratelimit-headers.test.ts` ::
+// "enroll guard 429 carries Retry-After header" (the same 10/5min bucket, on
+// `POST /api/v1/enroll`), and `src/modules/auth/verify-cert.test.ts` (the route's
+// CRL semantics). What neither of them covered was the mount on `/verify-cert`
+// itself, which is why the grep existed and why the twin was worth building.
+//
+// Its other original pattern, `/JWT-gated/`, was never carried into this file:
+// it matches a PROSE COMMENT and cannot fail for any reason except someone
+// retyping a comment.
 // ---------------------------------------------------------------------------
-describe('fix53 verify-cert guard', () => {
-  it('enroll-style IP guard mounted on verify-cert', () => {
-    const t = src('../modules/auth/routes.ts');
-    expect(t).toMatch(/verify-cert.*enrollIpGuard|enrollIpGuard.*verify-cert/s);
-  });
-});
