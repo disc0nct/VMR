@@ -4,7 +4,6 @@ import crypto from 'node:crypto';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDbWrite, withDurableWrite, isSqliteUrl } from '../../lib/db.js';
@@ -47,6 +46,12 @@ if (process.env.NODE_ENV !== 'test') startLivenessSweeper();
 // Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
 import { deriveFindingPackage, firstFixed as firstFixedLib } from '../../lib/finding-package.js';
+// AG-025: the self-update flavor router is the ONE canonical derivation in
+// lib/agent-binary.ts, and the bootstrap-artifact directory is the ONE resolver
+// in lib/agent-mirror.ts. This module used to carry its own copy of both (see
+// agentBinaryFile / distBinarySha below).
+import { agentBinaryFile as canonicalAgentBinaryFile } from '../../lib/agent-binary.js';
+import { agentBinaryDir } from '../../lib/agent-mirror.js';
 import { findingIndexFields, taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { policyScoped, policiesScoped } from '../../lib/policy.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
@@ -58,6 +63,25 @@ import { asyncHandler } from '../../middleware/async-handler.js';
 // open-ish states are already tracked and skipped. Shared by the trivy
 // discovery block and the alias-correlation block below.
 export const FINDING_REOPENABLE_STATUSES: ReadonlySet<string> = new Set(['verified_fixed', 'failed']);
+
+/**
+ * BE-017: the CAS predicate for a scanner-driven reopen.
+ *
+ * The SELECTION rule above and the WRITE rule below used to be the same list
+ * applied at two different moments: the caller read a row, decided it was
+ * reopenable, and `reopenCorrelationFinding` then wrote `status:'open'` by id
+ * alone. An operator who dismissed / false-positived / risk-accepted the finding
+ * inside that window had the decision erased by the next inventory, with no
+ * audit and no refusal - the finding reappeared in the open queue and became
+ * eligible for remediation and SLA work again.
+ *
+ * This is the ONE list the write is allowed to fire on, and it is deliberately
+ * NOT a superset: an operator-closed status is not "a row we no longer want to
+ * reopen", it is a row this function must never touch. A future caller that
+ * widens `FINDING_REOPENABLE_STATUSES` therefore has to widen THIS list in the
+ * same commit, in the same file, where the write is.
+ */
+export const FINDING_REOPENABLE_CAS: readonly string[] = [...FINDING_REOPENABLE_STATUSES];
 
 // Reopen a previously resolved correlation finding whose package STILL
 // version-matches the vulnerability (regression after a verify). Reuses the
@@ -74,8 +98,12 @@ export async function reopenCorrelationFinding(existing: any, vuln: any, softwar
       fixedVersion: vuln.fixedVersion,
       reopenedAt: new Date().toISOString(),
     };
-    await prisma.finding.update({
-      where: { id: existing.id },
+    // Compare-and-set, NOT `update({ where: { id } })`. `existing` is a row the
+    // CALLER read earlier in the ingest; using it as the write predicate would
+    // make the decision to reopen a verdict about a state that may no longer
+    // exist. The predicate below is re-derived against the row as it is NOW.
+    const r = await prisma.finding.updateMany({
+      where: { id: existing.id, status: { in: [...FINDING_REOPENABLE_CAS] } },
       data: {
         status: 'open',
         riskScore: risk,
@@ -85,6 +113,14 @@ export async function reopenCorrelationFinding(existing: any, vuln: any, softwar
         ...findingIndexFields(evidence),
       } as any,
     });
+    if (!r || r.count !== 1) {
+      // Lost the race, and the reason is observable rather than silent: the row
+      // moved out from under the reopen, which in practice means an operator
+      // closed it. Silently returning false would make "an operator decision
+      // was respected" indistinguishable from "there was nothing to reopen".
+      warn('inventory reopen declined', `finding ${existing.id} is no longer reopenable (status moved after the read); operator decision preserved`, 200);
+      return false;
+    }
     return true;
   } catch { return false; }
 }
@@ -2114,10 +2150,16 @@ function distBinarySha(binaryFile: string): string | null {
   if (hit && Date.now() - hit.at < 60_000) return hit.sha;
   let sha: string | null = null;
   try {
-    // Same resolution order as /agent/download/:file (dist first, then the
-    // local supervisor exe fallback).
-    const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist');
-    const p = path.join(distDir, binaryFile);
+    // AG-025: the SAME directory `/agent/download/:file` streams
+    // (`agentBinaryDir()`, see modules/agent/routes.ts). This used to re-derive
+    // the path as `../../../../agent/dist` from this file, which is a SECOND
+    // answer to "where are the bootstrap binaries": identical in production by
+    // luck, divergent under the `VMR_P0_PROBE_ROOT` seam - and a divergent
+    // answer here is worse than a wrong flavor, because the digest this
+    // function returns is PINNED INTO the signed self_update command. The agent
+    // fail-closes on a hash that does not match the bytes it downloads, so the
+    // two answers could only ever disagree into a bricked self-update.
+    const p = path.join(agentBinaryDir(), binaryFile);
     if (fs.existsSync(p)) sha = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
   } catch {}
   distShaCache.set(binaryFile, { sha, at: Date.now() });
@@ -2127,8 +2169,9 @@ function distBinarySha(binaryFile: string): string | null {
 /** Byte length of the dist artifact, pinned into the signed artifact record. 0 = not pinned. */
 function distBinarySize(binaryFile: string): number {
   try {
-    const distDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../agent/dist');
-    const st = fs.statSync(path.join(distDir, binaryFile));
+    // AG-025: same resolver as distBinarySha and `/agent/download/:file` - one
+    // answer to "where are the bootstrap binaries", never a restated path.
+    const st = fs.statSync(path.join(agentBinaryDir(), binaryFile));
     return Number.isSafeInteger(st.size) && st.size >= 0 ? st.size : 0;
   } catch {
     return 0;
@@ -2150,39 +2193,28 @@ function selfUpdateArtifactOrigin(): string {
   return resolveServerUrl({ protocol: 'http', get: () => undefined, query: {} } as any);
 }
 /**
- * Pure flavor router (exported + regression-tested): which dist binary an
- * agent may be given. Round-5 incident: the legacy check compared
- * `osBuild === '7601'` - once UBR-aware agents reported '7601.24560' the
- * comparison failed and a Win7 box was pushed the MODERN (Go 1.25) binary it
- * cannot boot. Detection is now build-FAMILY numeric (tolerant of the '.rev'
- * suffix and of osVersion strings without product names):
- * build-FAMILY numeric (tolerant of the '.rev' suffix and of osVersion strings
- * without product names):
- *   build >= 10240 (Win10+) -> modern flavor
- *   build <  10240          -> legacy flavor (Go 1.20; Win8/8.1 included -
- *                              the modern toolchain dropped sub-Win10 support)
- *   build unknown           -> name heuristics, default modern
+ * Which dist binary a host may be given, for SELF-UPDATE only.
+ *
+ * AG-025: the DECISION lives in exactly one place - `lib/agent-binary.ts` -
+ * because the two copies that used to exist disagreed about the hosts that
+ * matter most. This module's copy matched builds with a 4-5 digit regex and
+ * explicitly EXCLUDED `server 2012` from its legacy name fallback, so a
+ * Server 2012 or Windows 8.1 host that reported no numeric osBuild was pushed
+ * the MODERN (Go 1.25) binary, which does not run there - the same class of
+ * brick as the round-5 `osBuild === '7601'` incident, with the fix documented
+ * in one file and not applied in the other. `lib/mtls.ts` already read the
+ * canonical function, so the same host could also be exempt from a TLS policy
+ * here and not there.
+ *
+ * What stays here is a REFUSAL, not a second opinion: a device whose os is
+ * neither Windows nor Linux gets `null` (no self-update is issued for a
+ * platform with no artifact), which is the canonical function's own
+ * fail-closed direction and not a competing derivation.
  */
 export function agentBinaryFile(device: any): string | null {
   const os = String(device?.os || '').toLowerCase();
-  if (os.includes('windows')) {
-    const ver = `${device?.osVersion || ''} ${device?.osBuild || ''}`;
-    const bm = String(device?.osBuild || '').match(/^(\d{4,5})/) || ver.match(/Version\s+\d+\.\d+\.(\d{4,5})/) || ver.match(/(?:^|\D)(\d{4,5})(?:\D|$)/);
-    const build = bm ? parseInt(bm[1], 10) : NaN;
-    let legacy: boolean;
-    if (Number.isFinite(build)) {
-      legacy = build < 10240;
-    } else {
-      legacy = /windows\s*(nt|95|98|2000|xp|vista|7|8(?![\. ]?1)?|server\s(2003|2008))\b/i.test(ver) && !/server\s2012/i.test(ver);
-    }
-    return legacy ? 'vmr-agent-windows-amd64-win7.exe' : 'vmr-agent-windows-amd64.exe';
-  }
-  if (os.includes('linux')) {
-    const arch = String(device?.arch || '').toLowerCase();
-    if (arch.includes('arm') || arch.includes('aarch64')) return 'vmr-agent-linux-arm64';
-    return 'vmr-agent-linux-amd64';
-  }
-  return null;
+  if (!os.includes('windows') && !os.includes('linux')) return null;
+  return canonicalAgentBinaryFile(device);
 }
 /**
  * AG-001: the self-update command builder.

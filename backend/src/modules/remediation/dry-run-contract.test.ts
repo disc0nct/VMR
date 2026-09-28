@@ -214,7 +214,16 @@ describe("signed dry run: producer hops preserve the value", () => {
         paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
         payloadHash, signature: signCommand(payloadHash), status, dryRun,
         resultJson: (isSqlite ? JSON.stringify({ exitCode: 1 }) : { exitCode: 1 }) as any,
-        rollbackJson: (isSqlite ? JSON.stringify({ preState: { pkg: params.pkg, targetVersion: "0.0.1" } }) : { preState: { pkg: params.pkg, targetVersion: "0.0.1" } }) as any,
+        // AG-018: a rollback inverts an OBSERVED pre-execution version, so the
+        // fixture carries one (`version`, read from the host's inventory at
+        // dispatch). It used to carry `targetVersion: "0.0.1"` instead, which
+        // is the REQUESTED target, not a baseline - and the inverse derivation
+        // would have read that field as "the version we had before". This
+        // fixture change is what makes the row a state the platform can
+        // actually produce; the dry-run contract under test is untouched.
+        rollbackJson: (isSqlite
+          ? JSON.stringify({ preState: { pkg: params.pkg, version: "0.0.1", observed: { source: "device-inventory", observedAt: new Date().toISOString(), pkg: params.pkg, version: "0.0.1", present: true } } })
+          : { preState: { pkg: params.pkg, version: "0.0.1", observed: { source: "device-inventory", observedAt: new Date().toISOString(), pkg: params.pkg, version: "0.0.1", present: true } } }) as any,
       } as any,
     });
   }

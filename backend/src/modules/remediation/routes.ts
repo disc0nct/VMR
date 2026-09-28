@@ -2213,6 +2213,63 @@ export async function checkPkgManagerCapable(task: any): Promise<ManagerGateResu
   return managerGateVerdict(os, action, managers, reported);
 }
 
+/** Actions whose inverse is a version change, and therefore needs an OBSERVED
+ *  version to invert to. Everything else (KB install, service, firewall,
+ *  registry, config, reboot) is inverted by removing/restoring the thing the
+ *  action created, which the action's own params already name. */
+const VERSION_INVERSE_ACTIONS: ReadonlySet<string> = new Set(['pkg_update', 'pip_update', 'npm_update']);
+
+/**
+ * AG-018: the immutable pre-execution record a rollback inverts from.
+ *
+ * Read from the device's OWN software inventory (`Software` rows the agent
+ * ingested) at dispatch time - i.e. before anything has run on the host. It is
+ * the same read the verify path uses to decide a fix landed, so the baseline
+ * and the verdict are derived from one source rather than two that can
+ * disagree.
+ *
+ * WHY AN ABSENCE IS A VALUE AND NOT A DEFAULT. A device with no matching row
+ * produces `source:'none'`, never an invented version. The inverse derivation
+ * (`resolveRollbackBaseline`) refuses on that, which is the whole point: the
+ * old fallback filled the hole from the request and produced an inverse that
+ * reinstalled the remediation. `observedAt` is when the server READ the row;
+ * the `Software` model carries no per-row ingest timestamp, so a stale
+ * inventory is indistinguishable here from a fresh one - recorded as a
+ * known limit of the baseline rather than claimed to be fresh telemetry.
+ */
+export async function observedPreExecutionState(
+  deviceId: string,
+  action: string,
+  params: any,
+  now: Date = new Date(),
+): Promise<{
+  source: 'device-inventory' | 'none';
+  observedAt: string;
+  pkg?: string;
+  version?: string;
+  vendor?: string;
+  present?: boolean;
+}> {
+  const observedAt = now.toISOString();
+  const pkg = String(params?.pkg || params?.name || '').trim();
+  if (!pkg || !VERSION_INVERSE_ACTIONS.has(String(action))) return { source: 'none', observedAt };
+  if (!(await isDbAvailable())) return { source: 'none', observedAt, pkg };
+  try {
+    const row = await pickSoftwareRow(deviceId, pkg);
+    if (!row) return { source: 'none', observedAt, pkg, present: false };
+    return {
+      source: 'device-inventory',
+      observedAt,
+      pkg,
+      present: true,
+      version: String(row.version || ''),
+      ...(row.vendor ? { vendor: String(row.vendor) } : {}),
+    };
+  } catch {
+    return { source: 'none', observedAt, pkg };
+  }
+}
+
 // Exported as dispatchTaskCore (req/res shape preserved verbatim so the route
 // and the auto-dispatch worker share EXACTLY the same gates: KB/manager gates,
 // package mutex, precheck with honest source, maintenance-window enforcement,
@@ -2450,7 +2507,30 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
         warn('remediation blast-radius', capErr, 150);
     }
   }
-  const rollbackJson = task.rollbackJson || { preState: { ...task.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
+  // AG-018: the pre-snapshot is the OBSERVED pre-execution state, not a copy of
+  // the request. `{ ...task.paramsJson }` is a shallow copy of the task's own
+  // inputs, and for a `pkg_update` that bag carries `targetVersion` = the
+  // version being installed. `buildRollbackParams` then treated that field as
+  // the "previous version" and produced `apt install pkg=<what we just
+  // installed>` as the inverse of the install - a rollback that reinstalled the
+  // remediation and was audited as `remediation.rollback_dispatched`.
+  //
+  // The requested params are still recorded (a snapshot of intent is worth
+  // keeping, and the preHash/verify paths read it), but the version an inverse
+  // may target now comes only from `observed`, which is read from the device's
+  // OWN software inventory at dispatch - before anything has run. A device with
+  // no matching row yields `source:'none'`, and the inverse derivation refuses
+  // rather than guessing. Re-dispatch keeps the FIRST snapshot: an already-set
+  // `task.rollbackJson` is the earlier observation, and a later inventory row
+  // is post-mutation, not pre-execution.
+  const rollbackJson = task.rollbackJson || {
+    preState: {
+      ...task.paramsJson,
+      snapshotAt: new Date().toISOString(),
+      observed: await observedPreExecutionState(task.deviceId, String(task.action), task.paramsJson || {}),
+    },
+    note: 'pre-snapshot stored at dispatch',
+  };
   // Detect AWX orchestrator policy (F06): if configJson.orchestrator==="awx" trigger AWX else pushCommands
   let orchestratorPolicies: any[] = [];
   let awxPolicy: any = null;
@@ -3275,6 +3355,32 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
   if (task.action === 'system_reboot' || task.action === 'snapshot_create') {
     return res.status(422).json({ error: `Action ${task.action} has no automated inverse — reboot completed / snapshot retained for manual restore`, code: 'PRECHECK_FAILED' });
   }
+  // AG-018: derive the inverse BEFORE anything moves. The old order marked the
+  // original `rolled_back`, reopened the finding, audited the compensation and
+  // only then asked `buildRollbackParams` what to send - so a task whose
+  // baseline turned out to be nothing was left claiming a rollback that was
+  // never dispatched. The refusal now happens while the task is still intact,
+  // and it is AUDITED (`remediation.rollback_refused`) so a decline is visible
+  // rather than a 422 in a terminal nobody reads.
+  const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
+  if (!inverse.derivable) {
+    await audit('remediation.rollback_refused', task.id, {
+      action: task.action,
+      reason: 'no-inverse-baseline',
+      baseline: inverse.baseline,
+      detail: inverse.description,
+    });
+    return res.status(422).json({
+      error: inverse.description,
+      code: 'ROLLBACK_NO_BASELINE',
+      action: task.action,
+      // The provenance of the (missing) baseline is part of the answer: an
+      // operator reading "no observed pre-execution version" can go and collect
+      // one, while `preState-equals-target` tells them the snapshot they are
+      // holding is just the request restated.
+      baseline: inverse.baseline,
+    });
+  }
   const pre = parsedRollback.preState;
   const rollbackJson = {
     ...parsedRollback,
@@ -3319,20 +3425,37 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
   // 2026-09-15: before this, rollback left verified_fixed findings looking fixed).
   await promoteLinkedFinding(task, 'open', [...FINDING_VERIFIED, 'in_progress', 'remediation_approved', 'failed']);
   audit('remediation.rolled_back', task.id, { reason: rollbackJson.reason });
-  // --- Create new inverse rollback task (real wusa/yum/snap) ---
-  const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
+  // --- Create the inverse compensating task (real wusa/yum/snap) ---
+  // (`inverse` was derived and proven derivable ABOVE, before anything moved.)
   const newParams = inverse.params;
   const payloadHash = hashPayload(newParams);
   const signature = signCommand(payloadHash);
   let rollbackTask: any;
-  // AG-001: the inverse command is issued through the same producer seam and
-  // carries its OWN fresh nonce - the original task's signature is never
-  // copied onto the compensating task.
+  // AG-001: the inverse is issued through the SAME producer seam and carries
+  // its OWN fresh nonce - the original task's signature is never copied onto
+  // the compensating task. The envelope is now issued by `dispatchTaskCore`
+  // below, which is the ONE producer for a dispatched task (AG-001); signing it
+  // here as well would mint a second nonce attempt for one task.
   // AG-002: the inverse INHERITS the source task's signed dry-run value. A
   // rollback of a simulated task must simulate too; hardcoding false here was a
   // way to turn "show me what undoing this would do" into "undo it".
   const inverseDryRun = !!task.dryRun;
-  let rollbackEnvelope: CommandEnvelopeV1 | null = null;
+  // AG-017: the inverse is created SCHEDULED, not `dispatched`.
+  //
+  // The row used to be inserted with `status:'dispatched'` and its command
+  // published by hand, which is what let a compensating action run while
+  // skipping every gate that exists precisely because a duplicate or mistimed
+  // package operation bricks a host: the per-host package mutex (apt/dpkg/wusa
+  // serialize), the KB and package-manager capability gates, the disk precheck,
+  // the maintenance window, the change freeze, the window blast-radius cap and
+  // the orchestrator policy. The original task is ALREADY terminal by this
+  // point, so nothing downstream would ever have caught the bypass.
+  //
+  // Creating it `scheduled` and then driving it through `dispatchTaskCore` is
+  // the same path the manual Schedule button and the auto-dispatch worker take,
+  // so an inverse is refused exactly when a normal remediation would be - and
+  // the refusal is reported instead of being logged as a dispatched undo.
+  const INVERSE_CREATED_STATUS = 'scheduled';
   if (where === 'db') {
     try {
       const isSqlite = isSqliteUrl();
@@ -3348,26 +3471,12 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
           ...taskIndexFields(newParams),
           payloadHash,
           signature,
-          status: 'dispatched',
+          status: INVERSE_CREATED_STATUS,
           dryRun: inverseDryRun,
-          rollbackJson: (isSqlite ? JSON.stringify({ preState: pre, inverseFrom: task.id, command: inverse.command }) : { preState: pre, inverseFrom: task.id, command: inverse.command }) as any,
+          rollbackJson: (isSqlite ? JSON.stringify({ preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline }) : { preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline }) as any,
         } as any,
       });
       rollbackTask = serializeTask(created);
-      try {
-        rollbackEnvelope = await issueTaskCommand({ task: created, params: newParams, action: String(inverse.action), persistence: 'delivery', dryRun: inverseDryRun });
-        await stampTaskSignature(created.id, rollbackEnvelope);
-        rollbackTask = { ...rollbackTask, payloadHash: rollbackEnvelope.payloadHash, signature: rollbackEnvelope.signature };
-      } catch (e) {
-        warn('remediation rollback envelope', e, 200);
-      }
-      // The inverse compensating task is created ALREADY dispatched (it is
-      // live work on the same finding): reflect that on the finding status so
-      // the queue shows 'in progress' for the undo, not a stale 'open'. A
-      // simulated inverse is not live work.
-      if (!inverseDryRun) {
-        await promoteLinkedFinding(task, 'in_progress', ['open']);
-      }
     } catch (e) {
       // fallback to memory if DB create fails
       (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
@@ -3380,9 +3489,9 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
         paramsJson: newParams,
         payloadHash,
         signature,
-        status: 'dispatched',
+        status: INVERSE_CREATED_STATUS,
         dryRun: inverseDryRun,
-        rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
+        rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline },
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -3401,9 +3510,9 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
       paramsJson: newParams,
       payloadHash,
       signature,
-      status: 'dispatched',
+      status: INVERSE_CREATED_STATUS,
       dryRun: inverseDryRun,
-      rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
+      rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline },
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -3411,24 +3520,73 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray((remediationRouter as any).memoryTasks);
   }
-  // Push rollback command to agent (real-time; P2 Task 22 local-first bus)
-  let rollbackDelivery: { delivered: boolean; outcome: string } | null = null;
+  // AG-017: the inverse is DURABLY created above; only now is it dispatched,
+  // through the shared gate stack. `bulkDispatchOne` drives the same synthetic
+  // req/res shim for the same reason, and the operator's own `force` /
+  // `windowId` / `ignoreMutex` ride through, so an undo outside a window stays
+  // an explicit break-glass decision by a human rather than a silent one by
+  // the server.
+  const inverseReq: any = {
+    params: { id: rollbackTask.id },
+    body: {
+      ...(typeof req.body?.force === 'boolean' ? { force: req.body.force } : {}),
+      ...(typeof req.body?.windowId === 'string' ? { windowId: req.body.windowId } : {}),
+      ...(req.body?.ignoreMutex === true ? { ignoreMutex: true } : {}),
+    },
+    headers: req.headers || {},
+    user: (req as any).user,
+    authDeviceId: (req as any).authDeviceId ?? null,
+    get: () => undefined,
+    protocol: 'http',
+  };
+  const inverseRes: any = {
+    statusCode: 200,
+    body: null as any,
+    status(n: number) { this.statusCode = n; return this; },
+    json(b: any) { this.body = b; return this; },
+    send(b: any) { this.body = b; return this; },
+  };
+  let inverseThrew: unknown = null;
   try {
-    const { publishCommand } = await import('../../worker/command-bus.js');
-    if (rollbackEnvelope) {
-      const published = await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
-      rollbackDelivery = { delivered: published.delivered, outcome: published.outcome };
-    } else {
-      // Memory-fallback rows have no store: sign here so the agent still gets a
-      // canonical envelope instead of the legacy short-hash shape.
-      rollbackEnvelope = await issueTaskCommand({ task: rollbackTask, params: newParams, action: String(inverse.action), persistence: 'delivery', dryRun: inverseDryRun });
-      const published = await publishCommand(task.deviceId, [commandWireItem(rollbackEnvelope)]);
-      rollbackDelivery = { delivered: published.delivered, outcome: published.outcome };
-    }
-  } catch {}
-  audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command, delivery: rollbackDelivery ? rollbackDelivery.outcome : 'publish-failed' });
-  dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });
-  res.json({ task: updated, rollbackTask, inverse, ...(rollbackDelivery ? { commandDelivery: rollbackDelivery } : {}) });
+    await dispatchTaskCore(inverseReq, inverseRes);
+  } catch (e) { inverseThrew = e; warn('remediation rollback dispatch', e, 200); }
+  const inverseDispatched = String((inverseRes.body as any)?.task?.status || '') === 'dispatched';
+  // A refused gate is REPORTED, not swallowed. The row stays `scheduled` (the
+  // auto-dispatch worker and the next window pick it up) and the operator is
+  // told which gate said no, instead of reading a `rollback_dispatched` audit
+  // for an undo that never left the server.
+  const inverseRefusal = inverseDispatched || inverseThrew ? null : {
+    status: Number(inverseRes.statusCode) || 409,
+    code: String((inverseRes.body as any)?.code || 'ROLLBACK_DISPATCH_REFUSED'),
+    error: String(
+      (inverseRes.body as any)?.error
+      || (inverseThrew ? String((inverseThrew as any)?.message || inverseThrew) : 'inverse was queued but not dispatched')
+    ).slice(0, 300),
+  };
+  if (inverseRefusal) {
+    audit('remediation.rollback_deferred', rollbackTask.id, {
+      from: task.id,
+      command: inverse.command,
+      code: inverseRefusal.code,
+      status: String((inverseRes.body as any)?.task?.status || INVERSE_CREATED_STATUS),
+    });
+  } else {
+    audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command, delivery: (inverseRes.body as any)?.commandDelivery?.outcome || 'queued' });
+  }
+  dispatch(inverseDispatched ? 'remediation.rollback_dispatched' : 'remediation.rollback_deferred', { task: (inverseRes.body as any)?.task || rollbackTask, from: task.id });
+  // The inverse is live work on the same finding only once it is really on the
+  // wire. A deferred or simulated inverse is not, and promoting the finding to
+  // `in_progress` for it would put the queue in a state nothing is working on.
+  if (inverseDispatched && !inverseDryRun) {
+    await promoteLinkedFinding(task, 'in_progress', ['open', 'remediation_approved']);
+  }
+  res.json({
+    task: updated,
+    rollbackTask: (inverseRes.body as any)?.task || rollbackTask,
+    inverse,
+    dispatched: inverseDispatched,
+    ...(inverseDispatched ? {} : { deferred: inverseRefusal }),
+  });
 }));
 
 // F3 task-level retry: a terminal `failed` task with a retryable outcome
@@ -3857,8 +4015,24 @@ remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
     persistComplianceSnapshot('30d', snapshotScope).catch(()=>{});
     if (verified) persistComplianceSnapshot('7d', snapshotScope).catch(()=>{});
   } catch {}
-  // Return both task and finding for test expectations (finding.status===verified_fixed)
-  const updatedFinding = findingRecord ? { ...findingRecord, status: verified ? 'verified_fixed' : findingRecord.status } : null;
+  // BE-029: the response's finding status is the COMMITTED one. It used to be
+  // reconstructed as `verified ? 'verified_fixed' : findingRecord.status` from
+  // the local verdict boolean, which asserted a transition that the guarded
+  // update had just declined to make: `findingRecord.verifiedFixedSkipped` was
+  // set (honestly) one line above and then overwritten by the projection, so a
+  // `dismissed` / `false_positive` / `risk_accepted` row answered the console,
+  // the API and every evidence consumer as `verified_fixed` while the database
+  // still said `dismissed`. A guarded count of zero is a DECISION, so it has to
+  // reach the caller.
+  //
+  // The rule is "report the row", not "report the verdict": the flip is the
+  // only thing that may produce `verified_fixed` here, and a no-flip path
+  // (an unrelated KB, `kbCveMatch !== true`) leaves the finding at whatever it
+  // actually is rather than asserting a status nobody wrote.
+  const verifiedFixedCommitted = !!(findingRecord as any) && !(findingRecord as any).verifiedFixedSkipped;
+  const updatedFinding = findingRecord
+    ? { ...findingRecord, status: (verified && verifiedFixedCommitted) ? 'verified_fixed' : String((findingRecord as any).status ?? '') }
+    : null;
   res.json({ task: updated, verified, stale: verifyStale || undefined, evidence, finding: updatedFinding });
 }));
 

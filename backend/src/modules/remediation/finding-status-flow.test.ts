@@ -62,6 +62,13 @@ describe('finding lifecycle granularity', () => {
       expect(await findingStatus(finding.id)).toBe('open');
       await request(app).post(`/api/v1/remediations/${id}/approve`).set('Authorization', sa()).send({});
       expect(await findingStatus(finding.id)).toBe('remediation_approved');
+      // AG-018: the dispatch-time snapshot records what the host HAD, read from
+      // its own inventory, and that is the only thing a later rollback may
+      // invert to. A host that has never reported the package has no baseline,
+      // so the rollback at the end of this test would (correctly) be refused -
+      // the fixture therefore has to be a host that reported its inventory,
+      // which is the shape every real remediation target has.
+      await prisma.software.create({ data: { deviceId: dev.id, name: pkg, version: '1.0' } as any }).catch(() => {});
       const s = await request(app).post(`/api/v1/remediations/${id}/schedule`).set('Authorization', sa()).send({ windowId: 'immediate', force: true });
       expect(s.status).toBe(200);
       expect(await findingStatus(finding.id)).toBe('in_progress');
