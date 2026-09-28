@@ -3990,9 +3990,12 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	// refuses unproven successes, and this device would rather report honestly
 	// than assert a fix it cannot evidence.
 	kernelState := kernelStateForRemoval(action, params)
-	rebootRequired := exitCode == 3010
+	// AG-016: derived from the code the installer actually returned, which the
+	// wusa/wua arms no longer flatten. This is the SIGNED field, so the
+	// server no longer has to infer a pending reboot from prose.
+	rebootRequired := rebootRequiredFor(exitCode)
 	if err := mergeSignedResult(cfg, payload, delivery, executionResultKind, false, rebootRequired, exitCode, kernelState); err != nil {
-		if exitCode == 0 || rebootRequired {
+		if isRebootSuccess(exitCode) {
 			log.Printf("result for %s could not be signed (%v) - reporting a failure instead of an unproven success", taskID, err)
 			payload["exitCode"] = 1
 			payload["resultKind"] = executionResultKind
@@ -4489,14 +4492,92 @@ func downloadAndVerifyMsu(dataDir, kb, url, shaHex string) error {
 	return nil
 }
 
-// wusaExitCode normalizes installer exit codes: 0 = installed, 3010 =
-// installed + reboot required (still a success - rebooting fleet hosts is the
-// operator's call). Anything else is a failure.
+// rebootRequiredExitCode is the Windows installer code for "installed, and the
+// change is not active until the host reboots". It is the ONE machine-readable
+// spelling of that fact on this side of the wire, and it is a code rather than
+// a string because a string is prose: three consumers already branch on it.
+const rebootRequiredExitCode = 3010
+
+// rebootRequiredFor is the agent's single derivation of "this result means the
+// host still owes a reboot". Every exit-code consumer goes through it, so a
+// new installer arm cannot invent a second spelling.
+func rebootRequiredFor(code int) bool { return code == rebootRequiredExitCode }
+
+// isRebootSuccess reports whether an exit code is a SUCCESS that also leaves
+// the host pending a reboot. 3010 is not a failure: rebooting fleet hosts is
+// the operator's call, and the server already records a 3010 as a success with
+// rebootRequired set, so collapsing it to 0 throws away the only signal that
+// says the fix is installed but NOT yet active.
+func isRebootSuccess(code int) bool { return code == 0 || code == rebootRequiredExitCode }
+
+// wusaExitCode normalizes an installer exit code into the agent's result
+// contract: 0 = installed, 3010 = installed + reboot required, anything else =
+// failure. AG-016: 3010 is PRESERVED, not flattened to 0.
+//
+// The previous build returned 0 here and appended the human note
+// "REBOOT REQUIRED", which is the defect this function's contract is written
+// against:
+//
+//   - execute() computes the structured, SIGNED field as
+//     `rebootRequired := exitCode == 3010`, so flattening 3010 to 0 upstream
+//     made that field structurally unreachable for every WUSA install - a
+//     verdict derived from a code that could never arrive;
+//   - the server sets rebootRequired from exactly `exitCode === 3010`, so the
+//     flattened 0 made the device show "no pending reboot" for a patch that had
+//     not taken effect yet;
+//   - the note is still appended, so an operator reading stdout saw the truth
+//     while every structured consumer read the opposite.
+//
+// kbPostcheck already branches on `code != 0 && code != 3010`, and the staged
+// .msu cleanup already accepts `code == 0 || code == 3010`: the 3010 contract
+// was written everywhere EXCEPT here.
 func wusaExitCode(code int) (int, string) {
-	if code == 3010 {
-		return 0, "installed successfully - REBOOT REQUIRED (exit 3010)"
+	if code == rebootRequiredExitCode {
+		return rebootRequiredExitCode, "installed successfully - REBOOT REQUIRED (exit 3010)"
 	}
 	return code, ""
+}
+
+// wuaRebootMarker is the line the WUA PowerShell program (wuaUpdateScript)
+// writes when the COM installer reports RebootRequired. It is parsed here, in
+// Go, and the parsed fact is promoted to the machine-readable exit code so the
+// structured result field is set the same way it is for WUSA.
+const wuaRebootMarker = "wua_reboot_required"
+
+// wuaOutcome derives the result contract from a WUA run: a successful install
+// that needs a reboot becomes 3010, everything else keeps the code PowerShell
+// returned.
+//
+// Deliberately narrow, because the previous shape was the opposite - the
+// script PRINTED `wua_reboot_required` and then exited 0, so the marker was
+// the only trace of a pending reboot anywhere in the result:
+//
+//   - a real failure (any code other than 0/3010) is NEVER upgraded, whatever
+//     the output says: prose must not turn a failed install into a success;
+//   - the marker only counts as a whole line, because a KB title or an
+//     installer message that merely CONTAINS the word cannot mean "this update
+//     needs a reboot";
+//   - the note is wusaExitCode's, so the human wording has one derivation.
+func wuaOutcome(out string, code int) (int, string) {
+	if !isRebootSuccess(code) {
+		return code, ""
+	}
+	if !hasLineEqual(out, wuaRebootMarker) {
+		return code, ""
+	}
+	return wusaExitCode(rebootRequiredExitCode)
+}
+
+// hasLineEqual reports whether any line of s, trimmed of surrounding
+// whitespace, is exactly want. A substring test is not enough: these markers
+// travel through captured installer output that also contains update titles.
+func hasLineEqual(s, want string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // kbPostcheck applies the shared device-truth check after any wusa run:
@@ -4509,7 +4590,7 @@ func wusaExitCode(code int) (int, string) {
 // while installing NOTHING - without this probe the platform would report
 // "Verified" for a patch that never landed (mismatch observed in the field).
 func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) {
-	if code != 0 && code != 3010 {
+	if !isRebootSuccess(code) {
 		// wusa failed: retry with DISM on the same staged MSU. On EOL builds
 		// the WU agent inside wusa is dead (WU_E_NOT_SUPPORTED / 0x80240017)
 		// while CBS+DISM work fully offline. Also covers generic wusa breakage.
@@ -4537,7 +4618,7 @@ func kbPostcheck(out string, code int, kb string, dataDir string) (string, int) 
 			}
 		}
 	}
-	if code != 0 && code != 3010 {
+	if !isRebootSuccess(code) {
 		return out, code
 	}
 	id := cleanKbId(kb)
@@ -5816,7 +5897,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 			// Cleanup: remove the staged .msu after successful install (exit 0
 			// or 3010). Only files inside the agent's data dir are touched -
 			// external msuPath files are left for the operator.
-			if code == 0 || code == 3010 {
+			if isRebootSuccess(code) {
 				if strings.EqualFold(filepath.Dir(msu), dataDir) {
 					os.Remove(msu)
 					out = out + "\nstaged msu cleaned up"
@@ -5842,12 +5923,9 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		// Legacy fallbacks for tasks without msu params (older servers).
 		out, code := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
 			fmt.Sprintf("if (Get-Module -ListAvailable PSWindowsUpdate) { Install-WindowsUpdate -KBArticleID %s -AcceptAll -AutoReboot:$false } else { wusa /quiet /norestart %s }", kb, "/kb:"+strings.TrimPrefix(strings.ToLower(kb), "kb")))
-		if code != 0 {
+		if !isRebootSuccess(code) {
 			out2, code2 := runCmd(30*time.Minute, "wusa", "/quiet", "/norestart", "/kb:"+strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(kb), "kb"), ":"))
-			note := ""
-			if code2 == 3010 {
-				note = "installed successfully - REBOOT REQUIRED (exit 3010)"
-			}
+			_, note := wusaExitCode(code2)
 			if note != "" {
 				out2 = out2 + "\n" + note
 			}
@@ -5893,7 +5971,7 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 		// The owner-path is Update-MpSignature; when the requested KB is the
 		// sig family (or no KB given and WUA had nothing applicable), fall
 		// back to it before reporting failure.
-		if code != 0 {
+		if !isRebootSuccess(code) {
 			if kbFilter == defenderSignatureKB {
 				log.Printf("wua_update: WUA refused Defender sig (KB2267602) - falling back to Update-MpSignature")
 				sigOut, sigCode := runCmd(30*time.Minute, "powershell", "-NoProfile", "-Command",
@@ -5902,7 +5980,15 @@ func execWindows(dataDir string, action, pkg, kb, name, svc, regKey, regValue, r
 				return std + "\n--- Update-MpSignature fallback ---\n" + sigOut, sigCode
 			}
 		}
-		return std, code
+		// AG-016: the script exits 0 even when the COM installer says a reboot
+		// is required, so the pending reboot existed ONLY as a printed line.
+		// Promote it to the exit code the server already understands, or the
+		// structured rebootRequired field stays false for every WUA install.
+		norm, note := wuaOutcome(std, code)
+		if note != "" {
+			std = std + "\n" + note
+		}
+		return std, norm
 	case "pkg_update", "software_remove":
 		if name == "" {
 			name = pkg

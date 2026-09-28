@@ -296,12 +296,19 @@ func installMsiFromURLWithEnv(msiURL string, params map[string]interface{}, env 
 	out, code := install(staged)
 	// 3010 = installed + reboot required (still a success — rebooting fleet
 	// hosts is the operator's call; the pending-reboot collector surfaces it).
-	if code == 0 || code == 3010 {
+	//
+	// AG-016: the code is PRESERVED rather than collapsed to 0 with the prose
+	// appended. execute() derives the SIGNED rebootRequired field from the exit
+	// code, and the server derives its own from `exitCode === 3010`, so
+	// returning 0 here made the pending reboot invisible to every structured
+	// consumer while the stdout note told the operator the opposite of what the
+	// device page said.
+	if isRebootSuccess(code) {
 		os.Remove(staged)
-		if code == 3010 {
-			return out + "\ninstalled successfully - REBOOT REQUIRED (exit 3010)", 0
+		if norm, note := wusaExitCode(code); note != "" {
+			return out + "\n" + note, norm
 		}
-		return out, 0
+		return out, code
 	}
 	return out, code
 }
@@ -402,8 +409,13 @@ func msiUninstallByDisplayName(name string) (string, int) {
 		return "no MSI-tracked install found for " + name + " (managers and registry both missed)", 1
 	}
 	uout, ucode := runCmd(30*time.Minute, "msiexec", "/x", id, "/quiet", "/norestart")
-	if ucode == 0 || ucode == 3010 {
-		return uout + "\nmsiexec /x " + id + " uninstall ok", 0
+	// AG-016: 3010 survives as 3010 - a successful uninstall that still owes a
+	// reboot is not the same claim as a completed one.
+	if isRebootSuccess(ucode) {
+		if norm, note := wusaExitCode(ucode); note != "" {
+			return uout + "\nmsiexec /x " + id + " uninstall ok\n" + note, norm
+		}
+		return uout + "\nmsiexec /x " + id + " uninstall ok", ucode
 	}
 	return uout + "\nmsiexec /x " + id + " failed", ucode
 }
