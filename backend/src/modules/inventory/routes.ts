@@ -2275,34 +2275,69 @@ async function appendAuditSafe(entry: any) {
   } catch {}
 }
 
-async function collectCommands(deviceId: string): Promise<{ commands: any[]; scanMarked: boolean }> {
-  // FIFO, and the orderBy is not decoration. `take: 5` is a WINDOW, and an unordered
-  // window has no defined front: with no ORDER BY, which five rows come back is whatever the
-  // query plan yields, and a row added later can be served before an older one. That is the
-  // mechanism behind AG-015's "an invalid/unsupported task remains at the front of a command
-  // batch while later work waits" - you cannot even name the front of the batch when the batch
-  // is unordered, and an unissuable row (see the catch below) occupies one of the five slots on
-  // every beat.
+/**
+ * How many ISSUABLE commands one heartbeat may deliver. A cap on what a device can hold, not on
+ * how many rows the server is willing to look at - see `collectCommands`.
+ */
+const COMMAND_DELIVERY_WINDOW = 5;
+
+/**
+ * How many `dispatched` rows the server examines while trying to fill that window.
+ *
+ * It must exceed COMMAND_DELIVERY_WINDOW, because a row that cannot be signed must not consume a
+ * delivery slot. It is also a bound, and a bound that is silently hit is the same defect as an
+ * unbounded scan wearing a cap: rows past it would be unexamined and unreported, which is exactly
+ * the "later work waits" shape AG-015 describes. So the cap being reached is itself reported
+ * (`unissuableTruncated`), and every unissuable row found is reported even when the cap is not hit,
+ * so "no commands were issued" is never indistinguishable from "there was no work".
+ */
+const COMMAND_SCAN_CAP = 25;
+
+async function collectCommands(deviceId: string): Promise<{
+  commands: any[];
+  scanMarked: boolean;
+  /** Rows that could not be signed, bounded, so a caller sees WHAT is stuck and not only how much. */
+  unissuable: Array<{ taskId: string; action: string; reason: string }>;
+  /** True when the scan cap was reached, so rows beyond it are known-unexamined, not presumed-fine. */
+  unissuableTruncated: boolean;
+}> {
+  // FIFO, and the orderBy is not decoration. The delivery window bounds ISSUABLE commands rather
+  // than rows examined, because `take: 5` over raw rows is a starvation bug: a row that cannot be
+  // signed - unparseable params, a non-finite number, a signing-key failure, a write that lost a
+  // race - consumed one of the five slots on every beat and never left `dispatched`. Five such rows
+  // meant the device received NOTHING while a healthy sixth task waited forever. That is AG-015's
+  // "an invalid/unsupported task remains at the front of a command batch while later work waits" in
+  // its sharpest form, and ordering does NOT fix it: oldest-first only makes the starvation
+  // deterministic and oldest.
+  //
+  // So the window is filled with what CAN be issued, and every row that cannot be is named,
+  // counted, logged, audited and returned. Refusing to hand out an unsigned command was always
+  // right and is unchanged.
   //
   // `createdAt: 'asc'` is the oldest-work-first rule. `id` is the tie-break so that rows created
   // in the same millisecond have a total order - without it, "oldest first" is still ambiguous
   // within a tick and two rows can swap places between beats.
-  const pending = await prisma.remediationTask.findMany({
+  const candidates = await prisma.remediationTask.findMany({
     where: { deviceId, status: 'dispatched' },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-    take: 5,
+    take: COMMAND_SCAN_CAP,
   });
   // AG-001: the persisted projection is deliberately non-dispatchable (F0), so
   // a heartbeat re-delivery RE-SIGNS the command with a fresh single-use nonce
   // rather than replaying the stored signature. Same body, same task id, new
   // nonce: the agent's in-flight dedup still collapses the duplicate.
   const commands: any[] = [];
+  const unissuable: Array<{ taskId: string; action: string; reason: string }> = [];
   let deviceTenantId: string | null = null;
   try {
     const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { tenantId: true } });
     deviceTenantId = dev?.tenantId ? String(dev.tenantId) : null;
   } catch { /* device unreadable: the envelope still binds the device id */ }
-  for (const t of pending) {
+  for (const t of candidates) {
+    // The window is a cap on DELIVERED commands, so stop signing once it is full and leave the
+    // remainder for the next beat. Breaking here rather than after the loop is what makes the
+    // cap a cap: without it the over-fetch would be a 25-command delivery.
+    if (commands.length >= COMMAND_DELIVERY_WINDOW) break;
     const params = (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : (t.paramsJson || {}); } catch { return t.paramsJson || {}; } })();
     try {
       const issued = await issueCommandEnvelope({
@@ -2319,9 +2354,34 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
         artifacts: deriveCommandArtifacts(params, { keyId: serverKeyId() }),
       });
       commands.push(issued.envelope);
-    } catch {
+    } catch (e) {
       // Never hand out an unsigned command: an unissuable row is skipped, never
-      // downgraded to the legacy short-hash shape.
+      // downgraded to the legacy short-hash shape. That part was always right.
+      //
+      // What was missing is that the refusal was INVISIBLE - a bare `catch {}` with a comment, no
+      // log, no audit, no count. A task that can never be signed then sat in the queue in silence
+      // forever, and a failure that hit EVERY row (a signing-key problem, a locked database) turned
+      // the whole heartbeat into a 200 carrying an empty command list: byte-identical to a device
+      // with no work, which is the most expensive kind of absence to debug. So the decline is now
+      // stated four ways - counted, named, logged, audited - because a refusal nobody can observe is
+      // not a safety property, it is a hope.
+      const reason = String((e as any)?.message || e).slice(0, 200);
+      if (unissuable.length < COMMAND_DELIVERY_WINDOW) {
+        unissuable.push({ taskId: String(t.id), action: String(t.action), reason });
+      }
+      console.warn(
+        `[inventory] task ${String(t.id)} (${String(t.action)}) could not be signed and was not delivered: ${reason}`,
+      );
+      // appendAuditSafe, NOT appendAudit: this is bookkeeping about a row that already failed, and
+      // letting the audit write fail the heartbeat would convert a stuck task into an outage and
+      // hide the original problem behind a 503.
+      await appendAuditSafe({
+        action: 'remediation.dispatch_unissuable',
+        targetType: 'remediation_task',
+        targetId: String(t.id),
+        deviceId,
+        afterJson: { action: String(t.action), reason, window: COMMAND_DELIVERY_WINDOW },
+      });
     }
   }
   let scanMarked = false;
@@ -2380,7 +2440,16 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
       const remCmds = await pm.collectPostureRemediationCommands(deviceId);
       commands.push(...remCmds.commands);
     } catch {}
-    return { commands, scanMarked };
+    return {
+      commands,
+      scanMarked,
+      unissuable,
+      // Reaching the cap with the window still unfilled means rows beyond it exist and were NOT
+      // looked at. That is a fact about the queue, so it is returned rather than left to be
+      // inferred: a caller that sees `unissuableTruncated` knows an empty command list is bounded
+      // by the scan and not by the work available.
+      unissuableTruncated: candidates.length >= COMMAND_SCAN_CAP && commands.length < COMMAND_DELIVERY_WINDOW,
+    };
 }
 
 inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
@@ -2487,7 +2556,7 @@ inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
         }
       }
     } catch (e) { console.warn('[inventory] provision streak update failed', String((e as any)?.message || e).slice(0, 150)); }
-    let { commands } = await collectCommands(req.params.id);
+    let { commands, unissuable, unissuableTruncated } = await collectCommands(req.params.id);
     // Agent self-update: if the agent reports a binary sha256 that differs
     // from the dist artifact for its OS/arch, push a signed self_update
     // command (cooldown-guarded). Runs inside the DB path only.
@@ -2496,14 +2565,23 @@ inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
     if (suCmd) {
       commands = [...commands, suCmd];
     }
-    // Long-poll: agent passes ?wait=<ms> — hold until a command is pushed (sub-second dispatch) or timeout
+    // Long-poll: agent passes ?wait=<ms> - hold until a command is pushed (sub-second dispatch) or timeout
     const waitMs = parseInt(req.query.wait as string, 10) || 0;
     if (waitMs > 0 && commands.length === 0) {
       const pushed = await waitForCommands(req.params.id, Math.min(waitMs, 25000));
       if (pushed) commands = pushed;
-      else ({ commands } = await collectCommands(req.params.id)); // re-check once after timeout
+      // Re-check once after the timeout. The skips are re-collected rather than kept from the first
+      // call, because this is a SECOND look at the queue and the second look is the one the
+      // response describes - carrying the first call's skips would report a queue state that has
+      // already been re-examined.
+      else ({ commands, unissuable, unissuableTruncated } = await collectCommands(req.params.id));
     }
-    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64() };
+    // The skips travel WITH the response, not just into the server log. A heartbeat that delivers
+    // nothing because nothing could be signed and one that delivers nothing because there was no
+    // work are the same 200 with the same empty `commands` array; this field is what tells them
+    // apart, from the wire rather than from whoever happens to be reading the log. The agent
+    // ignores unknown response fields, so adding it costs the fleet nothing.
+    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64(), unissuable, unissuableTruncated };
   }, async () => {
     // Demo mode ONLY (no DATABASE_URL).
     await ensureFallbackSeeded();
