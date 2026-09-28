@@ -1008,6 +1008,16 @@ remediationRouter.post('/bulk-create', asyncHandler(async (req: any, res) => {
               where: { id: openDup.id },
               data: {
                 paramsJson: (isSqlite ? JSON.stringify(np) : np) as any,
+                // Round-6: this rewrite of paramsJson must restamp the index
+                // columns derived from it. The coalesce query keys on
+                // `targetPkg`, so a row whose payload is replaced while
+                // targetCve/targetPkg keep describing the OLD payload is a
+                // drift this exact sweep now reports (and, before it, nothing
+                // did: the `...taskIndexFields(params)` spread 27 lines below
+                // belongs to a DIFFERENT statement, the `create` in the
+                // fall-through branch, so the file-level name-grep was
+                // satisfied by it).
+                ...taskIndexFields(np),
                 payloadHash: raised.payloadHash,
                 signature: raised.signature,
               },
