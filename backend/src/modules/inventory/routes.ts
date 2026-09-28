@@ -2276,7 +2276,22 @@ async function appendAuditSafe(entry: any) {
 }
 
 async function collectCommands(deviceId: string): Promise<{ commands: any[]; scanMarked: boolean }> {
-  const pending = await prisma.remediationTask.findMany({ where: { deviceId, status: 'dispatched' }, take: 5 });
+  // FIFO, and the orderBy is not decoration. `take: 5` is a WINDOW, and an unordered
+  // window has no defined front: with no ORDER BY, which five rows come back is whatever the
+  // query plan yields, and a row added later can be served before an older one. That is the
+  // mechanism behind AG-015's "an invalid/unsupported task remains at the front of a command
+  // batch while later work waits" - you cannot even name the front of the batch when the batch
+  // is unordered, and an unissuable row (see the catch below) occupies one of the five slots on
+  // every beat.
+  //
+  // `createdAt: 'asc'` is the oldest-work-first rule. `id` is the tie-break so that rows created
+  // in the same millisecond have a total order - without it, "oldest first" is still ambiguous
+  // within a tick and two rows can swap places between beats.
+  const pending = await prisma.remediationTask.findMany({
+    where: { deviceId, status: 'dispatched' },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    take: 5,
+  });
   // AG-001: the persisted projection is deliberately non-dispatchable (F0), so
   // a heartbeat re-delivery RE-SIGNS the command with a fresh single-use nonce
   // rather than replaying the stored signature. Same body, same task id, new
@@ -2317,6 +2332,14 @@ async function collectCommands(deviceId: string): Promise<{ commands: any[]; sca
   const staleBefore = new Date(Date.now() - 30 * 60 * 1000);
   const scanReqs = await prisma.scan.findMany({
     where: { deviceId, OR: [{ status: 'requested' }, { status: 'running', startedAt: { lt: staleBefore } }] },
+    // Same window argument as the task query above, with the same tie-break. The FIFO key is
+    // `startedAt`, NOT `createdAt`: the Scan model has no createdAt column, and asking Prisma
+    // to order by one is a RUNTIME error - `Unknown argument 'createdAt'` - which withDbWrite
+    // converts into a 503 DB_UNAVAILABLE. So a device with queued scans had a failing heartbeat
+    // whose real cause appeared nowhere in the response. `startedAt` is the correct key anyway
+    // (it defaults to now(), and the route deliberately does not rewrite it on delivery), and
+    // (deviceId, startedAt) is already an index on this model.
+    orderBy: [{ startedAt: 'asc' }, { id: 'asc' }],
     take: 3,
   });
     for (const sc of scanReqs) {
