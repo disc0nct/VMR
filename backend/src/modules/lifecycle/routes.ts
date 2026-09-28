@@ -312,6 +312,43 @@ function isUniqueViolation(e: any): boolean {
   return !!e && (e.code === 'P2002' || String(e?.message || '').includes('Unique constraint'));
 }
 
+/**
+ * BE-016: the raw approvals text exactly as the DATABASE holds it, which is the
+ * only value a compare-and-set predicate may be built from.
+ *
+ * The merge is a JSON read-modify-write, and a JSON read-modify-write with no
+ * predicate is a lost update: two approvers both read `[creator]`, both push
+ * themselves, both write by primary key, and the second write discards the
+ * first vote. A quorum that loses a vote is a quorum that stays pending after
+ * two valid approvals, and an accepted-risk row nobody can re-approve quickly
+ * (the self-approval guard then refuses the same identity forever).
+ *
+ * There is no `updatedAt` on EolException to CAS on and this lane may not add a
+ * column, so the predicate is the VALUE ITSELF: the exact text the merge was
+ * computed from. Two merges computed from the same text produce the same
+ * result, so re-running one is free, and a merge computed from text the
+ * database has since replaced cannot be applied. Equality on a scalar String
+ * column is portable across sqlite and postgres - unlike a `contains`, which
+ * compiles to JSONB containment on postgres and silently matches nothing.
+ */
+function rawApprovalsJson(row: any): string {
+  const raw = row?.approvalsJson;
+  return typeof raw === 'string' ? raw : JSON.stringify(raw ?? []);
+}
+
+function approvalList(row: any): ApprovalEntry[] {
+  const parsed = parseJsonField(row?.approvalsJson);
+  return Array.isArray(parsed) ? (parsed as ApprovalEntry[]) : [];
+}
+
+/**
+ * How many times a losing approver re-reads and re-merges before it refuses.
+ * Bounded, and the exhaustion is REPORTED (`STATE_RACE`), never silent: an
+ * approver that gave up must say so, because "your vote was not recorded" and
+ * "your vote was recorded" are the two answers an operator acts on.
+ */
+export const EOL_APPROVAL_CAS_ATTEMPTS = 3;
+
 interface ApprovalEntry {
   sub: string;
   role: string;
@@ -475,41 +512,85 @@ lifecycleRouter.post(
     if (new Date(row.expiresAt).getTime() <= now) {
       return res.status(409).json({ error: 'exception_expired' });
     }
-    const approvals: ApprovalEntry[] = Array.isArray(parseJsonField(row.approvalsJson))
-      ? (parseJsonField(row.approvalsJson) as ApprovalEntry[])
-      : [];
-    // Two-person quorum: the same identity (including the auto-recorded creator)
-    // can never approve twice.
-    if (approvals.some((a) => a.sub === user.id)) {
-      return res.status(403).json({ error: 'quorum_self_approval' });
+
+    // BE-016: the quorum append is a COMPARE-AND-SET on the approvals text the
+    // merge was computed from, with a bounded re-read/re-merge. The previous
+    // shape merged from ONE read and wrote by primary key, so two operators
+    // approving at the same moment kept only one vote - and a quorum that
+    // loses a vote is a quorum that stays pending after two valid approvals,
+    // on the one control that records who signed for a host being past end of
+    // life. Nobody can re-vote afterwards either: the self-approval guard then
+    // refuses the identity whose vote was discarded.
+    //
+    // The read stays OUTSIDE the transaction on purpose: it is the quorum
+    // decision input, and `async-handler.test.ts` pins the generic-500
+    // contract for a failed `eolException.findUnique`. The value predicate
+    // below, not the transaction, is what makes the merge safe.
+    let base: any = row;
+    let casLost = 0;
+    for (let attempt = 0; attempt < EOL_APPROVAL_CAS_ATTEMPTS; attempt++) {
+      if (new Date(base.expiresAt).getTime() <= Date.now()) {
+        return res.status(409).json({ error: 'exception_expired' });
+      }
+      const current: ApprovalEntry[] = approvalList(base);
+      // Two-person quorum: the same identity (including the auto-recorded
+      // creator) can never approve twice.
+      if (current.some((a) => a.sub === user.id)) {
+        return res.status(403).json({ error: 'quorum_self_approval' });
+      }
+      const approvals: ApprovalEntry[] = [...current, { sub: user.id, role: user.role, at: new Date().toISOString() }];
+      const expected = rawApprovalsJson(base);
+      // BE-013: the approval write and the `lifecycle.exception_approved`
+      // event are ONE transaction. This is a two-person quorum on an
+      // accepted-risk decision, and the event is the only durable record of
+      // WHICH identity cast the deciding vote - the previous shape wrote the
+      // array and then appended the audit, so a live exception could carry an
+      // approval no one could attribute.
+      const written: any = await withDurableWrite<any>(
+        (tx: any) => tx.eolException.updateMany({
+          where: { id: base.id, approvalsJson: expected },
+          data: { approvalsJson: JSON.stringify(approvals) },
+        }),
+        (_tx: any, result: any) => {
+          // A lost race is not an approval: it must not leave an
+          // `*.approved` event behind for a vote that was never recorded.
+          if (!result || Number(result.count) !== 1) return null;
+          const merged: any = { ...base, approvalsJson: JSON.stringify(approvals) };
+          return {
+            action: 'lifecycle.exception_approved',
+            targetType: 'eol_exception',
+            targetId: base.id,
+            actorId: user.id,
+            afterJson: { approvals, active: exceptionActiveState(merged, Date.now()).active },
+          };
+        },
+        async () => { throw new VmrError('DB_UNAVAILABLE', 'End-of-life exceptions require a database - retry the request'); },
+        { op: 'lifecycle:approve-exception' },
+      );
+      if (Number(written?.count) === 1) {
+        // The COMMITTED row, not the array this process merged: a rival
+        // approval that landed with ours is part of the state this response
+        // describes, and reporting our own array would hide it.
+        const committed: any = await prisma.eolException.findUnique({ where: { id: base.id } });
+        return res.json({ exception: exceptionView(committed ?? base) });
+      }
+      // Lost. Re-read the CURRENT text and merge AGAIN, so the rival's vote is
+      // preserved rather than overwritten - the outcome the row calls for.
+      casLost++;
+      const fresh: any = await prisma.eolException.findUnique({ where: { id: row.id } });
+      if (!fresh) return res.status(404).json({ error: 'Exception not found' });
+      if ((fresh as any).tenantId !== allowed.tenantId) return res.status(404).json({ error: 'Exception not found' });
+      base = fresh;
     }
-    approvals.push({ sub: user.id, role: user.role, at: new Date(now).toISOString() });
-    // BE-013: the approval write and the `lifecycle.exception_approved` event are
-    // ONE transaction. This is a two-person quorum on an accepted-risk decision,
-    // and the event is the only durable record of WHICH identity cast the
-    // deciding vote - the previous shape wrote the array and then appended the
-    // audit, so a live exception could carry an approval no one could attribute.
-    // The read above stays outside the transaction on purpose: it is the quorum
-    // decision input, and `async-handler.test.ts` pins the generic-500 contract
-    // for a failed `eolException.findUnique`. The read-modify-write race between
-    // two concurrent approvers is BE-016's subject, not this one.
-    const updated = await withDurableWrite<any>(
-      (tx: any) => tx.eolException.update({
-        where: { id: row.id },
-        data: { approvalsJson: JSON.stringify(approvals) },
-      }),
-      (_tx: any, next: any) => ({
-        action: 'lifecycle.exception_approved',
-        targetType: 'eol_exception',
-        targetId: row.id,
-        actorId: user.id,
-        afterJson: { approvals, active: exceptionView(next).active },
-      }),
-      async () => { throw new VmrError('DB_UNAVAILABLE', 'End-of-life exceptions require a database - retry the request'); },
-      { op: 'lifecycle:approve-exception' },
-    );
-    const view = exceptionView(updated);
-    res.json({ exception: view });
+    // Exhausted. SAY SO: a refusal nobody can observe is not a safety property,
+    // and a silently dropped accepted-risk vote is the defect this row is
+    // about.
+    return res.status(409).json({
+      error: 'Another approval is being committed right now - reload the exception and approve again',
+      code: 'STATE_RACE',
+      attempts: EOL_APPROVAL_CAS_ATTEMPTS,
+      casLost,
+    });
   })
 );
 
@@ -582,6 +663,29 @@ const msuUpload = multer({
 // Round-6: on-demand MSRC CVE->KB mapping batch (drains the '*' backfill faster
 // than the 10-minute drip; capped so one call can't hammer the SUG API).
 lifecycleRouter.post('/msrc/refresh', asyncHandler(authRequired), requireRole(...WRITE_ROLES), asyncHandler(async (req, res) => {
+  // BE-030: a refresh that never looked at the database must not answer
+  // `ok: true`. `refreshMsrcKbMap` returns an all-zero stats object when
+  // `isDbAvailable()` is false - "I could not look", which the previous
+  // `res.json({ ok: true, ...stats })` rendered as "the refresh ran and found
+  // nothing". Those are opposite facts and only one of them is safe to act on:
+  // the caller records a successful MSRC refresh while no CVE-to-KB row was
+  // written, and the '*'-rule findings that closure exists to resolve keep
+  // being classified against stale mappings.
+  //
+  // The gate is HERE, at the door, rather than inside the worker: the worker's
+  // untyped all-zero contract is not this lane's file to change, and the route
+  // owns the response it sends.
+  //
+  // `ok: true` is emitted only after a database-backed run completed its
+  // bounded work. A genuinely empty outcome (nothing pending) still answers
+  // `ok: true` - that one is a real answer about the database.
+  if (!(await isDbAvailable())) {
+    return res.status(503).json({
+      ok: false,
+      error: 'The MSRC CVE-to-KB refresh did not run: the database is unavailable',
+      code: 'DB_UNAVAILABLE',
+    });
+  }
   try {
     // Server-side clamp (the "capped" comment is enforced here, not trusted
     // from the client): 1..100 per call so one request cannot hammer the SUG API.
@@ -591,7 +695,14 @@ lifecycleRouter.post('/msrc/refresh', asyncHandler(authRequired), requireRole(..
     const stats = await refreshMsrcKbMap({ limit });
     res.json({ ok: true, ...stats });
   } catch (e: any) {
-    res.status(500).json({ error: e?.message || 'msrc refresh failed' });
+    // BE-025: the full exception (SUG URLs, SQL text, filesystem paths, Prisma
+    // internals) is logged SERVER-side; the client gets the one normalized body
+    // the global funnel would have produced. The previous
+    // `res.status(500).json({ error: e?.message })` handed an authenticated
+    // operator whatever the upstream adapter happened to say, which for a
+    // network failure is a hostname and a port.
+    console.warn('[lifecycle/msrc-refresh] failed', String(e?.stack || e).slice(0, 600));
+    throw new VmrError('INTERNAL', 'The MSRC CVE-to-KB refresh failed');
   }
 }));
 lifecycleRouter.post('/kb-fetch/:kb', asyncHandler(authRequired), requireRole(...WRITE_ROLES), asyncHandler(async (req, res) => {
