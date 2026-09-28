@@ -880,6 +880,28 @@ test('the findings ledger summary is derived from its per-row Status column', ()
     if (m) rows.push({ id: m[1], sev: m[2], area: m[3], status: m[4] });
   }
   assert.ok(rows.length >= 100, `only ${rows.length} canonical rows parsed - the extraction proved nothing`);
+  // A CANONICAL row whose ID the extraction above cannot match is a row that exists in the file
+  // and is invisible to every count, so the summary would be confidently wrong while the file
+  // looks complete. Not hypothetical: a row filed as `AG-028b` parsed as NOTHING (the pattern is
+  // `\d{3}`), and the derived totals came out one row short with no error raised anywhere - the
+  // only reason it surfaced is that the prose count and the row count disagreed.
+  //
+  // SCOPE, because a first attempt at this check was itself wrong: it flagged 189 ids, and every
+  // one was legitimate. This ledger has TWO further namespaces that are deliberately NOT canonical
+  // and must never be counted as findings - `XX-Rnnn` (rejected candidates, e.g. `AG-R001` records
+  // a bypass that was considered and REJECTED with its reasoning) and `XX-Cnnn` (candidates /
+  // deferred, e.g. `FE-C001` is a candidate row that maps onto a real one). Counting rejected
+  // candidates as open findings would be a different lie. So the check asks a narrower question:
+  // of the ids that LOOK canonical - two letters, a hyphen, a digit - is any of them malformed?
+  const numeric = [...text.matchAll(/^\|\s*`([A-Z]{2}-\d[^`]*)`\s*\|/gm)].map((m) => m[1]);
+  const malformed = numeric.filter((id) => !/^(?:FE|BE|WK|AG|OP)-\d{3}$/.test(id));
+  assert.equal(
+    malformed.length,
+    0,
+    `these row ids look canonical but the summary's regex cannot parse them, so they are never ` +
+    `counted: ${malformed.join(', ')}. Use the next free XX-NNN id (see the reservation table).`,
+  );
+  assert.ok(numeric.length >= 100, `only ${numeric.length} canonical-looking row ids found - the id check proved nothing`);
 
   // A duplicate id means one of the two rows is silently not counted, which would
   // make every total below wrong in a way no reader could see.
