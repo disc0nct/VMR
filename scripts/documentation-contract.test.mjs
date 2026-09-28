@@ -742,6 +742,7 @@ test('the CI workflow runs every contract suite AGENTS.md says runs there, with 
   for (const suite of [
     'backend\\e2e-test.contract.test.ps1',
     'backend\\scripts\\backup-restore.contract.test.ps1',
+    'scripts\\build-agents.contract.test.ps1',
     'scripts\\windows-lifecycle.contract.test.ps1',
   ]) {
     const step = steps.find((s) => s.includes(suite));
@@ -783,6 +784,12 @@ test('every decision record points at code and at a test that exist', (t) => {
   // POSITIVE CONTROL: an empty directory must not make this pass.
   assert.ok(records.length >= 1, 'no decision record found — the extraction proved nothing');
 
+  // A Pester contract suite IS an executable pin - the three existing Windows
+  // suites in docs/decisions' own README are named this way - but it is a .ps1,
+  // and the pattern below only recognised vitest/spec files, so a decision
+  // pinned by one could not be recorded at all.
+  const PIN = /(^|\/)[^/]*(\.(test|spec)\.[cm]?[jt]sx?|\.contract\.test\.ps1)$/;
+
   for (const file of records) {
     const text = readFileSync(join(dir, file), 'utf8');
     // docs/decisions/README.md item 3: the decision is ALSO held as data, so
@@ -817,7 +824,7 @@ test('every decision record points at code and at a test that exist', (t) => {
       for (const p of paths) {
         assert.ok(existsSync(join(repo, ...p.split('/'))), `docs/decisions/${file} points "${field}" at ${p}, which does not exist`);
         if (field === 'Pinned by') {
-          assert.ok(/(^|\/)[^/]*\.(test|spec)\.[cm]?[jt]sx?$/.test(p), `docs/decisions/${file}: "${field}" names ${p}, which is not a test file — a decision with no executable pin is exactly the drift this directory exists to prevent`);
+          assert.ok(PIN.test(p), `docs/decisions/${file}: "${field}" names ${p}, which is not a test file — a decision with no executable pin is exactly the drift this directory exists to prevent`);
         }
       }
       t.diagnostic(`${file} ${field}: ${paths.join(', ')}`);

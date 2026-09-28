@@ -34,3 +34,24 @@ actually shipped (one file today: `0017-spec-drift-closure.md`). It answers
 true, and how would we know if it stopped being true". A decision record that
 also ships implementation phases gets an ADR that links back here; the ADR does
 not restate the contract, it points at it.
+
+## Known automation gaps
+
+A decision that is true but only checked by hand is worth naming, so "the record
+exists" is not mistaken for "the claim is enforced".
+
+### The Win7 agent flavor is not built by any CI lane (2026-09-28)
+
+`scripts/build-agents.ps1` is the single implementation of every agent flavor
+build, and its decisions are pinned by `scripts/build-agents.contract.test.ps1`
+in the `e2e-contract` job. But **no CI lane compiles the Win7 flavor.** The
+`agent` job builds `linux-amd64` and `windows-amd64` with Go 1.27; the Win7
+artifact needs the legacy Go 1.20 toolchain at `C:\tools\go-1.20.14`, a Windows
+path absent from the `ubuntu-latest` runner.
+
+The contract suite is deliberately written not to need that toolchain - it uses
+forged artifacts and a stub toolchain - so it proves the build's *verdicts* are
+correct without proving the Win7 compile still succeeds against a moved
+`golang.org/x/sys`. Closing that last gap needs either Go 1.20 installed in CI
+or an explicit acceptance that the operator-run build is the only real check.
+See `2026-09-28-win7-flavor-single-derivation.md`.
