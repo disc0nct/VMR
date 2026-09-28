@@ -1,6 +1,16 @@
 /**
  * The include/exclude lists of a vitest config, read from the file as text.
  *
+ * `absPath` is an ABSOLUTE path and is not optional. This signature is deliberate and it exists
+ * because a relative one was shipped first: `globsFor('vitest.config.js')` inside a backend
+ * suite resolves against `process.cwd()`, which is `backend/`, so it silently read
+ * **backend/vitest.config.js** instead of the root one - a config whose exclude list has no
+ * `frontend/tests` rule. The test then reported that the root config collected four Playwright
+ * specs, which was not true of the root config at all. It is `WK-034`'s own `process.cwd()`
+ * defect, committed into the file that documents it, five lines after the other five call sites
+ * were converted. Every call site now joins `REPO`, and the resolution is the caller's because a
+ * helper that guesses its own root is a helper with two answers for one file.
+ *
  * This exists as its own module because TWO tests need the same extraction, and restating it
  * would have shipped a known-broken copy a second time - which is the restated-expression defect
  * this campaign keeps closing. `worktree-collection.test.ts` owns the behavioural cases against

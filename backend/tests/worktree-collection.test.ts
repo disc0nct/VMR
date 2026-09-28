@@ -155,7 +155,7 @@ describe('nested git worktrees are never collected as suites', () => {
     // BOTH directions in one walk. "No Playwright spec is collected" is trivially satisfiable
     // by excluding the whole repository, so the same walk must also find them again with the one
     // rule removed - a positive control, or the assertion above proves nothing.
-    const { include, ignore } = globsFor('vitest.config.js');
+    const { include, ignore } = globsFor(join(REPO, 'vitest.config.js'));
     const isPlaywrightDir = (p: string) => p.replace(/\\/g, '/').startsWith('frontend/tests/');
 
     const collected = globSync(include, { ignore, dot: true, cwd: REPO });
