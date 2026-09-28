@@ -82,6 +82,17 @@ func collectInventoryNative() map[string]interface{} {
 		collectors["pendingReboot"] = pendingRebootCollector()
 		// Capability facts for the pkg_update gate (see the linux branch).
 		collectors["managers"] = managerCapabilities()
+		// AG-027: the pip capability DETAIL, as its own key.
+		//
+		// `managers.pip` is a boolean the server gate reads, and a refused
+		// remediation is diagnosed from the output an operator can see. A bare
+		// `false` says nothing about WHICH route failed - a host with `py` but
+		// no `pip` binary and a host with no Python at all both read as
+		// `pip:false`, and they are different operator problems. This key is
+		// ADDITIVE next to `managers` (a sibling key, not a member of the
+		// map[string]bool) precisely so the shape the gate reads is untouched;
+		// the backend strips unknown collector keys on ingest, never a 400.
+		collectors["pipCapability"] = pipCapabilityReport()
 	}
 	result["collectors"] = collectors
 	return result
@@ -1545,7 +1556,16 @@ func managerCapabilities() map[string]bool {
 		// pip is probed separately so the server gate sees the real
 		// `pip freeze` capability even when only `py -m pip` exists.
 		probe("python", "python", "python3", "py")
-		probe("pip", "pip3", "pip")
+		// AG-027: the `pip` fact is DERIVED FROM THE EXECUTOR'S OWN CANDIDATE
+		// LIST, not from a second hand-written pair. The old line probed only
+		// `pip3`/`pip`, so a host whose only route to pip was `python -m pip`
+		// or the `py` launcher reported `pip:false` - and the server gate
+		// (remediation/routes.ts) requires exactly this key, so a valid
+		// pip_update was refused for a capability handlePipUpdate() could
+		// actually exercise. pipCapability() walks the same
+		// pipCandidates() chain the executor walks, and a module-backed
+		// interpreter counts.
+		caps["pip"] = pipCapability().usable
 		probe("node", "node", "nodejs")
 		probe("npm", "npm", "npm.cmd")
 	} else {
@@ -1557,12 +1577,82 @@ func managerCapabilities() map[string]bool {
 		probe("zypper", "zypper")
 		probe("pacman", "pacman")
 		probe("apk", "apk")
-		probe("pip", "pip3", "pip")
+		// AG-027: same derivation as the Windows branch above.
+		caps["pip"] = pipCapability().usable
 		probe("npm", "npm")
 		probe("python", "python3", "python")
 		probe("node", "node", "nodejs")
 	}
 	return caps
+}
+
+// pipCapabilityReport renders the pip capability fact for the inventory payload.
+// The `candidates` list is derived from pipCandidates() so a reader can see
+// exactly which routes were considered - the three "I have python but it was
+// refused" tickets all reduce to a candidate that was never tried.
+func pipCapabilityReport() map[string]interface{} {
+	f := pipCapability()
+	return map[string]interface{}{
+		"usable":     f.usable,
+		"executable": f.executable,
+		"module":     f.module,
+		"resolved":   f.executable != "" || f.tried > 0,
+		"candidates": pipCandidates(),
+	}
+}
+
+// PipCapability is the pip availability FACT, derived from the same candidate
+// list the executor uses rather than a second list of its own.
+//
+// `usable` is the boolean the server gate reads. `executable` names the
+// candidate that answered and `module` records whether it is a standalone pip
+// binary or an interpreter reached through `-m pip`, because "pip is present"
+// and "pip is reachable as a module" are different facts and an operator
+// debugging a refused remediation needs to know which one failed.
+//
+// The probe is a real `<candidate> -m pip --version` (or `pip --version`) rather
+// than a PATH lookup: PATH proves a binary exists, not that the interpreter
+// carries a pip module, and a python without pip is the exact false positive
+// this fact has to avoid. A candidate that starts but reports no pip is skipped
+// and the walk continues, matching handlePipUpdate's own fallback.
+type PipCapability struct {
+	usable     bool
+	executable string
+	module     bool
+	tried      int
+}
+
+// pipCapabilityTimeout bounds the `pip --version` probe. A hung interpreter
+// must not stall an inventory push.
+const pipCapabilityTimeout = 15 * time.Second
+
+func pipCapability() PipCapability {
+	fact := PipCapability{}
+	for _, cand := range pipCandidates() {
+		if _, err := exec.LookPath(cand); err != nil {
+			continue
+		}
+		fact.tried++
+		bin, argv := pipVersionArgv(cand)
+		out, code := runCmdNoCoerce(pipCapabilityTimeout, bin, argv...)
+		if code != 0 || !strings.Contains(strings.ToLower(out), "pip") {
+			continue
+		}
+		fact.usable = true
+		fact.executable = cand
+		fact.module = !isPipBinaryCandidate(cand)
+		return fact
+	}
+	return fact
+}
+
+// pipVersionArgv builds the capability probe for one candidate, using the SAME
+// `-m pip` distinction the install and show paths use.
+func pipVersionArgv(cand string) (string, []string) {
+	if isPipBinaryCandidate(cand) {
+		return cand, []string{"--version"}
+	}
+	return cand, []string{"-m", "pip", "--version"}
 }
 
 // --- PowerShell hashtable evidence fix ---

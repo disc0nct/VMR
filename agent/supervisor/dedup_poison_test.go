@@ -102,6 +102,25 @@ func TestForgedEnvelopeCannotPoisonDedupSet(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// `defaultPool` is a PROCESS-GLOBAL that latches the first Config it ever
+	// sees - `ensure()` returns early once `init` is set - so a test that does
+	// not reset it inherits whichever server URL an EARLIER test happened to
+	// latch, and posts to that dead port.
+	//
+	// This test was silently relying on some other test resetting the pool just
+	// before it in file/declaration order, which is not a property anyone can
+	// rely on: adding a test file that touches the network moved the order, and
+	// this test then failed with "the genuine signed command was dropped as a
+	// duplicate" - a message that reads exactly like the security regression it
+	// exists to detect, and was in fact a stale global.
+	//
+	// The reset is the convention the other network tests in this package
+	// already follow (failover_test.go, hardening_fixes_test.go,
+	// supervisor_fixes_test.go, action_refusal_report_test.go).
+	prevPool := defaultPool
+	defaultPool = &serverPool{}
+	t.Cleanup(func() { defaultPool = prevPool })
+
 	cfg := Config{
 		ServerURL: srv.URL, ServerURLs: []string{srv.URL},
 		ServerPubKey: base64.RawURLEncoding.EncodeToString(pub),
