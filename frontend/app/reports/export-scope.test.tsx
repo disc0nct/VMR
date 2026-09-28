@@ -31,7 +31,7 @@
  * real one; only `fetch` is stubbed, with real `Response` objects.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../../lib/hook-host";
+import { createHookHost, findNode, installDomStub, nodeText, provesTextAbsent, treeHasText, walk } from "../../lib/hook-host";
 import { Alert } from "@heroui/react";
 
 vi.mock("next/navigation", () => ({
@@ -189,7 +189,18 @@ function control(host: any, label: string): any {
 
 /** Optional form: null when absent, so an absence claim can be made explicitly. */
 function maybeControl(host: any, label: string): any {
-  return findNode(host.tree(), (e) => typeof e.props.onClick === "function" && nodeText(e).includes(label));
+  const found = findNode(host.tree(), (e) => typeof e.props.onClick === "function" && nodeText(e).includes(label));
+  if (found) return found;
+  // A `null` from here is an ABSENCE claim, and absence is only evidence if the
+  // same read can also produce presence. `nodeText` answers "" for every
+  // component element the page never rendered, so on a page that stopped
+  // painting readable text this search returns null for everything - and
+  // "the export control is gone" would be satisfied by a page that rendered
+  // nothing at all. `provesTextAbsent` refuses that case instead (FE-041); the
+  // role tests below already establish a readable positive control, so this
+  // gate is the backstop for the ones that do not.
+  provesTextAbsent(host.tree(), label);
+  return null;
 }
 
 /** The device `<select>` the page renders for the bundle scope. */

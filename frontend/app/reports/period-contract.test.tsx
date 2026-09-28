@@ -26,7 +26,7 @@
  * the real one; only `fetch` is stubbed, with real `Response` objects.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../../lib/hook-host";
+import { createHookHost, findNode, installDomStub, nodeText, renderedText, treeHasText, walk } from "../../lib/hook-host";
 import { EmptyState } from "../../components/ui";
 
 vi.mock("next/navigation", () => ({
@@ -228,7 +228,15 @@ function emptyStateDescription(host: any, title: string): string {
 /** The value printed on one KPI tile, by its label. */
 function kpiTile(host: any, label: string): string {
   const tile = findNode(host.tree(), (e) => nodeText(e).startsWith(label) && nodeText(e).length < 40);
-  return tile ? nodeText(tile) : "";
+  // No `: ""` fallback, and that is the whole point of this helper. An empty
+  // string is what a caller cannot tell from "the tile is not on the page", so
+  // it satisfies every `not.toContain` aimed at it and fails every `toContain`
+  // for the wrong reason. `renderedText` then refuses the tile it did find if
+  // its text is a "" this host cannot prove - a component element the page
+  // handed the label to as a prop, which FE-041 measured at 3,650 such reads
+  // across this suite.
+  if (!tile) throw new Error(`reports page: no KPI tile reading "${label}" is in the tree`);
+  return renderedText(tile);
 }
 
 /* ================================================================== *

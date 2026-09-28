@@ -222,6 +222,24 @@ describe("FE-018 — queue action feedback is an announced live region", () => {
     // outcome text is still some element's own text content, the queue is
     // still announcing nothing to a screen reader.
     const asRawText = findNode(host.tree(), (e) => nodeText(e).trim() === message.trim());
+    // POSITIVE CONTROL for the search above, and it is the one this test was
+    // missing. `toastMessages` above reads a PROP, so it proves the page
+    // produced a message without proving anything about `nodeText` - and
+    // `nodeText` answers "" for every component element the host never
+    // rendered. A page that moved the outcome into such a component would make
+    // the `null` below true for a reason that has nothing to do with the
+    // bespoke banner. So: the SAME `nodeText`-driven `findNode`, in the SAME
+    // tree, must be able to MATCH something. If it cannot, the absence it is
+    // about to report proves nothing. (FE-041)
+    const sample = (nodeText(host.tree()).match(/[A-Za-z][^\s][^\n]{6,}/) ?? [])[0];
+    if (!sample) {
+      throw new Error("the page painted no readable text, so an absence claim about it is vacuous");
+    }
+    const needle = sample.trim().slice(0, 12);
+    expect(
+      findNode(host.tree(), (e) => nodeText(e).includes(needle)),
+      `the nodeText search could not match "${needle}" anywhere, so it cannot prove the outcome is absent`,
+    ).toBeTruthy();
     expect(asRawText, "the outcome message is still rendered as a bare, unannounced element").toBeNull();
   });
 
