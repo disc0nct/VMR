@@ -919,6 +919,68 @@ test('the findings ledger summary is derived from its per-row Status column', ()
   );
   assert.ok(numeric.length >= 100, `only ${numeric.length} canonical-looking row ids found - the id check proved nothing`);
 
+  // NO ROW MAY BE WIDER THAN THE HEADER. A markdown table row is delimited by `|`, so a LITERAL
+  // `|` inside a cell SPLITS that cell into extra columns - and the row still parses, still shows
+  // its id, severity, subsystem and status, and still counts correctly. Everything above in this
+  // check reads cells 1-4, so a split row passes every one of them.
+  //
+  // This is not hypothetical. Writing a ledger cell that contained `cursor|ack|lastCommand` turned
+  // an 11-cell row into a 13-cell one and left a 3-character column reading `ack` sitting in the
+  // middle of the findings table, with this check reporting 14/14 over it. Five rows had already
+  // been broken the same way by earlier sessions - their cells show fragments like `vault\`,
+  // `pki\`, `CRL\` and `j?.number`, which are pieces of prose that used to be one cell.
+  //
+  // Rows with FEWER cells than the header are a different and legitimate shape (cross-reference
+  // rows such as `| BE-002 | OP-C006 | Same finding |`), so only the over-wide direction is
+  // forbidden. The known-broken ids are listed rather than tolerated silently, so removing one
+  // from this list is a deliberate act and a new one cannot join them by accident.
+  const WIDTH_EXCEPTIONS = {
+    // Each entry names WHERE the split is, because "this row is wide" is not an actionable note.
+    // Every one of them is a literal `|` inside a code span in the prose, which markdown read as a
+    // column delimiter. `AG-015` was the twelfth and the only one this campaign wrote; it has been
+    // repaired and is deliberately NOT listed, which is what proves the list is pruned.
+    'WK-033': 'the vitest glob `**/*.{test,spec}.?(c|m)[jt]s?(x)` contains a pipe; the root-cause cell is split mid-glob',
+    'BE-028': 'a quoted vitest output line splits the verification cell after "1 passed"',
+    'BE-040': 'a quoted run summary splits the root-cause cell before "1 skipped (5)"',
+    'BE-049': 'the state sequence `running` -> `succeeded` | `failed` splits the verification cell',
+    'BE-043': 'a quoted value splits the verification cell between `chainValidOf: \'page\'` and `\'none\'`',
+    'FE-036': 'the type `string | null` splits the verification cell between the two alternatives',
+    'FE-041': 'prose containing a pipe splits the root-cause cell',
+    'BE-042': 'column names split the root-cause cell into the fragments `source\\` and `pkg\\`',
+    'BE-035': 'Windows paths split the verification cell into the fragments `vault\\`, `pki\\`, `Ed25519\\`, `CRL\\`',
+    'BE-047': 'a code expression splits the verification cell, leaving `j?.number` as a column',
+    'OP-022': 'prose containing a pipe shifts the fix-commit and verification cells right by two',
+    'FE-025': 'a double-escaped pipe shifts the root-cause and fix-commit cells right by one',
+  };
+  const headerWidth = text.split(/\r?\n/).find((l) => /^\|\s*ID\s*\|/.test(l)).split('|').length;
+  const overWide = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\|\s*`((?:FE|BE|WK|AG|OP)-\d{3})`\s*\|/.exec(line);
+    if (!m) continue;
+    const width = line.split('|').length;
+    if (width > headerWidth && !(m[1] in WIDTH_EXCEPTIONS)) {
+      overWide.push(`${m[1]} (${width} cells, header is ${headerWidth})`);
+    }
+  }
+  assert.equal(
+    overWide.length,
+    0,
+    `these rows are WIDER than the header, so a literal | in their prose split a cell into extra ` +
+    `columns: ${overWide.join(', ')}. Escape it as \\| , or reword. Note that the summary checks ` +
+    `above still pass on a split row, because they only read the first four cells.`,
+  );
+  // The exception list must not rot: a listed id that is no longer over-wide has been repaired,
+  // and leaving it would make the exemption permanent and invisible.
+  for (const [id, why] of Object.entries(WIDTH_EXCEPTIONS)) {
+    const line = text.split(/\r?\n/).find((l) => new RegExp(`^\\|\\s*\`${id}\`\\s*\\|`).test(l));
+    assert.ok(line, `WIDTH_EXCEPTIONS lists ${id}, which is not a canonical row any more`);
+    assert.ok(
+      line.split('|').length > headerWidth,
+      `${id} is in WIDTH_EXCEPTIONS but is no longer over-wide (${line.split('|').length} cells, ` +
+      `header ${headerWidth}) - it has been repaired, so delete the entry. Why it was listed: ${why}`,
+    );
+  }
+
   // A duplicate id means one of the two rows is silently not counted, which would
   // make every total below wrong in a way no reader could see.
   const seen = new Map();
