@@ -31,7 +31,7 @@
  * Imported by tests only and by no page, so it never reaches a bundle.
  */
 import { AlertDialog, Drawer, Modal, Tooltip } from "@heroui/react";
-import { findNode, nodeText, walk } from "./hook-host";
+import { findNode, nodeText, unrenderedSubtreeReason, walk } from "./hook-host";
 
 /** Overlay ROOTS — the element that owns `isOpen` and portals its children. */
 const OVERLAY_ROOTS = new Set<unknown>([
@@ -170,10 +170,76 @@ export function owningTooltip(tree: unknown, el: any): any | null {
   return null;
 }
 
-/** The reason text behind a Tooltip, or "" when it has none. */
-export function tooltipReason(tooltip: any): string {
-  const content = findNode(tooltip, (el) => el.type === Tooltip.Content);
-  return content ? nodeText(content).trim() : "";
+/* ------------------------------------------------------------------ *
+ * The explanation, as a DISCRIMINATED value (FE-044)
+ *
+ * This used to be `content ? nodeText(content).trim() : ""` — one `""` for
+ * three different situations, and the two wrong ones are FALSE POSITIVES:
+ *
+ *   1. ABSENT     the Tooltip carries no `Tooltip.Content` at all. Nothing
+ *                 explains this control, and the sentence that used to be
+ *                 filed for it — "its explanation says nothing" — accuses an
+ *                 explanation of existing and being blank. An engineer sent
+ *                 to fill in a `Tooltip.Content` that was never written finds
+ *                 no such element.
+ *   2. EMPTY      a `Tooltip.Content` is there and it provably paints nothing.
+ *                 This is the ONLY case that sentence describes.
+ *   3. UNPROVABLE a `Tooltip.Content` is there but its text is not in the
+ *                 tree, because it holds a component this host never invoked.
+ *                 `nodeText` answers "" for it and the blank-explanation
+ *                 sentence reads as a finding about a page that is fine —
+ *                 the FE-041 blindness pointed the other way (a vacuous
+ *                 pass), which is why it escaped every sweep aimed at tests
+ *                 that cannot fail.
+ *
+ * A refusal needs a DIFFERENT discriminator from FE-041's for exactly the
+ * reason above: an explanation that genuinely IS absent has to stay
+ * expressible, and so does one that is present and blank. Collapsing them
+ * into "" loses the difference between "add an explanation" and "fix the
+ * sentence", which are different work.
+ *
+ * `text` is the PROVEN text on every arm, so a caller that only wants the
+ * string keeps working; `kind` is what tells the three apart. The
+ * `unprovable` arm is deliberately over-strict in the same direction as
+ * `unrenderedSubtreeReason`: a CHILDLESS `<Tooltip.Content/>` is refused
+ * rather than accepted as `empty`, because an explanation that must be
+ * proven absent before it is called blank is the right trade for a claim
+ * about what an operator was told.
+ * ------------------------------------------------------------------ */
+export type TooltipExplanation =
+  | { kind: "absent"; text: "" }
+  | { kind: "empty"; text: "" }
+  | { kind: "unprovable"; text: ""; reason: string }
+  | { kind: "text"; text: string };
+
+export function tooltipExplanation(tooltip: unknown): TooltipExplanation {
+  const content = findNode(tooltip as any, (el) => el.type === Tooltip.Content);
+  if (!content) return { kind: "absent", text: "" };
+  const text = nodeText(content).trim();
+  if (text !== "") return { kind: "text", text };
+  // The provability question is asked of the content's CHILDREN, not of the
+  // `Tooltip.Content` element: the browser does render that element (it is
+  // what carries the text), and `nodeText` has already read straight through
+  // it — `nodeText(content)` IS `nodeText(content.props.children)`. Passing
+  // the element itself made `skippedComponents` see `Tooltip.Content` — a
+  // component, by definition never invoked here — and answered `unprovable`
+  // for EVERY tooltip, which is the opposite failure: it would have made the
+  // blank-explanation finding impossible to report at all.
+  const reason = unrenderedSubtreeReason(content.props.children);
+  if (reason) return { kind: "unprovable", text: "", reason };
+  return { kind: "empty", text: "" };
+}
+
+/**
+ * The PROVEN reason text behind a Tooltip, or "".
+ *
+ * A thin `text` accessor over `tooltipExplanation`, kept because most call
+ * sites only want the string. Anything that reports a DIAGNOSIS must read
+ * `tooltipExplanation(...).kind` instead: a bare "" cannot tell the three
+ * ways of saying nothing apart, and that difference is FE-044.
+ */
+export function tooltipReason(tooltip: unknown): string {
+  return tooltipExplanation(tooltip).text;
 }
 
 /**
@@ -188,13 +254,15 @@ export function tooltipReason(tooltip: any): string {
  *
  * `named: false` is the finding. `page` is the reason that target can be
  * reached, so an operator reading this list knows WHICH of them the tooltip
- * text belongs to.
+ * text belongs to, and `pageKind` says which of the four ways of carrying no
+ * text applies (FE-044) — a `""` page is a real problem in one of them and
+ * an artefact of the test host in the others.
  */
 export function informationalTargets(
   tree: unknown,
   controlTypes: ReadonlySet<unknown>,
-): { name: string; named: boolean; page: string }[] {
-  const out: { name: string; named: boolean; page: string }[] = [];
+): { name: string; named: boolean; page: string; pageKind: TooltipExplanation["kind"] | "no-tooltip" }[] {
+  const out: { name: string; named: boolean; page: string; pageKind: TooltipExplanation["kind"] | "no-tooltip" }[] = [];
   walk(tree, (el) => {
     if (isClosedOverlay(el)) return false;
     if (isDisabledElement(el)) return undefined;
@@ -210,10 +278,18 @@ export function informationalTargets(
     // hand-added `tabIndex` IS a defect — wrapped around a control.
     if (el.type !== Tooltip.Trigger) return undefined;
     const page = owningTooltip(tree, el);
+    // FE-044: `page` alone answers "" for a Tooltip with no content AND for a
+    // Tooltip whose content this host never rendered, and a sweep that reads
+    // only `page` reports both as "explains nothing". `pageKind` is the
+    // discriminator, carried beside the text rather than instead of it, so a
+    // caller that only wants the string is unchanged and a caller making a
+    // claim about it can say WHICH nothing it found.
+    const explanation = page ? tooltipExplanation(page) : null;
     out.push({
       name: accessibleName(el),
       named: !!accessibleName(el),
-      page: page ? tooltipReason(page) : "",
+      page: explanation ? explanation.text : "",
+      pageKind: explanation ? explanation.kind : "no-tooltip",
     });
     return undefined;
   });
@@ -228,13 +304,22 @@ export function informationalTargets(
  * written once here rather than restated per suite:
  *
  *   - an explanation EXISTS (a Tooltip owns it, by composition), and
- *   - it says something (`tooltipReason` is non-empty), and
+ *   - it says something (`tooltipExplanation` is `kind: "text"`), and
  *   - something FOCUSABLE can open it.
  *
  * A Tooltip whose `Tooltip.Content` is empty satisfies none of the interesting
  * half: the control is drawn, something appears to explain it, and nothing is
  * said. That is the "an absence, not wrong code" class — it is only visible in
  * the rendered tree, which is why this reads the tree.
+ *
+ * FE-044, and the reason this function branches on `kind` rather than on a
+ * truthy string: "no `Tooltip.Content`" and "a `Tooltip.Content` this host
+ * cannot read" are BOTH `""` and NEITHER is "its explanation says nothing".
+ * The first wants a NEW explanation; the second wants a different test. Filed
+ * under the blank-explanation sentence they send a reader to edit an element
+ * that either does not exist or does say something, and because the sentence
+ * is plausible neither mistake is obvious in a report. Each gets its own
+ * line here, so the offence is legible from the finding alone.
  *
  * A DISABLED control is out of the tab order, so a control that is not in the
  * tab order AND is not in the page is not a candidate; callers pass a tree and
@@ -253,7 +338,16 @@ export function unexplainedControls(
       out.push(`${name}: nothing on the page explains why it is unavailable`);
       continue;
     }
-    if (!tooltipReason(tooltip)) {
+    const why = tooltipExplanation(tooltip);
+    if (why.kind === "absent") {
+      out.push(`${name}: nothing on the page explains why it is unavailable (the Tooltip beside it has no content at all)`);
+      continue;
+    }
+    if (why.kind === "unprovable") {
+      out.push(`${name}: its explanation is not readable by this test host — ${why.reason}`);
+      continue;
+    }
+    if (why.kind === "empty") {
       out.push(`${name}: its explanation says nothing`);
       continue;
     }

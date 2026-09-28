@@ -344,6 +344,39 @@ function rawFocusableNonControls(tree: unknown, controlTypes: ReadonlySet<unknow
   return n;
 }
 
+/**
+ * An INDEPENDENT count of focusable wrappers that contain a control, written
+ * from the primitives rather than by calling `nestedControlOffenders`.
+ *
+ * The same non-vacuity cross-check the `informationalTargets` sweep uses, and
+ * it earns its place: the per-page sweep below asserted "no disabled control
+ * is unexplained" across eight routes, but the COMPOSITION half of FE-010 —
+ * no control nested inside a focusable wrapper — was only ever checked on four
+ * hand-picked components. Re-adding the pre-fix shape
+ * `<Tooltip.Trigger><span tabIndex={0}><Button disabled/></span>` to the
+ * findings page's bulk bar left all 41 tests in this file green, because a
+ * Tooltip with a `Tooltip.Content` beside it is a perfectly good explanation
+ * and the sweep had no opinion about the wrapper.
+ */
+function rawNestedControlCount(tree: unknown, controlTypes: ReadonlySet<unknown>): number {
+  let n = 0;
+  walk(tree, (el) => {
+    if (a11y.isClosedOverlay(el)) return false;
+    const wrapper = el.type === Tooltip.Trigger
+      || (typeof el.props.tabIndex === "number" && el.props.tabIndex >= 0);
+    if (!wrapper) return undefined;
+    let inner = 0;
+    walk(el, (node) => {
+      if (node === el) return undefined;
+      if (controlTypes.has(node.type)) inner++;
+      return undefined;
+    });
+    n += inner;
+    return undefined;
+  });
+  return n;
+}
+
 /** A significant word the reason must share with the control it explains. */
 function namesTheAction(action: string, reason: string): boolean {
   const said = reason.toLowerCase();
@@ -623,6 +656,17 @@ describe("FE-010 — every unavailable action on a page says which action and wh
         // Operator+" shares nothing with any control.
         expect(namesTheAction(r.action, r.reason), `${c.route}: "${r.action}" is explained by "${r.reason}", which names no part of the action`).toBe(true);
       }
+
+      /* ── And no control is nested inside a focusable wrapper. FE-010's other
+         half, and it is a SEPARATE claim from the one above: a control that
+         has a perfectly good explanation still costs the keyboard two tab
+         stops and a phantom `role="button"` when its Tooltip.Trigger wraps it
+         instead of sitting beside it. Cross-checked against an independent
+         count, so the offender list cannot be short because the scan is. ── */
+      const wrappers = a11y.nestedControlOffenders(tree, CONTROLS);
+      const independently = rawNestedControlCount(tree, CONTROLS);
+      expect(wrappers, `${c.route} nests a control inside a focusable wrapper: ${wrappers.join(", ")}`).toEqual([]);
+      expect(wrappers.length, `${c.route}: the composition scan saw ${wrappers.length} nested controls but an independent walk found ${independently}`).toBe(independently);
     });
   }
 });

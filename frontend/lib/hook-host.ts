@@ -182,7 +182,21 @@ export function childrenOf(node: unknown): unknown[] {
   return out;
 }
 
-/** Depth-first walk of the real element tree, with parent links available. */
+/**
+ * Depth-first walk of the real element tree, with parent links available.
+ *
+ * The `parent` argument is the parent OF THE ELEMENT BEING VISITED, and it is
+ * the root for the root's own direct children. It used to be `null` there:
+ * `step(root, null)` passed its own `parent` down to the children it found,
+ * so every node at depth 1 was recorded as parentless while depth 2 and below
+ * were correct. `owningTooltip` builds its parent map from this walk and
+ * returns `null` for a control that sits directly under the element it was
+ * handed — so a disabled control whose explanation is a Tooltip SIBLING in the
+ * same container was reported as "nothing on the page explains why it is
+ * unavailable", which is false and, because the report is plausible, not
+ * obviously so. It only bites at depth 1, which is why a console whose
+ * controls are all nested deeper never saw it.
+ */
 export function walk(root: unknown, visit: (el: El, parent: El | null) => boolean | void): void {
   const step = (node: unknown, parent: El | null) => {
     for (const child of childrenOf(node)) {
@@ -191,7 +205,10 @@ export function walk(root: unknown, visit: (el: El, parent: El | null) => boolea
       }
     }
   };
-  step(root, null);
+  // The root is the parent of its own children; `root` is `unknown` because a
+  // subtree can be handed to `walk` unrooted, so the cast is checked here
+  // rather than asserted at the call site.
+  step(root, (isEl(root) ? root : null) as El | null);
 }
 
 export function findNode(root: unknown, pred: (el: El) => boolean): El | null {
