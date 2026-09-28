@@ -27,6 +27,13 @@
  *     `document` / `window` / `localStorage` not to throw.
  *
  * It is imported by tests only and by no page, so it never reaches a bundle.
+ *
+ * One obligation comes with that limit, and it is enforced here rather than
+ * left to the reader: `nodeText` answers with the CALLER's children, so over a
+ * component element it reports "" for anything the component itself would
+ * paint. `renderedText` and `provesTextAbsent` REFUSE rather than return such a
+ * ""; `nodeText` stays permissive because it is also the search predicate, and
+ * see their doc comments for the measurement that decided it.
  */
 import React from "react";
 
@@ -175,6 +182,169 @@ export function nodeText(node: unknown): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
   if (isEl(node)) return nodeText(node.props.children);
   return "";
+}
+
+/* ------------------------------------------------------------------ *
+ * The blind spot, refused rather than returned as ""
+ * ------------------------------------------------------------------ */
+
+/**
+ * Why a subtree's `""` is UNPROVABLE, or `null` when it is provable.
+ *
+ * `nodeText` descends `props.children`, so its answer is the CALLER's children.
+ * This host invokes one component (the page) and never mounts the rest, so for
+ * any element whose `type` is not a host tag the browser's own text is
+ * something the host never saw - HeroUI v3 hands it over in props
+ * (`<Table.Column>` with only `allowsSorting`, `<Chip>` with only a label) or
+ * behind a render-prop child. `""` over such a subtree cannot be told apart
+ * from "this component really paints nothing", and `expect("").not.toContain(x)`
+ * over it is green forever. That is FE-041.
+ *
+ * Decidable from the tree alone, with no list of components to drift:
+ *   - a NON-EMPTY read is proven text and returns `null`, whatever the shape;
+ *   - an empty read over pure host markup (`<div/>`, `<span>{[]}</span>`) is
+ *     genuinely empty and returns `null` - this host rendered every node in it;
+ *   - an empty read is only unprovable when expanding the subtree would have
+ *     required invoking something this host did not invoke: a component
+ *     element, or a `children` that is a function. A React built-in with a
+ *     SYMBOL type (Fragment, Provider) is not one of those - its text IS its
+ *     `children`, which the walk already read.
+ */
+export function unrenderedSubtreeReason(node: unknown): string | null {
+  if (nodeText(node).trim() !== "") return null;
+  const skipped = skippedComponents(node);
+  if (skipped.length === 0) return null;
+  const what = skipped.length === 1 ? `${skipped[0]} was` : `${skipped.join(", ")} were`;
+  return (
+    `nodeText returned "" but ${what} never invoked by this host, so its rendered ` +
+    `text is not in the tree. "" here cannot be told apart from "this subtree ` +
+    `really paints nothing" - assert the component's own props (aria-label, ` +
+    `label, message, textValue) or render that component as a seam instead.`
+  );
+}
+
+/** Thrown by `renderedText`; carries the subtree so a test can name it. */
+export class UnrenderedSubtree extends Error {
+  readonly node: unknown;
+  constructor(reason: string, node: unknown) {
+    super(reason);
+    this.name = "UnrenderedSubtree";
+    this.node = node;
+  }
+}
+
+/**
+ * `nodeText`, but it REFUSES to answer "" for a subtree it cannot prove was
+ * rendered. Use it instead of `nodeText` wherever the text is the CLAIM.
+ *
+ * `nodeText` stays permissive on purpose and must keep doing so: it is also the
+ * search predicate (`findNode(tree, e => nodeText(e).trim() === label)`), where
+ * "" is the correct and necessary answer for every element that is not the one
+ * being looked for. Measured over this repo's whole frontend suite - 14,598
+ * text reads, 4,109 of them "" - refusing inside `nodeText` would have broken
+ * 3,650 correct answers across 23 search sites in 15 files. The refusal belongs
+ * on a subtree the test has already SELECTED, which is what this is for.
+ *
+ * KNOWN LIMIT, stated because it is the price of the discriminator and not a
+ * detail: a CHILDLESS component element is refused too. `<Chip color="warning"/>`
+ * really does paint no text, and no reading of the element tree can tell that
+ * from `<Chip label="High"/>`, which paints "High" the host never sees. The
+ * discriminator is "cannot prove", not "is wrong", so it refuses both. That is
+ * why this is opt-in per claim rather than a change to `nodeText`, and why the
+ * refusal message points the author at the component's own props.
+ */
+export function renderedText(node: unknown): string {
+  const reason = unrenderedSubtreeReason(node);
+  if (reason) throw new UnrenderedSubtree(reason, node);
+  return nodeText(node);
+}
+
+/**
+ * `true` only when `want` is genuinely absent from `root` - never a `""` answer
+ * standing in for "not found".
+ *
+ * The obligation a negative text claim carries: absence is evidence only if the
+ * same read can also produce presence. If the tree paints no text at all, then
+ * every `nodeText`-based search over it is answering "" for everything, and
+ * "I did not find it" carries no information - so this refuses rather than
+ * returning `true`. A tree that paints something is proof the search mechanism
+ * works, and a miss is then a real miss.
+ */
+export function provesTextAbsent(root: unknown, want: string | RegExp): boolean {
+  const re = typeof want === "string" ? new RegExp(escapeRe(want), "i") : want;
+  if (re.test(allText(root))) return false;
+  if (!paintsText(root)) {
+    throw new UnrenderedSubtree(
+      `"${String(want)}" was not found, but this tree paints NO text this host can see, so ` +
+        `the search cannot tell "absent" from "never rendered". Establish a positive ` +
+        `control first - a control this host CAN read, carrying known text - and only ` +
+        `then claim an absence.`,
+      root,
+    );
+  }
+  return true;
+}
+
+/**
+ * Whether ANY node in the tree carries text `nodeText` can read.
+ *
+ * Asked per element rather than over `allText(root)`, which joins its parts with
+ * a `U+0001` separator: a tree whose every part is `""` still comes back as
+ * `" \u0001 "`, and `U+0001` is a control character that `String.trim` does not
+ * remove, so an emptiness test on the joined string answers "this tree paints
+ * text" for a tree that paints none. That is the whole question this gate asks.
+ */
+function paintsText(root: unknown): boolean {
+  if (nodeText(root).trim() !== "") return true;
+  let found = false;
+  walk(root, (el) => {
+    if (found) return false;
+    if (nodeText(el).trim() !== "") { found = true; return false; }
+    return undefined;
+  });
+  return found;
+}
+
+/**
+ * The component types (and render-prop children) inside `node` that this host
+ * never invoked, named for the refusal message.
+ *
+ * A memo/forwardRef component is an OBJECT, not a function, so a bare
+ * `typeof type === "function"` misses every HeroUI v3 export - which would make
+ * the refusal silently vacuous on the exact library it exists for.
+ */
+function skippedComponents(node: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<unknown>();
+  const step = (n: unknown) => {
+    if (Array.isArray(n)) { n.forEach(step); return; }
+    if (typeof n === "function") { out.push("a render-prop child"); return; }
+    if (!isEl(n) || seen.has(n)) return;
+    seen.add(n);
+    // A SYMBOL type is a React built-in - Fragment, Provider, Context, or the
+    // deprecated memo/forwardRef markers - and every one of them is TRANSPARENT
+    // for text: their output is exactly `props.children`, which this host's
+    // walk already reads. Refusing an empty `<>{[]}</>` would be refusing a
+    // subtree whose text is fully determined, which is the over-strict failure
+    // that gets a guard switched off.
+    if (typeof n.type !== "string" && typeof n.type !== "symbol") out.push(componentLabel(n.type));
+    for (const key of Object.keys(n.props)) step((n.props as Record<string, unknown>)[key]);
+  };
+  step(node);
+  return [...new Set(out)];
+}
+
+function componentLabel(type: unknown): string {
+  const named = (t: unknown): string | undefined => {
+    if (!t) return undefined;
+    if (typeof t === "string") return t;
+    if (typeof t === "object" || typeof t === "function") {
+      const o = t as { displayName?: string; name?: string; render?: unknown; type?: unknown };
+      return o.displayName || o.name || named(o.render) || named(o.type);
+    }
+    return undefined;
+  };
+  return `<${named(type) ?? "component"}>`;
 }
 
 /** True when the tree contains the given text anywhere. */
