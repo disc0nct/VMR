@@ -11,14 +11,16 @@
 - **Canonical ledger date:** 2026-09-25
 - **Evidence contract:** Every confirmed row has severity, exact file/line, flow, reachable-path proof, root cause, blast radius, recommended fix, regression strategy, lane source links, and verification status.
 - **Canonical status rule:** Confirmed findings remain `open`; no Task 11 action changes source, configuration, tests, live services, or live data.
-- **ID policy:** IDs are never reused. Merged aliases retain their lane IDs in the disposition index; the first available ID after all assigned/merged reservations is shown below.
+- **ID policy:** IDs are never reused. Merged aliases retain their lane IDs in the disposition index.
+- **The *First available ID* column below is DERIVED from the rows, not maintained by hand** — check 13 of `scripts/documentation-contract.test.mjs` recomputes it and fails if it disagrees. It had rotted in **three of five rows** (`FE` claimed `FE-034` with rows through `FE-042`; `BE` claimed `BE-041` with rows through `BE-055`; `AG` claimed `AG-031` with rows through `AG-031`), and nothing in the gate looked at it — the same shape as the un-derived summary this check was written for.
+- The *Assigned/merged reservation* column is the **historical** reservation as issued, deliberately left as issued rather than rewritten; the rows are the authority for what actually exists.
 
 | Prefix | Subsystem | Assigned/merged reservation | First available ID |
 | --- | --- | --- | --- |
-| `FE` | Frontend | `FE-001`–`FE-033` (includes remediation-phase additions) | `FE-034` |
-| `BE` | Backend/API/ORM | `BE-001`–`BE-040` | `BE-041` |
+| `FE` | Frontend | `FE-001`–`FE-033` (includes remediation-phase additions) | `FE-043` |
+| `BE` | Backend/API/ORM | `BE-001`–`BE-040` | `BE-056` |
 | `WK` | Workers | `WK-001`–`WK-031` (with merged alias rows) | `WK-032` |
-| `AG` | Agent | `AG-001`–`AG-030` (with merged alias rows) | `AG-031` |
+| `AG` | Agent | `AG-001`–`AG-030` (with merged alias rows) | `AG-032` |
 | `OP` | Operations | `OP-001`–`OP-024` (with merged alias rows) | `OP-025` |
 
 The former `OP-001` allocator was stale. Task 11 assigns operations IDs through `OP-021`; `OP-022` is now the first unused operations ID. Backend Task 6 review contradictions that were not represented by a lane block are `BE-031`–`BE-034`.

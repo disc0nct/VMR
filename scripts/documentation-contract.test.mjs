@@ -922,4 +922,50 @@ const CLAIMS_FIXED = /(?<!not )fixed/;
     assert.equal(numAt(idxOpen), total - actualFixed, `${sev}: summary says ${numAt(idxOpen)} open, rows contain ${total - actualFixed}`);
     assert.equal(numAt(idxFixed), actualFixed, `${sev}: summary says ${numAt(idxFixed)} fixed, rows contain ${actualFixed}`);
   }
+
+  // 3. The prefix reservation table's "First available ID", derived the same way.
+  //
+  // WHY: the un-derived summary this check already covers was rotted in three of five
+  // rows while every one of them read as authoritative - `FE` claimed `FE-034` with
+  // rows through `FE-042`, `BE` claimed `BE-041` with rows through `BE-055`, `AG`
+  // claimed `AG-031` with rows through `AG-031`. A reader handing out the next ID
+  // would have reused an id the ledger says is assigned, and the ledger's own ID
+  // policy is "IDs are never reused".
+  //
+  // IT IS CHEAP TO MAKE VACUOUS, so it is not: the expected value is recomputed
+  // from the rows parsed ABOVE (max id per prefix, plus one), not from a second
+  // table, and the header is matched by its own text rather than by position.
+  // A check that read the value it is checking from the same place twice would
+  // verify nothing - which is how `BE-036`'s `/fixed/` came to match the substring
+  // inside "not fixed".
+  const highest = new Map();
+  for (const r of rows) {
+    const m = /^(FE|BE|WK|AG|OP)-(\d{3})$/.exec(r.id);
+    assert.ok(m, `row id ${r.id} is not PREFIX-NNN, so "first available" cannot be derived from it`);
+    const n = Number(m[2]);
+    if (!highest.has(m[1]) || n > highest.get(m[1])) highest.set(m[1], n);
+  }
+
+  // POSITIVE CONTROL: the derivation must have found every prefix the table names.
+  // If this loop ran zero times, a table of invented prefixes would pass.
+  const reserveHeader = text.split(/\r?\n/).find((l) => /^\|\s*Prefix\s*\|/.test(l));
+  assert.ok(reserveHeader, 'no "| Prefix | Subsystem | ... | First available ID |" reservation header to check');
+  const reserveHeadCells = reserveHeader.split('|').map((c) => c.trim().toLowerCase());
+  const idxFirstAvailable = reserveHeadCells.indexOf('first available id');
+  assert.ok(idxFirstAvailable >= 0,
+    `reservation header must name the "First available ID" column; got ${JSON.stringify(reserveHeadCells.filter(Boolean))}`);
+
+  let checked = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\|\s*`(FE|BE|WK|AG|OP)`\s*\|/.exec(line);
+    if (!m) continue;
+    const prefix = m[1];
+    const cells = line.split('|').map((c) => c.trim());
+    const claimed = (cells[idxFirstAvailable] || '').replace(/`/g, '');
+    const want = `${prefix}-${String(highest.get(prefix) + 1).padStart(3, '0')}`;
+    assert.equal(claimed, want,
+      `the reservation table's first available ${prefix} id is ${claimed}, but the rows run through ${prefix}-${String(highest.get(prefix)).padStart(3, '0')} - handing out ${claimed} would REUSE an assigned id`);
+    checked += 1;
+  }
+  assert.ok(checked >= 5, `only ${checked} reservation rows checked - the sweep proved nothing`);
 });
