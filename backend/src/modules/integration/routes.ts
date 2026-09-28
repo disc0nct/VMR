@@ -1,11 +1,37 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import { dispatch, createJiraTicket, getDispatchLogs } from './dispatcher.js';
 import { isPrivateTarget, requestPinnedPublicUrl } from '../../lib/public-destination.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { warn } from '../../lib/errors.js';
 export const integrationRouter = Router();
+
+/**
+ * BE-025: an adapter's exception text is LOGGED, not returned.
+ *
+ * Six route catches here answered `detail: String(e).slice(0, N)`, which put
+ * whatever the adapter happened to say - an upstream hostname and port on a
+ * network failure, Prisma's SQL and the model's column names on a query
+ * failure, an absolute Windows path on a filesystem failure - into an
+ * authenticated operator's browser, and from there into support bundles. The
+ * central `toErrorBody()` already collapses an unknown throw to
+ * `INTERNAL`/`Internal error`; these local catches bypassed it entirely.
+ *
+ * What replaces it is the recommended shape: the message stays generic and
+ * bounded, the full exception is logged server-side, and the response carries
+ * a short `trace` id so an operator can quote one token that ties their
+ * screenshot to the log line. The id is per-throw, so two concurrent failures
+ * never share one — an absence nobody can correlate is the same defect one
+ * level down.
+ */
+function internalTrace(tag: string, e: unknown): { trace: string } {
+  const trace = crypto.randomBytes(4).toString('hex');
+  warn(`${tag} trace=${trace}`, e, 600);
+  return { trace };
+}
 
 // URL guard: must parse via new URL() with http:/https: protocol + 2048 length cap
 function invalidWebhookUrl(v: any): boolean {
@@ -268,7 +294,7 @@ integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
     });
   } catch (e: any) {
     // Adapter/network throw must not become an unhandled rejection (process crash)
-    return res.status(502).json({ error: 'The webhook delivery could not be attempted. Nothing was delivered.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, detail: String(e).slice(0, 150) });
+    return res.status(502).json({ error: 'The webhook delivery could not be attempted. Nothing was delivered.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, ...internalTrace('integration/webhooks/test', e) });
   }
 }));
 
@@ -321,7 +347,7 @@ integrationRouter.post('/ticketing/jira', asyncHandler(async (req, res) => {
     return res.status(out.status).json(out.body);
   } catch (e: any) {
     // Adapter throw (JIRA unreachable etc.) must not become an unhandled rejection
-    return res.status(502).json({ error: 'The Jira ticket could not be created. No ticket exists.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, detail: String(e).slice(0, 150) });
+    return res.status(502).json({ error: 'The Jira ticket could not be created. No ticket exists.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, ...internalTrace('integration/jira/test', e) });
   }
 }));
 
@@ -340,7 +366,7 @@ integrationRouter.get('/siem/test', asyncHandler(async (_req, res) => {
       ...(r.stub ? { message: stubMessage('SIEM', 'WAZUH_URL') } : {}),
     });
   } catch (e: any) {
-    return res.json({ siem: 'error', stub: false, lastEvent, error: String(e).slice(0, 120) });
+    return res.json({ siem: 'error', ok: false, stub: false, lastEvent, error: 'The SIEM connection check could not be completed.', ...internalTrace('integration/siem/test', e) });
   }
 }));
 integrationRouter.get('/ticketing/test', (_req, res) => {
@@ -428,10 +454,20 @@ integrationRouter.get('/:provider/test', asyncHandler(async (req, res) => {
         // try health via fetchGreenboneFindings with short timeout
         const r = await mod.testConnection?.();
         if (r) return res.json({ provider: 'greenbone', ok: r.ok, latency: r.latency, stub: !!r.stub, ...(r.stub ? { message: stubMessage('Greenbone', 'GVM_HOST') } : {}) });
-        // fallback: attempt fetch
-        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: false, url: gvmHost });
+        // The adapter exposes no health probe, so NOTHING was checked. The old
+        // answer was `{ ok: true, stub: false, url: gvmHost }` — a green tile
+        // with `stub: false`, which reads as "connected to a live server" for a
+        // check that never ran. The honest shape is the same one the
+        // unknown-provider branch below already uses: `stub: true` plus the
+        // plain statement that no live check was made.
+        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone', message: stubMessage('Greenbone', 'GVM_HOST') + ' (this adapter exposes no health probe)' });
       } catch (e: any) {
-        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone', error: String(e).slice(0, 80), message: stubMessage('Greenbone', 'GVM_HOST') });
+        // BE-025 / the absence class: this answered `ok: true` for a check that
+        // THREW. The provider tile rendered a green "connected" for an adapter
+        // that never got as far as opening a socket, and the only hint was a
+        // 80-character slice of the exception. `ok` is now false and the reason
+        // is a generic message plus a trace the operator can quote.
+        return res.json({ provider: 'greenbone', ok: false, latency: Date.now() - start, stub: true, url: 'stub://greenbone', error: 'The Greenbone connection check could not be completed.', ...internalTrace('integration/greenbone/test', e), message: stubMessage('Greenbone', 'GVM_HOST') });
       }
     }
     if (provider === 'tactical' || provider === 'tacticalrmm' || provider === 'rmm') {
@@ -442,7 +478,7 @@ integrationRouter.get('/:provider/test', asyncHandler(async (req, res) => {
     // Generic fallback: try dispatch log provider or stub
     return res.json({ provider, ok: true, latency: Date.now() - start, stub: true, url: `stub://${provider}`, message: `Unknown provider '${provider}' — no live check available; running in stub mode.` });
   } catch (e: any) {
-    return res.json({ provider, ok: false, latency: Date.now() - start, stub: false, error: String(e).slice(0, 120) });
+    return res.json({ provider, ok: false, latency: Date.now() - start, stub: false, error: 'The provider connection check could not be completed.', ...internalTrace('integration/provider/test', e) });
   }
 }));
 
@@ -536,7 +572,7 @@ integrationRouter.post('/awx/dispatch', asyncHandler(async (req, res) => {
       code: 'AWX_LAUNCH_ATTEMPT_FAILED',
       dispatched: false,
       taskId: task.id,
-      detail: String(e?.message || e).slice(0, 200),
+      ...internalTrace('integration/awx/dispatch', e),
       awx: { outcome: 'refused', reason: 'launch-attempt-threw', retryable: true, requestSent: false, awxStatus: null, jobId: null },
     });
   }
@@ -705,7 +741,7 @@ integrationRouter.post('/:provider/dispatch', asyncHandler(async (req, res) => {
       error: `The ${provider} delivery could not be attempted. Nothing was delivered.`,
       code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED',
       delivered: false,
-      detail: String(e?.message || e).slice(0, 200),
+      ...internalTrace('integration/fanout/dispatch', e),
       integration: { outcome: 'not-delivered', reason: 'dispatch-attempt-threw', retryable: true, requestSent: false, simulated: false, provider, providerStatus: null, providerId: null },
     });
   }
@@ -831,6 +867,6 @@ integrationRouter.post('/n8n/test', asyncHandler(async (req, res) => {
     res.json({ delivered, status, url, findingId: usedFindingId, synthetic: !usedFindingId, dispatch: result, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
   } catch (e: any) {
     // Adapter/network throw must not become an unhandled rejection (process crash)
-    return res.status(500).json({ error: String(e).slice(0, 150) });
+    return res.status(500).json({ error: 'The n8n test dispatch could not be completed.', code: 'INTERNAL', ...internalTrace('integration/n8n/test', e) });
   }
 }));

@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import multer from 'multer';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDurableWrite, hasConfiguredDatabase } from '../../lib/db.js';
-import { VmrError } from '../../lib/errors.js';
+import { VmrError, warn } from '../../lib/errors.js';
 import { runInTransaction } from '../../lib/operation-run.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
@@ -280,7 +280,15 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
     else fs.writeFileSync(path.join(dir, fileName), installerBytes);
   } catch (e: any) {
     try { if (file?.path) fs.unlinkSync(file.path); } catch {}
-    return res.status(500).json({ error: 'stage write failed: ' + String(e?.message || e).slice(0,120) });
+    // BE-025: the exception text is logged, never returned. `fs.copyFileSync`
+    // puts the full destination path in its message, and this route's
+    // destination is the package mirror directory - so the old
+    // `'stage write failed: ' + String(e).slice(0,120)` handed an authenticated
+    // operator the server's filesystem layout. The message is stable, the trace
+    // ties it to the log line.
+    const trace = crypto.randomBytes(4).toString('hex');
+    warn(`[settings/packages/stage] trace=${trace}`, e, 600);
+    return res.status(500).json({ error: 'The installer could not be staged into the package mirror.', code: 'INTERNAL', trace });
   }
   try { if (file?.path) fs.unlinkSync(file.path); } catch {}
   const sha256 = crypto.createHash('sha256').update(installerBytes).digest('hex');

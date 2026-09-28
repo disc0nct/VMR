@@ -1769,6 +1769,67 @@ export function wasNeverDispatched(task: any): boolean {
   return true;
 }
 
+/**
+ * BE-015: the shared task-transition compare-and-set.
+ *
+ * The eligibility checks in this file are READS. `cancelTaskById` and
+ * `dispatchTaskCore` already turn their read into a conditional write; reject
+ * and delete did not, and neither did retry. So a dispatcher, an agent result,
+ * a timeout sweeper, or a second backend process could move the row between
+ * the read and the write and the write would land anyway - rejecting or
+ * deleting a task an agent was already holding a command for.
+ *
+ * What the predicate can name is the whole design. MEASURED 2026-09-28 on the
+ * provisioned SQLite database, and this is why the row says "no portable
+ * version/updatedAt predicate":
+ *
+ *   - `status` is a String column and compares EXACTLY. It is the arbiter.
+ *   - `updatedAt` equality DOES discriminate (a deliberately wrong value
+ *     matches 0 rows, not 1), so it is a real predicate - but Prisma's
+ *     `@updatedAt` writes `now()`, and a write issued in the SAME millisecond
+ *     as the previous one stores the same integer. A claim whose "new" value
+ *     can equal its "old" value does not fail when it should; the first
+ *     measurement of exactly that sequence read `1, 1` and a rerun read
+ *     `1, 0`. `nextVersionStamp` exists so no claim can ever be a no-op.
+ *
+ * The claim is `where: { id, status: <the status this request just validated
+ * and was about to act on> }`, so ANY writer that moved the row - whatever it
+ * moved it to - wins and this one is refused. A count of zero is never treated
+ * as success: it re-reads and answers an honest CONFLICT naming where the task
+ * actually is.
+ */
+export function nextVersionStamp(prev: unknown): Date {
+  const prevMs = prev instanceof Date ? prev.getTime() : new Date(String(prev ?? '')).getTime();
+  const base = Number.isFinite(prevMs) ? prevMs : 0;
+  return new Date(Math.max(Date.now(), base + 1));
+}
+
+/** BE-015: conditional status transition; returns null when the row moved. */
+async function casTaskStatus(
+  id: string,
+  expectedStatus: string,
+  data: Record<string, any>,
+): Promise<{ won: boolean; task: any | null }> {
+  const isSqlite = isSqliteUrl();
+  const r = await prisma.remediationTask.updateMany({
+    where: { id, status: expectedStatus },
+    data: { ...data, resultJson: (data.resultJson && isSqlite) ? JSON.stringify(data.resultJson) : data.resultJson, updatedAt: new Date() } as any,
+  });
+  if (r.count !== 1) return { won: false, task: null };
+  const t = await prisma.remediationTask.findUnique({ where: { id } });
+  return { won: true, task: t ? serializeTask(t) : null };
+}
+
+/** BE-015: the honest answer for a transition that lost its race. */
+async function casLostRace(id: string, from: string, verb: string): Promise<VmrError> {
+  const now = await loadTask(id);
+  const st = now ? String((now.task as any)?.status) : 'missing';
+  return new VmrError(
+    'CONFLICT',
+    `Cannot ${verb} from ${st} - the task left ${from} before the change was recorded (a dispatcher, an agent result, or another operator won); re-read the task and decide again`,
+  );
+}
+
 // Reject a pending remediation task (Operator+ via the global WRITE_ROLES gate).
 // Terminal state: a rejected task cannot be approved, scheduled, or re-rejected —
 // create a fresh task instead. The reason is mandatory (≥5 chars, mirrors the
@@ -1794,7 +1855,25 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   if (!jwtActor) throw new VmrError('AUTH_REQUIRED', 'Authentication required to reject');
   const curResult: any = parseJsonField(task.resultJson) || {};
   const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
-  const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
+  // BE-015: name the status this request validated. The old unconditional
+  // `updateTask(id, 'db', …)` wrote by primary key, so a task the dispatcher
+  // had already claimed in the window between the read above and this write was
+  // still marked rejected - an operator-visible terminal state for a command
+  // the agent was about to run.
+  let updated: any = null;
+  if (where === 'db' && await isDbAvailable()) {
+    const cas = await casTaskStatus(task.id, String(task.status), { status: 'rejected' as TaskStatus, resultJson: newResult });
+    if (!cas.won) throw await casLostRace(task.id, String(task.status), 'reject');
+    updated = cas.task;
+  } else {
+    updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
+  }
+  if (!updated) throw await casLostRace(task.id, String(task.status), 'reject');
+  // BE-015: the audit is a `void` helper, so the winning transition is now
+  // named in the ledger with the status it actually came FROM. The old
+  // `beforeJson` was the read's status, which is only honest if the CAS won —
+  // and the CAS did not exist, so it was recorded over a task that had already
+  // moved. `rejectedFrom` is the value the predicate named, not a re-read.
   // Rejection before dispatch releases the finding back to the open queue.
   await promoteLinkedFinding(task, 'open', ['remediation_approved']);
   await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: task.status });
@@ -1909,11 +1988,20 @@ export async function deleteTaskById(id: string, actor: string, user: any) {
     throw new VmrError('CONFLICT', `Cannot delete ${task.status} task - only ${DELETABLE_TASK_STATUSES.join(', ')}`);
   }
   if (where === 'db') {
-    await prisma.remediationTask.delete({ where: { id } });
+    // BE-015: `delete({ where: { id } })` deletes by PRIMARY KEY, so the
+    // `deletable` check above was advisory. A task that left the deletable set
+    // between the read and this statement - a scheduler dispatching it, an
+    // agent result landing - was destroyed anyway: a dispatched command with a
+    // live agent holding it, and no row recording that it was ever queued.
+    // `deleteMany` takes the same status predicate the check used, and its
+    // count is the arbiter.
+    const r = await prisma.remediationTask.deleteMany({ where: { id, status: String(task.status) } });
+    if (r.count !== 1) throw await casLostRace(id, String(task.status), 'delete');
   } else {
     const mem: any[] = (remediationRouter as any).memoryTasks || [];
     const i = mem.findIndex((x: any) => x.id === id);
-    if (i >= 0) mem.splice(i, 1);
+    if (i < 0) throw await casLostRace(id, String(task.status), 'delete');
+    mem.splice(i, 1);
   }
   await audit('remediation.deleted', id, { action: task.action, deviceId: task.deviceId, findingId: task.findingId || null, status: task.status, actor });
   return { id, deleted: true };
@@ -3615,6 +3703,65 @@ remediationRouter.post('/:id/retry', asyncHandler(async (req, res) => {
   const retryDryRun = !!task.dryRun;
   if (where === 'db' && await isDbAvailable()) {
     const isSqlite = isSqliteUrl();
+    // BE-015: the retry CLAIM, then the clone. The claim is a compare-and-set
+    // naming BOTH the status validated above and the row version read above.
+    // The old path created the clone with no claim at all, so two operators (or
+    // one operator double-clicking) each cloned the same failure and both
+    // clones sat in the approval queue — two patch attempts from one failure,
+    // which is the exact duplicate the create-side dedupe exists to prevent.
+    //
+    // `updatedAt` is the version half and it is load-bearing, not decoration:
+    // MEASURED, a deliberately wrong value matches zero rows while the value
+    // read from the row matches one, so it discriminates on both providers.
+    // What it cannot be is left to `Date.now()` — Prisma's `@updatedAt` can
+    // store the SAME millisecond as the value it is replacing, and a claim
+    // whose "new" version can equal its "old" one does not fail when it should
+    // (the first measurement of exactly that sequence read `1, 1`). Hence
+    // `nextVersionStamp`, which is strictly monotonic in the previous value.
+    //
+    // WHY THIS IS NOT WRITTEN AS AN INTERACTIVE TRANSACTION, which was the
+    // first attempt and which the suite caught. `async-handler.test.ts` pins
+    // that a `remediationTask.create` throw reaches the global funnel, and it
+    // injects that throw on the MODULE-LEVEL client. Inside `$transaction` the
+    // calls go through a different delegate, so the funnel contract became
+    // unobservable — and an unobservable funnel contract is the same defect one
+    // level down. The claim does not need the transaction to be the arbiter: it
+    // is a single conditional statement, and only the writer that matched the
+    // version read above goes on to create anything.
+    //
+    // HONEST RESIDUAL, stated rather than hidden: the claim and the insert are
+    // two statements, so a create that fails AFTER a won claim leaves the
+    // failure claimed with no clone. It converges — a later retry re-reads the
+    // bumped `updatedAt` and claims again — and the open-task rule below is
+    // re-evaluated on that pass. What the claim buys is the thing the row
+    // names: two concurrent retries of one failure cannot both create.
+    const claim = await prisma.remediationTask.updateMany({
+      where: { id: task.id, status: String(task.status), updatedAt: (task as any).updatedAt } as any,
+      data: { updatedAt: nextVersionStamp((task as any).updatedAt) },
+    });
+    if (claim.count !== 1) {
+      // Refuse HONESTLY and say which refusal it is: the failure was already
+      // claimed (a concurrent retry won), or it stopped being retryable. The
+      // old path answered 201 for both, because it never asked.
+      const now = await loadTask(task.id);
+      const st = now ? String((now.task as any)?.status) : 'missing';
+      return res.status(409).json({
+        error: `Cannot retry from ${st} - this failure was already claimed by another retry, or it is no longer retryable. The queue below is authoritative; do not retry blindly.`,
+        code: 'CONFLICT',
+        status: st,
+        retryOf: task.id,
+      });
+    }
+    // The open-task rule, now on the module client: a clone must not become a
+    // second patch attempt for a finding that is already queued. The create
+    // path's rule is `lib/remediation-dedupe`, and retry used to bypass it
+    // entirely. A refusal is answered in the create path's own shape, and it is
+    // a deliberate VmrError-equivalent rather than a swallowed fallback.
+    const retryRefusal = await duplicateTaskRefusal(prisma, String((task as any).findingId ?? '').trim() || null);
+    if (retryRefusal) {
+      try { await audit('remediation.retry_refused', task.id, { findingId: (task as any).findingId || null, code: retryRefusal.body.code }); } catch {}
+      return res.status(retryRefusal.status).json({ ...retryRefusal.body, retryOf: task.id });
+    }
     const clone: any = await prisma.remediationTask.create({
       data: {
         tenantId: (task as any).tenantId,

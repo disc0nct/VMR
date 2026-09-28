@@ -888,10 +888,15 @@ vulnRouter.get('/vulns/kev-by-device', asyncHandler(async (req, res) => {
     // is the same one the report routes use — an honest 503 with a code, which
     // the console renders as unavailable rather than zero.
     console.warn('[vuln/kev-by-device] failed', String(e).slice(0, 120));
+    // BE-025: the exception is logged, not returned. `groupBy`/`count` failures
+    // are Prisma errors carrying the model and its column names, and 200
+    // characters of that is a schema disclosure with no diagnostic value to the
+    // operator — the code and this message already say what happened. The
+    // `asOf` stays because it is the field that makes "this was unknown at
+    // time T" checkable against a later successful read.
     return res.status(503).json({
       error: 'The per-host known-exploited aggregate could not be computed',
       code: 'KEV_AGGREGATE_UNAVAILABLE',
-      reason: String(e).slice(0, 200),
       asOf,
     });
   }

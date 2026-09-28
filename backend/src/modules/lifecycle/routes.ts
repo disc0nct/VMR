@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { getFetchStatus, ingestMsu, type FetchJobSnapshot } from '../../lib/msu-fetch.js';
+import { getFetchStatus, ingestMsu, MsuUploadRejected, type FetchJobSnapshot } from '../../lib/msu-fetch.js';
 import { getMsuJob, latestMsuJobForKb, isMsuJobActive, submitMsuFetchJob } from '../../lib/msu-job.js';
 import { isDirectMsuFileUrl } from '../../lib/msu-egress.js';
 // Side-effect: weekly endoflife.date refresh cron (module-level timers, skipped in test)
@@ -800,9 +800,19 @@ lifecycleRouter.post('/msu-upload', asyncHandler(authRequired), requireRole(...W
       out = await ingestMsu({ kb, tmpFile: f.path, sha256, filename: String(f.originalname || '') });
     } catch (e: any) {
       try { fs.unlinkSync(f.path); } catch { /* already moved/indexed or gone */ }
-      const msg = String(e?.message || e);
-      if (/verif/i.test(msg)) return res.status(422).json({ error: msg.slice(0, 500) });
-      res.status(400).json({ error: msg.slice(0, 500) });
+      // BE-025: a TYPE decides the status, not a substring of the message.
+      // `if (/verif/i.test(msg))` classified an unknown exception by its text,
+      // so an `fs.renameSync` failure whose path contained "verif" was answered
+      // 422 "signature check failed", and anything else was answered 400 with
+      // 500 characters of whatever `execFile`/Prisma/`fs` said — an absolute
+      // path, a SQL fragment, a CA bundle location. `MsuUploadRejected` is the
+      // one class that means "these bytes are not acceptable" and it carries a
+      // bounded message; anything else is the server's fault, is logged, and is
+      // answered with a stable message plus a trace.
+      if (e instanceof MsuUploadRejected) return res.status(422).json({ error: e.message.slice(0, 200), code: 'VALIDATION' });
+      const trace = crypto.randomBytes(4).toString('hex');
+      console.warn(`[lifecycle/msu-upload] trace=${trace} ${String(e?.stack || e).slice(0, 600)}`);
+      return res.status(500).json({ error: 'The MSU could not be ingested: an internal error occurred while storing or indexing it.', code: 'INTERNAL', trace });
     }
     // BE-013: OUTSIDE the mapper above, on purpose. Inside it, a durable-append
     // failure was reported as 400/422 "…could not be made durable", which reads
