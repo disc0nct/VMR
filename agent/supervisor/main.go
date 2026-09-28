@@ -577,6 +577,73 @@ func tamperCheck() {
 	log.Printf("debug: binary sha256 %s… (informational only, not tamper protection)", hex.EncodeToString(h[:])[:16])
 }
 
+// parseTrivyTag extracts the release tag from a GitHub `releases/latest` body.
+//
+// It returns ok=false for anything it does not recognise, and the caller keeps
+// its pinned default. That refusal is the point: this value is interpolated into
+// a download URL and then executed, so an unrecognised body must never become a
+// version. It is hand-rolled rather than `encoding/json` because this module is
+// deliberately zero-dependency, but it is no longer a line scan - see the
+// call site for the defect it replaces.
+func parseTrivyTag(body string) (string, bool) {
+	for _, line := range strings.Split(body, "\n") {
+		i := strings.Index(line, `"tag_name"`)
+		if i < 0 {
+			continue
+		}
+		// Split on the colon that FOLLOWS the key, not the first colon in the
+		// line. On a minified body those are hundreds of characters apart.
+		rest := line[i+len(`"tag_name"`):]
+		c := strings.Index(rest, ":")
+		if c < 0 {
+			break
+		}
+		rest = rest[c+1:]
+		// The quoted value is the terminator. Scanning to the next ',' would
+		// stop inside a string containing a comma.
+		q := strings.Index(rest, `"`)
+		if q < 0 {
+			break
+		}
+		rest = rest[q+1:]
+		q2 := strings.Index(rest, `"`)
+		if q2 < 0 {
+			break
+		}
+		v := strings.TrimPrefix(rest[:q2], "v")
+		if !isReleaseVersion(v) {
+			return "", false
+		}
+		return v, true
+	}
+	return "", false
+}
+
+// isReleaseVersion accepts exactly three numeric components and nothing else, so
+// a path fragment, a space, a quote or any stray byte is refused rather than
+// logged as a version.
+func isReleaseVersion(s string) bool {
+	if s == "" {
+		return false
+	}
+	dots, digits := 0, 0
+	for _, c := range s {
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '.':
+			dots++
+			if digits == 0 {
+				return false // leading dot
+			}
+			digits = 0
+		default:
+			return false // letters, spaces, quotes, control bytes
+		}
+	}
+	return dots == 2 && digits > 0
+}
+
 // run real commands with output capture and timeout
 func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
 	return runCmdFull(timeout, true, "", name, args...)
@@ -7447,23 +7514,33 @@ func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 			if runtime.GOARCH == "arm64" {
 				archStr = "ARM64"
 			}
-			// Fetch latest release tag from GitHub API, fallback to known stable
+			// Fetch latest release tag from GitHub API, fallback to known stable.
+			//
+			// The parse used to scan line by line and split on the FIRST ':' in
+			// the line. GitHub's releases/latest is MINIFIED - one line, zero
+			// newlines - so the whole document was a single "line", the first ':'
+			// belonged to "url":"https://...", and the result was the ENTIRE
+			// remaining document (measured: an 81 KB response produced an 81 KB
+			// "version" and a 162 KB download URL, which `strings.Fields` then
+			// shattered into 16 argv entries). The old `tag != ""` guard accepted
+			// it, so the log printed "latest trivy from GitHub API" and the
+			// download could not succeed - a success message derived from
+			// something that did not happen.
+			//
+			// Now the value is VALIDATED. `parseTrivyTag` returns ok=false rather
+			// than substituting an unvalidated string, and the pinned default
+			// stands. The validation is the load-bearing half: without it the same
+			// log line stays reachable with any future parse.
 			trivyVer := "0.74.0"
 			verOut, verCode := runCmd(15*time.Second, "wget", "-qO", "-", "https://api.github.com/repos/aquasecurity/trivy/releases/latest")
 			if verCode == 0 {
-				for _, line := range strings.Split(verOut, "\n") {
-					if strings.Contains(line, "tag_name") {
-						parts := strings.SplitN(line, ":", 2)
-						if len(parts) == 2 {
-							tag := strings.Trim(strings.TrimSpace(parts[1]), `",`)
-							tag = strings.TrimPrefix(tag, "v")
-							if tag != "" {
-								trivyVer = tag
-								log.Printf("ensureTools: latest trivy from GitHub API: v%s", tag)
-							}
-						}
-						break
-					}
+				if tag, ok := parseTrivyTag(verOut); ok {
+					trivyVer = tag
+					log.Printf("ensureTools: latest trivy from GitHub API: v%s", tag)
+				} else {
+					// Say WHY, and say which version is actually being used, so the
+					// next reader is not left with a silent pin.
+					log.Printf("ensureTools: GitHub API response had no usable tag_name (v%s pinned) - not treating an unvalidated string as a version", trivyVer)
 				}
 			}
 			// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
