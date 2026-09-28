@@ -360,6 +360,32 @@ describe('fix2 MFA revocation', () => {
 // `priorEvidence` survived, `msrcResolved.reason` is the KB reason, and
 // `evidenceKind`/`evidencePkg`/`evidenceKb` were stamped. That is writable
 // today against the same fixture; it has not been written.
+//
+// ---------------------------------------------------------------------------
+// RESOLVED AS TO THE INDEX SPREAD (WK-032, 2026-09-28). The behavioural twin
+// above is STILL unwritten, and clause 1 of the assertions below still does not
+// bite for its stated subject. What changed is that the spread is no longer
+// merely unpinned — it is now GUARDED, by a sweep that can actually see it:
+//
+//   backend/tests/index-stamp-coverage.test.ts
+//
+// That file already swept `prisma.finding.create*` call sites and therefore
+// never reached this path at all, because the msrc close is an UPDATE. It now
+// also sweeps `prisma.finding.update(updateMany)?` call sites, and it RESOLVES
+// THE ALIAS: it derives the set of names the helper is bound to from the
+// module's import — including `const { findingIndexFields: idxFields } = await
+// import('./finding-index.js')` — and requires the call's `data:` to SPREAD one
+// of them. So `...idxFields(ev)` at lifecycle-sync.ts:385 is now a judged call
+// site, and deleting it turns the sweep red naming the file and the line.
+//
+// The `...idxFields2(ev)` spread on the sibling stale-resolve path (:408) is
+// deliberately NOT independently pinned, and the reason is worth keeping here:
+// that update writes `status` plus index columns and does not rewrite
+// `evidenceJson`, so under the sweep's stated scope rule (a write carries a
+// stamping obligation only if it changes the payload the index is derived from)
+// it has none — and manufacturing a rule that appeared to pin it would be a
+// check that cannot fail. The one spread that IS load-bearing is the one that
+// rewrites the payload.
 // ---------------------------------------------------------------------------
 describe('fix29 lifecycle-sync stamps index', () => {
   it('msrc close path spreads findingIndexFields + priorEvidence', () => {
