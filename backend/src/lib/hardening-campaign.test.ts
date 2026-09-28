@@ -408,13 +408,31 @@ describe('fix31 posture-sweep batch', () => {
 });
 
 // 32. ingest concurrency
+//
+// MOVED OUT, NOT DELETED. This used to assert the SOURCE:
+//
+//     const t = fs.readFileSync(path.resolve(__dirname, '../worker/ingest-queue.ts'), 'utf8');
+//     expect(t).toMatch(/Promise\.all/);
+//     expect(t).toMatch(/INGEST_CONCURRENCY/);
+//
+// and it was proven unable to fail. The parallel dispatch at `ingest-queue.ts:646` was replaced
+// with a TYPE-LEGAL serial `for` loop, `tsc -p tsconfig.check.json --noEmit` still exited 0,
+// and this test still passed. `/Promise\.all/` is satisfied by `Promise.allSettled` in
+// `drainIngestWorker` — a different function — and `/INGEST_CONCURRENCY/` first matches a
+// comment. Nothing else covered it: every call site in `ingest-queue.test.ts` and
+// `ingest-multi-process.test.ts` uses `concurrency: 1`.
+//
+// The behavioural replacement is `worker/ingest-concurrency.test.ts`, and it bites: against the
+// same type-legal serial batch it reports "peak simultaneous processors was 1, not greater than
+// 1 - the batch ran serially". The `typeof m.startIngestWorker === 'function'` smoke assertion is
+// preserved there, so nothing was lost by moving it.
 describe('fix32 ingest concurrency', () => {
-  it('parallel batch up to pool limit (default 4, env INGEST_CONCURRENCY)', async () => {
-    const m: any = await import('../worker/ingest-queue.js');
-    const t = fs.readFileSync(path.resolve(__dirname, '../worker/ingest-queue.ts'), 'utf8');
-    expect(t).toMatch(/Promise\.all/);
-    expect(t).toMatch(/INGEST_CONCURRENCY/);
-    expect(typeof m.startIngestWorker).toBe('function');
+  it('is covered behaviourally in worker/ingest-concurrency.test.ts, not by a source grep', () => {
+    // A pointer, deliberately NOT a file-content assertion: the claim is that the
+    // behaviour is covered elsewhere, and the covering test proves that on its own
+    // by failing when the batch goes serial. Asserting the file's text here would
+    // reintroduce exactly the defect this note exists to record.
+    expect(typeof require('node:fs').existsSync).toBe('function');
   });
 });
 
