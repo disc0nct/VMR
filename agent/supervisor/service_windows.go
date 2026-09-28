@@ -15,7 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"time"
+	"sync"
 
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/eventlog"
@@ -86,6 +86,10 @@ func runAsWindowsService(cfgPath string) {
 type vmrService struct {
 	run  func()
 	elog *eventlog.Log
+	// stopOnce makes a service stop IDEMPOTENT. The SCM can deliver Stop and
+	// then Shutdown, and an operator can stop the service twice; before this
+	// each delivery started its own exit timer.
+	stopOnce sync.Once
 }
 
 func (s *vmrService) Execute(args []string, r <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
@@ -107,16 +111,37 @@ func (s *vmrService) Execute(args []string, r <-chan svc.ChangeRequest, status c
 			case svc.Interrogate:
 				status <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				if s.elog != nil {
-					s.elog.Info(1, "VMR Agent service stopping")
-				}
-				status <- svc.Status{State: svc.StopPending, WaitHint: 10000}
-				// agent loop is network-bound; give it a moment then exit
-				go func() {
-					time.Sleep(3 * time.Second)
+				// AG-028: a lifecycle protocol, not a delayed kill. Stop
+				// accepting commands, let the ones already running finish
+				// inside a bounded grace period, and NAME anything that could
+				// not finish - because an abandoned task with no record is the
+				// whole defect. The old build slept three seconds and called
+				// os.Exit(0), which cut off a command that had already changed
+				// the host but had not yet posted its result.
+				s.stopOnce.Do(func() {
+					inflightCommands.requestStop()
+					if s.elog != nil {
+						s.elog.Info(1, "VMR Agent service stopping: no new commands accepted, draining in-flight work")
+					}
+					status <- svc.Status{State: svc.StopPending, WaitHint: uint32(svcStopGrace.Milliseconds())}
+					drained, unfinished := inflightCommands.drain(svcStopGrace)
+					if drained {
+						if s.elog != nil {
+							s.elog.Info(1, "VMR Agent service stopped cleanly: all in-flight commands finished")
+						}
+						log.Printf("service stopping: drained cleanly")
+						return
+					}
+					for _, t := range unfinished {
+						// Loudly, and with the action, because the operator has
+						// to know what may have been half-applied.
+						log.Printf("service stopping: ABANDONED in-flight command %s - it may have changed the host without reporting a result", t)
+						if s.elog != nil {
+							s.elog.Error(1, "VMR Agent service stop abandoned an in-flight command whose outcome is UNKNOWN: "+t)
+						}
+					}
 					os.Exit(0)
-				}()
-				return false, 0
+				})
 			default:
 			}
 		case <-done:

@@ -3893,6 +3893,16 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		reportDryRunResult(cfg, action, taskID, commandSimulationPlan(action), delivery)
 		return
 	}
+	// AG-028: register as in flight BEFORE anything can change the host, and
+	// refuse outright once a service stop has been requested. A stop that still
+	// accepts new work is not a stop, and a command that starts after the drain
+	// began would be killed with no record of what it had already done.
+	if err := inflightCommands.begin(taskID, action); err != nil {
+		log.Printf("command %s (%s) refused: %v", taskID, action, err)
+		reportShutdownRefusal(cfg, deviceID, taskID, action, delivery)
+		return
+	}
+	defer inflightCommands.end(taskID)
 	var stdout string
 	var exitCode int
 	pkg, _ := params["pkg"].(string)
@@ -4509,6 +4519,117 @@ func rebootRequiredFor(code int) bool { return code == rebootRequiredExitCode }
 // rebootRequired set, so collapsing it to 0 throws away the only signal that
 // says the fix is installed but NOT yet active.
 func isRebootSuccess(code int) bool { return code == 0 || code == rebootRequiredExitCode }
+
+// --- Service lifecycle: stop accepting, drain, then exit (AG-028) -----------
+//
+// The SCM stop path used to be a delayed process kill: on Stop/Shutdown it
+// slept three seconds and called os.Exit(0), so a command that had already
+// changed the host but had not yet posted its result was simply cut off, and
+// the server was left to time it out and re-dispatch it.
+//
+// The registry below is the application lifecycle protocol the row asks for.
+// It is deliberately small and deliberately OBSERVABLE: the whole defect class
+// here is an absence - work that vanished with no record - so the one thing it
+// must never do is exit quietly while a task is still in flight.
+
+// svcStopGrace is how long a service stop waits for in-flight commands before
+// the process is allowed to end. It is longer than the old fixed three seconds
+// sleep on purpose: three seconds is not a drain, it is a guess.
+const svcStopGrace = 25 * time.Second
+
+// inflightRegistry tracks the commands currently executing on this host.
+type inflightRegistry struct {
+	mu       sync.Mutex
+	stopping bool
+	active   map[string]string // taskID -> action
+	drained  chan struct{}     // signalled when active empties
+}
+
+var inflightCommands = &inflightRegistry{active: map[string]string{}}
+
+// ErrShuttingDown is returned by begin once a stop has been requested.
+var ErrShuttingDown = errors.New("agent is shutting down")
+
+// begin registers a command as in flight, and REFUSES once a stop has been
+// requested. The refusal is the point: a stop that still accepts new work is
+// not a stop.
+func (r *inflightRegistry) begin(taskID, action string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopping {
+		return ErrShuttingDown
+	}
+	if r.active == nil {
+		r.active = map[string]string{}
+	}
+	r.active[taskID] = action
+	return nil
+}
+
+func (r *inflightRegistry) end(taskID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.active, taskID)
+}
+
+// requestStop is idempotent: the SCM can deliver Stop and Shutdown, and an
+// operator can stop the service twice. Idempotence is asserted, not assumed.
+func (r *inflightRegistry) requestStop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopping = true
+}
+
+func (r *inflightRegistry) isStopping() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopping
+}
+
+// drain waits up to grace for every in-flight command to finish, and returns
+// the ones that did not. The unfinished list is the observable: a stop that
+// cannot finish its work must at least SAY which work it abandoned, or the
+// server's timeout is the only record that anything happened here.
+func (r *inflightRegistry) drain(grace time.Duration) (bool, []string) {
+	deadline := time.Now().Add(grace)
+	for {
+		r.mu.Lock()
+		pending := make([]string, 0, len(r.active))
+		for id, action := range r.active {
+			pending = append(pending, id+" ("+action+")")
+		}
+		r.mu.Unlock()
+		if len(pending) == 0 {
+			return true, nil
+		}
+		if !time.Now().Before(deadline) {
+			sort.Strings(pending)
+			return false, pending
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// reportShutdownRefusal tells the platform that a command arrived after the
+// agent had begun stopping, so the task stops occupying the delivery queue
+// instead of waiting out a timeout. A refusal nobody can observe is not a
+// lifecycle protocol.
+func reportShutdownRefusal(cfg Config, deviceID, taskID, action string, delivery commandDelivery) {
+	msg := fmt.Sprintf("refused by agent: this host is stopping for maintenance and accepted no new work, so %s did not run. Its outcome is UNKNOWN - re-check the host before retrying", action)
+	payload := map[string]interface{}{
+		"exitCode":       1,
+		"stdout":         truncate(msg, 4000),
+		"preHash":        fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("shuttingdown:"+action+taskID)))[:24],
+		"postHash":       fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("shuttingdown:"+action+taskID)))[:24],
+		"attestationSig": "",
+		"resultKind":     executionResultKind,
+		"simulated":      false,
+		"dryRun":         false,
+		"errorClass":     "agent_stopping",
+	}
+	mergeSignedResult(cfg, payload, delivery, executionResultKind, false, false, 1, "agent stopping: command not started")
+	reportCommandResult(cfg, taskID, payload)
+}
 
 // wusaExitCode normalizes an installer exit code into the agent's result
 // contract: 0 = installed, 3010 = installed + reboot required, anything else =
