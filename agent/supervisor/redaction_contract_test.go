@@ -19,6 +19,17 @@
 // the Go alternation fails the negative sweep in
 // TestRedactionContractServerAndAgentAgreeOnEveryNameGoRedacts.
 //
+// RUN THIS WITH `-count=1`. This test reads backend/src/lib/diagnostic-redaction.ts
+// from two levels up, which is OUTSIDE the agent/supervisor module, and `go test` only
+// tracks files opened inside the module when deciding whether a cached result is still
+// valid. A change to the TypeScript vocabulary therefore leaves a cached PASS in place
+// and the run reports `ok vmr-agent (cached)` - a green verdict for a check that did not
+// execute. Observed, not theorised, while extending action_vocabulary_contract_test.go,
+// which shares the property. AGENTS.md, .github/workflows/ci.yml and every gate in this
+// campaign already pass `-count=1`, so the shipped commands are safe; a bare `go test` is
+// not. This applies to all three tests that read outside the module: this one,
+// rpm_dialect_contract_test.go and action_vocabulary_contract_test.go.
+//
 // This is a DATA comparison (parse a literal list, call the real function), not
 // a regex sweep over the repository: main.go's compiled patterns are never
 // parsed, so renaming a Go variable or reformatting a regex cannot break or fake

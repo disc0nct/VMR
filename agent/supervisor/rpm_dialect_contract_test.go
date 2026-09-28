@@ -44,6 +44,17 @@
 //     pkgDialect("debian") -> compareDebianVersions -> verrevcmp -> debOrderByte,
 //     which already carried the +256 and was always correct.
 //
+// RUN THIS WITH `-count=1`. This test reads backend/src/lib/version-dialect-cases.ts
+// from two levels up, which is OUTSIDE the agent/supervisor module, and `go test` only
+// tracks files opened inside the module when deciding whether a cached result is still
+// valid. A change to the shared table therefore leaves a cached PASS in place and the run
+// reports `ok vmr-agent (cached)` - a green verdict for a check that did not execute. This
+// was observed, not theorised, while extending action_vocabulary_contract_test.go, which
+// shares the property. AGENTS.md, .github/workflows/ci.yml and every gate in this campaign
+// already pass `-count=1`, so the shipped commands are safe; a bare `go test` is not. The
+// same note applies to redaction_contract_test.go, the third test that reads outside the
+// module.
+//
 // What the debian rows buy that the rpm rows never could. Three pairs appear
 // under BOTH dialects with OPPOSITE wants: 1.0-1.0/1.0-1_0 (rpm 0, dpkg -1),
 // 1.a-1/1a-1 (rpm 0, dpkg +1), 1:1.0-1^20240101/1:1.0-1.0 (rpm -1, dpkg +1).
