@@ -1,3 +1,32 @@
+/**
+ * hardening-campaign — BEHAVIOURAL locks only.
+ *
+ * This file used to hold 42 tests, of which **21 were source-text assertions**: a
+ * `readFileSync` of a `.ts` file followed by `toMatch`, with no import of the
+ * module under test and no request. A test like that passes when a substring is
+ * present, so it cannot detect a behaviour that changed while the substring
+ * survived — and it is reported as evidence. One of the 21 was proven unable to
+ * fail: `fix32` asserted `/Promise\.all/` over `ingest-queue.ts`, which is also
+ * satisfied by `Promise.allSettled` in a *different function*, and `/INGEST_CONCURRENCY/`,
+ * which first matches a comment. Replacing the real parallel dispatch with a
+ * type-legal serial loop left `tsc` at exit 0 and the test green.
+ *
+ * The 21 greps were MOVED, not deleted, into three sibling files that say in their
+ * own headers that they are not behavioural coverage:
+ *
+ *     hardening-workers.static.test.ts   worker loops and sweeps
+ *     hardening-routes.static.test.ts    route and module handlers
+ *     hardening-guard.static.test.ts     middleware, the index-stamp shim, and
+ *                                        the three that assert a TEST FILE
+ *                                        contains a string
+ *
+ * Every test below now **executes the thing it describes**. Where a grep had no
+ * behavioural twin, that is recorded in the static file's disposition column
+ * rather than papered over here.
+ *
+ * If you are adding to this file, an assertion that reads a source file does not
+ * belong here.
+ */
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -58,24 +87,9 @@ describe('fix30 extractEvidenceKb windows-kb source', () => {
 });
 
 // 6. rateLimit IP-only pre-auth (grep lock)
-describe('fix6 rateLimit pre-auth IP-only', () => {
-  it('getUserKey never decodes unverified JWT', () => {
-    const t = src('../middleware/rateLimit.ts');
-    expect(t).not.toMatch(/jwt\.decode/);
-    expect(t).toMatch(/Post-auth only/);
-  });
-});
 
 // 1. auth fail-closed 503 (grep lock + live shape)
 describe('fix1 auth fail-closed revocation', () => {
-  it('authRequired answers 503 AUTH_REVOCATION_UNAVAILABLE on infra error', () => {
-    const t = src('../middleware/auth.ts');
-    expect(t).toMatch(/RevocationUnavailableError/);
-    expect(t).toMatch(/AUTH_REVOCATION_UNAVAILABLE/);
-    expect(t).toMatch(/status\(503\)/);
-    // No fail-open `return false` in the revocation path
-    expect(t).not.toMatch(/catch\s*\{\s*return false/);
-  });
   it('forced revocation outage → 503 (mock via env hook)', async () => {
     const tok = bearer('Operator');
     process.env.VMR_FORCE_REVOCATION_FAIL = '1';
@@ -123,10 +137,6 @@ describe('fix2 MFA revocation', () => {
     } finally {
       await prisma.user.deleteMany({ where: { email } }).catch(() => {});
     }
-  });
-  it('source calls isTokenRevoked in MFA paths', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/auth/routes.ts'), 'utf8');
-    expect(t).toMatch(/mfaVerify|isTokenRevoked\(token\)/);
   });
 });
 
@@ -249,73 +259,20 @@ describe('fix11 fallback-truncated', () => {
 });
 
 // 3. audit append-only
-describe('fix3 audit append-only', () => {
-  it('migration only fills NULL hashes; existing preserved; versioned', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/audit/routes.ts'), 'utf8');
-    expect(t).toMatch(/needsFill/);
-    expect(t).toMatch(/Preserve original/);
-    expect(t).toMatch(/AUDIT_CHAIN_VERSION/);
-    expect(t).toMatch(/audit_chain_version/);
-  });
-});
 
 // 15. task-timeouts 24h window
-describe('fix15 task-timeouts 24h window', () => {
-  it('terminalPrior count is windowed by updatedAt gte', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../worker/task-timeouts.ts'), 'utf8');
-    expect(t).toMatch(/terminalPrior/);
-    expect(t).toMatch(/updatedAt:\s*\{\s*gte:\s*since/);
-  });
-});
 
 // 16/17/27/28 pagination markers
-describe('fix16/17/27/28 pagination', () => {
-  it('workers page (no unbounded take)', () => {
-    expect(fs.readFileSync(path.resolve(__dirname, '../worker/slaChecker.ts'), 'utf8')).toMatch(/take:\s*500/);
-    expect(fs.readFileSync(path.resolve(__dirname, '../worker/scan-scheduler.ts'), 'utf8')).toMatch(/skip/);
-    expect(fs.readFileSync(path.resolve(__dirname, '../worker/epss-refresh.ts'), 'utf8')).toMatch(/skip/);
-    expect(fs.readFileSync(path.resolve(__dirname, '../worker/msrc-refresh.ts'), 'utf8')).toMatch(/skip/);
-  });
-});
 
 // 18. bulk-create allow check
-describe('fix18 bulk-create allow check', () => {
-  it('kernel-pinned purge gated by policy allowActions + suppression audit', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/remediation/routes.ts'), 'utf8');
-    expect(t).toMatch(/bulk-create: policy allowActions lacks software_remove/);
-  });
-});
 
 // 19. resolvers paginated
-describe('fix19 resolvers paginated', () => {
-  it('inventory resolvers page (no take:6000)', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/inventory/routes.ts'), 'utf8');
-    expect(t).not.toMatch(/take:\s*6000/);
-    expect(t).toMatch(/take:\s*1000/);
-  });
-});
 
 // 20/21. preview canonical
-describe('fix20/21 preview canonical', () => {
-  it('vuln preview uses findingRiskFor; remediation preview uses deriveFindingPackage', () => {
-    expect(fs.readFileSync(path.resolve(__dirname, '../modules/vuln/routes.ts'), 'utf8')).toMatch(/findingRiskFor/);
-    expect(fs.readFileSync(path.resolve(__dirname, '../modules/remediation/routes.ts'), 'utf8')).toMatch(/deriveFindingPackage\(p/);
-  });
-});
 
 // 23. backlog includes triaged
-describe('fix23 backlog includes triaged', () => {
-  it("sweep whereBase covers open+triaged", () => {
-    expect(fs.readFileSync(path.resolve(__dirname, '../worker/auto-dispatch.ts'), 'utf8')).toMatch(/'triaged'/);
-  });
-});
 
 // 24. allowActions suppression audit
-describe('fix24 allowActions suppression audit', () => {
-  it('inventory allow-mismatch emits suppression audit', () => {
-    expect(fs.readFileSync(path.resolve(__dirname, '../modules/inventory/routes.ts'), 'utf8')).toMatch(/window:\s*'allow-actions'/);
-  });
-});
 
 // 25. precheck unverified is honest but compatible: proceeds on the legacy
 // default AND flags it (source + unverified:true + audit) — never silently
@@ -349,34 +306,12 @@ describe('fix25 precheck unverified flagged', () => {
 // columns at validation time — the throw was swallowed by the sweep catch-all
 // and silently disabled stuck/silent detection). Behavior is pinned in
 // worker/scan-watchdog.test.ts (aged scan failed, silent host alerts).
-describe('fix26 watchdog null handling', () => {
-  it('no equals:null arms on NOT NULL columns (would void the sweep)', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../worker/scan-watchdog.ts'), 'utf8');
-    expect(t).not.toMatch(/equals:\s*null/);
-    expect(t).toMatch(/startedAt: \{ lt: cutoff \}/);
-    expect(t).toMatch(/lastHeartbeat: \{ lt: silentAfter \}/);
-  });
-});
 
 // 29. lifecycle-sync stamps index
-describe('fix29 lifecycle-sync stamps index', () => {
-  it('msrc close path spreads findingIndexFields + priorEvidence', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, './lifecycle-sync.ts'), 'utf8');
-    expect(t).toMatch(/findingIndexFields/);
-    expect(t).toMatch(/priorEvidence/);
-    expect(t).toMatch(/msrcResolved/);
-  });
-});
 
 // 31. posture-sweep exact latest-per-device (grouped max — behavior is
 // pinned in worker/posture-sweep.test.ts; this locks the mechanism).
 describe('fix31 posture-sweep batch', () => {
-  it('latest-per-device via grouped max (no window, no per-audit fallback)', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../worker/posture-sweep.ts'), 'utf8');
-    expect(t).toMatch(/maxByDevice/);
-    expect(t).toMatch(/groupBy/);
-    expect(t).not.toMatch(/latestByDevice/);
-  });
   it('prunes old non-latest audits, keeps recent latest and old sole-latest', async () => {
     if (!(await isDbAvailable())) return;
     const DAY = 24 * 60 * 60 * 1000;
@@ -437,12 +372,6 @@ describe('fix32 ingest concurrency', () => {
 });
 
 // 33. mutex both modes
-describe('fix33 mutex both modes', () => {
-  it('pkg mutex applies in db + fallback modes', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/remediation/routes.ts'), 'utf8');
-    expect(t).toMatch(/memoryTasks.*PACKAGE_OP_BUSY|PACKAGE_OP_BUSY.*memoryTasks/s);
-  });
-});
 
 // 35. scopeNote
 describe('fix35 scopeNote', () => {
@@ -479,39 +408,12 @@ describe('fix39 health denormalize', () => {
 });
 
 // 40/41. seed + triage index
-describe('fix40/41 seed + triage index', () => {
-  it('seed spreads findingIndexFields; triage skips verbatim evidence rewrite', () => {
-    expect(fs.readFileSync(path.resolve(__dirname, '../seed.ts'), 'utf8')).toMatch(/findingIndexFields/);
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/vuln/routes.ts'), 'utf8');
-    expect(t).toMatch(/Evidence unchanged here/);
-  });
-});
 
 // 42. setup-index-stamp
-describe('fix42 setup-index-stamp', () => {
-  it('shim covers update/updateMany + deleteMany no-op', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../../tests/setup-index-stamp.ts'), 'utf8');
-    expect(t).toMatch(/updateMany/);
-    expect(t).toMatch(/deleteMany/);
-  });
-});
 
 // 44. pg-parity extended (already in pg-parity.test.ts; assert file contains new patterns)
-describe('fix44 pg-parity extended', () => {
-  it('lock covers startsWith/endsWith/queryRaw/LIKE', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, './pg-parity.test.ts'), 'utf8');
-    expect(t).toMatch(/startsWith/);
-    expect(t).toMatch(/queryRaw/i);
-  });
-});
 
 // 45. e2e gate
-describe('fix45 e2e gate', () => {
-  it('t01-t10 asserts isDbAvailable true at gate', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../../tests/e2e/t01-t10.e2e.test.ts'), 'utf8');
-    expect(t).toMatch(/isDbAvailable\(\).*toBe\(true\)/);
-  });
-});
 
 // 51. tenant invalidate
 describe('fix51 tenant invalidate', () => {
@@ -534,23 +436,8 @@ describe('fix52 upload-bytes + 413', () => {
 });
 
 // 53. verify-cert guard mounted
-describe('fix53 verify-cert guard', () => {
-  it('enroll-style IP guard mounted on verify-cert + JWT-gated intent documented', () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/auth/routes.ts'), 'utf8');
-    expect(t).toMatch(/verify-cert.*enrollIpGuard|enrollIpGuard.*verify-cert/s);
-    expect(t).toMatch(/JWT-gated/);
-  });
-});
 
 // 12/13 policy feed uses scoped helpers (grep). auto-dispatch keeps the
 // deliberate most-recent-wins override rule; scan-scheduler sweeps EVERY
 // same-tenant policy (multi-cron tenants) via policiesByTenant — both live
 // in lib/policy.ts, never a raw global policy.findMany in workers.
-describe('fix12/13 policy feed scoped', () => {
-  it('workers use scoped policy helpers (no raw global findMany)', () => {
-    expect(fs.readFileSync(path.resolve(__dirname, '../worker/auto-dispatch.ts'), 'utf8')).toMatch(/overridePoliciesByTenant/);
-    const sched = fs.readFileSync(path.resolve(__dirname, '../worker/scan-scheduler.ts'), 'utf8');
-    expect(sched).toMatch(/policiesByTenant/);
-    expect(sched).not.toMatch(/prisma\.policy\.findMany/);
-  });
-});
