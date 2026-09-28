@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import yaml from 'js-yaml';
 
 /**
  * A CI step is a CLAIM that a gate runs. Nothing about the YAML proves it.
@@ -42,10 +42,27 @@ import yaml from 'js-yaml';
  */
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+/**
+ * `js-yaml` is a TRANSITIVE dependency with no bundled or `@types` declarations, so a bare
+ * `import yaml from 'js-yaml'` in a `.ts` file is TS7016 and fails `tsc -p tsconfig.check.json`.
+ *
+ * The existing `.mjs` suites get away with it because `tsc` does not check them — so the
+ * untypedness was invisible until this test was written in TypeScript. `createRequire` is the
+ * house precedent for exactly this (`backend/tests/migration-fixtures.ts:88`,
+ * `pg-parity.test.ts:192` both resolve untyped transitive packages that way), and the
+ * alternative — adding `@types/js-yaml` as a dependency to satisfy one test — is a larger change
+ * to the root lockfile than the problem warrants.
+ *
+ * The `as` cast is narrow on purpose: only `load` is used, and a `string` return is the one
+ * behaviour asserted. If a future caller needs `loadAll` or a schema option, the cast will fail
+ * loudly rather than silently permitting a typo.
+ */
+const require = createRequire(join(REPO, 'noop.js'));
+const yaml = require('js-yaml') as { load(input: string): unknown };
+
 const deployment = yaml.load(readFileSync(join(REPO, '.github', 'workflows', 'deployment-contract.yml'), 'utf8')) as {
   jobs?: Record<string, { 'runs-on'?: string; steps?: Array<{ run?: string; name?: string }> }>;
 };
-
 const runText = (job: string): string =>
   (deployment?.jobs?.[job]?.steps ?? []).map((s) => `${s.name ?? ''}\n${s.run ?? ''}`).join('\n');
 
