@@ -438,21 +438,58 @@ func apkPackages() []map[string]string {
 	return parseApkInfoV(string(out))
 }
 
+// rpmAllQueryFormat is the `rpm -qa --queryformat` string the INVENTORY collector asks for.
+//
+// It is COMPOSED from `rpmQueryFormat` (versiondialect.go) rather than restated, because the
+// three EVR columns are one derivation and this is the second place that needs them: a literal
+// here would be a second answer for the same question, and the two would drift the moment
+// someone added a field to one of them. The only difference from the single-package query is the
+// leading `%{NAME}` and the trailing newline, because `rpm -qa` reports every package and the row
+// has to say which one.
+//
+// Why the full EVR rather than `%{VERSION}`: without EPOCHNUM and RELEASE the stored version is
+// a strict PREFIX of what an advisory names, and a prefix compares as "older" under every
+// comparator - measured at 9 of 10 real package/advisory pairs answering FAIL, including every
+// case where the update had genuinely succeeded. That is AG-035.
+func rpmAllQueryFormat() string { return "%{NAME}\t" + rpmQueryFormat + "\n" }
+
+// parseRpmQueryOutput turns `rpm -qa --queryformat <rpmAllQueryFormat()>` output into package rows.
+//
+// Pure, so the real output shape is unit-testable: `rpm -qa` cannot be executed in a test. A
+// line without all four fields is SKIPPED rather than stored half-formed, because a two-field row
+// is exactly the prefix defect and a three-field one is the same bug with a new spelling.
+func parseRpmQueryOutput(out string) []map[string]string {
+	var pkgs []map[string]string
+	for _, line := range strings.Split(out, "\n") {
+		parts := strings.SplitN(line, "\t", 4)
+		if len(parts) != 4 {
+			continue
+		}
+		// A row with no NAME is not a package. `rpm -qa` never emits one, so this is either
+		// corruption or a format change, and storing it would create a package row with no
+		// identity - which then participates in every finding correlation as an unmatchable
+		// ghost. Skipping is the fail-closed answer.
+		if strings.TrimSpace(parts[0]) == "" {
+			continue
+		}
+		v := composeRpmVersion(parts[1], parts[2], parts[3])
+		if v == "" {
+			continue // an unbuildable row is not a package, and ":" is worse than nothing
+		}
+		pkgs = append(pkgs, map[string]string{"name": parts[0], "version": v, "vendor": "rpm"})
+	}
+	return pkgs
+}
+
 func linuxPackages() []map[string]string {
 	var pkgs []map[string]string
 	// Debian/Ubuntu: parse /var/lib/dpkg/status (fast, no subprocess)
 	if data, err := os.ReadFile("/var/lib/dpkg/status"); err == nil {
 		pkgs = append(pkgs, parseDpkgStatus(string(data))...)
 	} else {
-		// RHEL/CentOS: rpm -qa (only when dpkg status is absent)
-		out, err := runQuery("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}\n")
-		if err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				parts := strings.SplitN(line, "\t", 2)
-				if len(parts) == 2 {
-					pkgs = append(pkgs, map[string]string{"name": parts[0], "version": parts[1], "vendor": "rpm"})
-				}
-			}
+		// RHEL/CentOS/Fedora: rpm -qa (only when dpkg status is absent)
+		if out, err := runQuery("rpm", "-qa", "--queryformat", rpmAllQueryFormat()); err == nil {
+			pkgs = append(pkgs, parseRpmQueryOutput(string(out))...)
 		}
 	}
 	// Arch/Alpine additive inventory (fail-soft: absent tools yield nil).
