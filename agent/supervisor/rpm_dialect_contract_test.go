@@ -30,10 +30,28 @@
 //     rather than %{VERSION}. That is a separate, purely-Go test in
 //     versiondialect_rpm_test.go, because no cross-language comparison could see
 //     an argv vector.
-//   - The dpkg dialect. It is deliberately absent: measurement found a
-//     pre-existing divergence in the server's dpkg order() (documented in the
-//     repo's ledger as a separate finding), and pinning a table to a known-wrong
-//     side would make this test green on a defect.
+//   - The dpkg dialect. It WAS deliberately absent, and the reason is now the
+//     interesting part of this file. The server's `verrevcmp` scored every
+//     non-letter, non-'~', non-end character by its RAW byte value, so '+' (43)
+//     sorted BELOW the letters that start at 65, while dpkg's own order() gives
+//     it c+256, ABOVE every letter. The two were INVERTED, so a dpkg table row
+//     would have had to carry the SERVER's answer to keep this test green -
+//     which would have pinned the bug in place on both sides. Excluding the
+//     dialect was the right call, and it is also why the defect survived so
+//     long: a row that cannot be written is not a row that fails.
+//     The server is fixed (AG-036), so the debian rows are in the table now,
+//     with dpkg's answers, and this test drives them through the ROUTER via
+//     pkgDialect("debian") -> compareDebianVersions -> verrevcmp -> debOrderByte,
+//     which already carried the +256 and was always correct.
+//
+// What the debian rows buy that the rpm rows never could. Three pairs appear
+// under BOTH dialects with OPPOSITE wants: 1.0-1.0/1.0-1_0 (rpm 0, dpkg -1),
+// 1.a-1/1a-1 (rpm 0, dpkg +1), 1:1.0-1^20240101/1:1.0-1.0 (rpm -1, dpkg +1).
+// Both answers are correct; they differ because rpmvercmp skips separators and
+// dpkg's order() ranks them. A table holding only rpm rows could not detect a
+// ROUTER that sent every version to the dpkg comparator, because such a router
+// answers rpm rows correctly. The cross-dialect pairs are what make the router,
+// and not merely the comparators, part of what is under test.
 //
 // This is a DATA comparison (parse a literal list, call the real functions). It
 // never greps or asserts on main.go's or versiondialect.go's source text, so

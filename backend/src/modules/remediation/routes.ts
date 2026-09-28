@@ -122,10 +122,29 @@ export const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  // Aligned with shared/types.ts (22) × agent allow-list (20): includes agent-valid
-  // ops that previously bypassed this endpoint (run_scan/precheck/postcheck/rollback/uninstall_agent).
-  // posture_audit stays EXCLUDED by design (measurement via PostureAuditRequest, not remediation).
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','offline_pkg_install','system_reboot','snapshot_create','self_update','run_scan','precheck','postcheck','rollback','uninstall_agent','reboot']),
+  // Aligned with shared/types.ts and the AGENT'S REAL GATE (commandAllowedActions in
+  // command_envelope.go, 23 actions) — NOT with main.go's `allowList`, which is TEST-ONLY and
+  // has 21. Reading the wrong map is how this enum drifted in the first place: `reboot` was a
+  // member here that no gate contained. Every member below is executable by the agent, and
+  // agent/supervisor/action_vocabulary_contract_test.go now pins that in BOTH directions.
+  // Includes agent-valid ops that previously bypassed this endpoint
+  // (run_scan/precheck/postcheck/rollback/uninstall_agent).
+  // posture_audit stays EXCLUDED by design (measurement via PostureAuditRequest, not remediation),
+  // and that exclusion is DECLARED in the contract rather than merely tolerated.
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','offline_pkg_install','system_reboot','snapshot_create','self_update','run_scan','precheck','postcheck','rollback','uninstall_agent']),
+  // NOTE: 'reboot' was here and has been REMOVED (AG-038). It was the one member of this enum
+  // that the agent could not execute — the gate has `system_reboot` and never had `reboot` — so
+  // a POST carrying action 'reboot' passed validation here, created a task, and dispatched it to
+  // a host that would never run it: a task that silently never completes, with no handler
+  // anywhere and the literal string appearing in exactly ONE place in the whole repository, this
+  // enum. It is now refused at creation with a 400, which is loud and correct.
+  //
+  // Removing it rather than teaching the agent a second spelling of a reboot, because `system_reboot`
+  // already does the work and two names for one action is how the vocabulary drifted at all.
+  //
+  // `offline_pkg_install` was ALSO absent from shared/types.ts until AG-034: the agent could
+  // execute it and the server could accept it, so the type that calls itself the canonical union
+  // could not express an action the system really dispatches.
   // NOTE: posture_audit was REMOVED from this enum - posture audits are
   // measurements, not remediations. On-demand audits flow through
   // PostureAuditRequest (posture module) instead of the remediation pipeline.

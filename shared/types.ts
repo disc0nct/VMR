@@ -16,17 +16,29 @@ export type RemediationTask = {
   id: string;
   deviceId: string;
   findingId?: string;
-  // Canonical action union: 22 actions (drift table: shared 22 × agent 21 × backend 20).
-  // - agent/supervisor/main.go allow-list: 21 (run_scan…uninstall_agent, no self_update_windows/_linux split, no posture_audit)
-  // - backend remediation/routes.ts createSchema: 20 (aligned, posture_audit excluded by design → PostureAuditRequest)
-  // - shared keeps superset 22 (adds self_update_windows/_linux aliases + posture_audit for posture module typing)
+  // Canonical action union. It is canonical in the sense that matters: every action the system
+  // can actually DISPATCH appears here, and the cross-language contract
+  // (agent/supervisor/action_vocabulary_contract_test.go) fails if the agent's real gate and the
+  // server's createSchema enum disagree with it.
+  //  - agent/supervisor/command_envelope.go `commandAllowedActions` is the REAL gate (23 actions).
+  //  - backend/src/modules/remediation/routes.ts `createSchema.action` is a SUBSET (20):
+  //    self_update_windows/_linux are aliases no server caller sends, and posture_audit is a
+  //    measurement that flows through /posture/* rather than a remediation. Both are DECLARED
+  //    asymmetries in the contract, not accidents.
+  //  - main.go `allowList` has 21 and is TEST-ONLY (dry_run_test.go pins it as a subset). It is
+  //    NOT what the agent enforces, and reading it is how the counts in this comment were wrong.
   // posture_audit MUST NOT be sent via /remediations (rejected) — use /posture/* instead.
   action:
     | "patch_install" | "pkg_update" | "software_remove" | "service_disable"
     | "registry_set" | "firewall_rule" | "config_hardening" | "script_run_sandboxed"
     | "run_scan" | "wua_update" | "precheck" | "postcheck" | "rollback"
     | "uninstall_agent" | "self_update" | "self_update_windows" | "self_update_linux"
-    | "system_reboot" | "pip_update" | "npm_update" | "snapshot_create" | "posture_audit";
+    | "system_reboot" | "pip_update" | "npm_update" | "snapshot_create" | "posture_audit"
+    // AG-034: executable by the agent (it is in commandAllowedActions) and accepted by the
+    // server's createSchema enum, while ABSENT from this union — so the type that calls itself
+    // canonical could not describe a dispatch the system really performs. The contract now fails
+    // if it is removed from one side without the other.
+    | "offline_pkg_install";
   paramsJson: any;
   status: "pending_approval" | "scheduled" | "dispatched" | "executing" | "success" | "failed" | "rolled_back" | "verified";
   dryRun: boolean;

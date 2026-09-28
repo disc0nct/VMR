@@ -807,7 +807,23 @@ test('every decision record points at code and at a test that exist', (t) => {
   // suites in docs/decisions' own README are named this way - but it is a .ps1,
   // and the pattern below only recognised vitest/spec files, so a decision
   // pinned by one could not be recorded at all.
-  const PIN = /(^|\/)[^/]*(\.(test|spec)\.[cm]?[jt]sx?|\.contract\.test\.ps1)$/;
+  //
+  // GO TESTS ARE EXECUTABLE PINS TOO, and the omission was not cosmetic. Go spells
+  // its test files `<name>_test.go` - an UNDERSCORE before "test" - where every
+  // other convention here uses a dot, so the original alternation matched no Go
+  // file at all. `agent/supervisor/redaction_contract_test.go` and
+  // `rpm_dialect_contract_test.go` were therefore both unnameable as a pin, which
+  // contradicts this repository's own rule that a cross-language agreement "can
+  // only be caught in Go, because a vitest process cannot execute Go". A decision
+  // whose only honest enforcement is a Go test - which is exactly what a decision
+  // about a TypeScript/Go contract is - could not be written without lying about
+  // where it is pinned.
+  //
+  // Widening an acceptance pattern is the dangerous direction, so the shape is kept
+  // as narrow as the Go convention allows: `*_test.go` and nothing else. A
+  // non-test Go file (`main.go`) and a Go file that merely mentions "test" are
+  // still rejected, and every path is still additionally required to exist.
+  const PIN = /(^|\/)[^/]*(\.(test|spec)\.[cm]?[jt]sx?|\.contract\.test\.ps1|_[a-z0-9]+_test\.go)$/;
 
   for (const file of records) {
     const text = readFileSync(join(dir, file), 'utf8');

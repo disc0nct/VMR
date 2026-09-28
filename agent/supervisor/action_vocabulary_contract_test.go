@@ -1,0 +1,223 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// THE CROSS-LANGUAGE ACTION VOCABULARY CONTRACT.
+//
+// `AGENTS.md` requires that a cross-language agreement be guarded in the language that can
+// execute both sides, and `redaction_contract_test.go` is the precedent: a `go test` can read any
+// file in the repository and can call the Go implementation, while a vitest process cannot execute
+// Go at all. So the whole comparison lives here.
+//
+// WHAT IT GUARDS, and what it found the first time it ran:
+//
+//   - `reboot` was in the SERVER's createSchema enum and in NO agent gate. A POST to
+//     /remediations with action "reboot" passed validation, created a task, dispatched it, and
+//     the agent could not execute it - a task that silently never completes. Nothing dispatched
+//     it, no handler existed for it, and the literal string appeared in exactly ONE place in the
+//     repository: that enum.
+//   - `offline_pkg_install` was in the agent gate and in the server enum but NOT in
+//     `shared/types.ts`, so the type that calls itself the canonical union cannot express an
+//     action the system actually dispatches.
+//
+// A NOTE ON `allowList`, because it is the trap that made my first measurement WRONG. `main.go`
+// declares a map called `allowList` with 21 actions, and it is TEST-ONLY - `dry_run_test.go`
+// says so and pins it as a subset of the real gate. Reading it and reporting drift from it
+// produced a finding that was half invention: `self_update_windows` and `self_update_linux` looked
+// missing from "the agent" when in fact the real gate has `self_update_windows`. The gate that
+// matters is `commandAllowedActions` in command_envelope.go, and that is what this file compares.
+//
+// DECLARED ASYMMETRIES, because a test that forbids every difference is replaced by one that
+// permits every difference. Each entry below states the asymmetry AND why it is legitimate, so a
+// future reader can tell an intended gap from an accidental one.
+var declaredAsymmetries = map[string]string{
+	// The server's /remediations endpoint refuses posture audits BY DESIGN: an audit is a
+	// measurement, not a remediation, and flows through PostureAuditRequest instead. So the
+	// server enum is a SUBSET here, and that is the point of the check rather than a failure.
+	"posture_audit": "in shared and in both agent gates, deliberately ABSENT from the server's " +
+		"createSchema enum: audits flow through /posture/*, not /remediations",
+}
+
+// The shared union and the agent gate also differ in the OTHER direction, and those entries are
+// asserted below rather than merely permitted, so that the asymmetry is a claim with a test.
+var sharedOnlyActions = map[string]string{
+	"self_update_windows": "an alias the server never sends and the agent's gate nonetheless " +
+		"accepts, so an operator or a future caller is not rejected on a spelling",
+	"self_update_linux": "the same, for the linux artifact",
+}
+
+var (
+	sharedUnionRe = regexp.MustCompile(`(?s)action:\s*\n((?:\s*\|[^;]+;)+)`)
+	serverEnumRe  = regexp.MustCompile(`action:\s*z\.enum\(\[([^\]]*)\]\)`)
+	quotedRe      = regexp.MustCompile(`["']([a-z_]+)["']`)
+)
+
+// repoRoot walks up from the package directory to the repository root, matching how
+// rpmCasesPath in rpm_dialect_contract_test.go does it. `go test` runs with the working
+// directory set to the package directory (agent/supervisor), so two levels up is the root.
+//
+// The comment this replaced claimed an "import.meta-equivalent" resolution, which is a
+// JavaScript mechanism and does not exist in Go. That was not a harmless slip: this file
+// exists because AG-034 was filed after reading main.go's TEST-ONLY `allowList` instead of
+// the real gate, and a Go comment that reaches for a JavaScript idea of where a file lives
+// is the same wrong-tool move in miniature. The mechanism that actually holds this together
+// is the working directory, and it is now stated as such.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("cannot resolve the repository root from the package directory: %v", err)
+	}
+	return root
+}
+
+// readRepoFile reads a file addressed RELATIVE TO THE REPOSITORY ROOT - callers pass
+// "shared/types.ts", not "../shared/types.ts". An earlier version of this helper prepended
+// "../" itself while its callers ALSO passed a "../" prefix, so the effective path was
+// "../../shared/types.ts" and happened to be right; a caller who read the signature
+// literally would have written "../shared/types.ts" and got agent/shared/types.ts. That
+// fails loudly rather than silently, which is the only reason it was survivable, and a
+// signature whose correct argument is a path that looks wrong is exactly the double-answer
+// WK-034 was filed about.
+func readRepoFile(t *testing.T, rel string) string {
+	t.Helper()
+	p := filepath.Join(repoRoot(t), filepath.FromSlash(rel))
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("cannot read %s: %v\n"+
+			"  This test compares the agent's gate against the real TypeScript sources, so it "+
+			"MUST read them - a skip here would be a green run proving nothing.", p, err)
+	}
+	return string(b)
+}
+
+func setOf(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range quotedRe.FindAllStringSubmatch(s, -1) {
+		out[m[1]] = true
+	}
+	return out
+}
+
+func TestActionVocabularyIsConsistentAcrossLanguages(t *testing.T) {
+	agent := map[string]bool{}
+	for a := range commandAllowedActions {
+		agent[a] = true
+	}
+
+	// POSITIVE CONTROL FIRST. Every assertion below is a claim about differences, so a test whose
+	// extraction returned nothing would pass every one of them vacuously.
+	if len(agent) < 15 {
+		t.Fatalf("extracted only %d action(s) from the agent gate - the comparison below would "+
+			"prove nothing", len(agent))
+	}
+
+	shared := setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1])
+	server := setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/routes.ts"))[1])
+	if len(shared) < 15 || len(server) < 15 {
+		t.Fatalf("extracted shared=%d server=%d - too few to compare", len(shared), len(server))
+	}
+
+	// (1) THE LIVE DEFECT: anything the SERVER accepts must be executable by the agent. This is
+	// the direction that silently strands a task.
+	var stranded []string
+	for a := range server {
+		if !agent[a] {
+			if _, declared := declaredAsymmetries[a]; declared {
+				continue
+			}
+			stranded = append(stranded, a)
+		}
+	}
+	if len(stranded) > 0 {
+		sort.Strings(stranded)
+		t.Fatalf("the server's createSchema enum accepts action(s) the agent cannot execute: %v\n"+
+			"  A POST /remediations carrying one of these passes validation, creates a task, and "+
+			"dispatches it to a host that will never run it - a task that silently never completes.\n"+
+			"  Either remove it from the enum, or teach the agent's gate (commandAllowedActions in\n"+
+			"  command_envelope.go) to execute it. Do NOT add it to declaredAsymmetries to make this\n"+
+			"  green: that list is for gaps that are INTENDED.", stranded)
+	}
+
+	// (2) Anything the AGENT can execute must be expressible in the canonical union, or the type
+	// that claims to be the protocol is wrong about the domain.
+	var undeclared []string
+	for a := range agent {
+		if !shared[a] {
+			undeclared = append(undeclared, a)
+		}
+	}
+	if len(undeclared) > 0 {
+		sort.Strings(undeclared)
+		t.Fatalf("action(s) the agent can execute are absent from shared/types.ts: %v\n"+
+			"  The canonical union is the type every caller is checked against, so an action the "+
+			"  system really dispatches must appear in it - otherwise any code typed against the "+
+			"  union is wrong about the domain.", undeclared)
+	}
+
+	// (3) The declared asymmetries must still be REAL. An entry that names a gap which has since
+	// been closed is a stale claim, and leaving it would let a future change through unchallenged.
+	for action, why := range declaredAsymmetries {
+		if server[action] {
+			t.Fatalf("declaredAsymmetries says %q is deliberately absent from the server enum, "+
+				"but it is present now (%s). Delete the entry - a declared gap that no longer "+
+				"exists is a permanent exemption.", action, why)
+		}
+	}
+
+	// (4) And the shared-only aliases are asserted, not merely tolerated: the agent's gate has to
+	// accept them, or the "alias" is a rejection.
+	for action, why := range sharedOnlyActions {
+		if !shared[action] {
+			t.Fatalf("sharedOnlyActions names %q but shared/types.ts no longer declares it (%s)", action, why)
+		}
+		if !agent[action] {
+			t.Fatalf("shared/types.ts declares %q as an accepted alias (%s) but the agent's gate "+
+				"refuses it, so a caller using that spelling gets a task that never runs", action, why)
+		}
+	}
+}
+
+// The counts, so a reviewer can see the shape at a glance and a change in the vocabulary shows up
+// as a diff to a NUMBER rather than as a silent drift. Deliberately not asserted against literals
+// - the derivation above is the assertion, and a hardcoded count here would be a second answer.
+func TestActionVocabularyCountsAreReported(t *testing.T) {
+	agent := len(commandAllowedActions)
+	shared := len(setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1]))
+	server := len(setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/routes.ts"))[1]))
+	t.Logf("action vocabulary: shared=%d server createSchema=%d agent gate=%d", shared, server, agent)
+	if agent == 0 {
+		t.Fatal("the agent gate is empty, which would make every comparison above vacuous")
+	}
+}
+
+// Guards against the specific mistake this file's header records: reading the TEST-ONLY `allowList`
+// and reporting drift from it. If a future change makes the two agree, this test says so; if they
+// are still different, the reason is re-stated where a reader will meet it.
+func TestAllowListIsNotTheGateThisFileCompares(t *testing.T) {
+	t.Logf("main.go's allowList has %d entries; commandAllowedActions (the real gate) has %d",
+		len(allowList), len(commandAllowedActions))
+	if len(allowList) == len(commandAllowedActions) {
+		t.Log("allowList and the gate now agree; the distinction may be removable, but do not " +
+			"assume it from the counts alone - check what each is used for")
+	}
+	var onlyInGate []string
+	for a := range commandAllowedActions {
+		if !allowList[a] {
+			onlyInGate = append(onlyInGate, a)
+		}
+	}
+	sort.Strings(onlyInGate)
+	if len(onlyInGate) > 0 {
+		t.Logf("in the gate but not the test-only allowList: %v\n"+
+			"  This asymmetry is why the vocabulary must be compared against commandAllowedActions "+
+			"  and not against allowList.", strings.Join(onlyInGate, ", "))
+	}
+}
