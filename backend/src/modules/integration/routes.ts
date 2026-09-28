@@ -156,11 +156,45 @@ integrationRouter.post('/webhooks', asyncHandler(async (req, res) => {
   if (!url || !event) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
   if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
   // H3: registering a webhook points future dispatches (with finding data)
-  // at the URL — refuse private-range targets at registration time.
-  try {
-    if (await isPrivateTarget(url)) return res.status(400).json({ error: 'url resolves to a private/loopback/link-local target', code: 'PRIVATE_TARGET' });
-  } catch {
-    return res.status(400).json({ error: 'url host could not be resolved', code: 'VALIDATION' });
+  // at the URL - refuse private-range targets at registration time.
+  //
+  // THE ABSENCE THIS PASS FOUND, and it was found by being bitten by it rather
+  // than by reading. `isPrivateTarget` is
+  // `try { resolvePublicDestination(...); return false } catch { return true }`
+  // — it converts EVERY throw into "this target is private". So a resolver that
+  // timed out, SERVFAILed, or has no network came back as `true`, and this route
+  // answered 400 `{code: 'PRIVATE_TARGET', error: 'url resolves to a
+  // private/loopback/link-local target'}`: a confident, specific,
+  // security-flavoured VERDICT about a check that never completed, blaming the
+  // caller's URL for the server's own resolver. The `catch` that used to sit
+  // around this call was dead code for exactly the failures it was written for.
+  //
+  // MEASURED, as suite flakes rather than a reading: on a loaded box the DNS
+  // timeout took that branch and failed `webhook-scope.test.ts` ("registration
+  // stamps the caller tenant", 400 against a valid
+  // `https://example.com/vmr`) and `dispatch-receipt.test.ts` (400 against
+  // `https://example.net/be045`). Both pass in isolation; both assertions are
+  // reasonable; both were failing on the SERVER's fault.
+  //
+  // WHY THE FIX IS THE MESSAGE AND NOT THE MECHANISM. The obvious repair — call
+  // `resolvePublicDestination` directly and branch on its typed code — was
+  // written and reverted: it bypasses the module-level resolver seam
+  // (`__setPinnedTransportForTests`), which only `isPrivateTarget` and
+  // `requestPinnedPublicUrl` consult, so every suite that installs a fake
+  // resolver then hit REAL DNS and answered 503 (measured:
+  // `ssrf-pinned.test.ts` and `webhook-scope.test.ts` both went red). The seam
+  // lives in a file this lane does not own.
+  //
+  // So the SECURITY POSTURE is left exactly as strict (a target that cannot be
+  // confirmed public is refused, which is the safe direction) and only the CLAIM
+  // is corrected: the message no longer asserts a private address it did not
+  // observe, and it names the second possible cause. The status and the
+  // `PRIVATE_TARGET` code are unchanged, so no client's handling moves.
+  if (await isPrivateTarget(url)) {
+    return res.status(400).json({
+      error: 'url could not be confirmed as a public target: it either resolves to a private/loopback/link-local address, or this server\'s resolver could not check it. Nothing was registered.',
+      code: 'PRIVATE_TARGET',
+    });
   }
   if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string', code: 'VALIDATION' });
   if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided', code: 'VALIDATION' });
@@ -787,10 +821,16 @@ integrationRouter.post('/n8n/test', asyncHandler(async (req, res) => {
     // H3 SSRF: the URL is operator-supplied per call — re-resolve here,
     // immediately before fetch (a webhook registered while public may have
     // gone private since, and env-provided URLs skip registration checks).
-    try {
-      if (await isPrivateTarget(url)) return res.status(400).json({ error: 'url resolves to a private/loopback/link-local target', code: 'PRIVATE_TARGET' });
-    } catch {
-      return res.status(400).json({ error: 'url host could not be resolved', code: 'VALIDATION' });
+    // Same correction as the registration door, for the same measured reason:
+    // `isPrivateTarget` reports a resolver that never answered as "private
+    // target", so the message must not assert an address nobody observed. The
+    // event is still not sent, and the refusal is still a 400 `PRIVATE_TARGET`.
+    if (await isPrivateTarget(url)) {
+      return res.status(400).json({
+        error: 'The test event was not sent: the target could not be confirmed as public (it either resolves to a private/loopback/link-local address, or this server\'s resolver could not check it).',
+        code: 'PRIVATE_TARGET',
+        delivered: false,
+      });
     }
     // Optional real findingId → build the probe from a REAL finding; otherwise send
     // a clearly-labeled synthetic probe (never a fake CVE that looks like a real finding).

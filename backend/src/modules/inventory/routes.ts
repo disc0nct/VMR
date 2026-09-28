@@ -6,8 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, withDbWrite, withDurableWrite, isSqliteUrl } from '../../lib/db.js';
-import { runRecorded, type RunContext } from '../../lib/operation-run.js';
+import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
+import { runRecorded, runInTransaction, type RunContext } from '../../lib/operation-run.js';
 import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { epssToExploitScore } from '../intel/epss.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
@@ -18,7 +18,7 @@ import { storeEvidence } from '../report/evidence.js';
 import { signCommand, serverPublicKeyB64, serverKeyId, revokeDeviceCert } from '../../lib/pki.js';
 import { signCommandEnvelope, deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope } from '../../lib/command-store.js';
-import { warn } from '../../lib/errors.js';
+import { warn, VmrError } from '../../lib/errors.js';
 import { agentServerOrigins, configuredPublicUrl, resolveServerUrl } from '../../lib/net.js';
 import { capArray } from '../../lib/cap.js';
 import { evaluateProvisionStreak, parseProvisionBlock, provisionHealthOf } from '../../lib/provision-health.js';
@@ -2012,6 +2012,138 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
   // auditId:null}` — a 200 claiming a stored audit for a report that was kept
   // only in this process, so a later sweep and a stale-rejection gate both
   // reasoned about a row the platform does not have.
+  // BE-021: the posture ingest is ONE commit, and this is the smallest honest
+  // boundary for it.
+  //
+  // WHY IT MATTERS HERE SPECIFICALLY, and it is an ABSENCE rather than a
+  // partial row. The workflow hook below treats a `checkId` that is ABSENT from
+  // the new findings as VERIFIED — "the check is no longer failing". A truncated
+  // finding set is indistinguishable from a clean one to that rule. So if the
+  // `postureFinding.createMany` were to fail after the `postureAudit` row was
+  // already committed, the platform would hold a posture audit with no
+  // findings, and the next thing that read it would conclude that every check
+  // the agent had been failing has been remediated. The three writes — the audit
+  // row, its findings, and the denormalised device snapshot — now commit or roll
+  // back together, and the `posture.audit_ingested` event rides in the SAME
+  // transaction instead of a `try {} catch {}` that could be dropped while the
+  // rows stood.
+  //
+  // WHAT IS DELIBERATELY OUTSIDE, and why. `completeRunningRequests` and
+  // `verifyPostureRemediations` issue their own writes through the module-level
+  // client. On SQLite the transaction below holds the single write connection, so
+  // a hook that wrote inside it would queue behind the transaction that is
+  // waiting for it — a deadlock, not a slow path. They are therefore run AFTER
+  // the commit, and only ever against a committed audit id, which is also the
+  // only order in which "a checkId absent from the new findings" is a statement
+  // about a complete report. (Same constraint, measured and documented, as
+  // `runRecorded` in lib/operation-run.ts.)
+  if (hasConfiguredDatabase()) {
+    // One contract for a store failure, and it is the repository's, not this
+    // route's: 503 `DB_UNAVAILABLE` with a message that says retrying is the
+    // right next action. `runInTransaction` raises `OPERATION_RUN_FAILED` for a
+    // rolled-back run, which is a true statement but a DIFFERENT client contract,
+    // and this product has one answer for "the configured primary failed" — see
+    // `lib/db.ts` `withDurableWrite`, which every other write boundary uses. So
+    // the refusal is translated here. The run row is NOT lost by the
+    // translation: it is written outside the rolled-back transaction precisely so
+    // the failed attempt stays lookable, which is the difference between this
+    // and a store outage that leaves no trace.
+    let run: Awaited<ReturnType<typeof runInTransaction<{ stored: number; auditId: string } | null>>>;
+    try {
+      run = await runInTransaction(
+      {
+        // Keyed on the device and the report's own instant, so a genuine
+        // re-report is a new run and a retried delivery of the SAME report
+        // continues it instead of writing a second audit row.
+        runId: `posture_ingest:${req.params.id}:${String(data.auditedAt ?? 'unknown')}`,
+        kind: 'posture_ingest',
+        targetId: req.params.id,
+      },
+      async (ctx) => {
+        const dev = await ctx.tx.device.findUnique({ where: { id: req.params.id }, select: { id: true, tenantId: true } });
+        if (!dev) return null;
+        const audit = await ctx.tx.postureAudit.create({
+          data: {
+            deviceId: req.params.id,
+            tool: data.tool,
+            toolVersion: data.toolVersion,
+            score: data.score,
+            grade,
+            passedCount: data.passed,
+            failedCount: data.failed,
+            warnedCount: data.warned,
+            osName: data.osName ?? null,
+          },
+        });
+        if (data.findings.length) {
+          await ctx.tx.postureFinding.createMany({
+            data: data.findings.map((f) => ({
+              auditId: audit.id,
+              deviceId: req.params.id,
+              tool: data.tool,
+              checkId: String(f.checkId || '').trim().toUpperCase(),
+              title: f.title,
+              severity: f.severity,
+              status: f.status,
+              cisId: f.cisId ?? null,
+              detail: f.detail ?? null,
+              suggestion: f.suggestion ?? null,
+            })),
+          });
+        }
+        // Denormalized snapshot for devices list/detail views. Inside the
+        // transaction on purpose: a snapshot that disagrees with the audit it
+        // summarises is the same defect one level down.
+        await ctx.tx.device.update({
+          where: { id: req.params.id },
+          data: { postureScore: data.score, postureGrade: grade, postureAt: new Date() },
+        });
+        await ctx.checkpoint('posture-report-written', { auditId: audit.id, findings: data.findings.length });
+        const { appendAuditDurable } = await import('../audit/routes.js');
+        await appendAuditDurable(ctx.tx, {
+          action: 'posture.audit_ingested',
+          targetType: 'device',
+          targetId: req.params.id,
+          tenantId: dev.tenantId ?? null,
+          afterJson: { tool: data.tool, version: data.toolVersion, score: data.score, grade, findings: data.findings.length, auditId: audit.id },
+        });
+        return { stored: data.findings.length, auditId: audit.id as string };
+      },
+      { timeoutMs: 30000, op: 'posture-ingest' },
+      );
+    } catch (runErr: any) {
+      const code = String(runErr?.code || '');
+      if (code === 'OPERATION_RUN_FAILED' || code === 'OPERATION_RUN_REQUIRES_DATABASE') {
+        throw new VmrError('DB_UNAVAILABLE', 'The posture report could not be stored: the database is temporarily unavailable. Nothing was written and retrying is safe.');
+      }
+      if (code === 'OPERATION_RUN_BUSY') {
+        throw new VmrError('CONFLICT', 'This exact posture report is already being processed; wait for it to finish before retrying.');
+      }
+      throw runErr;
+    }
+    if (run!.value === null) return res.status(404).json({ error: 'Device not found' });
+    const auditId = run.value.auditId;
+    // After the commit, against a committed audit id. Failures here are logged,
+    // never silently swallowed: the report IS stored, so a hook that could not
+    // run is an operational gap an operator has to be able to see.
+    try {
+      const pm = await import('../posture/routes.js');
+      await pm.completeRunningRequests(req.params.id, auditId);
+      await pm.verifyPostureRemediations(
+        req.params.id,
+        auditId,
+        new Set(data.findings.map((f: any) => String(f.checkId || '').toUpperCase())),
+        { tool: data.tool, failed: data.failed, warned: data.warned, findingCount: data.findings.length },
+      );
+    } catch (hookErr) {
+      warn('posture ingest workflow hooks', hookErr, 200);
+    }
+    // The run identity is on the response, so "the report landed" is a fact a
+    // caller can look up rather than a claim.
+    return res.json({ ok: true, stored: run!.value.stored, auditId, run: { runId: run!.runId, state: run!.state, attempt: run!.attempt, resumed: run!.resumed, transactional: run!.transactional, durable: run!.durable } });
+  }
+  // Demo mode ONLY (no DATABASE_URL) — there is no transaction to share a fate
+  // with, and `runInTransaction` deliberately refuses rather than pretending.
   const result = await withDbWrite<{ stored: number; auditId: string | null } | null>(async () => {
     const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true } });
     if (!dev) return null;

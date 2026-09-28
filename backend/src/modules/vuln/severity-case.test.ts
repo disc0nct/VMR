@@ -2,7 +2,8 @@ import { describe, it, expect, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { normalizeSeverityBand } from './routes.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
@@ -36,7 +37,7 @@ describe('findings ?severity= case-insensitivity', () => {
   });
 
   it('API: high/High/HIGH return the identical filtered set', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/severity-case.test.ts');
     const tag = uid();
     const devId = 'dev_sevcase_' + tag;
     const cveHigh = 'CVE-2099-SC' + tag.toUpperCase().slice(0, 4) + 'H';
