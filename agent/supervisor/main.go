@@ -8534,44 +8534,112 @@ func provisionTrivyRedHat(cfg Config, isRoot, hasSudo bool) (redHatProvisioning,
 // Windows builds ship neither curl.exe nor tar.exe, so shelling out fails there.
 // PUBLIC-fallback transport only (GitHub releases, osquery.io): plain client
 // with system roots — never the VMR pin (it fails closed on public chains).
-func httpDownloadFile(dst, url string, timeout time.Duration) error {
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Get(url)
-	if err != nil {
+// publicToolMaxDownloadBytes caps a PUBLIC-FALLBACK tool download. The real
+// artifacts are tens of megabytes (a Windows Trivy ZIP is ~40MB, the osquery
+// MSI ~100MB), so half a gigabyte is generous; a body past it is a rogue or
+// misconfigured endpoint, and the previous contract had no cap at all.
+const publicToolMaxDownloadBytes int64 = 512 << 20
+
+// publicToolOrigins is the allow-list a PUBLIC-FALLBACK download may be
+// redirected to. AG-009: the call sites build literal https URLs on
+// github.com / pkg.osquery.io, but the client followed redirects anywhere, so
+// the artifact actually fetched was whatever host the 302 chain named.
+//
+// The release-asset hosts are here because GitHub serves release downloads from
+// them; excluding them would break provisioning on every host that needs the
+// fallback, so the list is the honest set rather than "github.com alone".
+// Loopback is allowed for the same reason it is allowed for the scheme: a
+// redirect to 127.0.0.1 gains an attacker nothing they do not already have.
+var publicToolOrigins = map[string]bool{
+	"github.com":                           true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
+	"pkg.osquery.io":                       true,
+}
+
+// publicToolClient is the client for a public-fallback artifact fetch. It is
+// NOT the pinned mirror client: the VMR CA pin fails closed on public chains
+// and the device fingerprint header must not leak to a third party.
+func publicToolClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: publicToolRedirectPolicy,
+	}
+}
+
+// publicToolRedirectPolicy refuses a redirect that leaves the allow-list or
+// leaves https. It is fail-CLOSED and LOUD: a refused redirect names the host,
+// because a silent skip on a provisioning path reads as "the internet is down"
+// and gets worked around.
+func publicToolRedirectPolicy(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("public tool download refused: more than 10 redirects (%s -> %s)", via[0].URL.Host, req.URL.Host)
+	}
+	if err := requirePublicToolURL(req.URL); err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
-	}
-	tmp := dst + ".tmp"
-	// 0600 (never os.Create's 0666): staged patch/scanner binaries must not
-	// be world-readable while downloading; Sync before rename so a crash
-	// never stages a torn prefix.
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	_, copyErr := io.Copy(out, resp.Body)
-	syncErr := out.Sync()
-	closeErr := out.Close()
-	if copyErr != nil {
-		os.Remove(tmp)
-		return copyErr
-	}
-	if syncErr != nil {
-		os.Remove(tmp)
-		return syncErr
-	}
-	if closeErr != nil {
-		os.Remove(tmp)
-		return closeErr
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return err
+	if !publicToolOrigins[strings.ToLower(req.URL.Hostname())] {
+		return fmt.Errorf("public tool download refused: redirect to %s is not an allowed artifact origin (allowed: %s)", req.URL.Host, publicToolOriginList())
 	}
 	return nil
+}
+
+func publicToolOriginList() string {
+	var names []string
+	for h := range publicToolOrigins {
+		names = append(names, h)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}
+
+// requirePublicToolURL is the transport-shape half of the policy: https, except
+// on loopback. Plain http to a third party would hand the download to whoever
+// answers the port, and this path ends in tar -C /usr/local/bin.
+func requirePublicToolURL(u *url.URL) error {
+	if u.Scheme == "https" {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	if (u.Scheme == "http" || u.Scheme == "") && (host == "127.0.0.1" || host == "::1" || host == "localhost") {
+		return nil
+	}
+	return fmt.Errorf("public tool download refused: %s uses %q; only https is accepted (loopback excepted)", u.Redacted(), u.Scheme)
+}
+
+// httpDownloadFile stages a public-fallback artifact.
+//
+// AG-009: the previous body of this function checked StatusCode and then
+// io.Copy'd an UNBOUNDED response straight to disk, while handling 0600
+// perms, fsync and atomic rename with real care - a well-built FILE contract
+// that never once said what was in the file. It now routes through the same
+// capped, atomic, digest-computing core the pinned mirror path uses, so the
+// transport contract has ONE derivation instead of two, and it refuses a body
+// over publicToolMaxDownloadBytes instead of filling the volume.
+func httpDownloadFile(dst, url string, timeout time.Duration) error {
+	return httpDownloadFileCapped(dst, url, timeout, publicToolMaxDownloadBytes)
+}
+
+// httpDownloadFileCapped is httpDownloadFile with the byte cap as a parameter,
+// so the cap can be driven small in a test instead of generating half a
+// gigabyte of body. Production always passes publicToolMaxDownloadBytes.
+func httpDownloadFileCapped(dst, url string, timeout time.Duration, maxBytes int64) error {
+	if err := requirePublicToolURL(mustParseAbsoluteURL(url)); err != nil {
+		return err
+	}
+	_, err := downloadFileHashedWithClient(publicToolClient(timeout), dst, url, maxBytes)
+	return err
+}
+
+// mustParseAbsoluteURL parses a URL that is already an absolute string. A parse
+// failure yields a URL whose Hostname() is "", which requirePublicToolURL
+// refuses - so a malformed URL is a refusal, never a bypass.
+func mustParseAbsoluteURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return &url.URL{Scheme: "invalid", Host: "unparseable:" + err.Error()}
+	}
+	return u
 }
 
 // msuMaxDownloadBytes caps patch-install downloads at 2GB: an MSU is far
