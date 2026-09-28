@@ -94,19 +94,31 @@ that Windows 7 cannot load ("not a valid Win32 application" at install/run).
 
 The win7 flavor MUST be built with the pinned Go 1.20 toolchain in an
 isolated module dir - never with the modern toolchain, even though the
-build succeeds there:
+build succeeds there. **Do not hand-roll that module.** `scripts/build-agents.ps1`
+is the ONE implementation; it makes the isolated dir (own `go.mod`: `go 1.20`,
+`x/sys v0.17.0`), builds, then **verifies the artifact**:
 
-    # isolated dir with its own go.mod (go 1.20, x/sys v0.17.0)
-    Copy-Item agent\supervisor\*.go C:\temp\vmr-win7\
-    Set-Content C:\temp\vmr-win7\go.mod "module vmr-agent`n`ngo 1.20`n`nrequire golang.org/x/sys v0.17.0"
-    $env:GOFLAGS = "-mod=mod"; $env:GOTOOLCHAIN = "local"
-    C:\tools\go-1.20.14\bin\go.exe build -trimpath -ldflags "-s -w" `
-      -o agent\dist\vmr-agent-windows-amd64-win7.exe C:\temp\vmr-win7\
+    powershell -ExecutionPolicy Bypass -File .\scripts\build-agents.ps1
 
-VERIFY after every win7 build (the check catches silent toolchain drift):
+`run-windows.ps1` calls the same script, so there is one recipe rather than two
+that can drift. See `agent/supervisor/LEGACY-BUILD.md` for the pins, the allowed
+`x/sys` surface, and why `decode_windows.go` must reach kernel32 through
+`LazyProc`.
 
-    Select-String -Path agent\dist\vmr-agent-windows-amd64-win7.exe -Pattern "go1\.27" -Quiet
-    # MUST be False. If True, the wrong toolchain was used - rebuild.
+**Why the verification is not optional.** An exit code says the compiler *ran*;
+it does not say **which** compiler. The launcher once printed
+`Win7 agent OK (..., Go 1.20 build)` on a zero exit code alone, so pointing it at
+a modern Go made it print that line **in green for a Go 1.27 binary** - which
+Windows 7 cannot load, and which `agentBinaryFile()` would still hand to every
+host below build 10240. `build-agents.ps1` therefore checks each artifact's
+magic bytes, its size, and its **embedded toolchain marker**, with the expected
+marker derived from the installed compiler rather than hardcoded.
+
+It also reports three outcomes, and **none of them is gray**: `ok`, `declined`
+(legacy toolchain absent - nothing was attempted), and `failed` (a build, or a
+verification that rejected an artifact). A declined or failed Win7 build
+**quarantines any stale `vmr-agent-windows-amd64-win7.exe`** to `*.stale`, so the
+mirror can never keep serving a Windows 7 host a binary nobody just built.
 
 Deployment gotcha: after `sc delete`, Windows keeps the service
 "marked for deletion" while any process holds an SCM handle - a reboot
