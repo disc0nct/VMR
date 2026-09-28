@@ -731,6 +731,12 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 	}
 	cmd.Stdout = out
 	cmd.Stderr = out
+	// AG-014: put the child in its own process group BEFORE it starts, so a
+	// timeout below can reach every descendant. The previous build had no
+	// containment at all and killed only the direct child, so a timed-out
+	// `sh -c dpkg ...` / `cmd /C msiexec ...` left the real worker running,
+	// still holding the package lock the operator's retry then collides with.
+	configureProcessTree(cmd)
 	if err := cmd.Start(); err != nil {
 		return "start error: " + err.Error(), 1
 	}
@@ -765,11 +771,17 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 		}
 		return decoded, code
 	case <-time.After(timeout):
-		// Kill targets the direct child only; grandchildren are reparented
-		// by the OS and not waited on. Overlap is bounded by the posture
-		// audit mutex (concurrent audits skip), so timed-out auditors
-		// cannot pile up. No process-group changes: cross-platform risk.
-		_ = cmd.Process.Kill()
+		// AG-014: terminate the WHOLE TREE. This used to be
+		// `cmd.Process.Kill()` with a comment explaining that it "targets the
+		// direct child only" and declined process groups for cross-platform
+		// risk. That comment was the defect written down: killing only the
+		// direct child leaves the real worker (dpkg, msiexec, wusa, DISM)
+		// running, still holding the package lock, while the agent reports
+		// exit 124 and the operator's retry collides with the orphan. The
+		// platform mechanisms are in processtree_{unix,windows}.go. Overlap
+		// is still bounded by the posture audit mutex (concurrent audits
+		// skip), so timed-out auditors cannot pile up.
+		terminateProcessTree(cmd)
 		// Partial evidence is KEPT (bounded + redacted): a timeout that
 		// reports only "timeout after 15m0s" throws away the very lines an
 		// operator needs to tell a hung installer from a hung network mount.
@@ -3903,6 +3915,39 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		return
 	}
 	defer inflightCommands.end(taskID)
+
+	// AG-020: the HOST EXECUTION LEASE, for the package family. Taken here,
+	// after the in-flight registration and before anything can touch the host,
+	// and held across the result POST below - the second package manager must
+	// not start before the first one's outcome is recorded, or one operator
+	// click yields two results and two finding states.
+	//
+	// Non-package actions skip this entirely (precheck, postcheck, run_scan,
+	// posture_audit, ...), so read-only work is never queued behind a
+	// 45-minute patch install.
+	if isPackageFamilyAction(action) {
+		release, lerr := hostExecutionLease.acquire(taskID, action, effectiveLeaseWait())
+		if lerr != nil {
+			// A refused command must not run anything and must SAY so, exactly
+			// as the shutdown refusal does. Silently dropping it would leave the
+			// task dispatched until the server's timeout worker retried it.
+			reportHostLeaseRefusal(action, taskID, lerr)
+			return
+		}
+		defer release()
+		logHostLeaseEpisode()
+	}
+	// AG-020 test seam, deliberately OUTSIDE the lease block and keyed by task
+	// id. Outside, because a revert that deletes the lease would otherwise make
+	// the body never run and the overlap test would fail for "the commands did
+	// not run" rather than for "the commands overlapped" - a red for the wrong
+	// reason is not a proof. Keyed, because two commands run concurrently and a
+	// single shared var was restored by whichever finished first. Empty in
+	// production.
+	if body := ag020TestBodyFor(taskID); body != nil {
+		body()
+		return
+	}
 	var stdout string
 	var exitCode int
 	pkg, _ := params["pkg"].(string)
@@ -5345,7 +5390,7 @@ func buildPipArgs(pkg, targetVersion string) []string {
 // pipInstallArgv builds the full binary+argv for one interpreter candidate.
 func pipInstallArgv(interp, pkg, targetVersion string) (string, []string) {
 	tail := buildPipArgs(pkg, targetVersion)
-	if interp == "pip3" || interp == "pip" {
+	if isPipBinaryCandidate(interp) {
 		return interp, tail
 	}
 	return interp, append([]string{"-m", "pip"}, tail...)
@@ -5353,7 +5398,7 @@ func pipInstallArgv(interp, pkg, targetVersion string) (string, []string) {
 
 // pipShowArgv builds the post-install verify command for one interpreter.
 func pipShowArgv(interp, pkg string) (string, []string) {
-	if interp == "pip3" || interp == "pip" {
+	if isPipBinaryCandidate(interp) {
 		return interp, []string{"show", pkg}
 	}
 	return interp, []string{"-m", "pip", "show", pkg}
@@ -5390,7 +5435,21 @@ func pipVerifyOK(out string, code int, pkg string) bool {
 // Includes the Windows `py` launcher (PEP 397) so Store/per-user installs
 // with no `python` on PATH still resolve. pipInstallArgv/pipShowArgv treat
 // any non-pip entry as `-m pip` based, so `py` works unchanged.
+//
+// THIS IS THE ONE LIST (AG-027). Capability discovery, the executor's fallback
+// chain, and the failure message below all read it, because the defect was three
+// answers to "can this host run pip?". Before, the executor tried five
+// candidates while managerCapabilities probed only `pip3`/`pip`, and the server
+// gate requires the `pip` key - so a host with only `python -m pip` or only the
+// `py` launcher was told it had no pip, and a perfectly valid remediation was
+// refused for a capability the agent could actually exercise.
 func pipCandidates() []string { return []string{"python3", "python", "pip3", "pip", "py"} }
+
+// isPipBinaryCandidate reports whether a pipCandidates entry is a STANDALONE pip
+// binary rather than an interpreter that needs `-m pip`. One predicate, because
+// pipInstallArgv and pipShowArgv previously each restated the same `interp ==
+// "pip3" || interp == "pip"` test and a third answer is a third chance to drift.
+func isPipBinaryCandidate(interp string) bool { return interp == "pip3" || interp == "pip" }
 
 // runNpmCmd runs npm portably: direct exec on Linux, `cmd /c npm` on
 // Windows where npm is a .cmd shim CreateProcess cannot run directly
@@ -5434,12 +5493,18 @@ func handlePipUpdate(pkg string, params map[string]interface{}) (string, int) {
 		}
 	}
 	var lastOut string
+	// AG-027: the route is recorded so the failure names it. "install failed"
+	// with no route named is the message that generated this finding - an
+	// operator cannot tell a broken interpreter from a missing one, and the
+	// candidate list they would guess at is the one that just drifted.
+	lastRoute := ""
 	tried := 0
 	for _, interp := range pipCandidates() {
 		if _, err := exec.LookPath(interp); err != nil {
 			continue
 		}
 		tried++
+		lastRoute = interp
 		bin, argv := pipInstallArgv(interp, p, targetVersion)
 		instOut, instCode := runCmd(15*time.Minute, bin, argv...)
 		if instCode != 0 {
@@ -5459,9 +5524,14 @@ func handlePipUpdate(pkg string, params map[string]interface{}) (string, int) {
 	}
 	if tried == 0 {
 		marker, code := toolMissingResult("pip")
-		return fmt.Sprintf("pip_update: no python/pip found (tried python3, python, pip3, pip, py)\n%s", marker), code
+		// AG-027: the "tried ..." list is DERIVED from pipCandidates(), not
+		// restated. A literal here is a second answer to "which interpreters
+		// does this agent try", and the two are exactly what drifted before.
+		return fmt.Sprintf("pip_update: no python/pip found (tried %s)\n%s",
+			strings.Join(pipCandidates(), ", "), marker), code
 	}
-	return lastOut + fmt.Sprintf("\npip_update: package %s install failed", p), 1
+	return lastOut + fmt.Sprintf("\npip_update: package %s install failed via %s (candidates tried: %s)",
+		p, lastRoute, strings.Join(pipCandidates(), ", ")), 1
 }
 
 // npmTarget renders "pkg" or "pkg@ver" (ver "latest"/empty means upgrade).
@@ -6996,6 +7066,12 @@ func getLastInventoryHash() string {
 // Second return is false when the backend is unreachable/unhealthy (transport
 // error or 5xx) - the caller applies reconnect backoff on consecutive failures.
 func heartbeat(cfg Config, deviceID string) (Config, bool) {
+	// AG-020: publish the identity the host-lease refusal report needs. This is
+	// the only place that knows both, and a package-level var is how the
+	// refusal path reaches them without threading a parameter through every
+	// command handler for the sake of one error message.
+	agentLeaseConfig = cfg
+	agentLeaseDeviceID = deviceID
 	// Long-poll: hold up to 25s for pushed commands (sub-second dispatch) - falls back to data-only response.
 	// tryPost rotates across the server failover list on network errors.
 	hb := map[string]interface{}{"status": "online", "agentSha256": selfSha256(), "agentVersion": effectiveAgentVersion()}
@@ -7176,11 +7252,155 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			log.Printf("command %s already executed recently - skipping duplicate delivery", env.TaskID)
 			continue
 		}
-		log.Printf("Received task from the platform: %s %v%s", humanActionName(env.Action), env.Params, dryRunSuffix(env.DryRun))
+		log.Printf("Received task from the platform: %s %s%s", humanActionName(env.Action),
+			summarizeCommandParams(env.Params), dryRunSuffix(env.DryRun))
 		markExecuted(env.TaskID)
 		go runSignedEnvelope(cfg, deviceID, env, serverPub)
 	}
 	return cfg, true
+}
+
+// --- AG-024 (agent half): task params are UNTRUSTED INPUT, not diagnostics ---
+//
+// This log line used to be `log.Printf("...: %s %v", action, env.Params)`.
+//
+// Two defects, and the second is the one that matters:
+//
+//  1. UNBOUNDED. Task params carry operator-authored script bodies, MSI URLs and
+//     free-text values. `%v` printed all of it, so a single command could write
+//     megabytes of operator content into a ROLLING file on every host - and
+//     rolling means it is not deleted when the task is, so the copy outlives the
+//     thing that justified it.
+//  2. UNREDACTED. This is the one place in the agent where a value the operator
+//     typed is written to disk with no pass through `redactDiagnosticText`, which
+//     every other diagnostic path in this file already applies. The row's blast
+//     radius names the rolling log specifically as "a second copy" of anything
+//     the server-side redaction removed.
+//
+// The rendering below is therefore STRUCTURED (sorted `key=value` pairs rather
+// than Go's `map[...]` formatting), BOUNDED per field and in total, and
+// REDACTED - and the redaction is an ALLOW-LIST, not a blocklist.
+//
+// WHY AN ALLOW-LIST, MEASURED. The obvious fix is to run the rendering through
+// the shared `redactDiagnosticText`, and it does not work: that vocabulary
+// matches `apiKey`, `token`, `password` and not `apiToken`, so a param named
+// `apiToken` was rendered verbatim into the log and the test caught it on its
+// first run. The vocabulary is SHARED with `backend/src/lib/diagnostic-redaction.ts`
+// and pinned in both directions by `redaction_contract_test.go`, so it cannot be
+// widened from this side without breaking that guard - and a key name is an
+// infinite space, so no blocklist closes it. An allow-list closes it by default.
+//
+// WHAT THAT COSTS, STATED PLAINLY. A param key that is not on the list has its
+// VALUE hidden and its NAME kept. The names are what diagnose "which task shape
+// arrived and which field was empty", and the values remain available where they
+// belong - the signed result payload and the platform. Losing a value from a
+// LOCAL ROLLING LOG in exchange for never writing an unrecognised one there is
+// the trade the row asks for ("structured allow-listed diagnostics ... separate
+// sensitive evidence access").
+
+// loggedParamValueKeys are the param keys whose VALUES are safe to write to the
+// agent's own rolling log: identifiers, versions, counts, enums, and paths.
+//
+// It is deliberately NOT the set of keys the agent reads. The set it READS is
+// larger and includes `script`, `msiUrl` and `msuUrl` - operator-authored content
+// and URLs, which is precisely what must not land in a rolling file. Reading a
+// param and logging it are different permissions.
+var loggedParamValueKeys = map[string]bool{
+	"allowUpgrades": true, "block": true, "delete": true, "direction": true,
+	"kb": true, "kind": true, "minDiskMb": true, "name": true, "oldMissing": true,
+	"oldValue": true, "oldVersion": true, "pkg": true, "port": true, "purge": true,
+	"rollback": true, "service": true, "targetVersion": true, "type": true,
+	"value": true, "version": true, "freeDiskMb": true,
+}
+
+// maxLoggedParamValue bounds ONE field's rendered value.
+const maxLoggedParamValue = 200
+
+// maxLoggedParamsTotal bounds the whole rendering, so a task with a hundred keys
+// cannot produce a line that is itself a disk-exhaustion vector.
+const maxLoggedParamsTotal = 1200
+
+// maxLoggedParamFields bounds the field count, and says so when it truncates: a
+// silently shortened diagnostic looks identical to a task with three params.
+const maxLoggedParamFields = 24
+
+// summarizeCommandParams renders untrusted task params for the agent log.
+func summarizeCommandParams(params map[string]interface{}) string {
+	if len(params) == 0 {
+		return "{}"
+	}
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	// The BODY and the NOTES are accumulated separately, and the notes are
+	// appended AFTER the total cap is applied. The first version truncated the
+	// finished line, which meant a task with many fields lost the very sentence
+	// saying it had been truncated - so the signal vanished exactly when it
+	// mattered most. A bound that is silently reached is the same defect as no
+	// bound, and a bound whose own notice is bounded away is worse.
+	var body strings.Builder
+	shown := 0
+	truncatedFields := 0
+	redactedFields := 0
+	for _, k := range keys {
+		if shown >= maxLoggedParamFields {
+			truncatedFields = len(keys) - shown
+			break
+		}
+		if shown > 0 {
+			body.WriteString(", ")
+		}
+		if !loggedParamValueKeys[k] {
+			// The NAME is the diagnostic; the VALUE is not this log's business.
+			redactedFields++
+			body.WriteString(k + "=[redacted: not on the logged-value allow-list]")
+			shown++
+			continue
+		}
+		fmt.Fprintf(&body, "%s=%s", k, truncate(paramLogValue(params[k]), maxLoggedParamValue))
+		shown++
+	}
+
+	// The shared redactor still runs on the ALLOWED values: a
+	// `value=password=hunter2` must not slip through because `value` is on the
+	// list. Two independent mechanisms, because each covers what the other
+	// cannot.
+	rendered := redactDiagnosticText(body.String())
+
+	var notes strings.Builder
+	if truncatedFields > 0 {
+		fmt.Fprintf(&notes, " [%d more field(s) not shown - the %d-field cap was reached, "+
+			"not an empty task]", truncatedFields, maxLoggedParamFields)
+	}
+	if redactedFields > 0 {
+		fmt.Fprintf(&notes, " [AG-024: %d field(s) logged by name only]", redactedFields)
+	}
+	if len(rendered) > maxLoggedParamsTotal {
+		notes.WriteString(" [truncated at the total cap]")
+		rendered = rendered[:maxLoggedParamsTotal] + "..."
+	}
+	return "{" + rendered + notes.String() + "}"
+}
+
+// paramLogValue renders one untrusted param value defensively: a nested map or
+// slice is a STRUCTURE, not a string, and `%v` on one would re-introduce the
+// unbounded shape this function exists to remove.
+func paramLogValue(v interface{}) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case map[string]interface{}, []interface{}:
+		return "[structured value omitted]"
+	case fmt.Stringer:
+		return t.String()
+	default:
+		return fmt.Sprintf("%v", t)
+	}
 }
 
 // dryRunSuffix marks the operator-visible log line for a simulation, so a
@@ -7895,7 +8115,13 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 			log.Printf("Vulnerability database seed received (%.1f MB) - unpacking...", float64(mf.DB.SizeBytes)/1048576)
 			// Trivy's cache dir: %LocalAppData%\trivy (win) or ~/.cache/trivy (linux).
 			cache := trivyCacheDir()
-			if err := extractTarGz(seed, cache); err != nil {
+			// AG-012: the same staged publication as ensureTrivyDBFresh, through
+			// the ONE function both call sites share. This is the FIRST mirror
+			// on a fresh host, so there is no live tree to move aside - but the
+			// staging discipline still matters, because an empty or partial
+			// expansion must not become the cache trivy then reads.
+			_ = cache
+			if err := publishTrivyDBSeed(cfg, seed); err != nil {
 				log.Printf("Could not unpack the vulnerability database (%v) - trivy will download it on first scan instead.", err)
 			} else {
 				log.Printf("Vulnerability database ready (no internet download needed).")
@@ -8007,9 +8233,13 @@ func ensureTrivyDBFresh(cfg Config) {
 		log.Printf("Vulnerability database update failed its integrity check - keeping the current copy.")
 		return
 	}
-	if err := extractTarGz(seed, trivyCacheDir()); err != nil {
+	// AG-012: staged extraction + atomic publish, not extraction into the LIVE
+	// cache. The budget bounds how much an archive may write; only the swap
+	// makes the write atomic, and a mixed old/new DB reads to trivy as a
+	// corrupt database - a host that had a working scanner loses it.
+	if err := publishTrivyDBSeed(cfg, seed); err != nil {
 		os.Remove(seed)
-		log.Printf("Could not unpack the updated vulnerability database (%v) - keeping the current copy.", err)
+		log.Printf("Could not publish the updated vulnerability database (%v) - keeping the current copy.", err)
 		return
 	}
 	os.Remove(seed)
@@ -8117,12 +8347,128 @@ func (a *archiveExpansion) copyEntry(dst io.Writer, src io.Reader) (int64, error
 	return n, nil
 }
 
+// publishTrivyDBSeed is THE ONE place a mirrored vulnerability database is put
+// into the live Trivy cache, and both call sites go through it.
+//
+// It exists as a named function rather than as two `publishTarGz(...)` calls
+// because of how the closure was tested. The first version of the AG-012 fix
+// left two call sites pointing at the new primitive, and reverting them to
+// `extractTarGz(seed, trivyCacheDir())` left the suite GREEN - the tests drove
+// `publishTarGz` directly and said nothing about whether the production paths
+// used it. That is this campaign's repeated "a test of the predicate cannot
+// catch an inactive caller", and the cure here is structural: with ONE call
+// site there is nothing left to be inactive, and the test can drive the real
+// path instead of the primitive under it.
+func publishTrivyDBSeed(cfg Config, seed string) error {
+	return publishTarGz(seed, trivyCacheDir(), defaultArchiveBudget)
+}
+
 // extractTarGz unpacks a .tar.gz into destDir under the production budget.
 // AG-012: bounded while streaming, and a rejected entry does not leave a
-// truncated file behind - extractTarGz writes into the LIVE Trivy cache, so a
-// half-written DB blob is the failure the row describes.
+// truncated file behind.
 func extractTarGz(src, destDir string) error {
 	return extractTarGzBounded(src, destDir, defaultArchiveBudget)
+}
+
+// publishTarGz is the STAGED-SWAP publication AG-012 asks for, and it exists
+// because the budget alone is not the fix.
+//
+// The row's second claim is that "archive publication is not a bounded staging
+// transaction", and the two Trivy-DB call sites are where that bites: they
+// extracted a hash-verified archive DIRECTLY into the LIVE scanner cache. A
+// budget bounds how much an archive may write; it cannot make the write
+// ATOMIC. Every one of these outcomes was reachable with a perfectly valid
+// archive and a crash, a full disk, or a single bad entry:
+//
+//   - the process dies between two entries, and the cache holds a mix of the
+//     old DB and the new one - which trivy reads as a corrupt database and
+//     reports, so a host that had a working scanner loses it;
+//   - the budget refuses entry N, the earlier N-1 entries are already in the
+//     live cache, and the same mixed state results;
+//   - a concurrent scan starts while the extraction is half done.
+//
+// So: extract into a private staging directory, validate it is non-empty, and
+// publish by RENAME. Rename within a filesystem is atomic, so a reader sees
+// either the whole old tree or the whole new one. The previous cache is moved
+// aside first and removed only after the new tree is in place, which means a
+// failure at any point leaves the OLD tree intact and still in use.
+//
+// The staging directory is a SIBLING of the destination, not a child: a rename
+// across directories is still atomic on one filesystem, and a sibling keeps the
+// staging tree off any path a scanner enumerates.
+//
+// A failure to remove the superseded tree is reported, never swallowed: a
+// silently accumulating pile of old DB copies is the same class of defect as a
+// silently reached bound.
+func publishTarGz(src, destDir string, budget archiveBudget) error {
+	destDir = filepath.Clean(destDir)
+	parent := filepath.Dir(destDir)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return fmt.Errorf("staging parent: %w", err)
+	}
+	staging, err := os.MkdirTemp(parent, "."+filepath.Base(destDir)+".staging-")
+	if err != nil {
+		return fmt.Errorf("staging dir: %w", err)
+	}
+	// A staging tree is removed on EVERY exit path, including the publish
+	// failure below, so a failed refresh never leaves a full-size copy of a
+	// multi-hundred-MB database beside the live one.
+	defer os.RemoveAll(staging)
+
+	if err := extractTarGzBounded(src, staging, budget); err != nil {
+		return fmt.Errorf("staged extraction: %w", err)
+	}
+	// An archive that expanded to nothing is not a database. Publishing it
+	// would replace a working cache with an empty directory, which is strictly
+	// worse than keeping the old copy - and it is a shape a hostile or
+	// truncated mirror can produce.
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return fmt.Errorf("staged read: %w", err)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("refusing to publish: the archive expanded to an empty directory")
+	}
+
+	// The live tree may not exist yet (first mirror on a fresh host), in which
+	// case there is nothing to move aside.
+	// The rename target must NOT exist, so this path is composed rather than
+	// created. The name is derived from the destination plus the pid, so two
+	// agents on one host cannot collide, and a crash mid-publish leaves at most
+	// one dot-prefixed directory that trivy does not enumerate.
+	superseded := ""
+	if _, statErr := os.Stat(destDir); statErr == nil {
+		superseded = filepath.Join(parent, fmt.Sprintf(".%s.superseded-%d", filepath.Base(destDir), os.Getpid()))
+		_ = os.RemoveAll(superseded) // a previous crash may have left one
+		if err := os.Rename(destDir, superseded); err != nil {
+			// Could not move the old tree aside. The live cache is still
+			// intact and still correct, so this is a refusal to update, not a
+			// corruption - say so and keep the old DB.
+			os.RemoveAll(superseded)
+			return fmt.Errorf("refusing to publish over a live tree that could not be moved aside: %w", err)
+		}
+	}
+
+	if err := os.Rename(staging, destDir); err != nil {
+		// Put the old tree back. A failed restore is reported LOUDLY, because
+		// at this point the host has no scanner cache at all and the operator
+		// needs to know that rather than discovering it as "0 vulnerabilities".
+		if superseded != "" {
+			if rbErr := os.Rename(superseded, destDir); rbErr != nil {
+				return fmt.Errorf("publish rename failed (%v) AND the previous cache could not be restored (%v) - "+
+					"this host has no vulnerability database until trivy downloads one", err, rbErr)
+			}
+		}
+		return fmt.Errorf("publish rename: %w", err)
+	}
+	// The new tree is live. Only now is the old one disposable.
+	if superseded != "" {
+		if rmErr := os.RemoveAll(superseded); rmErr != nil {
+			log.Printf("AG-012: published a new tree at %s but could not remove the superseded copy %s (%v) - "+
+				"this will consume disk on every refresh until it is cleared", destDir, superseded, rmErr)
+		}
+	}
+	return nil
 }
 
 func extractTarGzBounded(src, destDir string, budget archiveBudget) error {
@@ -8607,6 +8953,10 @@ func linuxArgvRunner(isRoot, hasSudo bool) func(name string, args []string, time
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = &out
+		// AG-014: same containment as runCmdFullEnv, and the same reason. A
+		// timed-out `dnf install` here used to kill only dnf itself and leave
+		// the rpm child running against the rpm database lock.
+		configureProcessTree(cmd)
 		if err := cmd.Start(); err != nil {
 			return err
 		}
@@ -8619,7 +8969,7 @@ func linuxArgvRunner(isRoot, hasSudo bool) func(name string, args []string, time
 			}
 			return nil
 		case <-time.After(timeout):
-			_ = cmd.Process.Kill()
+			terminateProcessTree(cmd)
 			return fmt.Errorf("%s timed out after %s", name, timeout)
 		}
 	}
