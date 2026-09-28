@@ -174,15 +174,21 @@ describe("contract: the refused create (FE-002) is ONE vocabulary, on both sides
     const live = guardDb({ id: "task_a", status: "pending_approval", action: "pkg_update" }, null);
     const duplicate = await duplicateTaskRefusal(live.db, "f_1");
     expect(duplicate?.body.code).toBe(CREATE_REFUSAL_DUPLICATE);
-    // And the status is the taxonomy's, read off the VmrError the emitter built -
-    // not a number restated here.
-    expect(duplicate?.status).toBe(VmrError.CODE_STATUS[CREATE_REFUSAL_DUPLICATE]);
+    // The status is a LITERAL 409 on purpose. Reading it back out of
+    // `VmrError.CODE_STATUS[code]` here would be a tautology — the emitter
+    // builds the error from the code and the constructor derives the status from
+    // the same table, so `X === X` would pass, and a WRONG hardcoded status in
+    // the emitter would pass with it. The literal catches that; the taxonomy
+    // lookup beside it catches the other direction (a code that has left the
+    // taxonomy, whose status would come back undefined).
+    expect(duplicate?.status).toBe(409);
+    expect(VmrError.CODE_STATUS[CREATE_REFUSAL_DUPLICATE]).toBe(409);
     expect(duplicate?.body.details).toMatchObject({ findingId: "f_1" });
 
     for (const terminal of ["dismissed", "false_positive", "risk_accepted", "verified_fixed"]) {
       const closed = await duplicateTaskRefusal(guardDb(null, { id: "f_2", status: terminal }).db, "f_2");
       expect(closed?.body.code, terminal).toBe(CREATE_REFUSAL_NOT_REMEDIABLE);
-      expect(closed?.status, terminal).toBe(VmrError.CODE_STATUS[CREATE_REFUSAL_NOT_REMEDIABLE]);
+      expect(closed?.status, terminal).toBe(409);
     }
   });
 

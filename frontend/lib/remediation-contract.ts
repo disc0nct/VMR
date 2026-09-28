@@ -173,12 +173,23 @@ export function resultProofView(resultJson: any): ResultProofView {
  * The codes are NOT restated here, and that is now true rather than aspirational:
  * `CREATE_REFUSAL_DUPLICATE` / `CREATE_REFUSAL_NOT_REMEDIABLE` /
  * `CREATE_REFUSAL_CODES` above are RE-EXPORTS of `shared/remediation-contract.ts`
- * - the declaration the server's emitter
- * (`backend/src/lib/remediation-dedupe.ts`) and its mirror in `lib/errors.ts`'s
- * `ErrorCode` also derive from. They were spelled out as literals in this file
- * until the shared declaration existed, and a frontend suite mocks the API, so
- * nothing but a shared declaration pins these two sides together.
- * `frontend/lib/remediation-contract.contract.test.ts` is the pin: it drives the
+ * — the ROOT declaration. Two things re-state it, and it is worth being exact
+ * about which is which, because claiming more than this is the defect this file
+ * exists to fix:
+ *   - `backend/src/lib/remediation-contract.ts` MIRRORS it (the backend cannot
+ *     import `shared/`: its tsconfig pins rootDir=src), and
+ *     `backend/src/lib/remediation-dedupe.ts` — the emitter — derives from that
+ *     mirror, not from `shared/` directly.
+ *   - `backend/src/lib/errors.ts` still SPELLS both strings, in its `ErrorCode`
+ *     union and in `CODE_STATUS`. It is the authority for what the server can
+ *     emit, and it cannot reach `shared/` either; the mirror's agreement with it
+ *     is a COMPILE-TIME fact, because the mirror's literal union is what
+ *     `new VmrError(…)` is checked against.
+ *
+ * They were spelled out as literals in this file until the shared declaration
+ * existed, and a frontend suite mocks the API, so nothing but a shared
+ * declaration pins the console to the server.
+ * `frontend/lib/remediation-contract.contract.test.ts` is that pin: it drives the
  * real emitter and reads the code off the refusal it returns.
  */
 

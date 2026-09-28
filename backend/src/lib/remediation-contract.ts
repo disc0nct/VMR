@@ -5,9 +5,9 @@
  * a sibling-workspace import would fall outside `outDir`), so the vocabulary is
  * mirrored here exactly as `lib/result-proof.ts` and `lib/command-envelope.ts`
  * mirror their `shared/` originals. The mirror is only safe while it agrees
- * with the original, so `frontend/lib/remediation-contract.test.ts` (contract
- * test) asserts the two are identical AND drives the console with the values
- * THIS file produces — change one without the other and the build goes red.
+ * with the original, so `frontend/lib/remediation-contract.contract.test.ts`
+ * asserts the two are identical AND drives the console with the values THIS file
+ * produces — change one without the other and the build goes red.
  *
  * The remediation route derives every attestation and every dispatch/dry-run
  * response body from the functions below, so what the contract test feeds the

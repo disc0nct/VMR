@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { VmrError } from '../../backend/src/lib/errors';
 import {
+  CREATE_REFUSAL_CODES,
   CREATE_REFUSAL_DUPLICATE,
   CREATE_REFUSAL_NOT_REMEDIABLE,
 } from '../../shared/remediation-contract';
@@ -127,13 +128,24 @@ describe('the console vocabulary is a pinned subset of the server taxonomy', () 
     const asDuplicate = new VmrError(CREATE_REFUSAL_DUPLICATE, 'x');
     const asNotRemediable = new VmrError(CREATE_REFUSAL_NOT_REMEDIABLE, 'x');
 
-    // …and the same two facts at runtime, so the pin is not only a type.
+    // …and the same two facts at runtime, so the pin is not only a type. The
+    // `hasOwnProperty` assertions are load-bearing: without them the two
+    // comparisons below are `undefined === undefined` for a code that has left
+    // BOTH tables, which is the one failure they cannot otherwise see.
     expect(asDuplicate.code).toBe(CREATE_REFUSAL_DUPLICATE);
     expect(asNotRemediable.code).toBe(CREATE_REFUSAL_NOT_REMEDIABLE);
+    for (const code of [CREATE_REFUSAL_DUPLICATE, CREATE_REFUSAL_NOT_REMEDIABLE]) {
+      expect(Object.prototype.hasOwnProperty.call(SERVER_CODES, code), `${code} is not in the server's ErrorCode taxonomy`).toBe(true);
+    }
     expect(ACTION_CODE_STATUS[CREATE_REFUSAL_DUPLICATE]).toBe(SERVER_CODES[CREATE_REFUSAL_DUPLICATE]);
     expect(ACTION_CODE_STATUS[CREATE_REFUSAL_NOT_REMEDIABLE]).toBe(SERVER_CODES[CREATE_REFUSAL_NOT_REMEDIABLE]);
     // The console recognises them as codes without either string being spelled
-    // in `action-result.ts` — they are computed keys off `shared/`.
+    // in `action-result.ts` — they are computed keys off `shared/`. If the two
+    // shared constants ever became the same string, the table would silently
+    // lose a key and every loop over it would still pass, so the distinctness is
+    // asserted rather than assumed.
+    expect(CREATE_REFUSAL_DUPLICATE).not.toBe(CREATE_REFUSAL_NOT_REMEDIABLE);
+    expect(new Set(CREATE_REFUSAL_CODES).size).toBe(CREATE_REFUSAL_CODES.length);
     expect(knownActionCode(CREATE_REFUSAL_DUPLICATE)).toBe(true);
     expect(knownActionCode(CREATE_REFUSAL_NOT_REMEDIABLE)).toBe(true);
   });

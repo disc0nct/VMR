@@ -113,8 +113,10 @@ describe('actionResultFromResponse', () => {
       expect(typeof code, String(status)).toBe('string');
       expect(knownActionCode(String(code)), `${status} -> ${code}`).toBe(true);
     }
-    // The two statuses with NO canonical entry, so the sweep above is known to
-    // have reached the fallback branch rather than only the table.
+    // 488 of the 500 statuses in that sweep have no canonical entry, so the
+    // spot-checks below are two of many — named because they are the two the
+    // mapper's own comment talks about, and they prove the sweep reached the
+    // fallback branch rather than only the table.
     expect(canonicalCodeForStatus(418)).toBeUndefined();
     expect(actionResultFromResponse({ ok: false, status: 418, body: {} }).code).toBe('VALIDATION');
     expect(actionResultFromResponse({ ok: false, status: 599, body: {} }).code).toBe('INTERNAL');
@@ -227,11 +229,15 @@ describe('the code vocabulary', () => {
     expect(knownActionCode('NOT_A_REAL_CODE')).toBe(false);
   });
 
-  it('the accessor and the exported table are the same vocabulary, in both directions', () => {
+  it('the accessor rejects every code outside the table — including inherited ones', () => {
     // The contract test compares the EXPORT against the backend's taxonomy, so
-    // the export has to BE the table `knownActionCode` reads. A one-way check
-    // would pass with a broken accessor, so this runs both ways: every key is
-    // accepted, and every code outside the table is rejected.
+    // the export has to BE the table `knownActionCode` reads. The loop below is
+    // what carries that: a `knownActionCode` reading a different table (or an
+    // emptied one) rejects every key the export names, and this goes red. The
+    // forward direction is asserted too, but it is close to tautological —
+    // `knownActionCode` IS `hasOwnProperty` on that object — and it self-skips
+    // on an empty table, so the contract test's own floor is what rules that
+    // case out, not this line.
     for (const code of Object.keys(ACTION_CODE_STATUS)) {
       expect(knownActionCode(code), code).toBe(true);
     }

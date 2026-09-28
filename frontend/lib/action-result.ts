@@ -51,10 +51,17 @@ export interface ActionResponse {
  *     against the live `VmrError.CODE_STATUS`, so a status that drifts (422 ->
  *     418) or a code the server does not have turns that file red. It also
  *     asserts the exact slack — the codes the console deliberately does not
- *     classify — so a new server code cannot join this table unnoticed.
+ *     classify — so a code can never APPEAR on the server without someone stating
+ *     whether the console classifies it. (A code added to BOTH sides is not
+ *     caught by that test, and should not be: the console classifying a code the
+ *     server emits, at the status the server gives it, is the intended state.)
  *   - the two codes the SERVER owns by name are not spelled here at all: they
- *     are computed keys off `shared/remediation-contract.ts`, the declaration
- *     `lib/remediation-dedupe.ts` emits from.
+ *     are computed keys off `shared/remediation-contract.ts`, the ROOT
+ *     declaration. `backend/src/lib/remediation-dedupe.ts` (the emitter) derives
+ *     from that root through the server mirror
+ *     `backend/src/lib/remediation-contract.ts` — it does not import `shared/`,
+ *     which its tsconfig forbids — and `shared/`, the mirror and `lib/errors.ts`
+ *     are set-compared in `remediation-contract.contract.test.ts`.
  *
  * That comparison is what makes the VALUES load-bearing. They used to be read by
  * nothing whatsoever — `knownActionCode` only ever touched the KEYS — so a
@@ -68,6 +75,14 @@ export interface ActionResponse {
  * file named above, which is the only side that CAN do this properly: a backend
  * test cannot import a frontend module without putting a file outside its
  * `rootDir` into the program. See the note left in its place.
+ *
+ * ONE COST OF THE WIDTH, STATED: the annotation below is
+ * `Readonly<Record<string, number>>` rather than the literal-keyed type `as
+ * const` would infer, because the inverse sweep has to index the table with a
+ * `string`. The price is that a MISSPELLED KEY COMPILES: `PRECHECK_FALED: 422`
+ * is not a type error here. It is caught at runtime instead, by the contract
+ * test's key comparison and by the slack test, and that trade is deliberate —
+ * but it is a trade, not a free lunch.
  */
 export const ACTION_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
   VALIDATION: 400,
@@ -103,9 +118,10 @@ export const ACTION_CODE_STATUS: Readonly<Record<string, number>> = Object.freez
  * wins.
  *
  * Deriving it as "first declared wins" was considered and rejected: it silently
- * changes the canonical code for 409, 422 and 503 depending on where a future
- * entry is inserted in the table above, with no compile error and no test
- * failure. A stated choice can at least be read.
+ * changes the canonical code for 409 and 503 (422 is already covered by a
+ * spot-check in the test) depending on where a future entry is inserted in the
+ * table above, with no compile error and no test failure. A stated choice can at
+ * least be read.
  *
  * `action-result.test.ts` holds the invariant that keeps the two tables honest,
  * and it is the only thing that does: for EVERY status this table has a
@@ -152,8 +168,14 @@ export function canonicalCodeForStatus(httpStatus: number): string | undefined {
  * for a code the server does not emit is a dead branch wearing the costume of a
  * contract — and `action-result.contract.test.ts` holds every member of it to
  * the server's real taxonomy.
+ *
+ * `ReadonlySet<string>` IS the whole guard, and deliberately so: `Object.freeze`
+ * on a `Set` freezes the wrapper and not the contents (`add` still works), so a
+ * freeze here would look like a lock and be nothing of the kind. The type stops
+ * a caller compiling; nothing at runtime stops one, because nothing at runtime
+ * mutates it.
  */
-export const WARNING_ACTION_CODES: ReadonlySet<string> = Object.freeze(new Set([
+export const WARNING_ACTION_CODES: ReadonlySet<string> = new Set([
   // A task already exists for this finding. Nothing was lost; the operator asked
   // for something that is already queued.
   CREATE_REFUSAL_DUPLICATE,
@@ -163,7 +185,7 @@ export const WARNING_ACTION_CODES: ReadonlySet<string> = Object.freeze(new Set([
   // A precondition did not hold, so nothing was attempted.
   'PRECHECK_FAILED',
   'NOT_APPLICABLE',
-]));
+]);
 
 function asRecord(body: unknown): Record<string, unknown> | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
@@ -249,7 +271,8 @@ export function actionResultFromError(error: unknown, code = 'INTERNAL'): Action
 
 /**
  * True for a code this console classifies — the KEYS of `ACTION_CODE_STATUS`,
- * which is the same object the export names, so the two can never disagree.
+ * which is the very table this function reads and the export names, so the two
+ * cannot disagree.
  *
  * Wording matters here: it used to read "The codes a server emits", which is a
  * cross-boundary claim, and the only test behind it asked this very function,
