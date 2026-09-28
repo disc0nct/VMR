@@ -4115,6 +4115,65 @@ func privateRunDir(base string, traversable bool) (string, error) {
 	return dir, nil
 }
 
+// privateStagingDir is THE staging directory for a DOWNLOADED payload that a
+// privileged consumer will later execute or install: the trivy tarball
+// extracted into /usr/local/bin, the osquery .deb handed to dpkg, the mirrored
+// MSI handed to msiexec, the offline bundle handed to dpkg/rpm/pacman/apk.
+//
+// It is the same hardened helper the signed-script path already used, and it
+// is named separately for one reason: those four sites are exactly where the
+// rule was written once and then not repeated. AG-011's evidence block names
+// only the script paths, so the four privileged DOWNLOAD paths kept writing to
+// a predictable os.TempDir() name while a private-directory helper sat unused
+// a few hundred lines away. Every privileged staging site now goes through one
+// named function.
+//
+// Why a DIRECTORY and not createPrivateScriptFile's O_EXCL create: the payload
+// is not a Go string, and at two of the four sites the process doing the
+// writing is an external binary (wget), which truncates and rewrites whatever
+// it is pointed at. The agent cannot impose O_EXCL on another process's create,
+// and a 0700 unpredictable parent is the only control that covers a file the
+// agent does not write itself. O_EXCL is therefore the wrong tool here, not a
+// simpler one - and at the two downloader sites it would actively break the
+// write, because downloadFileHashedWithClient renames its own .tmp onto the
+// destination and refuses to overwrite a pre-created name.
+//
+// traversable is always FALSE here: unlike the privilege-drop script path, the
+// consumer of a staged download runs as the SAME privileged identity that
+// staged it, so there is never a second uid that has to path into the
+// directory. Centralising the decision is the point - a call site cannot
+// accidentally pick the 0755 mode.
+//
+// base is the parent only; the returned directory is fresh and random per
+// call. The caller owns its lifetime and must remove it on every exit path.
+func privateStagingDir(base string) (string, error) {
+	dir, err := privateRunDir(base, false)
+	if err != nil {
+		return "", fmt.Errorf("private staging dir: %w", err)
+	}
+	return dir, nil
+}
+
+// privateStagedPath builds the path of ONE file inside a private staging
+// directory and refuses anything that would let the file escape it. The name
+// may be deterministic (a digest prefix makes a post-mortem greppable); the
+// DIRECTORY is the unpredictable, 0700 boundary, and a predictable name inside
+// it is not reachable by anyone who has not already entered the directory.
+//
+// dir is a REQUIRED parameter rather than an optional base so that a call site
+// cannot silently fall back to os.TempDir(): the defect being fixed is a
+// staging path written without a private parent, and a defaulted argument is
+// exactly how that comes back.
+func privateStagedPath(dir, name string) (string, error) {
+	if dir == "" {
+		return "", errors.New("private staging refused: no staging directory (a shared-temp path is not staging)")
+	}
+	if name == "" || name != filepath.Base(name) || name == "." || name == ".." {
+		return "", fmt.Errorf("private staging refused: file name %q must be a plain name", name)
+	}
+	return filepath.Join(dir, name), nil
+}
+
 // createPrivateScriptFile writes body to dir/name with NO-FOLLOW, EXCLUSIVE
 // semantics and returns the path.
 //
@@ -5197,9 +5256,13 @@ func validateOfflinePkgParams(params map[string]interface{}) (pkg, kind, sha, ur
 	return pkg, kind, sha, url, targetVersion, nil
 }
 
-// offlineStagedPath returns the temp download path for a sha-pinned file.
+// offlineStagedFileName is the FILE name for a sha-pinned offline bundle INSIDE
+// a private staging directory. The digest prefix is kept on purpose: the
+// directory is the unpredictable 0700 boundary, and a deterministic name inside
+// it is not reachable by a local user who has not already entered the
+// directory. Keeping the digest makes a post-mortem staging path identifiable.
 // Pure helper so it is unit-testable.
-func offlineStagedPath(sha, kind string) string {
+func offlineStagedFileName(sha, kind string) string {
 	ext := ".deb"
 	switch kind {
 	case "rpm":
@@ -5213,7 +5276,19 @@ func offlineStagedPath(sha, kind string) string {
 	if len(short) > 16 {
 		short = short[:16]
 	}
-	return filepath.Join(os.TempDir(), "vmr-offline-"+short+ext)
+	return "vmr-offline-" + short + ext
+}
+
+// offlineStagedPath returns the download path for a sha-pinned file INSIDE the
+// given private staging directory. dir is REQUIRED: the previous form derived
+// the path from os.TempDir() and the digest, so the path was a pure function of
+// a server-supplied digest - predictable with no race at all, which is a
+// stronger version of the AG-011 defect than the script path it was fixed
+// beside. Nothing depended on that determinism (no manifest, cache key or
+// signed name references this file; only this function and its own tests did),
+// so removing it costs nothing. Pure helper so it is unit-testable.
+func offlineStagedPath(dir, sha, kind string) (string, error) {
+	return privateStagedPath(dir, offlineStagedFileName(sha, kind))
 }
 
 // offlineShaMismatchMsg mirrors the msi sha-mismatch wording for the
@@ -5224,9 +5299,9 @@ func offlineShaMismatchMsg(want, got string) string {
 
 // offlineInstallCmd builds the single-shot install binary+argv for the
 // file-based kinds (arch/apk). deb/rpm keep their multi-step sequences
-// inline in handleOfflinePkgInstall. Pure helper so command shape is
-// unit-testable without shelling out. staged is a sha-derived temp path
-// (hex + fixed extension), pkg was safeShellToken-gated in
+// inline in installOfflineStagedPackage. Pure helper so command shape is
+// unit-testable without shelling out. staged is a plain file name inside a
+// private staging directory, pkg was safeShellToken-gated in
 // validateOfflinePkgParams; both travel as argv, never through a shell.
 func offlineInstallCmd(kind, staged string) (bin string, args []string) {
 	switch kind {
@@ -5303,13 +5378,92 @@ func serverURLPort(u *url.URL) string {
 	return "80"
 }
 
+// offlineStageEnv is the seam for the offline-install staging path. It exists
+// so the ONE claim worth proving about this site - that the file the
+// privileged package manager reads lives in an unpredictable 0700 directory
+// nobody else can pre-create - is observable on a host with no dpkg, no rpm and
+// no network. The seam injects the DOWNLOADER and the INSTALLER; the staging
+// directory, the staging path, the digest check and the ordering all stay in
+// production code.
+//
+// Nothing here is a global and nothing is read from the environment, so the
+// production path is the zero value: os.TempDir() as the parent, the real
+// pinned download, the real package manager.
+type offlineStageEnv struct {
+	// TempBase is the parent of the private staging directory; os.TempDir()
+	// when empty. Only the parent is shared.
+	TempBase string
+	// Download fetches url to dst and returns the sha256 of the bytes written.
+	Download func(cfg Config, dst, url string) (string, error)
+	// Install runs the privileged package manager against a staged file.
+	Install func(cfg Config, kind, staged string) (string, int)
+}
+
+// installOfflineStagedPackage runs the real package-manager sequence for the
+// staged bundle. It is the production Install, extracted so the staging path
+// above it can be tested without a Debian, RPM, Arch or Alpine host.
+func installOfflineStagedPackage(cfg Config, kind, staged string) (string, int) {
+	if kind == "deb" {
+		dOut, dCode := runCmd(30*time.Minute, "dpkg", "-i", staged)
+		fOut, fCode := runCmd(15*time.Minute, "sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get install -f -y")
+		combined := dOut + "\n--- apt-get install -f ---\n" + fOut
+		instCode := dCode
+		if fCode != 0 && dCode == 0 {
+			instCode = fCode
+		}
+		if dCode != 0 && fCode == 0 {
+			instCode = 0
+		}
+		return combined, instCode
+	}
+	if kind == "arch" || kind == "apk" {
+		// File-based kinds: staged bundle via the native manager as argv
+		// (never through a shell; pkg was safeShellToken-gated above and
+		// staged is a plain name inside a private directory).
+		if bin, args := offlineInstallCmd(kind, staged); bin != "" {
+			return runCmd(30*time.Minute, bin, args...)
+		}
+		return fmt.Sprintf("offline_pkg_install: unknown kind %q", kind), 1
+	}
+	rOut, rCode := runCmd(30*time.Minute, "rpm", "-U", staged)
+	combined := rOut
+	instCode := rCode
+	// Dependency fix: install the same file through the available
+	// repo-aware manager so missing deps resolve (best-effort).
+	fixOut := ""
+	fixCode := 0
+	fixed := false
+	if _, err := exec.LookPath("dnf"); err == nil {
+		fixOut, fixCode = runCmd(30*time.Minute, "dnf", "-y", "install", staged)
+		fixed = true
+	} else if _, err := exec.LookPath("yum"); err == nil {
+		fixOut, fixCode = runCmd(30*time.Minute, "yum", "-y", "install", staged)
+		fixed = true
+	} else if _, err := exec.LookPath("zypper"); err == nil {
+		fixOut, fixCode = runCmd(30*time.Minute, "zypper", "--non-interactive", "install", staged)
+		fixed = true
+	}
+	if fixed {
+		combined = combined + "\n--- manager dep fix ---\n" + fixOut
+		if rCode == 0 || fixCode == 0 {
+			instCode = 0
+		} else {
+			instCode = fixCode
+		}
+	}
+	return combined, instCode
+}
+
 func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string, int) {
+	return handleOfflinePkgInstallWithEnv(cfg, params, offlineStageEnv{})
+}
+
+func handleOfflinePkgInstallWithEnv(cfg Config, params map[string]interface{}, env offlineStageEnv) (string, int) {
 	pkg, kind, sha, url, targetVersion, verr := validateOfflinePkgParams(params)
 	if verr != nil {
 		log.Printf("offline_pkg_install refused: %v", verr)
 		return verr.Error(), 1
 	}
-	staged := offlineStagedPath(sha, kind)
 	// Bundle URL is always the VMR server itself: fetch through the pinned
 	// mirror client (private CA pin + mTLS + fingerprint via
 	// buildTransport, same as posture sync / manager mirror provisioning).
@@ -5324,9 +5478,37 @@ func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string,
 		log.Print(msg)
 		return msg, 1
 	}
-	var got string
-	var derr error
-	got, derr = downloadFileHashedPinned(cfg, staged, url, offlineMaxDownloadBytes)
+	download := env.Download
+	if download == nil {
+		download = func(cfg Config, dst, url string) (string, error) {
+			return downloadFileHashedPinned(cfg, dst, url, offlineMaxDownloadBytes)
+		}
+	}
+	install := env.Install
+	if install == nil {
+		install = installOfflineStagedPackage
+	}
+	// PRIVATE staging. The old path was
+	// os.TempDir()/vmr-offline-<sha[:16]><ext>: a PURE FUNCTION of a
+	// server-supplied digest, in a shared directory, as root. No race to win -
+	// the name was knowable in advance - and the file a root package manager
+	// then installed from it. A fresh unpredictable 0700 directory is the
+	// whole fix; the name inside it keeps the digest so a staging path in a log
+	// still identifies its artifact.
+	dir, derr := privateStagingDir(env.TempBase)
+	if derr != nil {
+		log.Printf("offline_pkg_install refused: %v", derr)
+		return derr.Error(), 1
+	}
+	// The whole directory goes, on every exit path, including the refusals
+	// below. A staged bundle is evidence the server already holds.
+	defer os.RemoveAll(dir)
+	staged, perr := offlineStagedPath(dir, sha, kind)
+	if perr != nil {
+		log.Printf("offline_pkg_install refused: %v", perr)
+		return perr.Error(), 1
+	}
+	got, derr := download(cfg, staged, url)
 	if derr != nil {
 		os.Remove(staged)
 		return fmt.Sprintf("offline_pkg_install download failed: %v", derr), 1
@@ -5337,56 +5519,7 @@ func handleOfflinePkgInstall(cfg Config, params map[string]interface{}) (string,
 		log.Printf("offline_pkg_install refused: %s", msg)
 		return msg, 1
 	}
-	var combined string
-	var instCode int
-	if kind == "deb" {
-		dOut, dCode := runCmd(30*time.Minute, "dpkg", "-i", staged)
-		fOut, fCode := runCmd(15*time.Minute, "sh", "-c", "DEBIAN_FRONTEND=noninteractive apt-get install -f -y")
-		combined = dOut + "\n--- apt-get install -f ---\n" + fOut
-		instCode = dCode
-		if fCode != 0 && dCode == 0 {
-			instCode = fCode
-		}
-		if dCode != 0 && fCode == 0 {
-			instCode = 0
-		}
-	} else if kind == "arch" || kind == "apk" {
-		// File-based kinds: staged bundle via the native manager as argv
-		// (never through a shell; pkg was safeShellToken-gated above and
-		// staged is sha-derived hex + fixed extension).
-		if bin, args := offlineInstallCmd(kind, staged); bin != "" {
-			combined, instCode = runCmd(30*time.Minute, bin, args...)
-		} else {
-			return fmt.Sprintf("offline_pkg_install: unknown kind %q", kind), 1
-		}
-	} else {
-		rOut, rCode := runCmd(30*time.Minute, "rpm", "-U", staged)
-		combined = rOut
-		instCode = rCode
-		// Dependency fix: install the same file through the available
-		// repo-aware manager so missing deps resolve (best-effort).
-		fixOut := ""
-		fixCode := 0
-		fixed := false
-		if _, err := exec.LookPath("dnf"); err == nil {
-			fixOut, fixCode = runCmd(30*time.Minute, "dnf", "-y", "install", staged)
-			fixed = true
-		} else if _, err := exec.LookPath("yum"); err == nil {
-			fixOut, fixCode = runCmd(30*time.Minute, "yum", "-y", "install", staged)
-			fixed = true
-		} else if _, err := exec.LookPath("zypper"); err == nil {
-			fixOut, fixCode = runCmd(30*time.Minute, "zypper", "--non-interactive", "install", staged)
-			fixed = true
-		}
-		if fixed {
-			combined = combined + "\n--- manager dep fix ---\n" + fixOut
-			if rCode == 0 || fixCode == 0 {
-				instCode = 0
-			} else {
-				instCode = fixCode
-			}
-		}
-	}
+	combined, instCode := install(cfg, kind, staged)
 	if instCode != 0 {
 		os.Remove(staged)
 		return combined + fmt.Sprintf("\noffline_pkg_install: %s install failed", pkg), instCode
@@ -7488,27 +7621,166 @@ func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 
 	// ONE direct-argv executor for every install step on this host. It applies
 	// the privilege prefix and the timeout, and it NEVER builds a command
-	// string: `run` below splits an existing string into argv, which is argv
-	// construction, so a step that ASSUMES a shell ships its operators as
-	// literal arguments to the package manager (AG-026).
+	// string. The old `run` helper split a hand-written string with
+	// strings.Fields, which is argv construction by accident: a step that
+	// ASSUMED a shell shipped its operators as literal arguments to the package
+	// manager (AG-026). Every step below is an explicit debToolStep now.
 	execStep := linuxArgvRunner(isRoot, hasSudo)
-	run := func(cmdStr string, timeout time.Duration) bool {
-		fields := strings.Fields(cmdStr)
-		if len(fields) == 0 {
-			return false
-		}
-		if err := execStep(fields[0], fields[1:], timeout); err != nil {
-			log.Printf("ensureTools: %v", err)
-			return false
-		}
-		return true
-	}
 
 	if hasApt {
-		log.Printf("ensureTools: apt detected, installing trivy/osquery...")
-
+		trivyFound, osqueryFound = ensureAptToolsWith(trivyFound, osqueryFound, aptToolEnv{Run: execStep})
+	} else if hasDnf || hasYum {
+		mgr := redHatManager(hasDnf, hasYum)
+		log.Printf("ensureTools: %s detected, installing trivy/osquery...", mgr)
 		if !trivyFound {
-			log.Printf("ensureTools: installing trivy from GitHub Releases (primary source)...")
+			// AG-026: TWO separate argv steps, and the scanner is only called
+			// present once the artifact resolves. The old code joined the two
+			// with `&&` into one string and set trivyFound from the exit code.
+			prov, perr := provisionTrivyRedHat(cfg, isRoot, hasSudo)
+			if perr != nil {
+				// The stage is in the typed error, so the log says WHICH step
+				// failed rather than a 200-character tail of package-manager
+				// output. A retryable repository outage and a host that will
+				// never provision this way are different problems.
+				log.Printf("ensureTools: Red Hat trivy provisioning failed, scanner stays absent: %v", perr)
+			} else {
+				log.Printf("ensureTools: trivy installed via %s (%s)", prov.Manager, prov.Binary)
+				trivyFound = true
+			}
+		}
+		if !osqueryFound {
+			if execStep(mgr, []string{"install", "-y", "osquery"}, 600*time.Second) == nil {
+				log.Printf("ensureTools: osquery installed via %s", mgr)
+				osqueryFound = true
+			}
+		}
+	}
+
+	log.Printf("Tool check complete: trivy=%v, osquery=%v.", trivyFound, osqueryFound)
+}
+
+// --- Debian-family tool provisioning (AG-011's fourth corner) --------------
+//
+// This is the one remaining privileged-download path with no private staging
+// directory, and it is the mirror image of the audit-deletes finding: the
+// AG-011 fix hardened the script path and left the download path alone.
+//
+// The old code, for both tools, was a literal shared-temp name and a pair of
+// steps:
+//
+//	wget -qO /tmp/trivy.tar.gz <url>   ;  tar -C /usr/local/bin -xzf /tmp/trivy.tar.gz trivy
+//	wget -qO /tmp/osquery.deb   <url>  ;  dpkg -i /tmp/osquery.deb
+//
+// wget TRUNCATES AND REWRITES the file it is pointed at, and /tmp is a shared
+// world-writable directory, so the name is both fixed and re-creatable: a local
+// user who wins the window between the fetch step and the extract/install step
+// substitutes the archive whose contents a root agent then unpacks into
+// /usr/local/bin. That is a race to win, NOT a demonstrated local privilege
+// escalation, and this fix does not claim to have demonstrated one. What is
+// certain is the design defect: a privileged consumer reads a file from a
+// shared, world-known path.
+//
+// The fix is a fresh unpredictable 0700 directory per installation attempt
+// (privateStagingDir, the same helper the signed-script path uses), with the
+// fetch writing into it and the consumer reading from that same private path.
+
+// debToolStep is ONE argv call in a privileged Debian-family provisioning
+// sequence, with its own budget. Steps are recorded rather than assembled into
+// a command string so that the exact PATH the privileged consumer reads is
+// observable on a host with no Debian, no wget, no network and no root.
+type debToolStep struct {
+	Name    string
+	Args    []string
+	Timeout time.Duration
+}
+
+// runDebToolSteps runs the steps in order and stops at the first failure. The
+// order is the contract: a consumer step is only reached when the fetch that
+// produced its input succeeded, so a failed download can never be followed by
+// an install of whatever happens to be at the path.
+func runDebToolSteps(execStep func(name string, args []string, timeout time.Duration) error, steps []debToolStep) error {
+	for i, s := range steps {
+		if err := execStep(s.Name, s.Args, s.Timeout); err != nil {
+			return fmt.Errorf("step %d (%s): %w", i+1, s.Name, err)
+		}
+	}
+	return nil
+}
+
+// trivyStagedFileName / osqueryStagedFileName are the names staged inside the
+// private directory. They are constants, not inputs, and a constant name inside
+// an unpredictable 0700 directory is not reachable by another local user.
+const (
+	trivyStagedFileName   = "trivy.tar.gz"
+	osqueryStagedFileName = "osquery.deb"
+)
+
+// trivyReleaseSteps builds the three argv calls that install the upstream
+// scanner: fetch the tarball INTO the private staging directory, extract the
+// binary from THAT same path, then make it executable. Pure so the argv and
+// the staging path are testable without a Debian host.
+func trivyReleaseSteps(dir, url string) ([]debToolStep, error) {
+	tarball, err := privateStagedPath(dir, trivyStagedFileName)
+	if err != nil {
+		return nil, err
+	}
+	return []debToolStep{
+		{Name: "wget", Args: []string{"-qO", tarball, url}, Timeout: 300 * time.Second},
+		{Name: "tar", Args: []string{"-C", "/usr/local/bin", "-xzf", tarball, "trivy"}, Timeout: 60 * time.Second},
+		{Name: "chmod", Args: []string{"+x", "/usr/local/bin/trivy"}, Timeout: 5 * time.Second},
+	}, nil
+}
+
+// osqueryDirectDebSteps builds the fallback sequence for a host where
+// `apt-get install -y osquery` did not work: fetch the .deb into the private
+// staging directory, install it, then let the manager resolve dependencies.
+// Pure so the argv and the staging path are testable without a Debian host.
+func osqueryDirectDebSteps(dir, url string) ([]debToolStep, error) {
+	deb, err := privateStagedPath(dir, osqueryStagedFileName)
+	if err != nil {
+		return nil, err
+	}
+	return []debToolStep{
+		{Name: "wget", Args: []string{"-qO", deb, url}, Timeout: 300 * time.Second},
+		{Name: "dpkg", Args: []string{"-i", deb}, Timeout: 120 * time.Second},
+		{Name: "apt-get", Args: []string{"install", "-y", "-f"}, Timeout: 120 * time.Second},
+	}, nil
+}
+
+// aptToolEnv is the seam for the Debian-family provisioning path. Run is the
+// same executor linuxArgvRunner builds in production; TempBase is the parent
+// of the private staging directory (os.TempDir() when empty). Nothing is
+// global and nothing is read from the environment, so Run is the only field
+// production has to supply.
+type aptToolEnv struct {
+	TempBase string
+	Run      func(name string, args []string, timeout time.Duration) error
+}
+
+// ensureAptToolsWith provisions the scanner and the query tool on an apt host
+// and reports the capability result. It is the whole hasApt branch of
+// ensureToolsLinux, extracted so the staging contract is observable on a
+// Windows test box: the branch used to be unreachable there because
+// exec.LookPath("apt-get") is false.
+//
+// The staging directory is created per INSTALLATION ATTEMPT and removed on
+// every exit path, so a failed attempt leaves nothing for the next one to
+// collide with and nothing readable on the host afterwards.
+func ensureAptToolsWith(trivyFound, osqueryFound bool, env aptToolEnv) (bool, bool) {
+	log.Printf("ensureTools: apt detected, installing trivy/osquery...")
+
+	// A nil executor is a programming error, not a fallback: silently skipping
+	// every step would report the same log line this function always prints
+	// while provisioning nothing. msiStageEnv and offlineStageEnv default their
+	// injected fields instead; the asymmetry is deliberate, because here a
+	// "provisioned" log line with no steps run is the AG-031 shape.
+	if env.Run == nil {
+		log.Printf("ensureTools: apt provisioning skipped - no executor was supplied")
+		return trivyFound, osqueryFound
+	}
+
+	if !trivyFound {
+		log.Printf("ensureTools: installing trivy from GitHub Releases (primary source)...")
 			// https://github.com/aquasecurity/trivy/releases
 			archStr := "64bit"
 			if runtime.GOARCH == "arm64" {
@@ -7545,11 +7817,7 @@ func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 			}
 			// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
 			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Linux-%s.tar.gz", trivyVer, trivyVer, archStr)
-			log.Printf("Downloading trivy from the public source (server mirror had none)...")
-			dlCmd := fmt.Sprintf("wget -qO /tmp/trivy.tar.gz %s", dlURL)
-			extractCmd := "tar -C /usr/local/bin -xzf /tmp/trivy.tar.gz trivy"
-			chmodCmd := "chmod +x /usr/local/bin/trivy"
-			if run(dlCmd, 300*time.Second) && run(extractCmd, 60*time.Second) && run(chmodCmd, 5*time.Second) {
+			if installTrivyFromReleaseWith(env, dlURL) {
 				log.Printf("ensureTools: trivy installed via GitHub Releases v%s", trivyVer)
 				trivyFound = true
 			} else {
@@ -7559,7 +7827,7 @@ func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 
 		if !osqueryFound {
 			log.Printf("ensureTools: installing osquery...")
-			if run("apt-get install -y osquery", 300*time.Second) {
+			if env.Run("apt-get", []string{"install", "-y", "osquery"}, 300*time.Second) == nil {
 				log.Printf("ensureTools: osquery installed via apt")
 				osqueryFound = true
 			} else {
@@ -7568,44 +7836,72 @@ func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 				if runtime.GOARCH == "arm64" {
 					archStr = "arm64"
 				}
-				dlCmd := fmt.Sprintf("wget -qO /tmp/osquery.deb https://pkg.osquery.io/deb/osquery_5.12.1-1.linux_%s.deb", archStr)
-				dpkgCmd := "dpkg -i /tmp/osquery.deb"
-				fixCmd := "apt-get install -y -f"
-				if run(dlCmd, 300*time.Second) && run(dpkgCmd, 120*time.Second) && run(fixCmd, 120*time.Second) {
+				dlURL := fmt.Sprintf("https://pkg.osquery.io/deb/osquery_5.12.1-1.linux_%s.deb", archStr)
+				if installOsqueryFromDirectDebWith(env, dlURL) {
 					log.Printf("ensureTools: osquery installed via direct .deb")
 					osqueryFound = true
+				} else {
+					log.Printf("ensureTools: osquery direct .deb install failed")
 				}
 			}
 		}
+	return trivyFound, osqueryFound
+}
 
-	} else if hasDnf || hasYum {
-		mgr := redHatManager(hasDnf, hasYum)
-		log.Printf("ensureTools: %s detected, installing trivy/osquery...", mgr)
-		if !trivyFound {
-			// AG-026: TWO separate argv steps, and the scanner is only called
-			// present once the artifact resolves. The old code joined the two
-			// with `&&` into one string and set trivyFound from the exit code.
-			prov, perr := provisionTrivyRedHat(cfg, isRoot, hasSudo)
-			if perr != nil {
-				// The stage is in the typed error, so the log says WHICH step
-				// failed rather than a 200-character tail of package-manager
-				// output. A retryable repository outage and a host that will
-				// never provision this way are different problems.
-				log.Printf("ensureTools: Red Hat trivy provisioning failed, scanner stays absent: %v", perr)
-			} else {
-				log.Printf("ensureTools: trivy installed via %s (%s)", prov.Manager, prov.Binary)
-				trivyFound = true
-			}
-		}
-		if !osqueryFound {
-			if run(mgr+" install -y osquery", 600*time.Second) {
-				log.Printf("ensureTools: osquery installed via %s", mgr)
-				osqueryFound = true
-			}
-		}
+// installTrivyFromReleaseWith is privileged staging SITE 1 of 4: fetch the
+// upstream scanner tarball into a private per-attempt directory and extract the
+// binary from THAT path into /usr/local/bin.
+//
+// The directory is created here rather than passed in, deliberately: if the
+// caller chose the directory the "the site stages privately" claim would be
+// unfalsifiable from a test, because a planner handed any directory at all
+// always produces a path inside it. Creating it here is what makes the staging
+// observable, and it is the reason env carries TempBase instead of a directory.
+//
+// The directory is removed on EVERY exit path, including a failed fetch: a
+// half-written tarball nobody else can read is still a file the next attempt
+// has to reason about, and this agent re-runs provisioning on every boot.
+func installTrivyFromReleaseWith(env aptToolEnv, dlURL string) bool {
+	if env.Run == nil {
+		log.Printf("ensureTools: trivy install skipped - no executor was supplied")
+		return false
 	}
+	log.Printf("Downloading trivy from the public source (server mirror had none)...")
+	dir, derr := privateStagingDir(env.TempBase)
+	if derr != nil {
+		log.Printf("ensureTools: trivy private staging refused: %v", derr)
+		return false
+	}
+	defer os.RemoveAll(dir)
+	steps, serr := trivyReleaseSteps(dir, dlURL)
+	if serr != nil {
+		log.Printf("ensureTools: trivy staging refused: %v", serr)
+		return false
+	}
+	return runDebToolSteps(env.Run, steps) == nil
+}
 
-	log.Printf("Tool check complete: trivy=%v, osquery=%v.", trivyFound, osqueryFound)
+// installOsqueryFromDirectDebWith is privileged staging SITE 2 of 4: fetch the
+// .deb into a private per-attempt directory and install it from there, then let
+// the manager resolve dependencies. Same contract as site 1 - the directory is
+// created here, and removed on every exit path.
+func installOsqueryFromDirectDebWith(env aptToolEnv, dlURL string) bool {
+	if env.Run == nil {
+		log.Printf("ensureTools: osquery install skipped - no executor was supplied")
+		return false
+	}
+	dir, derr := privateStagingDir(env.TempBase)
+	if derr != nil {
+		log.Printf("ensureTools: osquery private staging refused: %v", derr)
+		return false
+	}
+	defer os.RemoveAll(dir)
+	steps, serr := osqueryDirectDebSteps(dir, dlURL)
+	if serr != nil {
+		log.Printf("ensureTools: osquery staging refused: %v", serr)
+		return false
+	}
+	return runDebToolSteps(env.Run, steps) == nil
 }
 
 // --- Red Hat (dnf/yum) scanner provisioning ------------------------------
