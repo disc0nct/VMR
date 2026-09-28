@@ -472,37 +472,33 @@ describe('fix44 pg-parity extended', () => {
 // ---------------------------------------------------------------------------
 // MOVED FROM hardening-campaign.test.ts — describe 'fix45 e2e gate'.
 //
-// DISPOSITION: **NOTHING TO PIN. Vacuous, and the belief it licenses is
-// actively wrong.** Full statement in the file header; the short form:
+// DISPOSITION: **SUPERSEDED BY A BEHAVIOURAL TWIN. This grep is not the lock, and
+// it never was.** Full statement in the file header; the short form:
 //
-//   * The gate is real: `tests/e2e/t01-t10.e2e.test.ts:180` asserts
-//     `isDbAvailable()` is `true` in `beforeAll`, and the dedicated
-//     `t01-t10` job in `.github/workflows/ci.yml` runs the file and fails the
-//     build on a non-zero exit.
-//   * NOTHING locks that gate. This grep was the only thing in the repository
-//     that ever read the line, and a substring cannot distinguish an assertion
-//     that fails from a tautology that reads identically. The demonstration
-//     recorded with this lane neutralises the gate to
-//     `expect(await isDbAvailable() ? true : true, ...).toBe(true)` — a
-//     tautology that cannot fail, with the matched substring byte-for-byte
-//     intact — and this test stays green.
-//   * The suite is deliberately dual-path (memory fallback at
-//     t01-t10.e2e.test.ts:43-:88). That is WHY the gate exists: the fallback
-//     "masks divergence", as the gate's own message says. Remove the gate and
-//     the mandatory 10/10 gate reports 10/10 against in-memory state on any
-//     lane whose provisioning failed.
-//   * It would not even be caught in CI, because the job provisions the
-//     database first, so `isDbAvailable()` is `true` whether or not the gate
-//     exists.
+//   * The gate is real: `tests/e2e/t01-t10.e2e.test.ts` asserts
+//     `isDbAvailable()` is `true` in `beforeAll`, and the dedicated `t01-t10`
+//     job in `.github/workflows/ci.yml` runs the file and fails the build on a
+//     non-zero exit.
+//   * This grep cannot tell that from a tautology that reads identically. The
+//     demonstration recorded with the original lane neutralised the gate to
+//     `expect(await isDbAvailable() ? true : true, ...).toBe(true)` — with the
+//     matched substring byte-for-byte intact — and this test stayed green.
+//   * It is ALSO NOT SUFFICIENT, which is a different and worse problem, and the
+//     reason the twin below had to be behavioural. `isDbAvailable()` is a
+//     CONNECTIVITY probe: sqlite CREATES the file it opens and `SELECT 1` does
+//     not need a table, so it answers `true` for a connected database with no
+//     schema. Measured three ways, and all three reported 10/10 green. The gate
+//     could not fire from the environment.
+//   * THE TWIN IS `tests/e2e-gate-locked.test.ts`. It RUNS the t01-t10 file in
+//     a child process against an unprovisioned lane database and requires a
+//     non-zero exit whose output names the refusal (`E2E_GATE_DB_REFUSED`), with
+//     a positive control in the same file that requires the same command to
+//     report 10 passed on a provisioned database. That is a process contract, the
+//     same shape as `backend/e2e-test.contract.test.ps1` uses for the live smoke.
 //
-// A REAL LOCK IS POSSIBLE and does not exist: a vitest-level meta test that
-// RUNS the t01-t10 file with no database configured and requires a non-zero
-// exit and the gate's message — a behavioural test of a process contract, the
-// same shape as `backend/e2e-test.contract.test.ps1` already uses for the
-// PowerShell smoke. Not written by this lane; recorded as absent.
-//
-// Read this if you are here to decide whether the 10/10 e2e gate is guarded.
-// It is exercised. It is not guarded.
+// WHAT WOULD MAKE THIS FILE WRONG AGAIN: if the twin were deleted, this grep
+// would be the only thing left, and it would be reporting a lock it does not
+// provide. That is why the manifest row below now names the twin.
 // ---------------------------------------------------------------------------
 describe('fix45 e2e gate', () => {
   it('t01-t10 asserts isDbAvailable true at gate', () => {
@@ -510,7 +506,7 @@ describe('fix45 e2e gate', () => {
     // POSITIVE CONTROL: the subject loaded, and it is the T01-T10 suite. This
     // is the strongest control available for this case and it is still not
     // enough — see the header. It catches a renamed or emptied file; it does
-    // not catch a gate that no longer fails.
+    // not catch a gate that no longer fails, which is what the twin is for.
     expect(t, 'tests/e2e/t01-t10.e2e.test.ts did not load, or is no longer the T01-T10 suite').toContain('T01-T10 E2E');
     expect(t).toMatch(/isDbAvailable\(\).*toBe\(true\)/);
   });
@@ -534,7 +530,7 @@ describe('hardening-guard.static: the seven moved greps and their dispositions',
     { subject: './lifecycle-sync.ts', twin: 'lib/msrc-oracle.test.ts (status only)', verdict: 'PARTIAL TWIN — 1 of 3 clauses cannot fail' },
     { subject: '../../tests/setup-index-stamp.ts', twin: 'none written', verdict: 'NOTHING TO PIN — pins empty branches' },
     { subject: './pg-parity.test.ts', twin: 'itself, at :111 and :134', verdict: 'NOTHING TO PIN — the guard self-tests; this only points at it' },
-    { subject: '../../tests/e2e/t01-t10.e2e.test.ts', twin: 'none — the 10/10 gate is UNGUARDED', verdict: 'NOTHING TO PIN — licence for a false belief' },
+    { subject: '../../tests/e2e/t01-t10.e2e.test.ts', twin: 'tests/e2e-gate-locked.test.ts + tests/e2e/gate-db.test.ts', verdict: 'BEHAVIOURAL TWIN EXISTS — child-process refusal + positive control; this grep is not the lock' },
   ];
 
   it('every subject is still readable (inventory, not coverage)', () => {
