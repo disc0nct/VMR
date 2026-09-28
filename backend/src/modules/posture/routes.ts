@@ -138,6 +138,40 @@ async function currentCatalogPin(checkId: string): Promise<{ catalogVersion: str
   } catch { return null; }
 }
 
+/** BE-016: the raw resultJson text exactly as the DATABASE holds it. */
+function rawResultJson(row: any): string | null {
+  const raw = row?.resultJson;
+  return typeof raw === 'string' ? raw : raw == null ? null : JSON.stringify(raw);
+}
+
+/**
+ * BE-016: the two-person approval's COMPARE-AND-SET.
+ *
+ * PostureRemediation.resultJson is String on BOTH providers (allowlisted for
+ * unguarded JSON.stringify in src/lib/pg-parity.test.ts), so this is a scalar
+ * and a scalar equality predicate is portable. It is deliberately NOT a
+ * `contains`: that compiles to JSONB containment on postgres and silently
+ * matches nothing, which is the exact trap pg-parity exists to stop.
+ *
+ * The predicate is the value the decision was computed from, plus the status
+ * the transition starts at. A second approver that read the same `proposed` row
+ * and commits first makes this count 0, and a `count: 0` is REPORTED as a 409 -
+ * never absorbed. The previous `update({ where: { id } })` carried no predicate
+ * at all, so the loser overwrote the winner's vote with its own: a two-person
+ * gate whose recorded first approver was whichever write landed last, and whose
+ * quorum could be walked through by two simultaneous presses.
+ *
+ * Returns the committed row, or `null` when the CAS was lost.
+ */
+async function casApprove(tx: any, rem: any, data: Record<string, unknown>): Promise<any | null> {
+  const cas = await tx.postureRemediation.updateMany({
+    where: { id: rem.id, status: 'proposed', resultJson: rawResultJson(rem) },
+    data: data as any,
+  });
+  if (Number(cas?.count ?? 0) !== 1) return null;
+  return tx.postureRemediation.findUnique({ where: { id: rem.id } });
+}
+
 // provenance alike: parsed defensively from paramsJson, null when absent.
 function provenanceOf(row: any): { catalogVersion: string; scriptSha: string } | null {
   return storedCatalogPin(row);
@@ -416,10 +450,8 @@ postureRouter.post('/remediations/:id/approve', asyncHandler(async (req, res) =>
         const staleFirst = await catalogStaleConflict(rem);
         if (staleFirst) return staleFirst;
         const merged = { ...prev, firstApproval: { by: actor, at: new Date().toISOString() } };
-        const updated = await tx.postureRemediation.update({
-          where: { id: rem.id },
-          data: { resultJson: JSON.stringify(merged) },
-        });
+        const updated = await casApprove(tx, rem, { resultJson: JSON.stringify(merged) });
+        if (!updated) return { conflict: 'Another approval landed on this remediation first - reload and approve again', code: 'STATE_RACE' };
         return { remediation: updated, needSecond: true, auditKind: 'first_approval' };
       }
       if (String(first.by) === String(actor)) {
@@ -428,18 +460,14 @@ postureRouter.post('/remediations/:id/approve', asyncHandler(async (req, res) =>
       const staleSecond = await catalogStaleConflict(rem);
       if (staleSecond) return staleSecond;
       const merged = { ...prev, secondApproval: { by: actor, at: new Date().toISOString() } };
-      const updated = await tx.postureRemediation.update({
-        where: { id: rem.id },
-        data: { status: 'approved', approvedBy: actor, resultJson: JSON.stringify(merged) },
-      });
+      const updated = await casApprove(tx, rem, { status: 'approved', approvedBy: actor, resultJson: JSON.stringify(merged) });
+      if (!updated) return { conflict: 'Another approval landed on this remediation first - reload and approve again', code: 'STATE_RACE' };
       return { remediation: updated, auditKind: 'approved' };
     }
     const staleSingle = await catalogStaleConflict(rem);
     if (staleSingle) return staleSingle;
-    const updated = await tx.postureRemediation.update({
-      where: { id: rem.id },
-      data: { status: 'approved', approvedBy: actor },
-    });
+    const updated = await casApprove(tx, rem, { status: 'approved', approvedBy: actor });
+    if (!updated) return { conflict: 'Another approval landed on this remediation first - reload and approve again', code: 'STATE_RACE' };
     return { remediation: updated, auditKind: 'approved' };
   }, (_tx: any, value: any) => {
     // P1 Task 8: the approval and its event are one transaction. An approval
