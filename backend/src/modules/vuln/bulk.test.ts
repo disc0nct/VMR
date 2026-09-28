@@ -2,7 +2,15 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
-import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { prisma } from "../../lib/prisma.js";
+// BE-036: `if (!(await isDbAvailable())) return;` made these two cases report
+// SUCCESS having asserted nothing, and `isDbAvailable()` returns false for two
+// unrelated reasons — a misconfigured run (DATABASE_URL unset) and a transient
+// `database is locked` under contention. One shape cannot be both, and treating
+// a contended probe as "skip" is how a suite goes quietly green on a busy
+// machine. `requireDb()` cannot return a boolean, so there is nothing to skip
+// with.
+import { requireDb } from "../../../tests/require-db.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
@@ -45,7 +53,7 @@ async function cleanup(devId: string, vulnIds: string[]) {
 
 describe("POST /api/v1/findings/bulk (optimized batch triage)", () => {
   it("bulk-dismisses N findings in ONE request with reason; audit chain stays valid", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/bulk.test.ts');
     const made: any[] = [];
     try {
       for (const tag of ["X1", "X2", "X3"]) made.push(await mkFinding(tag));
@@ -71,7 +79,7 @@ describe("POST /api/v1/findings/bulk (optimized batch triage)", () => {
   });
 
   it("bulk-reopens dismissed findings; role guards hold", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/bulk.test.ts');
     const m = await mkFinding("R1");
     try {
       await request(app).post("/api/v1/findings/bulk").set("Authorization", op())

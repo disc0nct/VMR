@@ -7,6 +7,7 @@ import { isAllowedMsuUrl, isDirectMsuFileUrl, buildDispatcher, scrapeCatalogCdnU
 import { msuDir as storeMsuDir } from './msu-store.js';
 import { loadMsuCatalog, saveMsuCatalogAtomic } from '../modules/agent/routes.js';
 import { loadMsuUrlMap, recordMsuUrl, forgetMsuUrl, MsuUrlSource } from './msu-urls.js';
+import { warn } from './errors.js';
 
 // The .msu store root is resolved per call (lib/msu-store.ts) so the
 // VMR_TEST_MSU_ROOT test seam can point a suite at its own mirror without any
@@ -92,6 +93,30 @@ export function sanitizeMsuFilename(kb: string, hint?: string): string {
 //   Revocation is therefore explicitly NOT checked — documented tradeoff for
 //   deterministic air-gap-safe verification. Digest + pinned-chain +
 //   timestamp anchoring is what carries the trust.
+/**
+ * BE-025: the ONE typed way to say "these uploaded bytes are not acceptable".
+ *
+ * The `/msu-upload` route used to classify its catch with
+ * `if (/verif/i.test(String(e.message)))` — a SUBSTRING MATCH against the text
+ * of an unknown exception. That is a verdict derived from a string rather than
+ * from a type, and it is wrong in both directions: an `fs.renameSync` failure
+ * whose path happens to contain "verif" (a mirror directory literally named
+ * `verification-kb`) was answered 422 "signature check failed", and a genuine
+ * verification failure whose wording ever changed fell through to 400 with 500
+ * characters of `execFile` stderr. The class carries the distinction instead,
+ * so the route maps a TYPE to a status and never reads the message to decide.
+ *
+ * The message is deliberately free of absolute paths: it names the BASENAME,
+ * which the operator supplied.
+ */
+export class MsuUploadRejected extends Error {
+  readonly rejected = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'MsuUploadRejected';
+  }
+}
+
 export function verifyMsuSignature(
   file: string,
   opts: { verifier?: string; caFile?: string; timeoutMs?: number } = {}
@@ -103,9 +128,14 @@ export function verifyMsuSignature(
       (err, _stdout, stderr) => {
         if (err) {
           const missing = (err as any)?.code === 'ENOENT';
-          reject(new Error(missing
+          // Bounded, and the verifier's own stderr is NOT forwarded: it echoes
+          // the file it was handed and the CA path, and it is already on the
+          // server's own stderr. The basename is enough for the operator to
+          // know which upload was refused; the full text is logged, not returned.
+          warn('msu/verify', err, 400);
+          reject(new MsuUploadRejected(missing
             ? `MSU verifier unavailable (${verifier} not installed) — refusing to index ${path.basename(file)}`
-            : `Authenticode verification FAILED for ${path.basename(file)}: ${String(stderr || err.message).slice(0, 500)}`));
+            : `Authenticode verification FAILED for ${path.basename(file)}`));
           return;
         }
         resolve();
@@ -207,7 +237,7 @@ export async function ingestMsu(opts: {
   kb: string; tmpFile: string; sha256: string; cleanupTmp?: boolean; filename?: string;
 }): Promise<{ file: string; sha256: string }> {
   const digits = String(opts.kb).replace(/^kb/i, '').replace(/\D/g, '');
-  if (!digits) throw new Error('KB number required');
+  if (!digits) throw new MsuUploadRejected('KB number required');
   try {
     await verifyMsuSignature(opts.tmpFile);
   } catch (e) {

@@ -2,7 +2,13 @@ import { afterEach, describe, it, expect, vi } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
-import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { prisma } from "../../lib/prisma.js";
+// BE-036: these ten cases each began `if (!(await isDbAvailable())) return;`.
+// That made a tenant-isolation guard and two-person-approval guards on
+// remediation — the security-relevant shape of this file — report SUCCESS
+// having asserted nothing, and `isDbAvailable()` returns false both for a
+// misconfigured run and for a transient `database is locked`. `requireDb()`
+// cannot return a boolean, so there is nothing left to skip with.
 import { requireDb } from "../../../tests/require-db.js";
 import { sweepPostureStuck } from "./routes.js";
 import { verifyPostureRemediations } from "./routes.js";
@@ -63,7 +69,7 @@ async function cleanup(devId: string, tenantIds: string[] = []) {
 
 describe("posture tenant isolation (TN2)", () => {
   it("cross-tenant findings/remediations/history/approve are hidden (404) or filtered", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const tA = await mkTenant('pos-a-' + uid());
     const tB = await mkTenant('pos-b-' + uid());
     const devA = await mkDevice(tA.id);
@@ -108,7 +114,7 @@ describe("posture tenant isolation (TN2)", () => {
 
 describe("posture reject from dispatched", () => {
   it("rejects a dispatched remediation with a reason", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-rj-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -129,7 +135,7 @@ describe("posture reject from dispatched", () => {
 
 describe("sweepPostureStuck()", () => {
   it("re-arms stale dispatched, exhausts at 5 attempts, expires stale requests", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-sw-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -299,7 +305,7 @@ describe("sweepPostureStuck keyset cursor (WK-015)", () => {
 
 describe("posture findings pagination", () => {
   it("returns {total, page, pageSize} and slices the findings array", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-pg-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -321,7 +327,7 @@ describe("posture findings pagination", () => {
 
 describe("posture device history", () => {
   it("lists latest audits with summary fields; foreign tenant gets 404", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const tA = await mkTenant('pos-h-a-' + uid());
     const tB = await mkTenant('pos-h-b-' + uid());
     const dev = await mkDevice(tA.id);
@@ -345,7 +351,7 @@ describe("posture device history", () => {
 
 describe("posture two-person approval", () => {
   it("first approve pends, same-actor second 409s, different actor completes; setting reset after", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-2p-' + uid());
     const dev = await mkDevice(t.id);
     let hadPrev = false;
@@ -397,7 +403,7 @@ describe("posture verification binding (anti-false-verify)", () => {
   }
 
   it("same-tool complete report verifies an absent check", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-vb-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -410,7 +416,7 @@ describe("posture verification binding (anti-false-verify)", () => {
   });
 
   it("tool switch (lynis row, apotrope audit) defers verification", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-vb-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -423,7 +429,7 @@ describe("posture verification binding (anti-false-verify)", () => {
   });
 
   it("internally-incomplete report (findings < failed+warned) verifies nothing", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-vb-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -436,7 +442,7 @@ describe("posture verification binding (anti-false-verify)", () => {
   });
 
   it("legacy rows without an auditTool stamp still verify (backward compat)", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('posture/posture-lifecycle.test.ts');
     const t = await mkTenant('pos-vb-' + uid());
     const dev = await mkDevice(t.id);
     try {

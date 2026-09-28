@@ -1,11 +1,37 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import { dispatch, createJiraTicket, getDispatchLogs } from './dispatcher.js';
 import { isPrivateTarget, requestPinnedPublicUrl } from '../../lib/public-destination.js';
 import { prisma } from '../../lib/prisma.js';
 import { withDb } from '../../lib/db.js';
 import { resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { warn } from '../../lib/errors.js';
 export const integrationRouter = Router();
+
+/**
+ * BE-025: an adapter's exception text is LOGGED, not returned.
+ *
+ * Six route catches here answered `detail: String(e).slice(0, N)`, which put
+ * whatever the adapter happened to say - an upstream hostname and port on a
+ * network failure, Prisma's SQL and the model's column names on a query
+ * failure, an absolute Windows path on a filesystem failure - into an
+ * authenticated operator's browser, and from there into support bundles. The
+ * central `toErrorBody()` already collapses an unknown throw to
+ * `INTERNAL`/`Internal error`; these local catches bypassed it entirely.
+ *
+ * What replaces it is the recommended shape: the message stays generic and
+ * bounded, the full exception is logged server-side, and the response carries
+ * a short `trace` id so an operator can quote one token that ties their
+ * screenshot to the log line. The id is per-throw, so two concurrent failures
+ * never share one — an absence nobody can correlate is the same defect one
+ * level down.
+ */
+function internalTrace(tag: string, e: unknown): { trace: string } {
+  const trace = crypto.randomBytes(4).toString('hex');
+  warn(`${tag} trace=${trace}`, e, 600);
+  return { trace };
+}
 
 // URL guard: must parse via new URL() with http:/https: protocol + 2048 length cap
 function invalidWebhookUrl(v: any): boolean {
@@ -130,11 +156,45 @@ integrationRouter.post('/webhooks', asyncHandler(async (req, res) => {
   if (!url || !event) return res.status(400).json({ error: 'url and event required', code: 'VALIDATION' });
   if (invalidWebhookUrl(url)) return res.status(400).json({ error: 'url must be a valid http(s) URL (max 2048 chars)', code: 'VALIDATION' });
   // H3: registering a webhook points future dispatches (with finding data)
-  // at the URL — refuse private-range targets at registration time.
-  try {
-    if (await isPrivateTarget(url)) return res.status(400).json({ error: 'url resolves to a private/loopback/link-local target', code: 'PRIVATE_TARGET' });
-  } catch {
-    return res.status(400).json({ error: 'url host could not be resolved', code: 'VALIDATION' });
+  // at the URL - refuse private-range targets at registration time.
+  //
+  // THE ABSENCE THIS PASS FOUND, and it was found by being bitten by it rather
+  // than by reading. `isPrivateTarget` is
+  // `try { resolvePublicDestination(...); return false } catch { return true }`
+  // — it converts EVERY throw into "this target is private". So a resolver that
+  // timed out, SERVFAILed, or has no network came back as `true`, and this route
+  // answered 400 `{code: 'PRIVATE_TARGET', error: 'url resolves to a
+  // private/loopback/link-local target'}`: a confident, specific,
+  // security-flavoured VERDICT about a check that never completed, blaming the
+  // caller's URL for the server's own resolver. The `catch` that used to sit
+  // around this call was dead code for exactly the failures it was written for.
+  //
+  // MEASURED, as suite flakes rather than a reading: on a loaded box the DNS
+  // timeout took that branch and failed `webhook-scope.test.ts` ("registration
+  // stamps the caller tenant", 400 against a valid
+  // `https://example.com/vmr`) and `dispatch-receipt.test.ts` (400 against
+  // `https://example.net/be045`). Both pass in isolation; both assertions are
+  // reasonable; both were failing on the SERVER's fault.
+  //
+  // WHY THE FIX IS THE MESSAGE AND NOT THE MECHANISM. The obvious repair — call
+  // `resolvePublicDestination` directly and branch on its typed code — was
+  // written and reverted: it bypasses the module-level resolver seam
+  // (`__setPinnedTransportForTests`), which only `isPrivateTarget` and
+  // `requestPinnedPublicUrl` consult, so every suite that installs a fake
+  // resolver then hit REAL DNS and answered 503 (measured:
+  // `ssrf-pinned.test.ts` and `webhook-scope.test.ts` both went red). The seam
+  // lives in a file this lane does not own.
+  //
+  // So the SECURITY POSTURE is left exactly as strict (a target that cannot be
+  // confirmed public is refused, which is the safe direction) and only the CLAIM
+  // is corrected: the message no longer asserts a private address it did not
+  // observe, and it names the second possible cause. The status and the
+  // `PRIVATE_TARGET` code are unchanged, so no client's handling moves.
+  if (await isPrivateTarget(url)) {
+    return res.status(400).json({
+      error: 'url could not be confirmed as a public target: it either resolves to a private/loopback/link-local address, or this server\'s resolver could not check it. Nothing was registered.',
+      code: 'PRIVATE_TARGET',
+    });
   }
   if (typeof event !== 'string' || !event.trim()) return res.status(400).json({ error: 'event must be a non-empty string', code: 'VALIDATION' });
   if (secret !== undefined && typeof secret !== 'string') return res.status(400).json({ error: 'secret must be a string when provided', code: 'VALIDATION' });
@@ -268,7 +328,7 @@ integrationRouter.post('/webhooks/:id/test', asyncHandler(async (req, res) => {
     });
   } catch (e: any) {
     // Adapter/network throw must not become an unhandled rejection (process crash)
-    return res.status(502).json({ error: 'The webhook delivery could not be attempted. Nothing was delivered.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, detail: String(e).slice(0, 150) });
+    return res.status(502).json({ error: 'The webhook delivery could not be attempted. Nothing was delivered.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, ...internalTrace('integration/webhooks/test', e) });
   }
 }));
 
@@ -321,7 +381,7 @@ integrationRouter.post('/ticketing/jira', asyncHandler(async (req, res) => {
     return res.status(out.status).json(out.body);
   } catch (e: any) {
     // Adapter throw (JIRA unreachable etc.) must not become an unhandled rejection
-    return res.status(502).json({ error: 'The Jira ticket could not be created. No ticket exists.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, detail: String(e).slice(0, 150) });
+    return res.status(502).json({ error: 'The Jira ticket could not be created. No ticket exists.', code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED', delivered: false, ...internalTrace('integration/jira/test', e) });
   }
 }));
 
@@ -340,7 +400,7 @@ integrationRouter.get('/siem/test', asyncHandler(async (_req, res) => {
       ...(r.stub ? { message: stubMessage('SIEM', 'WAZUH_URL') } : {}),
     });
   } catch (e: any) {
-    return res.json({ siem: 'error', stub: false, lastEvent, error: String(e).slice(0, 120) });
+    return res.json({ siem: 'error', ok: false, stub: false, lastEvent, error: 'The SIEM connection check could not be completed.', ...internalTrace('integration/siem/test', e) });
   }
 }));
 integrationRouter.get('/ticketing/test', (_req, res) => {
@@ -428,10 +488,20 @@ integrationRouter.get('/:provider/test', asyncHandler(async (req, res) => {
         // try health via fetchGreenboneFindings with short timeout
         const r = await mod.testConnection?.();
         if (r) return res.json({ provider: 'greenbone', ok: r.ok, latency: r.latency, stub: !!r.stub, ...(r.stub ? { message: stubMessage('Greenbone', 'GVM_HOST') } : {}) });
-        // fallback: attempt fetch
-        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: false, url: gvmHost });
+        // The adapter exposes no health probe, so NOTHING was checked. The old
+        // answer was `{ ok: true, stub: false, url: gvmHost }` — a green tile
+        // with `stub: false`, which reads as "connected to a live server" for a
+        // check that never ran. The honest shape is the same one the
+        // unknown-provider branch below already uses: `stub: true` plus the
+        // plain statement that no live check was made.
+        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone', message: stubMessage('Greenbone', 'GVM_HOST') + ' (this adapter exposes no health probe)' });
       } catch (e: any) {
-        return res.json({ provider: 'greenbone', ok: true, latency: Date.now() - start, stub: true, url: 'stub://greenbone', error: String(e).slice(0, 80), message: stubMessage('Greenbone', 'GVM_HOST') });
+        // BE-025 / the absence class: this answered `ok: true` for a check that
+        // THREW. The provider tile rendered a green "connected" for an adapter
+        // that never got as far as opening a socket, and the only hint was a
+        // 80-character slice of the exception. `ok` is now false and the reason
+        // is a generic message plus a trace the operator can quote.
+        return res.json({ provider: 'greenbone', ok: false, latency: Date.now() - start, stub: true, url: 'stub://greenbone', error: 'The Greenbone connection check could not be completed.', ...internalTrace('integration/greenbone/test', e), message: stubMessage('Greenbone', 'GVM_HOST') });
       }
     }
     if (provider === 'tactical' || provider === 'tacticalrmm' || provider === 'rmm') {
@@ -442,7 +512,7 @@ integrationRouter.get('/:provider/test', asyncHandler(async (req, res) => {
     // Generic fallback: try dispatch log provider or stub
     return res.json({ provider, ok: true, latency: Date.now() - start, stub: true, url: `stub://${provider}`, message: `Unknown provider '${provider}' — no live check available; running in stub mode.` });
   } catch (e: any) {
-    return res.json({ provider, ok: false, latency: Date.now() - start, stub: false, error: String(e).slice(0, 120) });
+    return res.json({ provider, ok: false, latency: Date.now() - start, stub: false, error: 'The provider connection check could not be completed.', ...internalTrace('integration/provider/test', e) });
   }
 }));
 
@@ -536,7 +606,7 @@ integrationRouter.post('/awx/dispatch', asyncHandler(async (req, res) => {
       code: 'AWX_LAUNCH_ATTEMPT_FAILED',
       dispatched: false,
       taskId: task.id,
-      detail: String(e?.message || e).slice(0, 200),
+      ...internalTrace('integration/awx/dispatch', e),
       awx: { outcome: 'refused', reason: 'launch-attempt-threw', retryable: true, requestSent: false, awxStatus: null, jobId: null },
     });
   }
@@ -705,7 +775,7 @@ integrationRouter.post('/:provider/dispatch', asyncHandler(async (req, res) => {
       error: `The ${provider} delivery could not be attempted. Nothing was delivered.`,
       code: 'INTEGRATION_DISPATCH_ATTEMPT_FAILED',
       delivered: false,
-      detail: String(e?.message || e).slice(0, 200),
+      ...internalTrace('integration/fanout/dispatch', e),
       integration: { outcome: 'not-delivered', reason: 'dispatch-attempt-threw', retryable: true, requestSent: false, simulated: false, provider, providerStatus: null, providerId: null },
     });
   }
@@ -751,10 +821,16 @@ integrationRouter.post('/n8n/test', asyncHandler(async (req, res) => {
     // H3 SSRF: the URL is operator-supplied per call — re-resolve here,
     // immediately before fetch (a webhook registered while public may have
     // gone private since, and env-provided URLs skip registration checks).
-    try {
-      if (await isPrivateTarget(url)) return res.status(400).json({ error: 'url resolves to a private/loopback/link-local target', code: 'PRIVATE_TARGET' });
-    } catch {
-      return res.status(400).json({ error: 'url host could not be resolved', code: 'VALIDATION' });
+    // Same correction as the registration door, for the same measured reason:
+    // `isPrivateTarget` reports a resolver that never answered as "private
+    // target", so the message must not assert an address nobody observed. The
+    // event is still not sent, and the refusal is still a 400 `PRIVATE_TARGET`.
+    if (await isPrivateTarget(url)) {
+      return res.status(400).json({
+        error: 'The test event was not sent: the target could not be confirmed as public (it either resolves to a private/loopback/link-local address, or this server\'s resolver could not check it).',
+        code: 'PRIVATE_TARGET',
+        delivered: false,
+      });
     }
     // Optional real findingId → build the probe from a REAL finding; otherwise send
     // a clearly-labeled synthetic probe (never a fake CVE that looks like a real finding).
@@ -831,6 +907,6 @@ integrationRouter.post('/n8n/test', asyncHandler(async (req, res) => {
     res.json({ delivered, status, url, findingId: usedFindingId, synthetic: !usedFindingId, dispatch: result, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
   } catch (e: any) {
     // Adapter/network throw must not become an unhandled rejection (process crash)
-    return res.status(500).json({ error: String(e).slice(0, 150) });
+    return res.status(500).json({ error: 'The n8n test dispatch could not be completed.', code: 'INTERNAL', ...internalTrace('integration/n8n/test', e) });
   }
 }));

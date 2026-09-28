@@ -3,6 +3,9 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+// BE-036: `requireDb()` replaces the skip guard; the `afterAll` `isDbAvailable()`
+// is a teardown question and stays.
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const analyst = () => `Bearer ${jwt.sign({ sub: 'test-analyst', email: 'a@test.local', role: 'Analyst', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
@@ -51,7 +54,7 @@ async function teardown() {
 
 describe('Scoped severity filter (deviceId x severity x kev)', () => {
   it('applies risk-band cutoffs when deviceId is present and composes with kev', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/severity-scope.test.ts');
     await setup();
     try {
       // critical>=90 scoped to device
