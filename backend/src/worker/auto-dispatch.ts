@@ -397,15 +397,65 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
 }
 
 /**
+ * WK-006 — the test-only seam between the orphan COUNT and the demotion write,
+ * so the interleaving this row is about can be produced deterministically
+ * instead of hoped for. Nothing in production calls it; it is the same pattern
+ * (and the same justification) as `claimHookForTests` in worker/task-timeouts.ts.
+ */
+let reconcileHookForTests: ((findingId: string) => Promise<void> | void) | null = null;
+export function setReconcileHookForTests(fn: ((findingId: string) => Promise<void> | void) | null): void {
+  reconcileHookForTests = fn;
+}
+
+export interface ReconcileOutcome {
+  demoted: number;
+  /**
+   * Promoted rows this pass REFUSED to demote because live remediation work
+   * exists (or appeared) at the moment the demotion was evaluated. Before
+   * WK-006 there was no such number: a check-then-act that lost the race
+   * reported itself as a clean `demoted`, which is how a finding whose task
+   * was created microseconds earlier was published as `failed`.
+   */
+  skipped: number;
+  /** Promoted rows the walk could not evaluate at all (page read failed). */
+  unreadable: boolean;
+}
+
+/**
  * Boot/periodic reconciliation (round-5 E1): findings left promoted
  * (remediation_approved / in_progress) whose task chain died - server restart
  * mid-flight, terminal outcome written by an older build, rollback/reject race
  * - are demoted to 'failed' (a reopenable state), so the next scan decides
  * their fate instead of them hanging invisible in every automation path.
+ *
+ * WK-006. WHAT WAS ACTUALLY WRONG. The pass read the orphan set with
+ * `remediationTask.count(...)` and then wrote `finding.update({where:{id}})`
+ * — an UNCONDITIONAL primary-key update. Between those two statements an
+ * operator, an inventory trigger or the auto-dispatch sweep itself can create
+ * or approve a task, and the demotion then overwrites a finding that has live
+ * remediation work: `failed` while a task sits `scheduled`/`dispatched`. SLA
+ * display, the breaker, operator decisions and verification all read that row,
+ * so the divergence is visible everywhere at once.
+ *
+ * WHY THE COUNT IS NO LONGER THE DECISION. The count is kept only as a cheap
+ * read filter (it avoids one write per promoted row on a busy SQLite file);
+ * it is explicitly NOT load-bearing. The demotion is ONE statement whose
+ * predicate carries both halves of the invariant:
+ *
+ *     updateMany({ where: { id, status: { in: PROMOTED },
+ *                          remediationTasks: { none: { status: { in: OPEN } } } },
+ *                  data:  { status: 'failed' } })
+ *
+ * The database evaluates the NOT EXISTS against RemediationTask and writes the
+ * row in the same statement, so a task that committed before it is seen and a
+ * task that commits after it was never there to protect. `count === 0` is
+ * therefore a COUNT OF WHAT IT COUNTED, not the thing that authorised the
+ * write, and a lost race is a `count: 0` that is reported in `skipped`
+ * instead of being folded into a success.
  */
-export async function reconcileOrphanPromotions(): Promise<{ demoted: number }> {
-  const out = { demoted: 0 };
-  if (!(await isDbAvailable())) return out;
+export async function reconcileOrphanPromotions(): Promise<ReconcileOutcome> {
+  const out: ReconcileOutcome = { demoted: 0, skipped: 0, unreadable: false };
+  if (!(await isDbAvailable())) { out.unreadable = true; return out; }
   const { openTaskStatuses } = await import('../modules/remediation/breaker.js');
   // P2: keyset-page the whole promoted set — the old single take:500 left
   // every orphan past row 500 promoted forever. Deletes only touch visited
@@ -420,15 +470,33 @@ export async function reconcileOrphanPromotions(): Promise<{ demoted: number }> 
         orderBy: { id: 'asc' },
         take: 500,
       });
-    } catch { return out; }
+    } catch { out.unreadable = true; return out; }
     if (!promoted.length) break;
     for (const f of promoted) {
       try {
         const live = await prisma.remediationTask.count({ where: { findingId: f.id, status: { in: openTaskStatuses() } } });
-        if (live === 0) {
-          await prisma.finding.update({ where: { id: f.id }, data: { status: 'failed' } as any }).catch(() => {});
-          out.demoted++;
-        }
+        if (live > 0) { out.skipped++; continue; }
+        // Between the count and the statement below is exactly the window this
+        // row is about, so the seam goes THERE and not before the count: a
+        // fixture that creates its task before the count would be refused by
+        // the pre-fix code too, and the test would pass with the fix absent.
+        if (reconcileHookForTests) await reconcileHookForTests(f.id);
+        // The authoritative compare-and-set. `none` is evaluated inside the
+        // same statement as the write, so a task created after the count above
+        // and before this line still refuses the demotion.
+        const res = await prisma.finding.updateMany({
+          where: {
+            id: f.id,
+            status: { in: ['remediation_approved', 'in_progress'] },
+            remediationTasks: { none: { status: { in: openTaskStatuses() } } },
+          },
+          data: { status: 'failed' },
+        } as any);
+        if (res.count === 1) out.demoted++;
+        // Lost the race: the row left the promoted set, or a live task now
+        // exists. Either way this pass did NOT demote it, and saying so is the
+        // difference between a count and a claim.
+        else out.skipped++;
       } catch { /* per-row failsafe */ }
       lastId = String((f as any)?.id || lastId);
     }
@@ -437,7 +505,7 @@ export async function reconcileOrphanPromotions(): Promise<{ demoted: number }> 
   if (out.demoted) {
     try {
       const { appendAudit } = await import('../modules/audit/routes.js');
-      await appendAudit({ action: 'remediation.orphan_promotions_reconciled', targetType: 'system', targetId: 'findings', afterJson: { demoted: out.demoted, note: 'promoted findings without a live task demoted to failed (reopenable)' } });
+      await appendAudit({ action: 'remediation.orphan_promotions_reconciled', targetType: 'system', targetId: 'findings', afterJson: { demoted: out.demoted, skipped: out.skipped, note: 'promoted findings without a live task demoted to failed (reopenable); skipped rows had live remediation work' } });
     } catch {}
   }
   return out;
