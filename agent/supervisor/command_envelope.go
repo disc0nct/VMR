@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -33,6 +34,27 @@ import (
 	"time"
 	"unicode/utf8"
 )
+
+// ErrCommandActionNotAllowed marks the one refusal that is REPORTABLE to the server, and the
+// distinction is the whole point of a sentinel rather than a string.
+//
+// Every other decode failure is malformed input and must stay silent: the heartbeat endpoint is
+// unauthenticated on the LAN, so answering an arbitrary caller about why its envelope was
+// rejected is both noise and a probe. But an action outside `commandAllowedActions` is not
+// malformed - it is a well-formed command the server signed, naming an action this build will not
+// execute. Without a way to tell those two apart, the agent logs the refusal and the server never
+// learns of it: the task sits in `dispatched` until the timeout sweeper fails it, is re-queued, and
+// is delivered again, for as many retries as the cap allows, occupying a delivery slot each time.
+// On the platform that is indistinguishable from a slow host.
+//
+// Why identifying the refusal is not itself enough to report it: the gate runs INSIDE
+// `decodeCommandEnvelope`, i.e. BEFORE the signature is verified. A caller who can reach the
+// heartbeat could therefore craft an envelope naming any taskId and any ungated action and have it
+// refused - and if refusal meant "fail that task", that is remote denial of remediation using a
+// forged envelope. So a caller that wants to act on this sentinel must first prove the envelope
+// verifies against the pinned server key. `errors.Is` is what lets the caller make that
+// distinction at all; the safety lives in the caller's ordering, not here.
+var ErrCommandActionNotAllowed = errors.New("command action is not allowed")
 
 // CommandArtifactV1 is one downloadable artifact the server signed. A download
 // URL that does not match a record here is never fetched.
@@ -495,11 +517,32 @@ func decodeCommandEnvelope(raw []byte) (CommandEnvelopeV1, error) {
 	// unknown version or an action outside the allow-list is refused here,
 	// BEFORE any allow-list lookup, package download, posture-tool
 	// provisioning, or executor dispatch.
+	//
+	// WHERE THIS SITS IS LOAD-BEARING, and it took a wrong measurement to establish it. This
+	// gate runs AFTER the field loop above, not at `case "action"` inside it, so by the time it
+	// fires `env.PayloadHash` and `env.Signature` have both been read off the wire and the
+	// returned envelope carries the proof of its own origin. That is what lets the caller
+	// decide whether the refusal is REPORTABLE (see ErrCommandActionNotAllowed) instead of
+	// being able only to log it.
+	//
+	// It was once believed this gate fired early, before the signature was read - which would
+	// have made a reportable refusal structurally impossible. That belief came from feeding
+	// `canonicalEnvelopeBytes` (the SIGNED BODY, which by definition omits payloadHash and
+	// signature) to the decoder instead of `canonicalWireEnvelopeBytes` (the wire form, which
+	// appends them). The decoder reported an envelope with two empty proof fields, and the empty
+	// fields were read as "the gate ran too early" rather than "the probe omitted them". A probe
+	// that mis-constructs its input proves nothing about the code; the gate was always able to
+	// return a verifiable envelope, and the actual defect was that no caller used it.
 	if version != commandEnvelopeVersion {
 		return env, fmt.Errorf("command envelope: unsupported version %d", version)
 	}
 	if !commandAllowedActions[strings.ToLower(strings.TrimSpace(env.Action))] {
-		return env, fmt.Errorf("command envelope: action %q is not allowed", env.Action)
+		// Wrapped with %w rather than formatted, so `errors.Is` can tell THIS refusal apart from
+		// a malformed envelope. The distinction is the whole point: one of them is the
+		// platform's mistake and should be reported, the other is an attacker's noise and must
+		// not be. `env` is returned populated so the caller can verify the signature before
+		// acting - acting on the sentinel alone would be remote denial of remediation.
+		return env, fmt.Errorf("command envelope: action %q: %w", env.Action, ErrCommandActionNotAllowed)
 	}
 	return env, nil
 }
@@ -598,6 +641,22 @@ func parseCommandInstant(value string) (time.Time, error) {
 // validateCommandEnvelopeShape refuses an envelope whose fields cannot be
 // executed, independent of the signature.
 func validateCommandEnvelopeShape(env CommandEnvelopeV1) error {
+	if err := validateCommandEnvelopeFields(env); err != nil {
+		return err
+	}
+	return validateCommandEnvelopeAction(env)
+}
+
+// validateCommandEnvelopeFields is validateCommandEnvelopeShape WITHOUT the action gate.
+//
+// It exists so that `proveServerSignedCommand` can establish that an envelope really is the
+// server's without the gate getting in the way - the gate rejects precisely the commands whose
+// refusal we need to report, so a verifier that includes it can never succeed and the whole
+// reporting path would be dead code. The rules are NOT restated: both this and
+// validateCommandEnvelopeShape are the same function body, split so the gate is the only
+// difference. A second copy of these checks would be exactly the drift this repository keeps
+// paying for.
+func validateCommandEnvelopeFields(env CommandEnvelopeV1) error {
 	if env.Version != commandEnvelopeVersion {
 		return fmt.Errorf("command envelope: unsupported version %d", env.Version)
 	}
@@ -609,9 +668,6 @@ func validateCommandEnvelopeShape(env CommandEnvelopeV1) error {
 	}
 	if env.TenantID != "" && !bareTokenRe.MatchString(env.TenantID) {
 		return fmt.Errorf("command envelope: invalid tenantId")
-	}
-	if !commandAllowedActions[strings.ToLower(strings.TrimSpace(env.Action))] {
-		return fmt.Errorf("command envelope: action %q is not allowed", env.Action)
 	}
 	if !bareTokenRe.MatchString(env.Nonce) {
 		return fmt.Errorf("command envelope: invalid nonce")
@@ -679,6 +735,67 @@ func verifyCommandEnvelope(env CommandEnvelopeV1, serverPublicKey ed25519.Public
 // hash, signature, and - when now is set - the issue window. Callers must run
 // this BEFORE an allow-list lookup, a package download, posture-tool
 // provisioning, or executor dispatch.
+// validateCommandEnvelopeAction is the action gate on its own, and the ONLY thing
+// validateCommandEnvelopeFields deliberately leaves out.
+func validateCommandEnvelopeAction(env CommandEnvelopeV1) error {
+	if !commandAllowedActions[strings.ToLower(strings.TrimSpace(env.Action))] {
+		return fmt.Errorf("command envelope: action %q: %w", env.Action, ErrCommandActionNotAllowed)
+	}
+	return nil
+}
+
+// proveServerSignedCommand answers exactly one question: is this envelope one the SERVER signed?
+//
+// It is verifyCommandEnvelopeAt minus the action gate, and the subtraction is the point rather
+// than a convenience. A command naming an action this build refuses cannot pass
+// verifyCommandEnvelopeAt, because that function ends up calling the same gate - so using it to
+// justify reporting such a refusal would guarantee the report never happens, and the stranded task
+// would stay stranded while the code claimed to handle it.
+//
+// What it still checks, and all of it matters: the field shape, that the payloadHash matches the
+// canonical bytes, that the Ed25519 signature verifies against the PINNED server key, and that the
+// issue window contains `now`. Ed25519 is unforgeable, so a success here means the platform issued
+// this command - which is the only property that makes it safe to fail a task because of it. A
+// forged envelope fails at the signature and the caller reports nothing.
+func proveServerSignedCommand(env CommandEnvelopeV1, serverPublicKey ed25519.PublicKey, now time.Time) error {
+	if err := validateCommandEnvelopeFields(env); err != nil {
+		return err
+	}
+	body := canonicalEnvelopeBytes(env)
+	sum := sha256.Sum256(body)
+	if hex.EncodeToString(sum[:]) != env.PayloadHash {
+		return fmt.Errorf("command envelope: payloadHash does not match the canonical bytes")
+	}
+	if len(serverPublicKey) != ed25519.PublicKeySize {
+		return fmt.Errorf("command envelope: server public key is not a 32-byte Ed25519 key")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(env.Signature, "ed25519:"))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return fmt.Errorf("command envelope: signature is not a 64-byte Ed25519 signature")
+	}
+	if !ed25519.Verify(serverPublicKey, body, sig) {
+		return fmt.Errorf("command envelope: Ed25519 signature is invalid")
+	}
+	if !now.IsZero() {
+		issuedAt, err := parseCommandInstant(env.IssuedAt)
+		if err != nil {
+			return err
+		}
+		expiresAt, err := parseCommandInstant(env.ExpiresAt)
+		if err != nil {
+			return err
+		}
+		now = now.UTC()
+		if issuedAt.After(now.Add(commandClockSkew)) {
+			return fmt.Errorf("command envelope: issuedAt is in the future")
+		}
+		if !expiresAt.After(now) {
+			return fmt.Errorf("command envelope: the command has expired")
+		}
+	}
+	return nil
+}
+
 func verifyCommandEnvelopeAt(env CommandEnvelopeV1, serverPublicKey ed25519.PublicKey, now time.Time) error {
 	if err := validateCommandEnvelopeShape(env); err != nil {
 		return err

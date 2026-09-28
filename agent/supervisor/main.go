@@ -1089,8 +1089,8 @@ func captureCommandOutput(r io.Reader, limit int, timeout time.Duration) Command
 		<-finished
 	}
 	cap := CommandCapture{
-		Output:     redactDiagnosticText(decodeConsoleOutput([]byte(buf.String()))),
-		Truncated:  buf.Truncated(),
+		Output:      redactDiagnosticText(decodeConsoleOutput([]byte(buf.String()))),
+		Truncated:   buf.Truncated(),
 		DroppedByte: buf.DroppedBytes(),
 	}
 	if timedOut {
@@ -3637,17 +3637,126 @@ func reportCommandResult(cfg Config, taskID string, payload map[string]interface
 // the platform mark a fix verified that never landed.
 func reportDryRunResult(cfg Config, action, taskID string, plan []string, delivery commandDelivery) {
 	payload := map[string]interface{}{
-		"exitCode":      0,
-		"stdout":        truncate(strings.Join(plan, "; "), 4000),
-		"preHash":       fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24],
-		"postHash":      fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(strings.Join(plan, ";"))))[:24],
+		"exitCode":       0,
+		"stdout":         truncate(strings.Join(plan, "; "), 4000),
+		"preHash":        fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24],
+		"postHash":       fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(strings.Join(plan, ";"))))[:24],
 		"attestationSig": "",
-		"resultKind":    dryRunResultKind,
-		"simulated":     true,
-		"dryRun":        true,
+		"resultKind":     dryRunResultKind,
+		"simulated":      true,
+		"dryRun":         true,
 	}
 	mergeSignedResult(cfg, payload, delivery, ResultKindDryRun, true, false, 0, "")
 	reportCommandResult(cfg, taskID, payload)
+}
+
+// commandRefusalReporter is `reportActionNotAllowed` in the shape the refusal handling needs: a
+// test can substitute its own and observe whether the reporting path was actually taken.
+type commandRefusalReporter func(cfg Config, deviceID string, env CommandEnvelopeV1)
+
+// handleRefusedCommand deals with a command the agent would not run, and REPORTS IT if - and only
+// if - the refusal is provably the platform's own.
+//
+// It returns true when it took ownership of the refusal (by reporting it), so the caller can
+// `continue`; false when the caller should just log it.
+//
+// WHY THIS IS A FUNCTION AND NOT AN INLINE BLOCK. The defect was never the predicate
+// `classifyRefusal` encodes; it was that the heartbeat loop called it, ignored a `false` and a
+// `true` alike, and logged. A test of the predicate alone is therefore a test of the part that
+// was already right - and it was measured: with the caller reverted to `log.Printf` + `continue`,
+// the predicate test still passed. Injecting the reporter makes the thing that was actually
+// broken observable, which is the only way a test of this can fail for the right reason.
+func handleRefusedCommand(cfg Config, deviceID string, serverPub ed25519.PublicKey, env CommandEnvelopeV1, derr error, now time.Time, report commandRefusalReporter) bool {
+	reportable, why := classifyRefusal(env, derr, serverPub, now)
+	if !reportable {
+		return false
+	}
+	// Proven server-signed. Now it is safe - and correct - to tell the platform, so the task
+	// leaves `dispatched` now instead of after its budget plus MAX_AUTO_RETRIES, and stops
+	// consuming a delivery slot on every heartbeat.
+	log.Printf("command %s refused: %s (reported to the platform)", env.TaskID, why)
+	// Only AFTER the proof above, and never for a forged envelope: markExecuted burns the taskId
+	// in the dedup set, so doing it on an unverified refusal would let a LAN caller suppress the
+	// REAL command for that task - the AG-001 replay concern, reachable by a different route.
+	markExecuted(env.TaskID)
+	report(cfg, deviceID, env)
+	return true
+}
+
+// classifyRefusal decides whether a decode failure may be REPORTED to the platform, and returns
+// the reason either way so the caller's log line says which of the two it is.
+//
+// THE SECURITY PROPERTY LIVES HERE, and it is one conjunction:
+//
+//	reportable  <=>  the refusal is the ACTION GATE  AND  the envelope's signature VERIFIES
+//
+// The gate that rejects an ungated action runs inside decodeCommandEnvelope, which is reached
+// BEFORE any signature check. The heartbeat endpoint is unauthenticated on the LAN, so if "action
+// not allowed" implied "fail that task" without a second condition, anyone who could reach it
+// could fail any task on the platform - real taskId, action the agent refuses, and the task is
+// marked failed by a command the server never signed. That is remote denial of remediation built
+// out of a read-only endpoint.
+//
+// So the sentinel alone authorises nothing. `proveServerSignedCommand` is what proves the command
+// is the server's, because the signature is unforgeable, and it deliberately omits the action gate
+// - otherwise it could never succeed on the very envelopes this exists to report. A refusal that
+// fails it stays a log line, exactly as it was before.
+//
+// The other two conditions are not decoration. An envelope with no taskId has nothing to report
+// against. And a refusal that is NOT the gate - malformed JSON, a duplicate key, an unknown
+// artifact field - is an attacker's noise rather than the platform's mistake, so it is never
+// reported even when the signature happens to verify.
+func classifyRefusal(env CommandEnvelopeV1, derr error, serverPub ed25519.PublicKey, now time.Time) (reportable bool, reason string) {
+	if !errors.Is(derr, ErrCommandActionNotAllowed) {
+		return false, "not an action-gate refusal; malformed input is never reported"
+	}
+	if env.TaskID == "" {
+		return false, "refusal carries no taskId, so there is nothing to report against"
+	}
+	if err := proveServerSignedCommand(env, serverPub, now); err != nil {
+		return false, "the envelope did not verify, so this is not provably the server's command: " + err.Error()
+	}
+	return true, "action " + env.Action + " is not in this build's command allow-list"
+}
+
+// reportActionNotAllowed tells the platform that this host will not execute a command the SERVER
+// signed, so the task can stop occupying the delivery queue.
+//
+// IT MAY ONLY BE CALLED WHEN classifyRefusal HAS RETURNED TRUE, and that function returns true only
+// for an envelope whose signature verified. That is not a convention, it is the whole safety
+// argument: the gate which produces this situation runs before signature verification, so without
+// that precondition a caller who can reach the unauthenticated heartbeat could fail any task on
+// the platform with a forged envelope.
+// `TestAProvableRefusalReachesThePlatformOverARealHeartbeat/a_forged_refusal_is_not_reported` holds
+// that property, and it is a heartbeat test on purpose - a test of the predicate alone cannot
+// observe whether the report was actually sent.
+//
+// Every signed field comes from `deliveryFor(env, deviceID)` and never from a string built here,
+// so this result cannot be pointed at a different task, device, tenant or action - the same
+// guarantee `reportDryRunResult` relies on, and the reason this is not a new bespoke path.
+func reportActionNotAllowed(cfg Config, deviceID string, env CommandEnvelopeV1) {
+	delivery := deliveryFor(env, deviceID)
+	msg := fmt.Sprintf("refused by agent: action %q is not in this build's command allow-list; "+
+		"this build will not execute it and the platform should stop dispatching it", env.Action)
+	payload := map[string]interface{}{
+		"exitCode": 1,
+		"stdout":   truncate(msg, 4000),
+		// preHash/postHash describe the work that did and did not happen. Both are derived from
+		// the refusal itself, so a reader can tell this apart from a command that ran and failed:
+		// there is no "after" state, because nothing was touched.
+		"preHash":        fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("refused:"+env.Action+env.TaskID)))[:24],
+		"postHash":       fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("refused:"+env.Action+env.TaskID)))[:24],
+		"attestationSig": "",
+		// A real (not simulated) result carrying a non-zero exit code: the command was refused,
+		// which is a failure to remediate, and reporting it as anything else would let the
+		// platform mark a task done that never ran.
+		"resultKind": executionResultKind,
+		"simulated":  false,
+		"dryRun":     false,
+		"errorClass": "action_not_allowed",
+	}
+	mergeSignedResult(cfg, payload, delivery, executionResultKind, false, false, 1, "action not allowed on this agent build")
+	reportCommandResult(cfg, env.TaskID, payload)
 }
 
 // commandDelivery is the identity of the ONE delivery a result answers. Every
@@ -4106,9 +4215,9 @@ const (
 	// privDirPrefix / privScriptName are the private-staging names. The
 	// directory name also carries os.MkdirTemp's random suffix, so it cannot
 	// be predicted or pre-created by another local user.
-	privDirPrefix  = "vmr-priv-"
-	privScriptName = "script.sh"
-	privScriptPS1  = "script.ps1"
+	privDirPrefix   = "vmr-priv-"
+	privScriptName  = "script.sh"
+	privScriptPS1   = "script.ps1"
 	refusalNoRunner = "privileged script refused: no low-privilege runner on this host - refusing to execute a signed script as the agent's own identity (install runuser/setpriv/su, or run the action on a host where the agent is not root)"
 )
 
@@ -6612,6 +6721,17 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	for _, rawCmd := range res.Commands {
 		env, derr := decodeCommandEnvelope(rawCmd)
 		if derr != nil {
+			// handleRefusedCommand, not an inline block, and the extraction is not cosmetic.
+			// An inline `classifyRefusal(...)` + `if reportable` was measured against a revert
+			// and the test stayed GREEN: it exercised the decision function in isolation, so
+			// reverting the CALLER - which is where the defect actually lived - changed nothing
+			// the test could see. The defect was never the predicate; it was that the heartbeat
+			// treated every decode failure as a log line. So the unit under test is now the
+			// whole handling of a refusal, reporting included, with the reporter injected so a
+			// test can observe whether it fired.
+			if handleRefusedCommand(cfg, deviceID, serverPub, env, derr, time.Now(), reportActionNotAllowed) {
+				continue
+			}
 			log.Printf("command refused: not a canonical signed envelope: %v", derr)
 			continue
 		}
@@ -6751,11 +6871,11 @@ func enroll(cfg Config) (string, string, string, error) {
 		return "dev_stub", "", "", fmt.Errorf("enroll: server refused (HTTP %d): %s", resp.StatusCode, truncate(string(b), 200))
 	}
 	var res struct {
-		DeviceId         string `json:"deviceId"`
-		DeviceCert       string `json:"deviceCert"`
-		CaChain          string `json:"caChain"`
-		ServerPublicKey  string `json:"serverPublicKey"`
-		CertFingerprint  string `json:"certFingerprint"`
+		DeviceId           string `json:"deviceId"`
+		DeviceCert         string `json:"deviceCert"`
+		CaChain            string `json:"caChain"`
+		ServerPublicKey    string `json:"serverPublicKey"`
+		CertFingerprint    string `json:"certFingerprint"`
 		ResultKeyChallenge string `json:"resultKeyChallenge"`
 	}
 	_ = json.Unmarshal(b, &res)
@@ -7804,70 +7924,70 @@ func ensureAptToolsWith(trivyFound, osqueryFound bool, env aptToolEnv) (bool, bo
 
 	if !trivyFound {
 		log.Printf("ensureTools: installing trivy from GitHub Releases (primary source)...")
-			// https://github.com/aquasecurity/trivy/releases
-			archStr := "64bit"
-			if runtime.GOARCH == "arm64" {
-				archStr = "ARM64"
-			}
-			// Fetch latest release tag from GitHub API, fallback to known stable.
-			//
-			// The parse used to scan line by line and split on the FIRST ':' in
-			// the line. GitHub's releases/latest is MINIFIED - one line, zero
-			// newlines - so the whole document was a single "line", the first ':'
-			// belonged to "url":"https://...", and the result was the ENTIRE
-			// remaining document (measured: an 81 KB response produced an 81 KB
-			// "version" and a 162 KB download URL, which `strings.Fields` then
-			// shattered into 16 argv entries). The old `tag != ""` guard accepted
-			// it, so the log printed "latest trivy from GitHub API" and the
-			// download could not succeed - a success message derived from
-			// something that did not happen.
-			//
-			// Now the value is VALIDATED. `parseTrivyTag` returns ok=false rather
-			// than substituting an unvalidated string, and the pinned default
-			// stands. The validation is the load-bearing half: without it the same
-			// log line stays reachable with any future parse.
-			trivyVer := "0.74.0"
-			verOut, verCode := runCmd(15*time.Second, "wget", "-qO", "-", "https://api.github.com/repos/aquasecurity/trivy/releases/latest")
-			if verCode == 0 {
-				if tag, ok := parseTrivyTag(verOut); ok {
-					trivyVer = tag
-					log.Printf("ensureTools: latest trivy from GitHub API: v%s", tag)
-				} else {
-					// Say WHY, and say which version is actually being used, so the
-					// next reader is not left with a silent pin.
-					log.Printf("ensureTools: GitHub API response had no usable tag_name (v%s pinned) - not treating an unvalidated string as a version", trivyVer)
-				}
-			}
-			// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
-			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Linux-%s.tar.gz", trivyVer, trivyVer, archStr)
-			if installTrivyFromReleaseWith(env, dlURL) {
-				log.Printf("ensureTools: trivy installed via GitHub Releases v%s", trivyVer)
-				trivyFound = true
+		// https://github.com/aquasecurity/trivy/releases
+		archStr := "64bit"
+		if runtime.GOARCH == "arm64" {
+			archStr = "ARM64"
+		}
+		// Fetch latest release tag from GitHub API, fallback to known stable.
+		//
+		// The parse used to scan line by line and split on the FIRST ':' in
+		// the line. GitHub's releases/latest is MINIFIED - one line, zero
+		// newlines - so the whole document was a single "line", the first ':'
+		// belonged to "url":"https://...", and the result was the ENTIRE
+		// remaining document (measured: an 81 KB response produced an 81 KB
+		// "version" and a 162 KB download URL, which `strings.Fields` then
+		// shattered into 16 argv entries). The old `tag != ""` guard accepted
+		// it, so the log printed "latest trivy from GitHub API" and the
+		// download could not succeed - a success message derived from
+		// something that did not happen.
+		//
+		// Now the value is VALIDATED. `parseTrivyTag` returns ok=false rather
+		// than substituting an unvalidated string, and the pinned default
+		// stands. The validation is the load-bearing half: without it the same
+		// log line stays reachable with any future parse.
+		trivyVer := "0.74.0"
+		verOut, verCode := runCmd(15*time.Second, "wget", "-qO", "-", "https://api.github.com/repos/aquasecurity/trivy/releases/latest")
+		if verCode == 0 {
+			if tag, ok := parseTrivyTag(verOut); ok {
+				trivyVer = tag
+				log.Printf("ensureTools: latest trivy from GitHub API: v%s", tag)
 			} else {
-				log.Printf("ensureTools: trivy GitHub download failed")
+				// Say WHY, and say which version is actually being used, so the
+				// next reader is not left with a silent pin.
+				log.Printf("ensureTools: GitHub API response had no usable tag_name (v%s pinned) - not treating an unvalidated string as a version", trivyVer)
 			}
 		}
+		// Asset naming: trivy_{ver}_Linux-{64bit|ARM64}.tar.gz
+		dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Linux-%s.tar.gz", trivyVer, trivyVer, archStr)
+		if installTrivyFromReleaseWith(env, dlURL) {
+			log.Printf("ensureTools: trivy installed via GitHub Releases v%s", trivyVer)
+			trivyFound = true
+		} else {
+			log.Printf("ensureTools: trivy GitHub download failed")
+		}
+	}
 
-		if !osqueryFound {
-			log.Printf("ensureTools: installing osquery...")
-			if env.Run("apt-get", []string{"install", "-y", "osquery"}, 300*time.Second) == nil {
-				log.Printf("ensureTools: osquery installed via apt")
+	if !osqueryFound {
+		log.Printf("ensureTools: installing osquery...")
+		if env.Run("apt-get", []string{"install", "-y", "osquery"}, 300*time.Second) == nil {
+			log.Printf("ensureTools: osquery installed via apt")
+			osqueryFound = true
+		} else {
+			// Direct download from pkg.osquery.io (NOT the broken S3 repo)
+			archStr := "amd64"
+			if runtime.GOARCH == "arm64" {
+				archStr = "arm64"
+			}
+			dlURL := fmt.Sprintf("https://pkg.osquery.io/deb/osquery_5.12.1-1.linux_%s.deb", archStr)
+			if installOsqueryFromDirectDebWith(env, dlURL) {
+				log.Printf("ensureTools: osquery installed via direct .deb")
 				osqueryFound = true
 			} else {
-				// Direct download from pkg.osquery.io (NOT the broken S3 repo)
-				archStr := "amd64"
-				if runtime.GOARCH == "arm64" {
-					archStr = "arm64"
-				}
-				dlURL := fmt.Sprintf("https://pkg.osquery.io/deb/osquery_5.12.1-1.linux_%s.deb", archStr)
-				if installOsqueryFromDirectDebWith(env, dlURL) {
-					log.Printf("ensureTools: osquery installed via direct .deb")
-					osqueryFound = true
-				} else {
-					log.Printf("ensureTools: osquery direct .deb install failed")
-				}
+				log.Printf("ensureTools: osquery direct .deb install failed")
 			}
 		}
+	}
 	return trivyFound, osqueryFound
 }
 
