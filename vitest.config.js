@@ -31,7 +31,15 @@ export default defineConfig({
       DATABASE_URL: `file:./${process.env.VMR_TEST_DB || "test.db"}`,
     },
     exclude: [
-      "frontend/tests/e2e.spec.ts",
+      // The whole Playwright directory, not the one file the include pattern happens to match
+      // today. frontend/vitest.config.ts already excludes `tests/**` for exactly this reason
+      // (@playwright/test is not a dependency, so vitest chokes on the import), and this config
+      // named a SINGLE SPEC instead - the same class of rule as a hard-coded id, and it rots the
+      // moment a second spec lands. MEASURED on this checkout: a root run collected
+      // accessibility-actions, audit-paging, posture-actions and responsive-tabs, and each threw
+      // "Playwright Test did not expect test.describe() to be called here." See
+      // backend/tests/worktree-collection.test.ts.
+      "frontend/tests/**",
       "node_modules/**",
       "**/node_modules/**",
       ".git/**",

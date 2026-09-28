@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 /**
  * C3 regression: the PostgreSQL deployment must actually have a migration path.
  *
@@ -25,7 +25,22 @@ import { pathToFileURL } from "node:url";
  * ignores a migration failure all reproduce the same outage.
  */
 
-const backend = process.cwd();
+// Resolved from THIS FILE, never from process.cwd(). The file lives in backend/tests/, so the
+// two answers disagree the moment vitest is invoked from the repo root - which the root
+// vitest.config.js explicitly invites, and which is why the root run exists at all.
+//
+// MEASURED: `npx vitest run` from the repo root made `read(backend, "Dockerfile")` resolve to
+// <repoRoot>/Dockerfile, a file this repository does not have (the only two are
+// backend/Dockerfile and frontend/Dockerfile), and the suite died with
+//
+//     ENOENT: no such file or directory, open '.../Dockerfile'
+//
+// while the identical run from backend/ passed. A suite that only works from one directory is a
+// suite the root config cannot collect, and the failure names a Dockerfile rather than the cwd
+// assumption, so it reads as a repository problem instead of the one it is. This repository has
+// been bitten by cwd assumptions more than once; the module-level path in stale-test-db.ts
+// carries the same rule for the same reason.
+const backend = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(backend, "..");
 const migrationDir = join(backend, "prisma", "postgres-migrations");
 const baselineName = "20260924000000_baseline";
