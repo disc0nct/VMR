@@ -122,7 +122,11 @@ describe('task-timeouts refuses to act once shutdown has begun', () => {
       const out = await sweepTimedOutTasks();
 
       // The report says nothing happened...
-      expect(out).toEqual({ timedOut: 0, retried: 0, parked: 0 });
+      // `demotionSkipped` is included because it is part of the outcome shape
+      // (WK-007): asserting a three-key triple against a four-key object would
+      // pass for the wrong reason on a shape change, so the whole shape is
+      // pinned instead.
+      expect(out).toEqual({ timedOut: 0, retried: 0, parked: 0, demotionSkipped: 0 });
       // ...and the database agrees, which is the half a count cannot prove.
       const stillThere = await prisma.remediationTask.findUnique({ where: { id: stranded.id } });
       expect(stillThere?.status).toBe('dispatched');

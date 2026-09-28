@@ -21,8 +21,19 @@
  * 15-of-16 product outage rendered as "Lifecycle data as of today" (audit
  * WK-020). Cycle-write failures are counted as product failures instead of
  * being logged and dropped. The five status keys are committed in one
- * transaction; cross-replica run ownership (audit WK-021) is the Task 18
- * lease's job and is deliberately NOT duplicated here.
+ * transaction; cross-replica run ownership (audit WK-021) is the lease below and
+ * is deliberately NOT a second status mechanism — the lease decides WHO runs,
+ * the transaction decides WHAT was recorded.
+ *
+ * WK-021. `refreshLifecycleFeed()` takes a `lifecycle_feed` `OperationRun` row
+ * as a cross-replica lease before it makes a single network request, renews it
+ * per product, and releases it only after its verdict is durable. A replica that
+ * is refused returns `declined: true` with the holder's identity, writes NOTHING
+ * (a pass that did not run must never overwrite the status its owner is still
+ * producing), and is counted in `lifecycleFeedLeaseDeclines()`. Before this, two
+ * replicas both ran the full walk: duplicate egress, interleaved freshness
+ * stamps, repeated audits, and a pass that did nothing was indistinguishable
+ * from a pass that synced sixteen products.
  *
  * When the status write cannot land, the pass reports `statusRecorded: false`
  * and getFeedStatus() serves a fail-closed view instead of the previous pass's
@@ -145,6 +156,21 @@ export interface FeedRefreshResult {
   statusRecorded: boolean;
   /** Bounded cause when the verdict could not be recorded; null otherwise. */
   statusError: string | null;
+  /**
+   * WK-021. This pass did NOT run because another owner holds the feed lease.
+   *
+   * It is a first-class outcome and not an error path, because "somebody else is
+   * already doing the work" is the correct answer for a second replica — but it
+   * is NOT reported as a success either. Before the lease existed every replica
+   * ran the full walk, so the two were indistinguishable: a pass that did
+   * nothing and a pass that synced sixteen products both returned
+   * `{added, updated, …}` and both advanced the freshness stamp.
+   */
+  declined?: boolean;
+  /** The `OperationRun.owner` that holds the lease, when `declined`. */
+  declinedBy?: string | null;
+  /** Why this pass declined, in one operator-readable phrase. */
+  declinedReason?: string | null;
 }
 
 export interface FeedStatus {
@@ -167,6 +193,157 @@ export interface FeedStatus {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+// ── WK-021: the cross-replica feed lease ─────────────────────────────────────
+//
+// The timer below self-schedules on import, and a module-level flag is not an
+// ownership mechanism: `run-windows.ps1` starts one backend and Docker Compose
+// declares one `backend` service, so nothing this repository SHIPS runs two
+// replicas — but the row is filed against exactly that gap, and a deployment
+// that scales the backend (or a second instance started by hand beside the
+// first) would have both replicas running the same weekly walk at the same
+// time. The blast radius is duplicate endoflife.date egress, interleaved
+// freshness/status stamps, and repeated audit events — the `upsert`s make the
+// ordinary writes idempotent, so the damage is duplicate work and
+// non-attributable records rather than corruption.
+//
+// WHY `OperationRun` AND NOT A NEW TABLE. It already carries exactly the four
+// things a lease needs — `kind`, `state`, `owner`, `leaseExpiresAt` — and
+// `lib/operation-run.ts` already uses it for the per-device `lifecycle_sync`.
+// The lease is a few statements against that table, so there is no schema
+// change and no second mechanism to keep in step with the first.
+//
+// A DISTINCT `kind`, deliberately. `lifecycle_sync` means "sync ONE device's
+// lifecycle rows" and its run ids are `lifecycle_sync:<deviceId>:<who>`; a
+// global feed pass is a different operation, and folding it into that kind
+// would put weekly feed runs into every per-device run listing
+// (`listRuns('lifecycle_sync')` is an operator view).
+export const FEED_RUN_KIND = 'lifecycle_feed';
+export const FEED_RUN_ID = 'lifecycle_feed:endoflife.date:weekly';
+
+/**
+ * Lease length. A full pass is one HTTP fetch per product (15s timeout each)
+ * plus a 500ms polite gap, so 16 products is at most ~4 minutes of network
+ * time plus writes. 30 minutes sits comfortably above that and two orders of
+ * magnitude below the 7-day interval, so a crashed owner is retried long
+ * before the next scheduled pass — the whole point of a lease rather than a
+ * lock. It is RENEWED per product anyway, so a pass that genuinely runs long
+ * keeps its claim instead of being declared abandoned mid-write.
+ */
+export const FEED_LEASE_MS = 30 * 60 * 1000;
+
+/** One identity per PROCESS, not per pass, like worker/ingest-lease.ts. */
+const FEED_OWNER = `feed-${typeof process === 'undefined' ? '?' : process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+
+/** Test-only reader of this process's lease identity. */
+export function lifecycleFeedOwner(): string {
+  return FEED_OWNER;
+}
+
+let feedLeaseDeclines = 0;
+/**
+ * How many passes this process was refused by the lease. Exported because a
+ * refusal nobody can observe is not a safety property, and because "one replica
+ * is silently doing nothing" is precisely the failure the lease is supposed to
+ * make visible rather than hide.
+ */
+export function lifecycleFeedLeaseDeclines(): number {
+  return feedLeaseDeclines;
+}
+/** Test-only: read-and-reset, so one case's decline is not the next case's. */
+export function __resetFeedLeaseDeclinesForTests(): void {
+  feedLeaseDeclines = 0;
+}
+
+export interface FeedLease {
+  claimed: boolean;
+  owner?: string;
+  /** The owner holding a live lease, when `claimed` is false. */
+  heldBy?: string | null;
+  reason?: string;
+}
+
+/**
+ * Take the feed lease, or refuse. The refusal rule is the one that makes this
+ * safe and it is the same rule `lib/operation-run.ts` uses for every other
+ * operation: a row that is `running` with a LIVE lease is another owner's work
+ * in progress, and taking it would run the same weekly walk twice concurrently.
+ * Everything else is claimable, which is what lets a crashed owner be retried.
+ */
+export async function claimFeedLease(now: number = Date.now()): Promise<FeedLease> {
+  const at = new Date(now);
+  const expiry = new Date(now + FEED_LEASE_MS);
+  const existing: any = await prisma.operationRun.findUnique({ where: { id: FEED_RUN_ID } });
+  if (!existing) {
+    try {
+      await prisma.operationRun.create({
+        data: {
+          id: FEED_RUN_ID,
+          kind: FEED_RUN_KIND,
+          targetId: 'endoflife.date',
+          tenantId: null,
+          state: 'running',
+          attempt: 1,
+          step: 'feed',
+          owner: FEED_OWNER,
+          leaseExpiresAt: expiry,
+          startedAt: at,
+        } as any,
+      });
+      return { claimed: true, owner: FEED_OWNER };
+    } catch (e: any) {
+      // Two replicas raced the create; the primary key settles it and the
+      // loser falls through to the same busy check below.
+      if (e?.code !== 'P2002') throw e;
+    }
+  }
+  const current: any = await prisma.operationRun.findUnique({ where: { id: FEED_RUN_ID } });
+  if (!current) return { claimed: false, reason: 'lease row vanished mid-claim' };
+  const leaseLive = current.leaseExpiresAt ? new Date(current.leaseExpiresAt).getTime() > now : false;
+  if (current.state === 'running' && leaseLive) {
+    return { claimed: false, heldBy: current.owner || null, reason: 'another replica holds a live feed lease' };
+  }
+  // Take it over: a crashed owner's `running` row, or a finished/abandoned one.
+  // The previous `step` is CLEARED rather than carried, for the reason
+  // operation-run.ts gives: this attempt has not reached it yet, and a stale
+  // checkpoint is how a run comes to read as further along than it is.
+  const taken = await prisma.operationRun.updateMany({
+    where: { id: FEED_RUN_ID, attempt: current.attempt, state: current.state },
+    data: { state: 'running', attempt: (current.attempt || 0) + 1, owner: FEED_OWNER, leaseExpiresAt: expiry, startedAt: at, finishedAt: null, step: 'feed', errorCode: null, errorText: null } as any,
+  });
+  if (taken.count !== 1) {
+    // Someone moved the row between our read and this write. Refusing is the
+    // safe direction: a second pass is cheap to lose, a concurrent one is not.
+    const winner: any = await prisma.operationRun.findUnique({ where: { id: FEED_RUN_ID }, select: { owner: true, state: true } });
+    return { claimed: false, heldBy: winner?.owner || null, reason: 'lost the takeover race' };
+  }
+  return { claimed: true, owner: FEED_OWNER };
+}
+
+/**
+ * Extend our own claim. Compare-and-set on `(id, owner, state)`, so a pass that
+ * has genuinely been REPLACED (our lease expired and another replica took it)
+ * learns that instead of believing it still owns the feed. Returns false when
+ * the claim is gone; the caller then stops the walk rather than writing over
+ * the new owner.
+ */
+export async function renewFeedLease(now: number = Date.now()): Promise<boolean> {
+  const res = await prisma.operationRun.updateMany({
+    where: { id: FEED_RUN_ID, owner: FEED_OWNER, state: 'running' },
+    data: { leaseExpiresAt: new Date(now + FEED_LEASE_MS) } as any,
+  });
+  return res.count === 1;
+}
+
+/** Publish the pass's terminal state and drop the claim. */
+export async function releaseFeedLease(state: 'succeeded' | 'failed', now: number = Date.now(), error?: string | null): Promise<void> {
+  try {
+    await prisma.operationRun.updateMany({
+      where: { id: FEED_RUN_ID, owner: FEED_OWNER },
+      data: { state, finishedAt: new Date(now), leaseExpiresAt: null, step: null, errorCode: state === 'failed' ? 'LIFECYCLE_FEED_FAILED' : null, errorText: state === 'failed' ? (error || null) : null } as any,
+    });
+  } catch { /* the lease expires on its own; never fail a pass over this */ }
 }
 
 // Accept "2027-06-01" (+ optional time suffix); anything else → null.
@@ -338,6 +515,9 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
     // today, and a lie if it happened) must read as "not recorded", not ok.
     statusRecorded: false,
     statusError: null,
+    declined: false,
+    declinedBy: null,
+    declinedReason: null,
   };
   // One record per product, in feed order. A product counts as clean only when
   // it fetched AND every cycle write succeeded.
@@ -399,11 +579,52 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
       for (const product of products) note(product).error = 'database unavailable';
       return await finish(startedAt);
     }
+    // ── WK-021: take the cross-replica lease, or refuse the pass. ────────────
+    // Placed AFTER the DB check (so demo mode is untouched) and BEFORE the
+    // first network request, because the whole point is that a second replica
+    // must not make a single endoflife.date request.
+    //
+    // A decline deliberately does NOT call `finish()`. `finish()` persists the
+    // feed status, and a replica that did not run must never overwrite the
+    // status its owner is in the middle of producing — that is the same
+    // torn-truth defect WK-020's atomic write was built to prevent, reached from
+    // the other direction.
+    const lease: FeedLease = await claimFeedLease().catch((e: any): FeedLease => ({ claimed: false, reason: `lease unavailable: ${String(e?.message || e).slice(0, 120)}` }));
+    if (!lease.claimed) {
+      feedLeaseDeclines++;
+      out.declined = true;
+      out.declinedBy = lease.heldBy ?? null;
+      out.declinedReason = lease.reason || 'lease held elsewhere';
+      // `aggregate: 'error'` on purpose: this pass synced nothing, and a
+      // declined pass must never be readable as a healthy one. Nothing is
+      // persisted, so the console keeps showing the last pass that really
+      // landed, and the run row (state/owner/leaseExpiresAt) is the durable
+      // record of who is doing the work.
+      out.aggregate = 'error';
+      out.detail = `declined: ${out.declinedReason}${lease.heldBy ? ` (owner ${lease.heldBy})` : ''}`.slice(0, 200);
+      console.warn(`[lifecycle-feed] pass DECLINED — ${out.detail}`);
+      return out;
+    }
     const list = [...products];
     for (let i = 0; i < list.length; i++) {
       const product = list[i];
       const rec = note(product);
       const before = { added: out.added, updated: out.updated };
+      // Renew per product, not once per pass. The lease is 30 minutes and a
+      // slow 16-product walk with a 15s timeout each can approach that, and an
+      // owner that has been REPLACED must stop writing rather than interleave
+      // with the replica that took over.
+      if (i > 0 && !(await renewFeedLease().catch(() => false))) {
+        feedLeaseDeclines++;
+        out.declined = true;
+        out.declinedBy = null;
+        out.declinedReason = 'lease lost mid-pass (expired and taken over)';
+        out.aggregate = 'error';
+        out.detail = `stopped mid-pass: ${out.declinedReason}`.slice(0, 200);
+        console.warn(`[lifecycle-feed] ${out.detail} after ${i}/${list.length} products`);
+        await releaseFeedLease('failed', Date.now(), out.declinedReason);
+        return out;
+      }
       // Checked per product, not once per pass: this is a multi-minute walk
       // with a polite gap, and a shutdown that lands halfway must stop it at
       // the next product boundary rather than at the end.
@@ -474,6 +695,11 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
     }
 
     const result = await finish(new Date().toISOString());
+    // WK-021: the claim is released only AFTER the verdict is durable, so a
+    // second replica can never start on a pass whose status write has not
+    // landed. `succeeded` is the only state `runIsComplete` accepts, and this
+    // is the same table per-device lifecycle syncs use.
+    await releaseFeedLease(result.aggregate === 'error' ? 'failed' : 'succeeded', Date.now(), result.detail);
     // Both audit payloads carry whether the verdict was RECORDED. A pass that
     // synced everything but could not write its own status is the case a
     // console.warn used to swallow, and the audit trail is where an operator
@@ -507,6 +733,11 @@ export async function refreshLifecycleFeed(products: readonly string[] = FEED_PR
     console.warn(`[lifecycle-feed] refresh aborted: ${String(e).slice(0, 200)}`);
     const result = await finish(new Date().toISOString(), String(e).slice(0, 160));
     await auditFeed('lifecycle.feed_failed', { error: String(e).slice(0, 200), runId });
+    // WK-021: an aborted pass still held the lease at this point (or never took
+    // it, in which case this is a no-op — `releaseFeedLease` is scoped to OUR
+    // owner). Dropping it here is what stops one crashed pass from blocking the
+    // feed until the 30-minute lease expires.
+    await releaseFeedLease('failed', Date.now(), String(e).slice(0, 160));
     return result;
   }
 }

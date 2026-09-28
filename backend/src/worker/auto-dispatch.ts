@@ -16,6 +16,15 @@
 //     circuit breaker + operator digest see reality instead of an eternal queue;
 //   - success: dispatched (the core's own audits + finding -> in_progress).
 //
+//   - WORKER FAULT (this pass): a throw inside the dispatch core is a SERVER
+//     failure, not a refusal of the task. It is retried with exponential backoff,
+//     up to a ceiling, and the ceiling is reported: the task is failed with a
+//     durable code, the finding is reopened, the breaker is fed and a
+//     `needs_attention` event is written. Before this the synthetic
+//     `WORKER_CORE_THREW` fell through to the same `blocked++` as a closed
+//     maintenance window — no marker, no ceiling, no backoff, no audit, and a
+//     poison task able to consume the due batch every minute invisibly.
+//
 // Cron pattern mirrors worker/task-timeouts.ts (skipped under NODE_ENV=test).
 import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { isKernelPinnedPkg } from '../lib/finding-index.js';
@@ -36,11 +45,69 @@ const RETRY_CODES = new Set(['WINDOW_BLOCKED', 'BLAST_RADIUS', 'PACKAGE_OP_BUSY'
 // task honestly (like MANAGER_MISSING/KB_NOT_CATALOGUED) instead of retrying.
 export const DOOMED_CODES = new Set(['MANAGER_MISSING', 'KB_NOT_CATALOGUED', 'FALLBACK_BLOCKED']);
 
+// ── WK-005: the worker-fault class ───────────────────────────────────────────
+//
+// `coreDispatch` turns ANY throw from the dispatch core into the synthetic
+// `{status:500, code:'WORKER_CORE_THREW'}`. Before this, that code matched no
+// `RETRY_CODES` entry and no status branch, so it fell through to a bare
+// `out.blocked++` — the same integer a maintenance-window wait increments. The
+// consequences the filed row names, all of them real: no marker on the row, no
+// attempt ceiling (a deterministic fault therefore retried every 60s forever),
+// no backoff (so an actual server fault was retried at full tick frequency),
+// and no audit, so a poison task could consume the 20-row due batch every
+// minute and stay invisible to operators.
+export const WORKER_FAULT_CODE = 'WORKER_CORE_THREW';
+/** Attempts on ONE task before the fault is terminal and an operator is told. */
+export const MAX_WORKER_FAULT_ATTEMPTS = 5;
+/** 1m, 2m, 4m, 8m, then the ceiling. One tick is 60s, so the first fault costs
+ *  exactly one extra attempt; the fifth is the terminal one. */
+export const WORKER_FAULT_BACKOFF_BASE_MS = 60 * 1000;
+export const WORKER_FAULT_BACKOFF_MAX_MS = 15 * 60 * 1000;
+
+/** Exponential, capped. A pure function so a test can assert the ladder. */
+export function workerFaultBackoffMs(attempts: number): number {
+  const n = Math.max(1, Math.floor(attempts));
+  return Math.min(WORKER_FAULT_BACKOFF_MAX_MS, WORKER_FAULT_BACKOFF_BASE_MS * Math.pow(2, n - 1));
+}
+
+
 export interface AutoDispatchOutcome {
   scanned: number;
   dispatched: number;
   blocked: number;
   failedTerminal: number;
+  /**
+   * WK-004. Rows this pass DECIDED were terminal, and then found already gone:
+   * the conditional write matched nothing because a manual schedule or another
+   * dispatcher had moved the row out of `scheduled` in the window between the
+   * core's refusal and the worker's own update.
+   *
+   * Before WK-004 this decision was invisible in both directions — the write was
+   * an unconditional primary-key update, so the worker reported a clean
+   * `failedTerminal` for a row it had stomped back to `failed` from `dispatched`
+   * (a command already in an agent's hands), and there was no number at all for
+   * a refusal that lost. A count nobody reads is not an observable, so the tick
+   * also logs it.
+   */
+  lostRace?: number;
+  /**
+   * WK-005. Tasks whose dispatch attempt faulted inside the worker/core rather
+   * than being refused by a gate. Split from `blocked` so "the core threw" and
+   * "the window is closed" stop being the same integer, and so a caller can
+   * alert on a rising fault count without reading the console.
+   */
+  workerFault?: number;
+  /**
+   * WK-005. Faults this pass hit the attempt CEILING on, and therefore failed
+   * the task for an operator. A bound that is silently reached is the same
+   * defect one level down, so reaching it is counted, logged and audited.
+   */
+  workerFaultExhausted?: number;
+  /**
+   * Responses this pass could not classify at all (an unmapped status, a 404
+   * race). Previously these were indistinguishable from a maintenance wait.
+   */
+  unclassified?: number;
 }
 
 /** Synthetic req/res pair: dispatchTaskCore keeps the express shape verbatim. */
@@ -50,6 +117,7 @@ export interface AutoDispatchOutcome {
 // -> enrich -> signCommandEnvelope -> commitSignedEnvelope). A worker that
 // signed its own command would be a second producer outside that sequence.
 async function coreDispatch(taskId: string): Promise<{ status: number; body: any }> {
+  if (coreOverrideForTests) return coreOverrideForTests(taskId);
   const req: any = { params: { id: taskId }, body: {}, headers: {}, user: undefined, get: () => undefined };
   const res: any = {
     statusCode: 200,
@@ -61,9 +129,30 @@ async function coreDispatch(taskId: string): Promise<{ status: number; body: any
   try {
     await dispatchTaskCore(req, res);
   } catch (e: any) {
-    return { status: 500, body: { error: String(e?.message || e).slice(0, 200), code: 'WORKER_CORE_THREW' } };
+    // WK-005: the code is NAMED here rather than inlined at the catch-all, so
+    // the fault class has one spelling that both the classifier and the test
+    // read. Before this, `WORKER_CORE_THREW` existed only as a literal that no
+    // branch recognised.
+    return { status: 500, body: { error: String(e?.message || e).slice(0, 200), code: WORKER_FAULT_CODE } };
   }
   return { status: res.statusCode, body: res.body };
+}
+
+/**
+ * WK-005 test seam: substitute the ONE external call this worker makes, so a
+ * throw can be injected as an INPUT while the decision under test stays the real
+ * `autoDispatchScheduled` loop — the real `due` query, the real writes, the real
+ * outcome counters and the real audits.
+ *
+ * It replaces the input, not the decision, which is the line `vi.spyOn` on
+ * `dispatchTaskCore` could not hold: that is a static ESM import, so a spy on
+ * it is never consulted and the test would observe a real dispatch while
+ * reporting green. Never set in production; the whole test is skipped if it is.
+ */
+type CoreDispatchFn = (taskId: string) => Promise<{ status: number; body: any }>;
+let coreOverrideForTests: CoreDispatchFn | null = null;
+export function __setAutoDispatchCoreForTests(fn: CoreDispatchFn | null): void {
+  coreOverrideForTests = fn;
 }
 
 async function appendAuditSafe(a: any) {
@@ -74,7 +163,7 @@ async function appendAuditSafe(a: any) {
 }
 
 export async function autoDispatchScheduled(now: number = Date.now()): Promise<AutoDispatchOutcome> {
-  const out: AutoDispatchOutcome = { scanned: 0, dispatched: 0, blocked: 0, failedTerminal: 0 };
+  const out: AutoDispatchOutcome = { scanned: 0, dispatched: 0, blocked: 0, failedTerminal: 0, lostRace: 0, workerFault: 0, workerFaultExhausted: 0, unclassified: 0 };
   if (shuttingDown) return out;
   if (!(await isDbAvailable())) return out;
   let due: any[] = [];
@@ -96,6 +185,14 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
     let prior: any = {};
     try { prior = typeof t.resultJson === 'string' ? JSON.parse(t.resultJson || '{}') : (t.resultJson || {}); } catch { prior = {}; }
     const r = await coreDispatch(t.id);
+    // WK-004 test seam: awaited after the core has answered and before this
+    // worker writes anything, so the interleaving the row is about — a rival
+    // dispatcher moving the row in between — can be produced deterministically.
+    // It is placed there and not earlier because an earlier placement is a state
+    // the core would also have observed and refused on, which would make the
+    // test pass with the defect present. Never set in prod; the same shape and
+    // justification as `claimHookForTests` in worker/task-timeouts.ts.
+    if (preWriteHookForTests) await preWriteHookForTests({ taskId: t.id, status: r.status, code: String(r.body?.code || '') });
 
     if (r.status === 200 && r.body?.dispatched === true) {
       out.dispatched++;
@@ -111,7 +208,32 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
       // surface to the operator. Re-dispatch after the host gains a manager is
       // a fresh task (retry flow), never a resurrection of this row.
       const merged = { ...(typeof prior === 'object' ? prior : {}), autoDispatchBlocked: { code, message: String(r.body?.error || '').slice(0, 300), at: new Date(now).toISOString() }, errorCode: code, reason: 'auto_dispatch_doomed' };
-      await prisma.remediationTask.update({ where: { id: t.id }, data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any } }).catch(() => {});
+      // WK-004. This used to be `prisma.remediationTask.update({ where: { id:
+      // t.id }, data: { status: 'failed', … } })` — an UNCONDITIONAL primary-key
+      // update. `dispatchTaskCore` returns a terminal 403/409 for a doomed gate
+      // WITHOUT changing the row, so between that response and this write any
+      // manual schedule or second dispatcher can move the task to `dispatched`.
+      // The worker then stamped `failed` over a command already handed to an
+      // agent, reopened the finding, fed the breaker a false failure and wrote
+      // a `needs_attention` event for work that is running. The 4xx branch
+      // below already used `updateMany({ …, status: 'scheduled' })` for exactly
+      // this reason; this branch was the one that did not.
+      //
+      // Now the state transition is a compare-and-set on the same predicate, and
+      // the side effects that describe the failure run ONLY when this pass is
+      // the one that made the row terminal. `count === 0` is a lost race, it is
+      // reported in `lostRace`, and the row is re-read so the log names the
+      // status that actually won.
+      const failedRow = await prisma.remediationTask.updateMany({
+        where: { id: t.id, status: 'scheduled' },
+        data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
+      }).catch(() => ({ count: 0 }));
+      if (failedRow.count !== 1) {
+        out.lostRace = (out.lostRace || 0) + 1;
+        const winner: any = await prisma.remediationTask.findUnique({ where: { id: t.id }, select: { status: true } }).catch(() => null);
+        console.warn(`[auto-dispatch] ${code} refusal for task ${t.id} LOST the race: row is now '${String(winner?.status)}', not failed by this pass`);
+        continue;
+      }
       // P1 Task 6: pass the whole task, not just task.findingId. The promotion
       // now compare-and-sets on the task's TARGET DEVICE as well as the expected
       // status, so a row whose findingId names another device's finding cannot
@@ -137,6 +259,94 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
       }
       continue;
     }
+    // ── WK-005: the worker-fault class ──────────────────────────────────────
+    // A throw inside the dispatch core is not a refusal of this task; it is the
+    // SERVER failing. It is therefore retryable, but not at full tick frequency
+    // and not forever.
+    //
+    // WHERE THE STATE LIVES, AND WHY. No new column is available (and none is
+    // warranted: this is a derived value over a handful of statuses), so the
+    // attempt count and the backoff deadline are written into the row's existing
+    // `resultJson` beside the `autoDispatchWait` / `autoDispatchBlocked` markers
+    // the worker already keeps there. That makes them durable across restarts —
+    // an in-process counter would reset on every deploy and the ceiling would
+    // never be reached, which is the eternal-row defect restated.
+    //
+    // HOW THE BACKOFF IS HONOURED WITHOUT A COLUMN. The `due` query already
+    // reads `updatedAt: { lt: now - SETTLE_MS }`, so a row whose `updatedAt` is
+    // set to its next-eligible instant is genuinely not due until then. The
+    // backoff is therefore enforced by the query itself, not by a marker nobody
+    // reads — which is the difference between a backoff and a comment. For a
+    // `scheduled` row `updatedAt` has no other consumer: the timeout sweeper
+    // reads only `dispatched`/`executing`, the backlog sweep's recency guard
+    // reads terminal statuses, and the orphan reconciler is not time-based.
+    if (code === WORKER_FAULT_CODE) {
+      out.workerFault = (out.workerFault || 0) + 1;
+      const priorFault = (typeof prior === 'object' ? prior : null)?.autoDispatchFault;
+      const attempts = Math.max(1, Number(priorFault?.attempts || 0) + 1);
+      const detail = String(r.body?.error || 'dispatch core threw').slice(0, 300);
+      const exhausted = attempts >= MAX_WORKER_FAULT_ATTEMPTS;
+      const backoffMs = workerFaultBackoffMs(attempts);
+      const nextAttemptAt = new Date(now + backoffMs).toISOString();
+      console.warn(
+        `[auto-dispatch] task ${t.id} attempt ${attempts}/${MAX_WORKER_FAULT_ATTEMPTS} faulted in the dispatch core: ${detail}` +
+        `${exhausted ? ' — CEILING REACHED, failing the task for an operator' : ` — backing off to ${nextAttemptAt}`}`,
+      );
+      if (exhausted) {
+        // The bound was reached. Report it, do not swallow it: the task is
+        // failed with a durable code, the finding is reopened so the next scan
+        // can re-queue it, the breaker sees the failure, and an operator gets
+        // a `needs_attention` event. Nothing is lost — a task row is not the
+        // work, and the finding behind it is still open.
+        out.workerFaultExhausted = (out.workerFaultExhausted || 0) + 1;
+        const terminal = {
+          ...(typeof prior === 'object' ? prior : {}),
+          autoDispatchFault: { code, attempts, firstAt: priorFault?.firstAt || new Date(now).toISOString(), lastAt: new Date(now).toISOString(), lastError: detail, exhausted: true },
+          errorCode: WORKER_FAULT_CODE,
+          errorDetail: detail,
+          reason: 'auto_dispatch_worker_fault_exhausted',
+          failedAt: new Date(now).toISOString(),
+        };
+        const failed = await prisma.remediationTask.updateMany({
+          where: { id: t.id, status: 'scheduled' },
+          data: { status: 'failed', resultJson: (isSqliteUrl() ? JSON.stringify(terminal) : terminal) as any },
+        }).catch(() => ({ count: 0 }));
+        if (failed.count === 1) {
+          await promoteLinkedFinding(t, 'open', ['remediation_approved', 'in_progress']).catch(() => {});
+          try {
+            const { getRemediationBreaker } = await import('../modules/remediation/breaker-instance.js');
+            getRemediationBreaker().record(String(t.deviceId), String(t.action), 'failed');
+          } catch {}
+          await appendAuditSafe({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { reason: WORKER_FAULT_CODE, deviceId: t.deviceId, action: t.action, attempts, ceiling: MAX_WORKER_FAULT_ATTEMPTS, detail, note: 'the dispatch core threw on every attempt; task failed WITHOUT executing so the ceiling is observable and the finding is re-queued by the next sweep' } });
+          out.failedTerminal++;
+        } else {
+          out.lostRace = (out.lostRace || 0) + 1;
+        }
+        continue;
+      }
+      const marker = {
+        ...(typeof prior === 'object' ? prior : {}),
+        autoDispatchFault: { code, attempts, firstAt: priorFault?.firstAt || new Date(now).toISOString(), lastAt: new Date(now).toISOString(), lastError: detail, nextAttemptAt, exhausted: false },
+      };
+      // The CAS: still-scheduled, because a rival dispatcher may have moved it
+      // and a marker must never be the thing that resurrects or stomps a row.
+      const marked = await prisma.remediationTask.updateMany({
+        where: { id: t.id, status: 'scheduled' },
+        // `updatedAt` is the backoff, enforced by the `due` query above.
+        data: { resultJson: (isSqliteUrl() ? JSON.stringify(marker) : marker) as any, updatedAt: new Date(now + backoffMs) },
+      }).catch(() => ({ count: 0 }));
+      if (marked.count !== 1) { out.lostRace = (out.lostRace || 0) + 1; continue; }
+      if (attempts === 1) {
+        // First occurrence audits; a repeat of the same fault stays quiet so a
+        // server outage is one event, not one per task per minute. The
+        // `needs_attention` audit at the ceiling is the escalation.
+        await appendAuditSafe({ action: 'remediation.auto_dispatch_worker_fault', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, code, attempts, ceiling: MAX_WORKER_FAULT_ATTEMPTS, nextAttemptAt, detail, note: 'dispatch core threw; task stays scheduled, backed off, and is failed for an operator if the ceiling is reached' } });
+      }
+      // `blocked` is NOT incremented: a fault is not a task waiting for a
+      // window, and folding it in here is exactly the indistinguishability the
+      // row is about.
+      continue;
+    }
     // Unexpected 4xx (e.g. VALIDATION on bad params) can never succeed on
     // retry — fail it once with an audit instead of leaving a silent eternal
     // 'scheduled' row that neither the digest nor the watchdog surfaces.
@@ -151,14 +361,39 @@ export async function autoDispatchScheduled(now: number = Date.now()): Promise<A
           resultJson: (isSqliteUrl() ? JSON.stringify({ ...(typeof prior === 'object' ? prior : {}), errorCode: code || 'VALIDATION', errorDetail: String(r.body?.error || 'auto-dispatch refused').slice(0, 300), failedAt: new Date(now).toISOString() }) : { ...(typeof prior === 'object' ? prior : {}), errorCode: code || 'VALIDATION', errorDetail: String(r.body?.error || 'auto-dispatch refused').slice(0, 300), failedAt: new Date(now).toISOString() }) as any,
         },
       }).catch(() => ({ count: 0 }));
-      if (failed.count !== 1) { out.blocked++; continue; } // lost the race — row moved on, leave it alone
+      if (failed.count !== 1) {
+        // Lost the race — the row moved on. WK-004: this used to fold into
+        // `blocked`, which is the same counter a maintenance-window wait
+        // increments, so a refusal that lost its race was indistinguishable
+        // from a task correctly waiting for its window. It is now counted as
+        // what it is.
+        out.lostRace = (out.lostRace || 0) + 1;
+        console.warn(`[auto-dispatch] ${code || '4xx'} refusal for task ${t.id} LOST the race: row left 'scheduled' before this pass could fail it`);
+        out.blocked++;
+        continue;
+      }
       await appendAuditSafe({ action: 'remediation.auto_dispatch_failed', targetType: 'remediation', targetId: t.id, afterJson: { deviceId: t.deviceId, action: t.action, code, status: r.status, note: 'unexpected 4xx from dispatch core — task failed permanently (not retryable)' } });
       out.failedTerminal++;
       continue;
     }
-    // Anything else (404 race, transient 5xx not in RETRY_CODES): leave for
-    // the next tick; a persistent non-matching status is visible via digest.
-    out.blocked++;
+    // Anything else (404 race, a 5xx the core produced without a code we
+    // classify). WK-005: this used to be a bare `out.blocked++` with no
+    // comment about what it meant, so an unclassifiable response and a
+    // maintenance-window wait were the same integer. It is now counted as what
+    // it is, named once per tick.
+    out.unclassified = (out.unclassified || 0) + 1;
+    console.warn(`[auto-dispatch] task ${t.id}: unclassified dispatch response status=${r.status} code='${code}' — left scheduled for the next tick`);
+  }
+  // WK-004/WK-005: one line per tick, and the numbers that used to be
+  // unreachable — a refusal whose row had already moved on, a fault the core
+  // threw, a ceiling reached, a response nothing could classify. Without them
+  // the outcomes that look alike from the outside are the same integer.
+  if (out.lostRace || out.workerFault || out.unclassified) {
+    console.log(
+      `[auto-dispatch] due-batch scanned=${out.scanned} dispatched=${out.dispatched} blocked=${out.blocked}` +
+      ` failedTerminal=${out.failedTerminal} lostRace=${out.lostRace} workerFault=${out.workerFault}` +
+      ` workerFaultExhausted=${out.workerFaultExhausted} unclassified=${out.unclassified}`,
+    );
   }
   return out;
 }
@@ -405,6 +640,18 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
 let reconcileHookForTests: ((findingId: string) => Promise<void> | void) | null = null;
 export function setReconcileHookForTests(fn: ((findingId: string) => Promise<void> | void) | null): void {
   reconcileHookForTests = fn;
+}
+
+/**
+ * WK-004 — the test-only seam between the dispatch core's ANSWER and this
+ * worker's own state transition. It exists so a rival dispatcher can be placed
+ * in exactly the window the row names, deterministically, instead of by racing.
+ * Same rule as the seam above: never set in production.
+ */
+type PreWriteHook = (info: { taskId: string; status: number; code: string }) => Promise<void> | void;
+let preWriteHookForTests: PreWriteHook | null = null;
+export function __setAutoDispatchPreWriteHookForTests(fn: PreWriteHook | null): void {
+  preWriteHookForTests = fn;
 }
 
 export interface ReconcileOutcome {
