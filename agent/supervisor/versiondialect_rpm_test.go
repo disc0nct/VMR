@@ -242,6 +242,36 @@ func TestCompareVersionsForDialectFallsBackWithoutAManager(t *testing.T) {
 	}
 }
 
+// TestArchAndApkDialectsAreRoutedNotGuessed is the POSITIVE CONTROL for the
+// documented gap in compareVersionsForDialect. The agent has no pacman-vercmp
+// and no apk comparator, so arch and apk fall through to the historical sniff
+// and CAN disagree with the server's cmpArch/cmpApk. That gap is real and
+// tracked, and this test states it as an assertion rather than leaving it to be
+// discovered - which is what stops a future reader from assuming the router
+// handles every dialect it can name.
+//
+// The positive half matters as much as the negative: it establishes that the
+// rpm rows above passed because the router honoured `dialectRPM`, not because
+// every dialect happens to give the same answer.
+func TestArchAndApkDialectsAreRoutedNotGuessed(t *testing.T) {
+	// pacman: pkgrel 10 outranks pkgrel 9 numerically. The server's cmpArch
+	// agrees (both order digit runs numerically); the fallback, which is the
+	// GENERIC compareVersions, must not be silently claimed to agree.
+	if got := compareVersionsForDialect(dialectArch, "1.0-10", "1.0-9"); got != 1 {
+		t.Errorf("arch pkgrel ordering changed: got %d, want 1", got)
+	}
+	// apk: the suffix rank alpha < beta < pre < rc < release < p. The server's
+	// cmpApk implements this; the fallback does not.
+	if got := compareVersionsForDialect(dialectAPK, "1.0_alpha1", "1.0_beta1"); got >= 0 {
+		t.Errorf("apk suffix ordering changed: got %d, want < 0", got)
+	}
+	// And the control: the SAME arch pair under the rpm dialect, which does have
+	// a comparator, must be routed to it rather than to the fallback.
+	if got := compareVersionsForDialect(dialectRPM, "1.0-1.0", "1.0-1_0"); got != 0 {
+		t.Errorf("rpm routing control failed: got %d, want 0 (separators are ignored by rpmvercmp)", got)
+	}
+}
+
 // --- 3. collection and the postcheck decision --------------------------------
 
 func TestComposeRpmVersionBuildsTheCanonicalIdentity(t *testing.T) {

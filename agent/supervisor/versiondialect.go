@@ -363,10 +363,23 @@ func compareVersionsForDialect(d pkgDialect, a, b string) int {
 	case dialectDebian:
 		return compareDebianVersions(a, b)
 	}
-	// No manager claimed this version (Windows registry inventory, or a package
-	// no tool recognised). Keep the historical character sniff rather than
-	// inventing a dialect; see the file header for why it is not good enough
-	// to be the routing decision.
+	// Three cases land here, and they are NOT equivalent, so this is stated
+	// rather than left to be discovered:
+	//
+	//   - dialectUnknown: no manager claimed this version at all (Windows
+	//     registry inventory, or a package no tool recognised). The historical
+	//     character sniff is the right behaviour, because it is all there has
+	//     ever been and Windows KB/build postchecks depend on it.
+	//   - dialectArch and dialectAPK: the probe DID identify the manager, but
+	//     the agent has no pacman-vercmp or apk comparator. The server has both
+	//     (cmpArch / cmpApk in version.ts), so agent and server can disagree
+	//     here exactly as they did before this file existed. This is a KNOWN,
+	//     UNFIXED gap, deliberately not papered over: routing arch strings
+	//     through rpmvercmp would be a guess, and the honest state is that
+	//     arch/apk postchecks are still unverified. Tracked in the ledger.
+	//
+	// Either way the fallback is the historical character sniff, not an
+	// invented dialect.
 	return compareVersionsDialect(a, b)
 }
 
