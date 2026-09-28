@@ -32,13 +32,9 @@ The former `OP-001` allocator was stale. Task 11 assigns operations IDs through 
 | Severity | Definition | Confirmed | Open | Fixed | Rejected lane candidates | Deferred contract/runtime records |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 20 | 0 | 20 | 0 | 0 |
-
 | P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 108 | 35 | 73 | 0 | 0 |
-
 | P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 62 | 12 | 50 | 0 | 0 |
-
 | P3 | Maintainability, documentation, or cosmetic polish. | 3 | 1 | 2 | 0 | 0 |
-
 
 Confirmed canonical rows: **193**. **48 open, 145 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted. **P0 is 17/18** - `BE-052` is the open one. **Five P0s have now been found this session by looking rather than by being told** (`BE-044`, `BE-046`, `BE-052`, `BE-053`, and `BE-052` was itself found by mutation). `BE-053` is the durable lesson: a `git add -A` shipped a **revert of the durable-write boundary** inside a commit titled `docs(audit)`, so a configured primary that throws consulted the memory fallback again and a device create answered **201 with `source: "fallback"`** where 503 `DB_UNAVAILABLE` was required - caught by the gate, not by reading. Blast radius was measured rather than assumed: every commit from this session was audited for files outside its subject and `67abbf8` is the **sole** offender with exactly one unintended file. **THE SUMMARY TABLE'S `Open` AND `Fixed` COLUMNS WERE TRANSPOSED** in all four severity rows - a reader saw "17 open P0s" where there is 1 - and the numbers themselves were correct, which is why a numeric cross-check passed while the table still lied. `scripts/documentation-contract.test.mjs` check 13 now derives the summary from the rows; the header labels are asserted as well, because a transposition is invisible to a numbers-only check. `FE-038` remains the sharpest expression of the absence class: a predicate distinguished a fact from an unknown from **no data at all**, because a fabricated `{total: 0}` would claim "no open task" for every row.
 
@@ -1802,7 +1798,7 @@ The 146-row appendix and 67-write classification are retained as detailed docume
 | Queue | Finding IDs | Confirmed | Open | Fixed |
 | --- | --- | ---: | --- |
 | P0 |  | 20 | 0 | 20 |
-| P1 | `BE-002`, `BE-015`, `BE-019`, `BE-021`, `BE-022`, `BE-027`, `BE-030`, `BE-031`, `BE-032`, `WK-008`, `WK-011`, `WK-012`, `WK-025`, `AG-004`, `AG-009`, `AG-012`, `AG-014`, `AG-015`, `AG-017`, `AG-020`, `AG-021`, `AG-022`, `AG-023`, `AG-027`, `AG-028`, `AG-029`, `OP-003`, `OP-004`, `OP-007`, `OP-008`, `OP-013`, `OP-014`, `OP-016`, `BE-036`, `AG-035` | 108 | 35 | 73 |
+| P1 | `BE-002`, `BE-015`, `BE-019`, `BE-021`, `BE-022`, `BE-027`, `BE-030`, `BE-031`, `BE-032`, `WK-008`, `WK-011`, `WK-012`, `WK-025`, `AG-004`, `AG-009`, `AG-014`, `AG-015`, `AG-017`, `AG-020`, `AG-021`, `AG-022`, `AG-023`, `AG-027`, `AG-028`, `AG-029`, `OP-003`, `OP-004`, `OP-007`, `OP-008`, `OP-013`, `OP-014`, `OP-016`, `BE-036`, `AG-035` | 108 | 34 | 74 |
 | P2 | `BE-025`, `BE-026`, `WK-010`, `WK-018`, `WK-022`, `AG-024`, `OP-009`, `OP-010`, `OP-011`, `OP-015`, `OP-017`, `OP-018` | 62 | 12 | 50 |
 | P3 | `OP-021` | 3 | 1 | 2 |
 

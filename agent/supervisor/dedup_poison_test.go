@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -41,9 +42,24 @@ func TestForgedEnvelopeCannotPoisonDedupSet(t *testing.T) {
 	pub := priv.Public().(ed25519.PublicKey)
 	now := time.Now()
 
+	// The task id is UNIQUE PER RUN, and that is load-bearing rather than hygiene.
+	//
+	// The dedup set is process-global and never cleared, so a CONSTANT task id makes this test
+	// order-dependent by construction: an earlier run in the same process marks the id executed,
+	// and a later run then sees it as a duplicate and drops the GENUINE command - reported as
+	// "a forged command had poisoned the dedup set", which is precisely the security regression
+	// this test exists to catch. A guard that reports a regression when nothing regressed trains its
+	// readers to ignore it, and the failure text names the exact property under test, so the
+	// confusion is expensive.
+	//
+	// Measured on this tree before this line existed: `go test -count=2` FAILED while `-count=1`
+	// passed. The sibling defect - `defaultPool` latching the first Config, fixed in this same file -
+	// is independent; both are needed before the verdict depends on the code and nothing else.
+	taskID := "dedup-poison-task-" + strconv.FormatInt(now.UnixNano(), 36)
+
 	newEnvelope := func(signature string) map[string]any {
 		env := CommandEnvelopeV1{
-			Version: 1, TaskID: "dedup-poison-task", DeviceID: "device-1", TenantID: "tenant-1",
+			Version: 1, TaskID: taskID, DeviceID: "device-1", TenantID: "tenant-1",
 			Action: "pkg_update", Params: map[string]any{"pkg": "fixture-package"},
 			DryRun: false, Nonce: "nonce-1", Artifacts: []CommandArtifactV1{},
 			IssuedAt:  now.UTC().Format(time.RFC3339Nano),
@@ -72,7 +88,7 @@ func TestForgedEnvelopeCannotPoisonDedupSet(t *testing.T) {
 
 	goodSig := "ed25519:" + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, canonicalEnvelopeBytes(func() CommandEnvelopeV1 {
 		env := CommandEnvelopeV1{
-			Version: 1, TaskID: "dedup-poison-task", DeviceID: "device-1", TenantID: "tenant-1",
+			Version: 1, TaskID: taskID, DeviceID: "device-1", TenantID: "tenant-1",
 			Action: "pkg_update", Params: map[string]any{"pkg": "fixture-package"},
 			DryRun: false, Nonce: "nonce-1", Artifacts: []CommandArtifactV1{},
 			IssuedAt:  now.UTC().Format(time.RFC3339Nano),
@@ -129,13 +145,13 @@ func TestForgedEnvelopeCannotPoisonDedupSet(t *testing.T) {
 
 	// The forged command must NOT be recorded as executed.
 	heartbeat(cfg, "device-1")
-	if inFlightOrDone("dedup-poison-task") {
+	if inFlightOrDone(taskID) {
 		t.Fatal("a forged, unverified command poisoned the dedup set: markExecuted ran before signature verification")
 	}
 
 	// The genuine command on the next beat must still be accepted.
 	heartbeat(cfg, "device-1")
-	if !inFlightOrDone("dedup-poison-task") {
+	if !inFlightOrDone(taskID) {
 		t.Fatal("the genuine signed command was dropped as a duplicate - a forged command had poisoned the dedup set")
 	}
 }
