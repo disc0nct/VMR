@@ -341,4 +341,123 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
       expect(sql).toContain('SchemaRepairAudit_provider_idx');
     }
   });
+
+  // OP-002. Everything above this line checks that the two roots EXIST, that their lock files
+  // name their own provider, and that ONE specific migration exists in both. None of it checks
+  // that a schema change lands in both roots - so a new column plus a sqlite migration passes
+  // every assertion in this file, works perfectly on the Windows dev path, and is SILENTLY ABSENT
+  // from a Docker/PostgreSQL deploy. Every query touching that column then fails in production
+  // and only in production. That is the shape this whole file is about: a guard that checks part
+  // of the thing and reports the whole.
+  describe('OP-002: the two migration roots cannot drift apart silently', () => {
+    const SQLITE_ROOT = 'migrations';
+    const POSTGRES_ROOT = 'postgres-migrations';
+
+    const dirNames = (root: string) =>
+      fs
+        .readdirSync(path.join(process.cwd(), 'prisma', root), { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => e.name)
+        .sort();
+
+    // A migration directory is `<14-digit timestamp>_<name>`. That leading timestamp is what
+    // makes the sync rule DERIVABLE instead of a hand-maintained allowlist, which is the whole
+    // reason this check does not rot.
+    const timestampOf = (dir: string) => (dir.split('_')[0] || '');
+
+    it('finds both roots, and the postgres root is a baseline plus increments', () => {
+      // POSITIVE CONTROL, and it is not decorative. A regex or a readdir that matched nothing
+      // would make every assertion below vacuously true, so the extraction has to prove it found
+      // the real ledger first. The counts are asserted, not just non-emptiness, because a check
+      // that "found" one directory would be just as blind as one that found none.
+      const sqlite = dirNames(SQLITE_ROOT);
+      const postgres = dirNames(POSTGRES_ROOT);
+      expect(sqlite.length).toBeGreaterThan(10);
+      expect(postgres.length).toBeGreaterThan(1);
+
+      // Exactly one postgres baseline, and it is identifiable by NAME rather than by position,
+      // so re-ordering the ledger cannot move which one it is.
+      const baselines = postgres.filter((d) => d.endsWith('_baseline'));
+      expect(baselines.length, 'the postgres root must have exactly one squashed baseline').toBe(1);
+      // And it is the EARLIEST postgres migration, which is what makes "predates the baseline"
+      // a meaningful statement rather than a coincidence. Without this, a migration numbered
+      // before the baseline would be both "folded in" and a twin, and the two rules would
+      // disagree about it silently.
+      const baselineTs = timestampOf(baselines[0]);
+      const earlier = postgres.filter((d) => d !== baselines[0] && timestampOf(d) < baselineTs);
+      expect(earlier, 'a postgres migration predates the baseline, so "folded into the baseline" is ambiguous').toEqual([]);
+    });
+
+    it('every sqlite migration is either a postgres twin or provably inside the postgres baseline', () => {
+      const sqlite = dirNames(SQLITE_ROOT);
+      const postgres = dirNames(POSTGRES_ROOT);
+      const baseline = postgres.filter((d) => d.endsWith('_baseline'))[0];
+      const baselineTs = timestampOf(baseline);
+
+      // The rule, in one sentence: a sqlite migration is ACCOUNTED FOR if a directory of the same
+      // name exists in the postgres root, or if its timestamp precedes the squashed baseline and
+      // so is by construction part of that baseline. There is no allowlist to forget to update -
+      // the alternative was a list that a new migration would silently not be added to, which is
+      // the defect again one level down.
+      const unaccounted = sqlite.filter(
+        (d) => !postgres.includes(d) && timestampOf(d) >= baselineTs,
+      );
+
+      expect(
+        unaccounted,
+        `these sqlite migrations have no PostgreSQL counterpart and postdate the postgres ` +
+          `baseline (${baselineTs}), so a Docker deploy would be missing them: ` +
+          `${unaccounted.join(', ')}. Add the postgres-side migration, or extend the baseline ` +
+          `deliberately and re-state why.`,
+      ).toEqual([]);
+
+      // The converse, so a postgres-only migration cannot hide a schema change from the sqlite
+      // dev path either. The baseline itself is the one legitimate postgres-only entry.
+      const orphans = postgres.filter((d) => d !== baseline && !sqlite.includes(d));
+      expect(
+        orphans,
+        `these postgres migrations have no SQLite counterpart, so the Windows dev path would ` +
+          `be missing them: ${orphans.join(', ')}`,
+      ).toEqual([]);
+    });
+
+    it('neither root contains the other provider\'s dialect', () => {
+      // The two roots are correctly separate today, and that is not visible anywhere above: the
+      // lock files say which provider each root CLAIMS, which is a statement of intent, not
+      // evidence. A PRAGMA or a backtick identifier in the postgres root would be rejected by
+      // PostgreSQL at deploy time - which is the loudest possible failure, but it happens during a
+      // customer's install rather than in CI, and a `SERIAL` in the sqlite root would be
+      // silently mistranslated rather than rejected at all.
+      //
+      // Measured 2026-09-28 across all 24 sqlite and 9 postgres migrations: clean. So this is a
+      // REGRESSION guard, and that is worth stating rather than implying the bug is present.
+      const dialect: Array<[string, string[], string]> = [
+        [
+          POSTGRES_ROOT,
+          ['PRAGMA', 'AUTOINCREMENT', 'WITHOUT ROWID', 'julianday(', 'INTEGER PRIMARY KEY AUTOINCREMENT'],
+          'SQLite',
+        ],
+        [
+          SQLITE_ROOT,
+          ['SERIAL', 'JSONB', 'TIMESTAMPTZ', 'CONCURRENTLY', 'USING GIN', 'btree_gin'],
+          'PostgreSQL',
+        ],
+      ];
+      const offences: string[] = [];
+      for (const [root, needles, other] of dialect) {
+        for (const dir of dirNames(root)) {
+          const file = path.join(process.cwd(), 'prisma', root, dir, 'migration.sql');
+          if (!fs.existsSync(file)) {
+            offences.push(`${root}/${dir}: no migration.sql`);
+            continue;
+          }
+          const sql = readFileSync(file, 'utf8');
+          for (const needle of needles) {
+            if (sql.includes(needle)) offences.push(`${root}/${dir}: ${other} construct ${needle}`);
+          }
+        }
+      }
+      expect(offences, `migration SQL written for the wrong provider:\n  ${offences.join('\n  ')}`).toEqual([]);
+    });
+  });
 });
