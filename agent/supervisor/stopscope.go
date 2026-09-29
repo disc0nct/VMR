@@ -246,6 +246,7 @@ func runStopProtocol(cfg Config, deviceID string, grace time.Duration) []abandon
 // assert something untrue. A failure the server cannot authenticate is still
 // strictly better than a task it believes is still running.
 func abandonInFlight(cfg Config, deviceID string, entries []abandonedCommand) {
+	started := time.Now()
 	for _, e := range entries {
 		msg := fmt.Sprintf("stopped by agent: this host is stopping for maintenance and could not finish %s "+
 			"(%s), so it was abandoned. Its outcome is UNKNOWN - re-check the host before retrying.",
@@ -265,6 +266,23 @@ func abandonInFlight(cfg Config, deviceID string, entries []abandonedCommand) {
 		mergeSignedResult(cfg, payload, commandDelivery{DeviceID: deviceID, Action: e.Action, TaskID: e.TaskID},
 			executionResultKind, false, false, 1, "abandoned by a host stop; outcome unknown")
 		reportCommandResult(cfg, e.TaskID, payload)
+	}
+	// A delivery budget that is reached SILENTLY is the same defect one level
+	// down, and it is the one the service manager would otherwise discover by
+	// SIGKILLing this process. So the cost is reported, always - and being over
+	// budget is called out as the truncation it is, because past this point the
+	// remaining reports are the ones the platform never hears about.
+	if took := time.Since(started); len(entries) > 0 {
+		if took > svcStopReportBudget {
+			log.Printf("AG-028: abandonment reporting EXCEEDED its %s delivery budget, taking %s for "+
+				"%d command(s). The service manager's stop budget (%s from here) is what decides "+
+				"whether the remaining reports were delivered - a report that is cut off is the "+
+				"absence this protocol exists to remove", svcStopReportBudget, took.Round(time.Millisecond),
+				len(entries), svcStopGrace)
+		} else {
+			log.Printf("AG-028: abandonment reporting for %d command(s) took %s of the %s delivery "+
+				"budget", len(entries), took.Round(time.Millisecond), svcStopReportBudget)
+		}
 	}
 }
 
@@ -288,16 +306,39 @@ func storedDeviceID(cfg Config) string {
 	return cleanDeviceID(string(b))
 }
 
+// svcStopReportBudget is what a stop needs AFTER the drain to deliver the
+// `agent_stopping` results the row exists to deliver.
+//
+// IT IS NOT A LITERAL ARBITRARYLY LARGER NUMBER. It is derived from the cost of
+// the delivery itself: `reportCommandResult` posts through `tryPost`, which
+// budgets 120s for the FIRST server URL and a 15s short client for every
+// rotated one (failover.go). So one abandonment report can occupy 120s on a
+// blackholed first URL before the rotation even starts, and a stop that has to
+// deliver N of them needs N of those. 150s covers one report's first attempt
+// plus its rotation; exceeding it is REPORTED by abandonInFlight rather than
+// left to the service manager to discover by killing the process.
+const svcStopReportBudget = 150 * time.Second
+
 // systemdUnitText is the unit a POSIX host installs.
 //
-// THE NUMBER IN IT IS DERIVED, NOT RESTATED. `TimeoutStopSec` is what systemd
-// waits after SIGTERM before it SIGKILLs the process, so it is the budget the
-// agent's own drain has to finish inside. A literal here would be a second
-// answer to "how long may a stop take", and the failure mode is silent and
-// severe: a unit with the default 90s and a drain raised past it means systemd
-// kills the agent mid-drain, which is precisely the abandoned-task outcome the
-// protocol exists to prevent. Raising the grace period without raising this
-// would reintroduce it.
+// THE NUMBER IN IT IS DERIVED, NOT RESTATED, AND IT IS A SUM. `TimeoutStopSec`
+// is what systemd waits after SIGTERM before it SIGKILLs the process, so it is
+// the budget for the WHOLE stop - the drain AND the reporting that follows it.
+// A literal here would be a second answer to "how long may a stop take", and
+// the failure mode is silent and severe: a unit with the default 90s and a
+// drain raised past it means systemd kills the agent mid-drain, which is
+// precisely the abandoned-task outcome the protocol exists to prevent.
+//
+// IT WAS `svcStopGrace` ALONE, WHICH SATISFIED "NOT SHORTER" WHILE BEING WORSE
+// IN THE ONLY CASE THE PROTOCOL EXISTS FOR. `drain(grace)` is bounded at
+// `grace` and, on the timeout path - the only path that produces anything to
+// report - it CONSUMES all of it. Only then does `abandonInFlight` post. So a
+// budget of exactly `svcStopGrace` expires at the instant the first report
+// begins, and that report is budgeted at 120s. The `agent_stopping` result was
+// therefore never delivered on a host that actually needed it, and nothing
+// observed that it was not. Measured, not asserted:
+// TestQATheStopBudgetMustCoverTheDrainAndTheAbandonmentReport drives the real
+// `runStopProtocol` against a loopback platform and timestamps the POST.
 func systemdUnitText(execPath, configPath string) string {
 	return fmt.Sprintf(`[Unit]
 Description=VMR Agent (vulnerability management and remediation)
@@ -308,9 +349,9 @@ Wants=network-online.target
 Type=simple
 ExecStart=%s -config %s
 # AG-028: the stop budget. The agent cancels in-flight work, waits out its own
-# %s grace period, and posts an agent_stopping result for anything it could not
-# finish - so this must not be shorter, or systemd SIGKILLs it mid-drain and the
-# abandoned task is never reported.
+# %s drain grace period, and posts an agent_stopping result for anything it
+# could not finish - and the reporting happens AFTER the drain, so the budget
+# is the sum of the two. %s alone expires exactly as the first report begins.
 TimeoutStopSec=%s
 Restart=always
 RestartSec=10
@@ -318,5 +359,5 @@ KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target
-`, execPath, configPath, svcStopGrace, svcStopGrace)
+`, execPath, configPath, svcStopGrace, svcStopGrace, svcStopGrace+svcStopReportBudget)
 }

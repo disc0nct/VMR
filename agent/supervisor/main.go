@@ -8979,7 +8979,6 @@ func installTrivyFromReleaseWith(env aptToolEnv, dlURL string) bool {
 		log.Printf("ensureTools: trivy install skipped - no executor was supplied")
 		return false
 	}
-	log.Printf("Downloading trivy from the public source (server mirror had none)...")
 	dir, derr := privateStagingDir(env.TempBase)
 	if derr != nil {
 		log.Printf("ensureTools: trivy private staging refused: %v", derr)
@@ -8997,6 +8996,15 @@ func installTrivyFromReleaseWith(env aptToolEnv, dlURL string) bool {
 		publicFallbackRefuse("trivy", perr)
 		return false
 	}
+	// AND THE ANNOUNCEMENT IS BELOW THE GATE. It used to sit above this check,
+	// so a host with VMR_AGENT_PUBLIC_FALLBACK=refuse logged "Downloading trivy
+	// from the public source" and then, fourteen lines later, declared that no
+	// bytes had been fetched - a download claimed and contradicted in the same
+	// log, to the operator who disabled it precisely to stop that. The wave-3
+	// change had already moved this identical line inside the gate on both
+	// Windows sites; this is the same fix for the same sentence on the two
+	// Debian sites, so the four provisioning sites no longer disagree.
+	log.Printf("Downloading trivy from the public source (server mirror had none)...")
 	// The FETCH leg only. The consumer legs (tar, chmod) must not run against a
 	// file this agent cannot account for.
 	if err := runDebToolSteps(env.Run, steps[:1]); err != nil {

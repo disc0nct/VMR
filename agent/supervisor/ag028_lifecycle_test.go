@@ -210,9 +210,24 @@ func TestAG028ACompletedCommandIsNotRetroactivelyCancelled(t *testing.T) {
 		scope := swapStopScope(t)
 		_ = swapInflightRegistry(t, scope)
 
+		// A COMPLETED command, on whatever shell this platform has. The control
+		// was `cmd /C echo ok` with no OS branch, under a guard that only
+		// skipped windows-unix-exotic - so on linux/darwin `cmd` did not
+		// resolve, `runCmdFullEnv` returned ("start error: exec: \"cmd\":
+		// executable file not found in $PATH", 1), and the failure text read
+		// "a command that exited 0 was reported as exit 1 because a stop
+		// arrived in the same instant - a cancellation nobody performed": a
+		// real AG-028 regression's exact wording, caused by a missing binary.
+		// The `agent` CI job is ubuntu-latest (ci.yml:114). The branch shape is
+		// this package's own convention - see trivy_scan_test.go:19 and the
+		// `sleep 600` control below at :445.
+		argv := []string{"sh", "-c", "echo ok"}
+		if runtime.GOOS == "windows" {
+			argv = []string{"cmd", "/C", "echo ok"}
+		}
 		done := make(chan int, 1)
 		go func() {
-			out, code := runCmdFull(30*time.Second, false, "", "cmd", "/C", "echo ok")
+			out, code := runCmdFull(30*time.Second, false, "", argv[0], argv[1:]...)
 			if !strings.Contains(out, "ok") {
 				t.Errorf("the control command produced %q, so this run is not measuring "+
 					"a completed command at all", out)
@@ -501,12 +516,25 @@ func TestAG028RepeatedStopReachesTheWorkOnce(t *testing.T) {
 // failure is silent and severe: systemd SIGKILLs the agent mid-drain and the
 // abandoned task is never reported - the exact outcome the protocol exists to
 // prevent.
+//
+// CHANGED BY THE WAVE-3 QA LANE, and the change is the point. This used to
+// assert `TimeoutStopSec=<svcStopGrace>`, i.e. that the stop budget EQUALS the
+// drain budget. That is green for the defect: `drain(grace)` is bounded at
+// `grace` and consumes all of it on the timeout path - the only path that
+// produces anything to report - and the abandonment reports are posted after.
+// So equality expires the budget exactly as the first report begins, and one
+// report is budgeted at 120s. The assertion now requires the SUM, from the same
+// two constants, and qa_stop_budget_test.go measures that the drain really does
+// consume its budget first.
 func TestAG028SystemdStopBudgetIsDerivedFromTheDrain(t *testing.T) {
 	unit := systemdUnitText("/usr/local/bin/vmr-agent", "/etc/vmr-agent/config.json")
-	if !strings.Contains(unit, "TimeoutStopSec="+svcStopGrace.String()) {
-		t.Fatalf("the unit's TimeoutStopSec is not the agent's own drain budget (%s). "+
-			"systemd SIGKILLs the process when it expires, so a shorter budget kills the "+
-			"agent mid-drain and the abandoned command is never reported.\n%s", svcStopGrace, unit)
+	want := svcStopGrace + svcStopReportBudget
+	if !strings.Contains(unit, "TimeoutStopSec="+want.String()) {
+		t.Fatalf("the unit's TimeoutStopSec is not the agent's drain budget PLUS its delivery "+
+			"budget (%s). systemd SIGKILLs the process when it expires, and the abandonment "+
+			"reports are posted after the drain has already consumed its own %s, so a budget of "+
+			"the drain alone is what kills the agent mid-report and leaves the abandoned command "+
+			"unannounced.\n%s", want, svcStopGrace, unit)
 	}
 	if !strings.Contains(unit, "ExecStart=/usr/local/bin/vmr-agent -config /etc/vmr-agent/config.json") {
 		t.Fatalf("the unit does not ExecStart the binary and config it was given:\n%s", unit)
