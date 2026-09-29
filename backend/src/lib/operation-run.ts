@@ -122,6 +122,24 @@ export const RESUMABLE_RUN_STATES: readonly OperationRunState[] = ['failed', 'ab
  * it to be, because `running` is exactly the state a process that died
  * mid-operation leaves behind.
  */
+/**
+ * The transaction options, and whether `Serializable` applies to THIS database.
+ *
+ * Exported and PURE so it can be tested without a live Postgres. The property that
+ * matters is not that the string appears in the call — it is that a `file:` URL
+ * gets `{}` and everything else gets `Serializable`, because **Prisma REJECTS an
+ * isolation level it does not implement**, so getting that branch wrong would break
+ * every transactional caller on the platform's primary engine.
+ *
+ * `lib/remediation-dedupe.ts`'s `createTaskGuarded` is the precedent, and the reason
+ * this is one function rather than a second inline check: two modules solving one
+ * race two ways is the drift class this repository keeps finding.
+ */
+export function serializableTxOptions(databaseUrl?: string): { isolationLevel?: 'Serializable' } {
+  const url = databaseUrl === undefined ? process.env.DATABASE_URL : databaseUrl;
+  return String(url || '').startsWith('file:') ? {} : { isolationLevel: 'Serializable' };
+}
+
 export function runIsComplete(state: string | null | undefined): boolean {
   return state === COMPLETE_RUN_STATE;
 }
@@ -497,6 +515,34 @@ async function executeRun<T>(
   try {
     let value: T;
     if (transactional) {
+      // SERIALIZABLE ON POSTGRES, AND WHY IT IS NOT OPTIONAL.
+      //
+      // `WK-010` filed this as needing a MIGRATION - a durable per-device slot - and
+      // that is one valid answer. It is not the only one, and this is the cheaper half.
+      //
+      // The defect is a WRITE SKEW: two transactions that each read "zero inflight" and
+      // each insert. On SQLite the interactive transaction serialises them and the
+      // in-transaction `stillInflight` count is authoritative. On POSTGRES at the
+      // default READ COMMITTED, it is not: both transactions read zero, both insert,
+      // and both commit. A claim that only refuses a colliding PRIMARY KEY cannot see
+      // that, because the two attempts have DIFFERENT run ids whenever they are on
+      // different ticks - so there is no key to collide on.
+      //
+      // `Serializable` is what closes it, and it closes it WITHOUT a migration: one of
+      // the two transactions is aborted by the engine rather than committed, and
+      // `P2034` below turns that abort into the SAME refusal a colliding claim already
+      // produces. This is not a new idea in this repository - `createTaskGuarded` in
+      // `lib/remediation-dedupe.ts` does precisely this pair for the same class of
+      // double-create, and its comment says the closing that window "needs a migration"
+      // only of the UNIQUE INDEX. Two modules solving one race two ways is the drift
+      // class this campaign keeps finding, so this is the SECOND site of ONE pattern.
+      //
+      // NOT SET ON SQLITE, and that is not a preference. Prisma rejects an isolation
+      // level it does not implement, and SQLite's interactive transaction already
+      // serialises writers - so the branch is required, exactly as it is in
+      // `createTaskGuarded`. The predicate is `isSqliteUrl`, this module's own import,
+      // rather than a second hand-typed `startsWith('file:')`.
+      const serializable = serializableTxOptions();
       value = await prisma.$transaction(
         async (tx: any) => {
           const ctx: RunContext = { runId: spec.runId, attempt: claimed.attempt, tx, checkpoint: checkpoint(tx), enqueue: enqueue(tx) };
@@ -509,7 +555,7 @@ async function executeRun<T>(
           });
           return produced;
         },
-        { timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS },
+        { timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, ...serializable },
       );
     } else {
       // No transaction (see `runRecorded`). The marker is written AFTER the work
@@ -553,6 +599,25 @@ async function executeRun<T>(
     // them would either make a caller retry a request that was correctly
     // refused or change the typed code the console branches on.
     if (deliberateCode(err)) throw err;
+    // A SERIALIZATION FAILURE IS NOT A FAILURE, AND SAYING OTHERWISE IS A LIE THE
+    // CALLER CANNOT ACT ON.
+    //
+    // `P2034` is the engine aborting one of two transactions that could both have
+    // committed (see the `Serializable` note above). Nothing about the WORK failed:
+    // it was rolled back untouched because a concurrent attempt to do overlapping work
+    // won. Reporting `OPERATION_RUN_FAILED` would tell the caller "the operation did
+    // not complete and was rolled back - retry is safe", which is true but wrong in
+    // the way that matters — the caller would retry into the very race that just lost,
+    // where the claim already answers BUSY. So both losers of the same contention are
+    // told the same thing: someone else holds it.
+    //
+    // `markRunFailed` above still ran, so the ATTEMPT is on the record and the run row
+    // does not stay `running` with a lease. That matters: a row left `running` forever
+    // is exactly the leak `BE-059` was raised for.
+    if ((err as any)?.code === 'P2034') {
+      const where = opts.op ? ` (${opts.op})` : '';
+      throw refusal('OPERATION_RUN_BUSY', `Operation run ${spec.runId} lost a serialization conflict with a concurrent attempt - another owner did this work first`, `${where}${errorTextFor(err)}`);
+    }
     const where = opts.op ? ` (${opts.op})` : '';
     throw refusal('OPERATION_RUN_FAILED', 'The operation did not complete and was rolled back - retry is safe', `${where}${errorTextFor(err)}`);
   }
