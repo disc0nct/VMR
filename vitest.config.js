@@ -42,6 +42,14 @@ export default defineConfig({
     // is a backend Prisma shim (backend/vitest.config.js loads it). Loading it
     // from the ROOT config would force backend Prisma state into frontend
     // suites; root runs are not part of CI (CI runs per-workspace configs).
+    //
+    // CONSEQUENCE, STATED RATHER THAN LEFT TO BE DISCOVERED: because the per-file
+    // database clone (backend/tests/per-file-test-db.ts) is a setupFile, a ROOT
+    // run gets the shared per-run database while a BACKEND run gets one clone per
+    // file. The DATABASE_URL published here is still the SAME absolute run-level
+    // URL the backend config publishes — the divergence is the per-file clone,
+    // not the path — so a file that locates the database from this string still
+    // finds the file this run provisioned.
     env: {
       // Same VMR_TEST_DB lane parameterisation as backend/vitest.config.js — a
       // root run and a backend run must not disagree about which throwaway file
