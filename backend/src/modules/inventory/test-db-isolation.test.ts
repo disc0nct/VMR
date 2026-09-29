@@ -1,7 +1,8 @@
 import { describe, it, expect } from "vitest";
 import request from "supertest";
 import { app } from "../../main.js";
-import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { prisma } from "../../lib/prisma.js";
+import { requireDb } from "../../../tests/require-db.js";
 import { defaultTenantId } from "../../../tests/jwt-test-helper.js";
 
 /**
@@ -13,7 +14,11 @@ import { defaultTenantId } from "../../../tests/jwt-test-helper.js";
  */
 describe("test-DB isolation (fixtures never reach dev.db)", () => {
   it("writes a synthetic CVE-2099 fixture into the ISOLATED test DB", async () => {
-    if (!(await isDbAvailable())) return;
+    // BE-036: this case used to RETURN EARLY when the probe missed, which meant
+    // the suite whose entire job is to prove the canary landed reported success
+    // having asserted nothing. requireDb() cannot return a boolean, so there is
+    // nothing here to skip with.
+    await requireDb("modules/inventory/test-db-isolation.test.ts");
     const vuln = await prisma.vulnerability.create({
       data: {
         cveId: "CVE-2099-ISOLATION",

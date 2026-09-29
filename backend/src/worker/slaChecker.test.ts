@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { prisma } from '../lib/prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 import { checkOverdue } from './slaChecker.js';
 
 // Keyset-walk pin: 501 overdue findings must ALL surface (a take:500 +
@@ -11,7 +12,10 @@ const N = 501;
 
 describe('slaChecker keyset walk', () => {
   it('surfaces all 501 overdue findings (no 500-row tail loss)', async () => {
-    if (!(await isDbAvailable())) return;
+    // BE-036: this returned early when the probe missed, so the ONE loop whose
+    // truncation silently drops SLA notifications reported success having
+    // asserted nothing about the 501st finding.
+    await requireDb('worker/slaChecker.test.ts');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const tag = uid();
