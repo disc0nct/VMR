@@ -14,6 +14,17 @@
  *    carry the currently-pinned fingerprint header (existing pinning)
  *  - issuance emits an audit event (device.cert_issued)
  *
+ * AG-029 RELOCATED ONE ASSERTION IN THIS FILE, and the reason is recorded
+ * because the reason IS the fix. This case used to assert that
+ * `Device.certFingerprint` equals the NEW fingerprint immediately after a 200 —
+ * which is the defect: a rotation is a two-party transition, and the server was
+ * rebinding the device before the agent had persisted anything. It now asserts
+ * both halves. A device that already holds a pin gets a PENDING transition (the
+ * old pin and the old `certExpiry` survive the reply, and the event says so);
+ * a device with a NULL pin — which has no old pin to strand, so deferring
+ * would leave it with no identity at all — is still promoted immediately, and
+ * that distinction is asserted here rather than assumed.
+ *
  * Isolation: uses the vitest isolated test.db copy (globalSetup), never
  * dev.db. One enroll per run (enrollIpGuard is 10/5min per IP).
  */
@@ -116,18 +127,71 @@ describe("EST simpleenroll (RFC 7030, migration-mode)", () => {
     expect(days).toBeLessThan(370);
     const fpHex = String(cert.fingerprint256).replace(/:/g, "").toLowerCase();
     expect(fpHex).toBe(String(r.body.certFingerprint).toLowerCase());
-    // No-column binding: the device row now pins the NEW fingerprint.
+    // AG-029, phase 1: this device already holds a pin, so the binding is a
+    // PENDING transition. The enrolled pin and its expiry both survive the
+    // reply — a 200 that had already rebound the device is the defect.
+    expect(r.body.pinTransition).toBe("pending");
     const dev: any = await prisma.device.findUnique({ where: { id: deviceId } });
-    expect(String(dev.certFingerprint).toLowerCase()).toBe(String(r.body.certFingerprint).toLowerCase());
-    boundFingerprint = r.body.certFingerprint as string; // rotation: old pin is dead
+    expect(String(dev.certFingerprint).toLowerCase()).toBe(boundFingerprint.toLowerCase());
+    const agentBefore: any = await prisma.agent.findUnique({ where: { deviceId } });
+    expect(agentBefore?.certExpiry).not.toBeNull();
+    const expiryBefore = agentBefore?.certExpiry;
+
+    // AG-029, phase 2: the agent persists the pair and presents the new pin, so
+    // pin AND expiry move together. Acknowledged through the DEVICE GATE
+    // (main.ts `deviceIdentityCheck`) rather than the result-key route, because
+    // this is the request every agent makes on its own next beat — the roll
+    // forward a device with no result key depends on.
+    const promoted = await request(app)
+      .post(`/api/v1/agents/${deviceId}/heartbeat`)
+      .set("X-VMR-Cert-Fingerprint", String(r.body.certFingerprint))
+      .send({ status: "online" });
+    expect(promoted.status, `roll-forward failed: ${JSON.stringify(promoted.body).slice(0, 300)}`).toBe(200);
+    const devAfter: any = await prisma.device.findUnique({ where: { id: deviceId } });
+    expect(String(devAfter.certFingerprint).toLowerCase()).toBe(String(r.body.certFingerprint).toLowerCase());
     const agent: any = await prisma.agent.findUnique({ where: { deviceId } });
-    expect(agent?.certExpiry).not.toBeNull();
-    // Issuance audit event exists.
+    expect(new Date(agent.certExpiry).getTime()).toBe(new Date(r.body.expiresAt).getTime());
+    // The expiry really moved: it is not the value the device had before.
+    expect(new Date(agent.certExpiry).getTime()).not.toBe(new Date(expiryBefore).getTime());
+    boundFingerprint = r.body.certFingerprint as string; // rotation: old pin is dead
+    // Issuance audit event exists, and says which phase it describes.
     const audit: any = await prisma.auditEvent.findFirst({
       where: { action: "device.cert_issued", targetId: deviceId },
       orderBy: { createdAt: "desc" },
     });
     expect(audit).not.toBeNull();
+    const rawAfter: any = (audit as any).afterJson;
+    const after = typeof rawAfter === "string" ? JSON.parse(rawAfter) : rawAfter;
+    expect(after?.pinTransition).toBe("pending");
+  }, 60000);
+
+  it("a NULL-pin (dashboard-created) device is promoted immediately, not deferred", async () => {
+    // The other half of the two-phase decision, asserted rather than assumed: a
+    // device with no enrolled pin has no old pin to strand, and deferring would
+    // hand it a certificate it cannot authenticate with and no pin to fall back
+    // on. The pending claim machinery must stay out of that path entirely.
+    const tenant = await prisma.tenant.create({ data: { name: `est-enroll-null-${Math.random().toString(36).slice(2, 8)}` } });
+    const dev = await prisma.device.create({
+      data: {
+        tenantId: tenant.id, hostname: `est-enroll-null-${tenant.id}`, os: "Linux",
+        osVersion: "22.04", arch: "x64", criticality: 2, group: "default", certFingerprint: null,
+      },
+    });
+    try {
+      const token = jwt.sign({ scope: "enroll", tenantId: tenant.id }, ENROLL_SECRET, { expiresIn: "15m" } as any);
+      const r = await request(app).post(EST).send({ enrollToken: token, deviceId: dev.id, csr: makeCsr(dev.id) });
+      expect(r.status).toBe(200);
+      expect(r.body.pinTransition).toBe("promoted");
+      const after: any = await prisma.device.findUnique({ where: { id: dev.id } });
+      expect(String(after.certFingerprint).toLowerCase()).toBe(String(r.body.certFingerprint).toLowerCase());
+      const agent: any = await prisma.agent.findUnique({ where: { deviceId: dev.id } });
+      expect(new Date(agent.certExpiry).getTime()).toBe(new Date(r.body.expiresAt).getTime());
+      // No claim was opened, so there is nothing that could promote it later.
+      expect(await prisma.enrollmentClaim.count({ where: { deviceId: dev.id } })).toBe(0);
+    } finally {
+      await cleanupDevice(dev.id);
+      try { await prisma.tenant.delete({ where: { id: tenant.id } }); } catch {}
+    }
   }, 60000);
 
   it("missing enroll-token -> 401", async () => {

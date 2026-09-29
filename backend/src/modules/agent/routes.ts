@@ -15,6 +15,10 @@ import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMet
 // one path, with the trivy copy duplicated verbatim in two other modules.
 import { msuDir as storeMsuDir, msuCatalogPath as storeMsuCatalogPath, managersDir as mirrorManagersDir, packagesDir as mirrorPackagesDir, postureDir as mirrorPostureDir, trivyDir as mirrorTrivyDir, agentBinaryDir } from '../../lib/agent-mirror.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+// AG-029: the ONE pin-acceptance decision, shared with main.ts's device-identity
+// gate and both EST routes, so an agent path, the acknowledgement path and the
+// rotation path can never disagree about whether a pin is the device's.
+import { acceptEstPinPresentation } from './est-pin.js';
 
 export const agentRouter = Router();
 // Wazuh-like install scripts — served with token injection for one-liner install
@@ -1234,6 +1238,18 @@ agentRouter.get('/packages/:app', asyncHandler(async (req, res) => {
  * the enrolled cert pin, and the challenge it gets back is bound to that device
  * AND its tenant - so it is useless to anyone else, and proves nothing on its
  * own (possession still has to be shown with the key itself).
+ *
+ * AG-029: THIS ROUTE IS ALSO THE ACKNOWLEDGEMENT. `agent/supervisor/est.go`
+ * calls it from `ensureResultKeyRegistered` the moment `persistIssuedPair`
+ * returns nil - i.e. the instant the new certificate, chain, key and fingerprint
+ * are all on the device's disk - and the agent's HTTP client stamps
+ * `X-VMR-Cert-Fingerprint` from that on-disk file, so the request carries the
+ * NEW pin while the device row still pins the OLD one. A rotation whose
+ * acknowledgement never arrived (a crashed agent, a dead network between the two
+ * calls) is recoverable here: the presented pin is promoted through the same
+ * compare-and-set every device path uses, and the old pin is retired only then.
+ * The negative case is unchanged and still 401: any pin that is neither the
+ * enrolled one nor a pending transition this server issued is refused.
  */
 agentRouter.post('/result-key/challenge', asyncHandler(async (req: any, res) => {
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as any;
@@ -1245,15 +1261,23 @@ agentRouter.post('/result-key/challenge', asyncHandler(async (req: any, res) => 
   }
   const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { id: true, tenantId: true, certFingerprint: true } });
   if (!dev) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
-  const presented = String(req.headers['x-vmr-cert-fingerprint'] || '').trim().toLowerCase();
-  const stored = String(dev.certFingerprint || '').trim().toLowerCase();
-  if (!stored || !presented || presented !== stored) {
+  const presented = String(req.headers['x-vmr-cert-fingerprint'] || '').trim();
+  const verdict = await acceptEstPinPresentation({ deviceId: dev.id, storedPin: dev.certFingerprint, presentedPin: presented });
+  if (!verdict.ok) {
+    // An unreadable claim set is not the same answer as a wrong pin: a device
+    // retrying on 503 will be answered, a device guessing on 401 will not.
+    if (verdict.state === 'unavailable') {
+      return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
+    }
     return res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'RESULT_KEY_UNAUTHORIZED' });
   }
   const { getEnrollSecret } = await import('../../lib/vault.js');
   return res.json({
     deviceId: dev.id,
+    // AG-029: the challenge is bound to the pin the request actually proved,
+    // which is the promoted one when a pending transition just committed.
     challenge: issueResultKeyChallenge({ deviceId: dev.id, tenantId: String(dev.tenantId), secret: getEnrollSecret() }),
+    pinTransition: verdict.state,
   });
 }));
 
