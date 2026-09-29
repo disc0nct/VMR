@@ -14,7 +14,10 @@
  *
  *  1. The process actually BOOTED and its workers actually ran. Read from the
  *     child's own captured stdout (a real worker line), because "the process
- *     shut down cleanly" is also what a process that never started prints.
+ *     shut down cleanly" is also what a process that never started prints. The
+ *     membership of the worker set is DERIVED from `src/worker/` rather than
+ *     listed here, so a worker added since this file was written is covered by a
+ *     run that changed nothing — the omission this file used to have.
  *  2. On SIGTERM the workers are stopped and drained, and the drain happens
  *     BEFORE the disconnect. Read from the shutdown log lines the shipped code
  *     emits, in the order it emits them.
@@ -40,9 +43,41 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { expectedRegistrationNames } from './worker-boot-set.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..', '..');
+
+/**
+ * THE WORKER SET IS DERIVED, NOT WRITTEN DOWN. This file used to end with a
+ * hand-written array of eight worker names and a `>= 9` floor, and it was stale
+ * the moment `abandoned-runs-sweep.ts` landed — a worker wired into `main.ts`
+ * and absent from the list, so the membership claim below had quietly stopped
+ * covering the worker set. The names now come from `worker-boot-set.ts`, which
+ * reads `src/worker/`, so this file cannot fall behind the directory.
+ *
+ * WHY A LIST COULD NOT SIMPLY BE EXTENDED. Adding the fourteenth name would fix
+ * today and guarantee the next miss, which is the whole shape of the defect:
+ * nothing fails when a worker is omitted, because the assertion only ever says
+ * "the ones I remembered are present". The derived set inverts it — a worker that
+ * is in the directory and absent from the registry fails THIS file, by name.
+ */
+const EXPECTED_REGISTRATIONS = expectedRegistrationNames([
+  'msrc-refresh.ts',
+  'epss-refresh.ts',
+]);
+
+/**
+ * Workers this harness switched off, each with the environment variable that
+ * justifies it. Both exist so the child performs no external egress from a test,
+ * and both are real workers — they are exemptions with a stated reason attached
+ * to the setting that caused them, not entries in a "not a worker" list. Asserted
+ * against the CHILD's own environment below, so neither can outlive its reason.
+ */
+const SWITCHED_OFF_HERE: Readonly<Record<string, { env: string; value: string }>> = Object.freeze({
+  'msrc-refresh.ts': { env: 'MSRC_DISABLED', value: '1' },
+  'epss-refresh.ts': { env: 'EPSS_REFRESH', value: 'off' },
+});
 
 const CHILD = String.raw`
 import fs from 'node:fs';
@@ -81,6 +116,12 @@ try {
   record('main-imported');
   record('registered=' + JSON.stringify(registeredWorkers()));
   record('listening=' + String(!!(globalThis).__vmrServer));
+  // The environment that excuses a switched-off worker is read HERE, in the
+  // child, and reported. Read in the test process it would be a different
+  // process's environment, and comparing a value against itself proves nothing.
+  for (const k of JSON.parse(process.env.VMR_T24_EXEMPT_ENV || '[]')) {
+    record('exempt-' + k + '=' + String(process.env[k]));
+  }
 
   // Give the workers long enough to have ticked, so "nothing fired after the
   // signal" is a claim about a live process and not about a dead one.
@@ -141,6 +182,7 @@ function bootAndSignal(): Boot {
         LOG_LEVEL: 'silent',
         VMR_T24_MARKER: markerPath,
         VMR_T24_BACKEND: backendDir,
+        VMR_T24_EXEMPT_ENV: JSON.stringify(Object.values(SWITCHED_OFF_HERE).map((x) => x.env)),
         // 3499, not 3000/3001: the documented ports belong to whatever else is
         // running in this checkout.
         PORT: '3499',
@@ -198,15 +240,37 @@ describe('main.ts drains the workers before Prisma disconnects (process contract
     const regLine = r.marker.find((l) => l.startsWith('registered='));
     expect(regLine).toBeTruthy();
     const registered: string[] = JSON.parse(regLine!.slice('registered='.length));
-    expect(registered.length).toBeGreaterThanOrEqual(9);
-    // The workers this task is about are all in it. `epss-refresh` is
-    // deliberately NOT asserted: it self-schedules only when EPSS is not
-    // switched off, and the harness switches it off so the boot performs no
-    // external egress from a test. Its participation in the drain is covered
-    // by worker-drain-e2e.test.ts, which boots it with the egress opt-in on.
-    for (const name of ['task-timeouts', 'auto-dispatch', 'scan-scheduler', 'scan-watchdog', 'posture-sweep', 'offline-bundle-gc', 'lifecycle-feed', 'ingest-queue']) {
-      expect(registered).toContain(name);
-    }
+    // THE MEMBERSHIP CLAIM, DERIVED FROM THE DIRECTORY RATHER THAN FROM A LIST.
+    // Exact equality against the derived set: every worker in `src/worker/` is
+    // registered by a real boot except the two this harness deliberately
+    // switched off, and any worker added since this file was written is in that
+    // set without anyone editing it. A worker that is wired into `main.ts` but
+    // stops registering fails here, by name.
+    //
+    // This replaced a hand-written array of eight names plus a `>= 9` floor.
+    // `abandoned-runs-sweep` was missing from it, and the floor was satisfied
+    // without it — the assertion could not distinguish "the whole worker set
+    // booted" from "the names I remembered booted".
+    expect([...registered].sort()).toEqual(EXPECTED_REGISTRATIONS);
+    // The two exemptions are checked against the CHILD's own environment, so
+    // neither can outlive the setting that justified it. `msrc-refresh` and
+    // `epss-refresh` are switched off here so the boot performs no external
+    // egress from a test; `epss-refresh`'s registry participation IS covered,
+    // by worker-drain-e2e.test.ts, which runs it with the egress opt-in on.
+    //
+    // The expectation is the DECLARED disabling value, so if the harness ever
+    // stops setting it the worker registers and the equality above names it,
+    // and this says which exemption went stale and why.
+    const reportedExemptions = Object.fromEntries(
+      Object.values(SWITCHED_OFF_HERE).map(({ env }) => {
+        const prefix = `exempt-${env}=`;
+        const line = r.marker.find((l) => l.startsWith(prefix));
+        return [env, line === undefined ? null : line.slice(prefix.length)];
+      }),
+    );
+    expect(reportedExemptions).toEqual(
+      Object.fromEntries(Object.values(SWITCHED_OFF_HERE).map(({ env, value }) => [env, value])),
+    );
   }, 120_000);
 
   it('STOPPED AND DRAINED: the shutdown log shows workers stopped and drained, and no worker ticked after the signal', () => {
