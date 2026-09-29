@@ -226,14 +226,20 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
 
     const result = await audit(['--database', fileUrl(corrupt)]);
 
-    expect(result.code, 'a failed read must be a NON-ZERO exit').not.toBe(0);
-    expect(result.stdout, 'an unreadable model is not a named outcome').toContain('outcome: model-unreadable');
-    // The load-bearing assertion. This is the exact sentence the pre-fix tool printed, and
-    // printing it over a database it could not read is the whole defect.
+    // ORDER MATTERS HERE, and it was corrected by measurement. The exit-code assertion ran
+    // first, so under the pre-fix `catch { continue; }` it failed and the two assertions that
+    // actually name the defect never executed - a proof that stops at the first throw is a
+    // weaker proof than the test looks like. The SENTENCE is asserted first, because it is the
+    // claim: this is the exact output the pre-fix tool produced over a database it could not
+    // read (measured), and it is what an operator would have taken as a clean audit.
     expect(result.stdout, 'a run that could not read reported itself as finding nothing to repair').not.toMatch(/Nothing to repair/);
-    // And the control: it really did get as far as naming the model it could not read.
-    expect(result.stdout, 'the tool did not reach the read loop, so the outcome above is not this test\'s doing').toMatch(/model Software: \d+ row\(s\) read|outcome: model-unreadable/);
+    expect(result.stdout, 'an unreadable model is not a named outcome').toContain('outcome: model-unreadable');
     expect(result.stdout, 'the failure is not attributed to the model that failed').toContain('Software');
+    expect(result.code, 'a failed read must be a NON-ZERO exit, or a script cannot notice it').not.toBe(0);
+    // And the control: it really did get as far as naming the model it could not read, so the
+    // absence of "Nothing to repair" is this tool declining to say it rather than the read
+    // loop never running.
+    expect(result.stdout, 'the tool did not reach the read loop, so the outcome above is not this test\'s doing').toMatch(/outcome: model-unreadable/);
   }, SPAWN_TIMEOUT);
 
   it('emits a manifest for a COMPLETE audit, and refuses to for a partial one', async () => {
@@ -263,8 +269,11 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
     const corrupt = join(work, 'op030-corrupt2.db');
     writeFileSync(corrupt, Buffer.alloc(65536, 7));
     const bad = await audit(['--database', fileUrl(corrupt), '--apply', '--out', out2]);
-    expect(bad.code, 'the corrupt run must be non-zero').not.toBe(0);
+    // Artefact first, exit code second, for the same reason as the test above: under the
+    // pre-fix swallow a manifest WAS written for a run that read nothing, and that is the
+    // defect, so it is asserted where it cannot be shadowed by an earlier throw.
     expect(existsSync(out2), 'a manifest was written for an audit that did not complete: it is a list that is known to be short').toBe(false);
+    expect(bad.code, 'the corrupt run must be non-zero').not.toBe(0);
     expect(bad.stdout, 'the refusal to write a manifest is not explained').toMatch(/NO manifest written/);
   }, SPAWN_TIMEOUT);
 
