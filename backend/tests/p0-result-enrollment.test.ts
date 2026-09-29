@@ -4,7 +4,8 @@ import jwt from "jsonwebtoken";
 import forge from "node-forge";
 import crypto from "node:crypto";
 import { app } from "../src/main.js";
-import { prisma, isDbAvailable } from "../src/lib/prisma.js";
+import { prisma } from "../src/lib/prisma.js";
+import { requireDb } from "./require-db.js";
 import { __resetEnrollLimiterForTests } from "../src/modules/auth/routes.js";
 import { verifyResultKeyChallenge } from "../src/lib/result-proof.js";
 
@@ -109,7 +110,7 @@ beforeEach(() => { __resetEnrollLimiterForTests(); });
 
 describe("result-key enrollment handshake (regular path)", () => {
   it("stores only the public half and never returns a private key", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-result-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
 
@@ -147,7 +148,7 @@ describe("result-key enrollment handshake (regular path)", () => {
   }, 60000);
 
   it("enrolls a device that presents no result key (it just cannot claim success)", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-nokey-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
     expect(await prisma.deviceResultKey.count({ where: { deviceId: device.deviceId } })).toBe(0);
@@ -156,7 +157,7 @@ describe("result-key enrollment handshake (regular path)", () => {
   }, 60000);
 
   it("refuses a forged, mis-bound or unpinned registration and stores nothing", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-forge-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
     const bound = verifyResultKeyChallenge({ challenge: device.challenge, secret: ENROLL_SECRET })!;
@@ -190,7 +191,7 @@ describe("result-key enrollment handshake (regular path)", () => {
   }, 120000);
 
   it("refuses an unknown device and never echoes the challenge of another tenant", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-unknown-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
     const key = deviceResultKey();
@@ -210,7 +211,7 @@ describe("result-key enrollment handshake (regular path)", () => {
   }, 120000);
 
   it("mints a fresh device-bound challenge on demand (post-rotation / lost key)", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-rechallenge-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
     const r = await request(app).post(RESULT_KEY_CHALLENGE).set("X-VMR-Cert-Fingerprint", device.fingerprint).send({ deviceId: device.deviceId });
@@ -226,7 +227,7 @@ describe("result-key enrollment handshake (regular path)", () => {
 
 describe("result-key enrollment handshake (EST path)", () => {
   it("registers the device key inline over the enroll-token challenge, private half intact", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-est-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
     // EST is a MINT: { scope: 'enroll', jti } - the device proves over the jti.
@@ -258,7 +259,7 @@ describe("result-key enrollment handshake (EST path)", () => {
   }, 120000);
 
   it("refuses an EST enrollment whose result-key proof is forged, issuing nothing", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-est-forge-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
     const key = deviceResultKey();
@@ -281,7 +282,7 @@ describe("result-key enrollment handshake (EST path)", () => {
   }, 120000);
 
   it("still renews a device that holds no result key", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("AG-003 result-key enrollment");
     const host = "p0-est-renew-" + Math.random().toString(36).slice(2, 8);
     const device = await enrollDevice(host);
     const r = await request(app).post(RENEW)

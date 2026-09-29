@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { requireDb } from './require-db.js';
 
 // Task 6 Phase C — agentless devices (SSH key / WinRM negotiate).
 // Hermetic except one guarded test.db roundtrip (isolated copy, uid keys).
@@ -87,9 +88,9 @@ describe('agentless registry (PlatformSetting-backed, tenant-scoped)', () => {
     expect(await reg.get('dev_2', 't_a')).toBeNull();
   });
 
-  it('test.db roundtrip when DB available (isolated copy, uid keys)', async () => {
-    const { isDbAvailable, prisma } = await import('../src/lib/prisma.js');
-    if (!(await isDbAvailable())) return;
+  it('test.db roundtrip (isolated copy, uid keys)', async () => {
+    const { prisma } = await import('../src/lib/prisma.js');
+    await requireDb('agentless registry roundtrip');
     const { createAgentlessRegistry, agentlessSettingKey } = await import('../src/lib/agentless.js');
     const reg = createAgentlessRegistry(prisma as any);
     const devId = `dev_agentless_${Date.now().toString(36)}`;

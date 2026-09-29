@@ -24,9 +24,10 @@ import jwt from "jsonwebtoken";
 import forge from "node-forge";
 import crypto from "node:crypto";
 import { app } from "../src/main.js";
-import { prisma, isDbAvailable } from "../src/lib/prisma.js";
+import { prisma } from "../src/lib/prisma.js";
 import { getOrCreateCa } from "../src/lib/pki.js";
 import { __resetEnrollLimiterForTests } from "../src/modules/auth/routes.js";
+import { requireDb } from "./require-db.js";
 
 const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || "dev_enroll_secret_change_me";
 const SAVED_MTLS_CA = process.env.MTLS_CA_PATH;
@@ -101,7 +102,7 @@ let currentCert = "";
 beforeAll(async () => {
   process.env.MTLS_CA_PATH = "test-lab-bundle";
   __resetEnrollLimiterForTests();
-  if (!(await isDbAvailable())) return;
+  await requireDb("est-renew beforeAll");
   const host = "est-renew-" + Math.random().toString(36).slice(2, 8);
   const r = await request(app).post("/api/v1/auth/enroll").send({
     enrollToken: enrollJwt(), csr: makeCsr(host),

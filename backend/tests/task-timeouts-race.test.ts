@@ -8,8 +8,9 @@
  * Fixtures use ttr-* ids in the isolated test.db copy (never dev.db).
  */
 import { describe, it, expect } from "vitest";
-import { prisma, isDbAvailable } from "../src/lib/prisma.js";
+import { prisma } from "../src/lib/prisma.js";
 import { isSqliteUrl } from "../src/lib/db.js";
+import { requireDb } from "./require-db.js";
 import { runTimeoutSweepOnce, __setTaskTimeoutClaimHookForTests, __setTaskTimeoutSweepGuardForTests } from "../src/worker/task-timeouts.js";
 
 const H = 60 * 60 * 1000;
@@ -49,7 +50,7 @@ async function cleanup(dev: any, finding: any, vuln: any) {
 
 describe("task-timeouts race (Task 2)", () => {
   it("intervening agent success wins over timeout sweep", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("task-timeouts race: agent success");
     const { dev, finding, vuln, tag } = await setupRace();
     try {
       const task = await mkOverdueDispatched(dev, finding, tag);
@@ -96,7 +97,7 @@ describe("task-timeouts race (Task 2)", () => {
   }, 30000);
 
   it("concurrent sweeps create at most one retry", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("task-timeouts race: concurrent claim");
     const { dev, finding, vuln, tag } = await setupRace();
     try {
       const task = await mkOverdueDispatched(dev, finding, tag);
