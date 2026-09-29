@@ -127,14 +127,23 @@ describe("AG-015: the command delivery window is oldest-first, deterministically
     }
   });
 
-  it("the same data delivers the same order on a REPEAT beat", async () => {
+  it("the same data delivers the same order on a REPEAT beat, and a leased task is withheld rather than re-signed", async () => {
     try {
       // A window with no ORDER BY is not a function of its rows: the plan can return them in a
       // different order on the next execution even though nothing changed. Two heartbeats over an
       // unchanged queue must agree, and this is the assertion that would have failed before.
+      // AG-022 CHANGED WHAT "agree" MEANS, and this is an honest update rather than a loosened
+      // assertion. The old test required the second beat to re-sign the same three commands; that
+      // re-signing IS the defect AG-022 files - every `dispatched` row went back on the wire every
+      // ~30s, and the only thing stopping a rebooted agent from re-running a reboot or a package
+      // removal was its own process-local dedup set. The determinism property is now STRONGER: the
+      // second beat is a function of the rows AND the durable attempt journal, and it says which
+      // tasks it is holding and on which attempt.
       const base = Date.now() - 60_000;
+      const ids: string[] = [];
       for (let i = 0; i < 3; i++) {
         const id = "cmt_ag015rep_" + uid() + "_" + i;
+        ids.push(id);
         await prisma.remediationTask.create({
           data: {
             id, tenantId: (await prisma.tenant.findFirst({ where: { name: "default" } }))!.id,
@@ -147,12 +156,30 @@ describe("AG-015: the command delivery window is oldest-first, deterministically
           } as any,
         });
       }
-      const first = (await beat()).body.commands.map((c: any) => String(c && c.taskId)).filter((x: string) => x.startsWith("cmt_ag015rep_"));
-      const second = (await beat()).body.commands.map((c: any) => String(c && c.taskId)).filter((x: string) => x.startsWith("cmt_ag015rep_"));
+      const firstRes = await beat();
+      const first = firstRes.body.commands.map((c: any) => String(c && c.taskId)).filter((x: string) => x.startsWith("cmt_ag015rep_"));
       expect(first.length, "positive control: the repeat fixture must deliver commands").toBe(3);
-      expect(second, `two heartbeats over an unchanged queue disagreed: ${JSON.stringify(first)} vs ${JSON.stringify(second)}`).toEqual(first);
+      expect(first, "and the first beat delivers oldest-first").toEqual(ids);
+
+      const secondRes = await beat();
+      const second = secondRes.body.commands.map((c: any) => String(c && c.taskId)).filter((x: string) => x.startsWith("cmt_ag015rep_"));
+      expect(second, "a task whose attempt is still open must NOT be re-signed on the next beat").toEqual([]);
+      // ...and the decision is DECLARED, not silent: a withheld command and an
+      // empty queue are otherwise the same 200 with the same empty array.
+      const held = (secondRes.body.suppressed || []).filter((s: any) => String(s.taskId).startsWith("cmt_ag015rep_"));
+      expect(held.map((s: any) => String(s.taskId)).sort(), "every held task must be named on the wire").toEqual(ids.slice().sort());
+      for (const s of held) {
+        expect(Number(s.attempt), "the report names WHICH attempt is open").toBe(1);
+        expect(String(s.reason)).toBe("attempt_open");
+      }
+      // And the lease is a WAIT, not a freeze: once the attempts are resolved the
+      // queue drains again, in the same oldest-first order.
+      await prisma.commandNonce.updateMany({ where: { taskId: { in: ids } }, data: { consumedAt: new Date() } });
+      const third = (await beat()).body.commands.map((c: any) => String(c && c.taskId)).filter((x: string) => x.startsWith("cmt_ag015rep_"));
+      expect(third, "a resolved attempt must release the task, and oldest-first still holds").toEqual(ids);
     } finally {
       try { await prisma.remediationTask.deleteMany({ where: { deviceId } }); } catch {}
+      try { await prisma.commandNonce.deleteMany({ where: { deviceId } }); } catch {}
     }
   });
 });

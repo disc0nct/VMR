@@ -22,6 +22,12 @@ import { warn, VmrError } from '../../lib/errors.js';
 import { agentServerOrigins, configuredPublicUrl, resolveServerUrl } from '../../lib/net.js';
 import { capArray } from '../../lib/cap.js';
 import { evaluateProvisionStreak, parseProvisionBlock, provisionHealthOf } from '../../lib/provision-health.js';
+// AG-022: the ONE derivation of "this task's outcome is still uncertain". It
+// lives in modules/agent/ because the device-facing attempt record is that
+// module's subject, and it is shared rather than restated because the heartbeat
+// that delivers commands and the sweeper that times them out must not disagree
+// about whether an attempt is still in flight.
+import { openAttemptLeases, describeLease, type UnresolvedAttemptReport } from '../agent/attempt-lease.js';
 
 // Advertised server addresses for agent failover (the same pinned seam as
 // /agent/server-urls - AG-007). The agent MERGES this list into its rotation
@@ -860,7 +866,7 @@ inventoryRouter.get('/:id', asyncHandler(async (req, res) => {
       const n = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
       if (n) patchedNames.add(n);
     }
-    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson), provisionHealth: provisionHealthOf(d.agent) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
+    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson), provisionHealth: provisionHealthOf(d.agent), selfUpdate: selfUpdateStatusFor(d) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
@@ -2305,6 +2311,45 @@ inventoryRouter.get('/:id/posture', asyncHandler(async (req, res) => {
 // hammering a device that fails to update (4h).
 const SELF_UPDATE_COOLDOWN_MS = 4 * 3600 * 1000;
 const lastSelfUpdateAt = new Map<string, number>();
+/**
+ * AG-023: which (device, expected digest) pairs have already been recorded as
+ * `verified`, so the post-restart liveness evidence is written ONCE rather than
+ * on every heartbeat for the rest of the process's life. Process-local like
+ * `lastSelfUpdateAt` above, and for the same reason - a duplicate audit row per
+ * beat is noise, and a MISSING one is the defect.
+ */
+const selfUpdateVerifiedFor = new Set<string>();
+
+/**
+ * The digest this platform WOULD serve a host, or null when it has no artifact
+ * for it. `distBinarySha` is cached for 60s and `agentBinaryFile` is a pure
+ * derivation, so this is safe to call from the device read.
+ */
+export function selfUpdateExpectedSha(device: any): string | null {
+  const file = agentBinaryFile(device);
+  if (!file) return null;
+  return distBinarySha(file);
+}
+
+/**
+ * AG-023: the rollout state for a device READ, from liveness alone.
+ *
+ * `reportedSha256` is null because the platform does not persist the agent's
+ * reported binary hash, so this read can only speak about whether a push is
+ * outstanding and whether the device has been heard from since. That is not a
+ * smaller claim than it looks: it is the one claim a device read CAN make, and
+ * it is the claim that makes `restart_pending` visible at all.
+ */
+export function selfUpdateStatusFor(device: any, nowMs: number = Date.now()): SelfUpdateStatus {
+  return selfUpdateState({
+    reportedSha256: null,
+    expectedSha256: selfUpdateExpectedSha(device),
+    binaryFile: agentBinaryFile(device),
+    pushedAtMs: lastSelfUpdateAt.get(String(device?.id || '')) || 0,
+    lastHeartbeatMs: device?.agent?.lastHeartbeat ? new Date(device.agent.lastHeartbeat).getTime() : null,
+    nowMs,
+  });
+}
 const distShaCache = new Map<string, { sha: string | null; at: number }>();
 function distBinarySha(binaryFile: string): string | null {
   const hit = distShaCache.get(binaryFile);
@@ -2433,16 +2478,180 @@ export function buildSelfUpdateCommand(input: {
   });
 }
 
-async function maybeSelfUpdateCommand(device: any, reportedSha: string | null): Promise<any | null> {
-  if (!reportedSha) return null; // old agent: no hash reported -> nothing to do
+/**
+ * AG-023: the SELF-UPDATE ROLLOUT STATE, derived from the one fact the agent
+ * already reports every heartbeat.
+ *
+ * The row's root cause is that "staging, installation, restart, and post-restart
+ * liveness are separate operations, but the protocol uses the staging result as
+ * the terminal rollout receipt". On this side that was literally true: the only
+ * two things the platform ever recorded were `agent.self_update_pushed` (bytes
+ * went out) and, on the result route, a success derived from an exit code. The
+ * agent's per-heartbeat `agentSha256` - the ONLY evidence that the swapped
+ * process is actually running the expected bytes - was compared and then
+ * DISCARDED. A device that downloaded, failed the swap, and kept running the
+ * old binary was indistinguishable, on this platform, from one that had
+ * finished.
+ *
+ * So the states below are the receipt the row asks for, and each one is derived
+ * from a fact rather than from a step that did not happen:
+ *
+ *   unknown          the agent reported no binary hash (a pre-AG-001 build).
+ *                    Nothing is claimed in either direction.
+ *   staged           the device reports a hash that is not the artifact this
+ *                    platform would serve, and no push is outstanding. This is
+ *                    the state a self_update command is issued from.
+ *   installing       a push is outstanding and the device is still in contact
+ *                    on the OLD hash. The bytes are out; the swap has not been
+ *                    observed.
+ *   restart_pending  a push is outstanding and the device has NOT been heard
+ *                    from since it was handed the command. `performStagedSwap`
+ *                    exits the process and the service restarts, so the silence
+ *                    after a push is the swap/restart in progress - the one
+ *                    state that is only ever visible between heartbeats, which
+ *                    is why `selfUpdateState` is also carried on the device
+ *                    read below and not only on the heartbeat.
+ *   verified         the device's next heartbeat reports EXACTLY the expected
+ *                    digest. This is the ONLY terminal state, and the only one
+ *                    that emits a success event.
+ *
+ * What is NOT here, and why it matters: nothing in this module may mark a
+ * rollout complete. The states are a receipt, and the receipt is refused until
+ * the hash is observed.
+ */
+export type SelfUpdateState = 'unknown' | 'staged' | 'installing' | 'restart_pending' | 'verified';
+
+/**
+ * How long a device may be silent after being handed a self_update before the
+ * silence reads as a restart rather than as a beat it has not sent yet.
+ *
+ * Both clauses are load-bearing. "Silent since the push" alone is wrong by
+ * construction: the heartbeat that ISSUES the push writes `Agent.lastHeartbeat`
+ * a fraction of a millisecond before the push is recorded, so every push would
+ * be born looking like a restart. Three heartbeat cadences (the agent long-polls
+ * with a 25s ceiling) is the smallest bound that is not a coincidence.
+ */
+export const SELF_UPDATE_RESTART_SILENCE_MS = 90 * 1000;
+
+function restartSilenceIs(input: {
+  pushedAtMs: number;
+  lastHeartbeatMs: number | null;
+  nowMs: number;
+}): boolean {
+  if (!input.pushedAtMs) return false;
+  if (input.lastHeartbeatMs === null) return true; // never heard from: the device is gone, not swapping
+  if (input.lastHeartbeatMs > input.pushedAtMs) return false; // heard from AFTER the push
+  return (input.nowMs - input.lastHeartbeatMs) > SELF_UPDATE_RESTART_SILENCE_MS;
+}
+
+export interface SelfUpdateStatus {
+  state: SelfUpdateState;
+  expectedSha256: string | null;
+  reportedSha256: string | null;
+  binaryFile: string | null;
+  /** When the outstanding push went out, if one is outstanding. */
+  pushedAt: string | null;
+  /** How much of the re-push bound is left. 0 when nothing is being withheld. */
+  cooldownRemainingMs: number;
+  /** True only for `verified`: the expected hash was OBSERVED on a heartbeat. */
+  observed: boolean;
+  note: string;
+}
+
+/**
+ * The rollout state for a device, at any instant, from facts already in hand.
+ *
+ * Split out from the push decision so the device READ can report the same
+ * derivation the heartbeat uses. Two answers to "is this rollout finished?"
+ * would be exactly the defect: an operator watching the device list and an
+ * operator watching the heartbeat would see different states for one host.
+ */
+export function selfUpdateState(input: {
+  reportedSha256: string | null;
+  expectedSha256: string | null;
+  binaryFile: string | null;
+  pushedAtMs: number;
+  lastHeartbeatMs: number | null;
+  nowMs: number;
+}): SelfUpdateStatus {
+  const base = {
+    expectedSha256: input.expectedSha256,
+    reportedSha256: input.reportedSha256,
+    binaryFile: input.binaryFile,
+    pushedAt: input.pushedAtMs ? new Date(input.pushedAtMs).toISOString() : null,
+    observed: false as boolean,
+  };
+  if (!input.reportedSha256) {
+    // restart_pending is the ONE state that does not need a reported hash: an
+    // outstanding push plus no contact since it was issued is a fact on its own,
+    // and it is the only moment a staged swap is observable at all (the agent
+    // leaves the process, so the silence IS the signal).
+    if (input.pushedAtMs && restartSilenceIs(input)) {
+      return { ...base, state: 'restart_pending', cooldownRemainingMs: Math.max(0, SELF_UPDATE_COOLDOWN_MS - (input.nowMs - input.pushedAtMs)), observed: false, note: 'a self_update is outstanding and the device has not been heard from since it was handed the command: the swap/restart is in progress and the rollout is NOT complete' };
+    }
+    return { ...base, state: 'unknown', cooldownRemainingMs: 0, note: 'agent reported no agentSha256; this build predates the hash contract, so nothing is claimed in either direction' };
+  }
+  if (input.expectedSha256 && input.reportedSha256.toLowerCase() === input.expectedSha256.toLowerCase()) {
+    return { ...base, state: 'verified', cooldownRemainingMs: 0, observed: true, note: 'the running binary hash equals the artifact this platform would serve - the post-restart liveness step was OBSERVED' };
+  }
+  if (!input.expectedSha256) {
+    return { ...base, state: 'staged', cooldownRemainingMs: 0, note: 'the artifact for this host is not built, so no rollout is in progress and none is claimed' };
+  }
+  if (!input.pushedAtMs) {
+    return { ...base, state: 'staged', cooldownRemainingMs: 0, note: 'the running binary hash differs from the artifact and no self_update is outstanding' };
+  }
+  const remaining = Math.max(0, SELF_UPDATE_COOLDOWN_MS - (input.nowMs - input.pushedAtMs));
+  return { ...base, state: 'installing', cooldownRemainingMs: remaining, observed: false, note: 'a self_update is outstanding and the device is still reporting the previous binary hash: the swap has not been observed' };
+}
+
+async function maybeSelfUpdateCommand(device: any, reportedSha: string | null): Promise<{ command: any | null; status: SelfUpdateStatus }> {
+  const deviceId = String(device?.id || '');
+  const nowMs = Date.now();
+  // The device is TALKING to us right now, so liveness is `nowMs` and never the
+  // stale `Agent.lastHeartbeat` this request read at the top - using that would
+  // make the very beat that issues the push look like the silence that follows
+  // it. `restart_pending` is therefore not derivable from inside a heartbeat,
+  // which is why the same function is also called on the device read below,
+  // where the stored heartbeat IS the liveness fact.
+  const lastBeat = nowMs;
+  const derive = (expected: string | null, file: string | null) => selfUpdateState({
+    reportedSha256: reportedSha,
+    expectedSha256: expected,
+    binaryFile: file,
+    pushedAtMs: lastSelfUpdateAt.get(deviceId) || 0,
+    lastHeartbeatMs: lastBeat,
+    nowMs,
+  });
+  if (!reportedSha) return { command: null, status: derive(null, null) }; // old agent: no hash reported -> nothing to do
   const binaryFile = agentBinaryFile(device);
-  if (!binaryFile) return null;
+  if (!binaryFile) return { command: null, status: derive(null, null) };
   const distSha = distBinarySha(binaryFile);
-  if (!distSha) return null; // artifact not built -> never push updates
-  if (reportedSha.toLowerCase() === distSha) return null; // up to date
-  const last = lastSelfUpdateAt.get(device.id) || 0;
-  if (Date.now() - last < SELF_UPDATE_COOLDOWN_MS) return null;
-  lastSelfUpdateAt.set(device.id, Date.now());
+  if (!distSha) return { command: null, status: derive(null, binaryFile) }; // artifact not built -> never push updates
+  const before = derive(distSha, binaryFile);
+  if (before.state === 'verified') {
+    // AG-023: the post-restart liveness step, recorded ONCE per (device,
+    // expected digest) per process. Before this, the fact that a host finished
+    // its rollout was written down NOWHERE: the push was recorded, the exit
+    // code was recorded, and the hash that actually proves the new process is
+    // running was compared and thrown away.
+    if (!selfUpdateVerifiedFor.has(`${deviceId}:${distSha}`)) {
+      selfUpdateVerifiedFor.add(`${deviceId}:${distSha}`);
+      await appendAuditSafe({
+        action: 'agent.self_update_verified',
+        targetType: 'device',
+        targetId: deviceId,
+        afterJson: { binaryFile, wantSha: distSha.slice(0, 12), reportedSha: String(reportedSha).slice(0, 12), observedAt: new Date(nowMs).toISOString() },
+      });
+    }
+    return { command: null, status: before };
+  }
+  const last = lastSelfUpdateAt.get(deviceId) || 0;
+  // The bound is REPORTED, not absorbed: `cooldownRemainingMs` above says how
+  // long the platform is deliberately not re-pushing, so a device that has been
+  // stuck on the old binary is visible as a withheld retry rather than as a
+  // device nobody is updating.
+  if (nowMs - last < SELF_UPDATE_COOLDOWN_MS) return { command: null, status: before };
+  lastSelfUpdateAt.set(deviceId, nowMs);
   const cmd: CommandEnvelopeV1 = buildSelfUpdateCommand({
     deviceId: String(device.id),
     binaryFile,
@@ -2457,7 +2666,11 @@ async function maybeSelfUpdateCommand(device: any, reportedSha: string | null): 
     targetId: device.id,
     afterJson: { binaryFile, wantSha: distSha.slice(0, 12), reportedSha: String(reportedSha).slice(0, 12) },
   });
-  return cmd;
+  // Re-derived AFTER the push, so the returned state is the state the push
+  // created rather than the state it was decided from: `staged` became
+  // `installing` by the act of issuing the command, and an operator reading the
+  // heartbeat must see that rather than a stale `staged`.
+  return { command: cmd, status: derive(distSha, binaryFile) };
 }
 
 // appendAuditSafe: audit writes must never break the heartbeat path.
@@ -2493,6 +2706,21 @@ async function collectCommands(deviceId: string): Promise<{
   unissuable: Array<{ taskId: string; action: string; reason: string }>;
   /** True when the scan cap was reached, so rows beyond it are known-unexamined, not presumed-fine. */
   unissuableTruncated: boolean;
+  /**
+   * AG-022. Rows that were NOT re-delivered because a durable attempt for them
+   * is still open (see `modules/agent/attempt-lease.ts`), bounded like
+   * `unissuable`.
+   *
+   * WHY IT IS ON THE WIRE. A heartbeat that delivered nothing because the queue
+   * was empty and a heartbeat that delivered nothing because the platform is
+   * deliberately NOT re-issuing four in-flight commands are the same 200 with
+   * the same empty `commands` array. That is the most expensive pair of states
+   * to tell apart from the outside, and it is precisely the one AG-022 is
+   * about: an operator looking at a device that has been "busy" for twenty
+   * minutes must be able to see that the platform is holding four leases
+   * rather than that the device is being ignored.
+   */
+  suppressed: UnresolvedAttemptReport[];
 }> {
   // FIFO, and the orderBy is not decoration. The delivery window bounds ISSUABLE commands rather
   // than rows examined, because `take: 5` over raw rows is a starvation bug: a row that cannot be
@@ -2521,6 +2749,29 @@ async function collectCommands(deviceId: string): Promise<{
   // nonce: the agent's in-flight dedup still collapses the duplicate.
   const commands: any[] = [];
   const unissuable: Array<{ taskId: string; action: string; reason: string }> = [];
+  // AG-022: the durable leases for exactly the rows this beat is about to hand
+  // out. ONE batched query before the loop, never a query per row - and never a
+  // probe that could fail closed into "no lease", because an unreadable lease
+  // table must not become a green light to re-issue work.
+  const suppressedByTask = new Map<string, UnresolvedAttemptReport>();
+  const suppressed: UnresolvedAttemptReport[] = [];
+  let leaseTableReadable = true;
+  try {
+    const leases = await openAttemptLeases(candidates.map((t: any) => String(t.id)));
+    for (const [taskId, lease] of leases) {
+      const report = describeLease({ ...lease, deviceId });
+      suppressedByTask.set(taskId, report);
+      suppressed.push(report);
+    }
+  } catch (e) {
+    // Fail TOWARD safety and say so: if the attempt journal cannot be read we
+    // cannot claim an outcome is resolved, so no row is re-issued this beat.
+    // The alternative - treating an unreadable journal as "no open attempt" -
+    // is the defect one level down, and it fails open on the exact input that
+    // matters.
+    leaseTableReadable = false;
+    console.warn(`[inventory] command attempt journal unreadable for ${deviceId}: no dispatched task will be re-issued this beat (${String((e as any)?.message || e).slice(0, 160)})`);
+  }
   let deviceTenantId: string | null = null;
   try {
     const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { tenantId: true } });
@@ -2531,6 +2782,40 @@ async function collectCommands(deviceId: string): Promise<{
     // remainder for the next beat. Breaking here rather than after the loop is what makes the
     // cap a cap: without it the over-fetch would be a 25-command delivery.
     if (commands.length >= COMMAND_DELIVERY_WINDOW) break;
+    // AG-022: do not re-issue a task whose previous attempt is still open. This
+    // is the server half of the row; before it, EVERY `dispatched` row was
+    // re-signed on EVERY beat, and the only thing that stopped a rebooted agent
+    // from re-running a reboot/uninstall/package removal was the agent's own
+    // in-memory `seenSet`, which dies with the process.
+    //
+    // A suppressed row does NOT consume a delivery slot - the whole point of
+    // this change is that a held lease must not starve the work behind it, which
+    // is the same defect COMMAND_DELIVERY_WINDOW exists to prevent.
+    const held = leaseTableReadable ? suppressedByTask.get(String(t.id)) : undefined;
+    if (held) {
+      console.warn(
+        `[inventory] task ${String(t.id)} (${String(t.action)}) not re-delivered: attempt ${held.attempt} is still open until ${held.expiresAt}`,
+      );
+      await appendAuditSafe({
+        action: 'remediation.attempt_lease_held',
+        targetType: 'remediation_task',
+        targetId: String(t.id),
+        deviceId,
+        afterJson: { action: String(t.action), attempt: held.attempt, attemptState: held.state, leaseExpiresAt: held.expiresAt, issuedAt: held.issuedAt },
+      });
+      continue;
+    }
+    if (!leaseTableReadable) {
+      // Bounded, and REPORTED: a beat that withheld work because it could not
+      // read the journal must say so, for the same reason `unissuable` exists.
+      if (suppressed.length < COMMAND_DELIVERY_WINDOW) {
+        suppressed.push({ taskId: String(t.id), deviceId, action: String(t.action), attempt: 0, state: 'unknown', issuedAt: new Date().toISOString(), expiresAt: new Date().toISOString(), reason: 'attempt_journal_unreadable' });
+      }
+      console.warn(
+        `[inventory] task ${String(t.id)} (${String(t.action)}) not re-delivered: the durable attempt journal could not be read, so no outcome can be shown to be resolved`,
+      );
+      continue;
+    }
     const params = (() => { try { return typeof t.paramsJson === 'string' ? JSON.parse(t.paramsJson) : (t.paramsJson || {}); } catch { return t.paramsJson || {}; } })();
     try {
       const issued = await issueCommandEnvelope({
@@ -2637,6 +2922,11 @@ async function collectCommands(deviceId: string): Promise<{
       commands,
       scanMarked,
       unissuable,
+      // AG-022: bounded to the delivery window, and returned even when a lease
+      // is held for a row that was never examined (the cap case) so that "no
+      // commands because nothing to do" and "no commands because four
+      // executions are unresolved" are different answers.
+      suppressed,
       // Reaching the cap with the window still unfilled means rows beyond it exist and were NOT
       // looked at. That is a fact about the queue, so it is returned rather than left to be
       // inferred: a caller that sees `unissuableTruncated` knows an empty command list is bounded
@@ -2749,12 +3039,13 @@ inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
         }
       }
     } catch (e) { console.warn('[inventory] provision streak update failed', String((e as any)?.message || e).slice(0, 150)); }
-    let { commands, unissuable, unissuableTruncated } = await collectCommands(req.params.id);
+    let { commands, unissuable, unissuableTruncated, suppressed } = await collectCommands(req.params.id);
     // Agent self-update: if the agent reports a binary sha256 that differs
     // from the dist artifact for its OS/arch, push a signed self_update
     // command (cooldown-guarded). Runs inside the DB path only.
     const reportedSha = String(req.body?.agentSha256 || '').trim() || null;
-    const suCmd = await maybeSelfUpdateCommand(dev, reportedSha);
+    const su = await maybeSelfUpdateCommand(dev, reportedSha);
+    const suCmd = su.command;
     if (suCmd) {
       commands = [...commands, suCmd];
     }
@@ -2767,14 +3058,19 @@ inventoryRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
       // call, because this is a SECOND look at the queue and the second look is the one the
       // response describes - carrying the first call's skips would report a queue state that has
       // already been re-examined.
-      else ({ commands, unissuable, unissuableTruncated } = await collectCommands(req.params.id));
+      else ({ commands, unissuable, unissuableTruncated, suppressed } = await collectCommands(req.params.id));
     }
     // The skips travel WITH the response, not just into the server log. A heartbeat that delivers
     // nothing because nothing could be signed and one that delivers nothing because there was no
     // work are the same 200 with the same empty `commands` array; this field is what tells them
     // apart, from the wire rather than from whoever happens to be reading the log. The agent
     // ignores unknown response fields, so adding it costs the fleet nothing.
-    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64(), unissuable, unissuableTruncated };
+    //
+    // AG-022: `suppressed` is the third member of that family - the rows the
+    // platform is deliberately NOT re-issuing because a durable attempt for them
+    // is still open. It is the same 200 and the same empty `commands` array, and
+    // it is the state an operator most needs to be able to see.
+    return { status: 'ok', commands, serverTime: new Date().toISOString(), source: 'db', longPoll: waitMs > 0, serverUrls: lanServerUrls(), serverPublicKey: serverPublicKeyB64(), unissuable, unissuableTruncated, suppressed, selfUpdate: su.status };
   }, async () => {
     // Demo mode ONLY (no DATABASE_URL).
     await ensureFallbackSeeded();
