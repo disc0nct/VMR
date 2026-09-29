@@ -20,13 +20,15 @@ import { statusChipColor, type StatusChipColor } from "../components/format";
 // The console's half of the AG-002/AG-003 remediation-result contract.
 //
 // The VOCABULARY is not restated here: it is imported from
-// `shared/remediation-contract.ts`, the same declaration the server derives its
-// own values from. That is the whole point of the file — the P0 wave changed
-// the server's vocabulary and the console kept its own copy, so a
-// device-signed success rendered as "Unverified" while 21 mocked specs went
-// green. A caller that adds a fourth attestation to `RESULT_ATTESTATIONS` now
-// fails the build here, in `attestationLabel` and in the contract test, until
-// this file says what to render.
+// `shared/remediation-contract.ts`, the ROOT declaration. The server does NOT
+// import that root — its tsconfig pins rootDir=src — so it derives from the
+// MIRROR at `backend/src/lib/remediation-contract.ts`, and the edge is
+// shared/ -> mirror -> emitter, never shared/ -> emitter. That is the whole
+// point of the file — the P0 wave changed the server's vocabulary and the
+// console kept its own copy, so a device-signed success rendered as
+// "Unverified" while 21 mocked specs went green. A caller that adds a fourth
+// attestation to `RESULT_ATTESTATIONS` now fails the build here, in the
+// `ATTESTATION_CHIP` table, until this file says what to render.
 //
 // `OPEN_TASK_STATUSES` joins that list for the same reason, and it is the one
 // the REMEDIATION ELIGIBILITY rule depends on (lib/remediation-eligibility.ts):
