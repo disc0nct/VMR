@@ -15,30 +15,43 @@
 // import; posture-sweep daily pattern). Skipped when NODE_ENV=test - tests
 // call sweepOfflineBundles() directly with a temp baseDir.
 //
-// THE RACE THIS SWEEPER STILL CANNOT CLOSE, restated because the halves that ARE
-// closed are easier to misread as closing the row.
+// THE RESOLVER WINDOW, AND WHY IT IS CLOSED FROM THE OTHER SIDE.
 //
 // The guard below reads a reference set of non-terminal `offline_pkg_install`
-// TASKS. `fallback-resolve` returns bundle params and creates NO task, so between
-// that response and the operator's later `POST /remediations` no row anywhere
-// names the sha, and the reference set cannot tell "not yet pressed the button"
-// from "never will". Any duration-shaped answer (a lease, a grace period) BOUNDS
-// that window rather than closing it, and a lease long enough to be safe pins
-// every bundle an operator resolved and never dispatched, with nothing in this
-// repository able to release it. Recorded in
-// `docs/decisions/2026-09-29-offline-bundle-gc-reservation.md`, and refined in
-// `docs/decisions/2026-09-29-wk012-no-output-inside-the-window.md`.
+// TASKS, so an operator who had resolved a bundle and had not yet turned it into
+// a task was indistinguishable from one who never would:
 //
-// WHAT IS CLOSED HERE, and each half is separately true:
+//   resolver returns params and creates no task -> operator think-time (unbounded)
+//   -> POST /remediations creates the task
+//
+// Any duration-shaped answer INSIDE this file (a lease, a grace period) BOUNDS that
+// window rather than closing it, and a lease long enough to be safe pins every bundle
+// an operator resolved and never dispatched, with nothing in this repository able to
+// release it. `docs/decisions/2026-09-29-offline-bundle-gc-reservation.md` and
+// `docs/decisions/2026-09-29-wk012-no-output-inside-the-window.md` both recorded that
+// the fix had to come from the resolver side.
+//
+// IT NOW DOES. `POST /:id/fallback-resolve` creates the `offline_pkg_install` task
+// itself, in `pending_approval`, and reports it as `reservation`
+// (`reserveResolvedOfflineBundle` in modules/remediation/routes.ts). The output is a
+// row again, so it lands in the store this reference set is read from and the window
+// between resolve and create has nothing left to cover.
+//
+// THE DEPENDENCY THIS FILE OWES THAT WRITER, because getting it wrong makes the
+// reservation decorative: the created state MUST stay a member of
+// `NON_TERMINAL_OFFLINE_TASK_STATUSES` below. A task in a state this query does not
+// read pins nothing, and the sweeper would be the last thing in the tree still
+// believing the bundle was safe. Nothing enforces that today; it is a comment, which
+// is exactly why the row's Verification cell names it.
+//
+// WHAT IS ALSO CLOSED HERE, and each half is separately true:
 //   - removal is an ATOMIC RENAME, so a reader sees a complete bundle or none;
 //   - every reaper step is counted in the outcome rather than being a silent
 //     filesystem effect;
 //   - the reference set is RE-READ immediately before this pass's first removal,
 //     so a task created while the directory walk is running is seen before the
-//     walk acts on it. That closes the "created during the sweep" window, which
-//     is bounded by one walk. It does NOT close the think-time window above,
-//     because at re-read time a task the operator has not yet created still does
-//     not exist. The row stays open.
+//     walk acts on it. That is a SECOND window from the think-time one - bounded by
+//     one walk rather than by an operator - and both are closed.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -387,12 +400,13 @@ export async function sweepOfflineBundles(
       // at. That is the row's filed blast radius ("agent fetch failure or a
       // partial install attempt") reached through a path nobody had named.
       //
-      // This is a BOUND, not a closure, and it is recorded as one. It cannot see
-      // a bundle the operator has resolved but NOT yet turned into a task, which
-      // is the window `docs/decisions/2026-09-29-offline-bundle-gc-reservation.md`
-      // is about and which stays open. What it does close is the window between
-      // "the reference set was read" and "the bytes are removed", which is
-      // bounded by one directory walk rather than by operator think-time.
+      // On its own this re-read is a BOUND, not a closure, and it was recorded as
+      // one. It cannot see a bundle the operator has resolved but NOT yet turned
+      // into a task. What it closes is the window between "the reference set was
+      // read" and "the bytes are removed", which is bounded by one directory walk
+      // rather than by operator think-time. The think-time window is closed by the
+      // resolver CREATING the task (see the file header), which is what leaves no
+      // gap for a bound to sit in.
       //
       // WHY IT IS DONE ONCE AND NOT PER BUNDLE. The re-read is a database query;
       // doing it per candidate turns one sweep into N. It runs before the FIRST
