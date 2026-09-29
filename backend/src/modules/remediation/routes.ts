@@ -1113,31 +1113,84 @@ remediationRouter.post('/bulk-create', asyncHandler(async (req: any, res) => {
       // dispatcher will push to a host) with no event naming who queued them. The
       // per-task event is what `POST /remediations` already emits, so bulk and
       // single now record the same claim; the summary below stays as the roll-up.
-      const task: any = await withDurableWrite<any>(
-        (tx: any) => tx.remediationTask.create({
-          data: {
-            tenantId: f.tenantId || tenantId,
-            deviceId: f.deviceId,
-            findingId: fid,
-            action,
-            paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
-            ...taskIndexFields(params),
-            payloadHash: seedHash,
-            signature: signCommand(seedHash),
-            status: 'pending_approval',
-            dryRun: false,
-          } as any,
-        }),
-        (_tx: any, row: any) => ({
-          action: 'remediation.created',
-          targetType: 'remediation',
-          targetId: row.id,
-          actorId: (req as any).user?.sub || null,
-          afterJson: { action, deviceId: f.deviceId, findingId: fid, signed: true, via: 'bulk-create' },
-        }),
+      //
+      // WK-008. THE AUTHORITATIVE DEDUP READ MOVED INSIDE THE CREATING TRANSACTION.
+      //
+      // The `openDup` read above is a cheap filter, and being outside the
+      // transaction it was a TOCTOU: two operators pressing Remediate over the
+      // same finding both saw no open task and both created one, so the host got
+      // two patch attempts and two conflicting verification outcomes for a single
+      // finding. `POST /remediations` (the single-create door) already does not
+      // have this hole — it runs `createTaskGuarded`, whose check and insert share
+      // one transaction, for exactly this reason.
+      //
+      // THE PREDICATE IS NARROWER THAN THE READ ABOVE, AND THAT IS THE WHOLE
+      // SUBTLETY. The outer read matches a package-scope sibling too, but it does
+      // not treat that as a refusal: `:1052` either coalesces this finding into the
+      // sibling's task or upgrades the sibling's target, and only falls through to
+      // a create when neither applies. Re-reading with the OUTER predicate here
+      // would therefore refuse exactly the case the coalescing logic just decided
+      // is legitimate. So this re-read matches only what `:1051` treats as an
+      // absolute skip: an open task for THIS finding, plus — only for the
+      // kernel-pinned fan-out, where the purge is deduped per package — an open
+      // task for this package.
+      //
+      // The result is a discriminated union rather than a bare row, for the reason
+      // `createTaskGuarded` uses: "did I create it or was I refused" must not be a
+      // question a caller can answer wrongly. And the audit returns null on the
+      // refusal arm, so a refused create writes no `remediation.created` event for a
+      // task that does not exist.
+      const outcome = await withDurableWrite<{ created: any } | { duplicate: any }>(
+        async (tx: any) => {
+          const stillDup: any = await tx.remediationTask.findFirst({
+            where: {
+              status: { in: [...OPEN_TASK_STATUSES] },
+              OR: kernelPinned
+                ? [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }]
+                : [{ findingId: fid }],
+            },
+            select: { id: true, findingId: true },
+          });
+          if (stillDup) return { duplicate: stillDup };
+          return {
+            created: await tx.remediationTask.create({
+              data: {
+                tenantId: f.tenantId || tenantId,
+                deviceId: f.deviceId,
+                findingId: fid,
+                action,
+                paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
+                ...taskIndexFields(params),
+                payloadHash: seedHash,
+                signature: signCommand(seedHash),
+                status: 'pending_approval',
+                dryRun: false,
+              } as any,
+            }),
+          };
+        },
+        (_tx: any, value: any) => {
+          if (!value || !value.created) return null;
+          return {
+            action: 'remediation.created',
+            targetType: 'remediation',
+            targetId: value.created.id,
+            actorId: (req as any).user?.sub || null,
+            afterJson: { action, deviceId: f.deviceId, findingId: fid, signed: true, via: 'bulk-create' },
+          };
+        },
         async () => { throw new VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request'); },
         { op: 'remediation:bulk-create' },
       );
+      // The refusal is REPORTED, not silent: a bulk create that quietly drops a
+      // finding is indistinguishable from one where the finding was ineligible, and
+      // the operator has no way to learn the task already exists.
+      if (!outcome || !(outcome as any).created) {
+        const dupeId = String((outcome as any)?.duplicate?.id || 'unknown');
+        skipped.push({ findingId: fid, reason: `task already queued (${dupeId}) - a concurrent request claimed this finding first` });
+        continue;
+      }
+      const task: any = (outcome as any).created;
       // AG-001: stamp the canonical envelope on the freshly queued task. This one
       // is bookkeeping - it is NOT delivered, so it records no attempt (AG-003).
       try {
