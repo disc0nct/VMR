@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { prisma } from '../lib/prisma.js';
 import { sweepTimedOutTasks, taskTimeoutsShuttingDown, __setTaskTimeoutsShutdownForTests } from './task-timeouts.js';
 import { MAX_AUTO_RETRIES } from '../modules/remediation/timeouts.js';
 import { requireDb } from '../../tests/require-db.js';
@@ -39,7 +39,10 @@ async function cleanup(dev: any, finding: any, vuln: any) {
 
 describe('task-timeouts 24h retry window (fix15)', () => {
   it('ancient terminal history does NOT park retries (windowed count)', async () => {
-    if (!(await isDbAvailable())) return;
+    // requireDb() THROWS rather than returning a boolean, so there is no value
+    // here a caller could skip on, and it is the first statement of the callback
+    // so it is on the unconditional path.
+    await requireDb('task-timeouts/ancient-window');
     expect(MAX_AUTO_RETRIES).toBeGreaterThanOrEqual(2);
     const { dev, finding, vuln } = await setup();
     try {
@@ -60,7 +63,7 @@ describe('task-timeouts 24h retry window (fix15)', () => {
   }, 30000);
 
   it('recent terminal history DOES park at the cap (no extra retries)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('task-timeouts/recent-park');
     const { dev, finding, vuln } = await setup();
     try {
       // MAX_AUTO_RETRIES recent failures + the soon-to-fail active one =

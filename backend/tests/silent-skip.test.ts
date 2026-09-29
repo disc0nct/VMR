@@ -199,7 +199,7 @@ import {
  * after it landed, catching a silent-skip guard that a lane had left behind in a
  * test file it was rewriting. Nothing else in the suite would have noticed.
  */
-const BASELINE = 47;
+const BASELINE = 43;
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 
