@@ -52,16 +52,29 @@ export interface ActionResponse {
  *     418) or a code the server does not have turns that file red. It also
  *     asserts the exact slack — the codes the console deliberately does not
  *     classify — so a code can never APPEAR on the server without someone stating
- *     whether the console classifies it. (A code added to BOTH sides is not
- *     caught by that test, and should not be: the console classifying a code the
- *     server emits, at the status the server gives it, is the intended state.)
+ *     whether the console classifies it. Read that direction precisely: the test
+ *     computes the codes the server emits and this table omits, so a code
+ *     added to the server alone turns it red. A code added to BOTH sides is
+ *     correctly green and should be — the console classifying a code the server
+ *     emits, at the status the server gives it, is the intended state, and the
+ *     key/status loops above already hold the two sides in step for it.
  *   - the two codes the SERVER owns by name are not spelled here at all: they
  *     are computed keys off `shared/remediation-contract.ts`, the ROOT
  *     declaration. `backend/src/lib/remediation-dedupe.ts` (the emitter) derives
  *     from that root through the server mirror
  *     `backend/src/lib/remediation-contract.ts` — it does not import `shared/`,
- *     which its tsconfig forbids — and `shared/`, the mirror and `lib/errors.ts`
- *     are set-compared in `remediation-contract.contract.test.ts`.
+ *     which its tsconfig forbids. Those three are set-compared against each
+ *     other in `remediation-contract.contract.test.ts`.
+ *
+ * `lib/errors.ts` is NOT in that set-comparison and is not part of the shared
+ * declaration's chain at all: it spells both strings a second time, in its
+ * `ErrorCode` union and in `CODE_STATUS`, and cannot import `shared/` either.
+ * What holds it is THIS file's contract test, in two places — the key/status
+ * loops below, which reach it through `ACTION_CODE_STATUS` and so through these
+ * computed keys, and the two `new VmrError(…)` lines, which stop compiling if
+ * the union drops a spelling. The one assertion in
+ * `remediation-contract.contract.test.ts` that reads `CODE_STATUS` checks a
+ * single code's status; it does not set-compare the taxonomy.
  *
  * That comparison is what makes the VALUES load-bearing. They used to be read by
  * nothing whatsoever — `knownActionCode` only ever touched the KEYS — so a
@@ -118,10 +131,15 @@ export const ACTION_CODE_STATUS: Readonly<Record<string, number>> = Object.freez
  * wins.
  *
  * Deriving it as "first declared wins" was considered and rejected: it silently
- * changes the canonical code for 409 and 503 (422 is already covered by a
- * spot-check in the test) depending on where a future entry is inserted in the
- * table above, with no compile error and no test failure. A stated choice can at
- * least be read.
+ * changes the canonical code for 404, 409, 422 and 503 depending on where a
+ * future entry is inserted in the table above. MEASURED, one mutation at a time,
+ * because "no test failure" is a claim about the suite and not about the
+ * derivation: three of those four are already caught — 404 and 422 by the
+ * spot-checks in `action-result.test.ts`, 503 by the same test's "derives a
+ * stable code" case — and 409 is not, so that one is the honest reason this
+ * table is stated rather than derived. The trade is deliberate: a stated choice
+ * can at least be read, and `action-result.test.ts` now pins 409 as well so the
+ * reason is the readability rather than an unpinned row.
  *
  * `action-result.test.ts` holds the invariant that keeps the two tables honest,
  * and it is the only thing that does: for EVERY status this table has a

@@ -158,6 +158,14 @@ describe('actionResultFromResponse', () => {
     expect(canonicalFound).toBeGreaterThanOrEqual(12);
     expect(canonicalCodeForStatus(422)).toBe('PRECHECK_FAILED');
     expect(canonicalCodeForStatus(423)).toBe('WINDOW_BLOCKED');
+    // And 409, which is the row this lane measured as the ONE many-to-one
+    // canonical a derived inverse table would repoint with nothing noticing.
+    // `action-result.ts` says so by name; this is the assertion it rests on, and
+    // it was the gap between the two — the comment claimed a pin that did not
+    // exist. Verified by mutation: `409: 'KB_NOT_CATALOGUED'` leaves the whole
+    // suite green, and this line is what turns it red.
+    expect(canonicalCodeForStatus(409)).toBe('CONFLICT');
+    expect(actionResultFromResponse({ ok: false, status: 409, body: {} }).code).toBe('CONFLICT');
   });
 
   it('carries a correlation id when the server sent one', () => {
