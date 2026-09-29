@@ -38,7 +38,8 @@ import {
 } from './epss-refresh.js';
 import { EPSS_LIMITS, epssConfigFromEnv, parseEpssConfig } from './epss-config.js';
 import { resetEpssUpstreamState } from '../modules/intel/epss.js';
-import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { prisma } from '../lib/prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 
 type RefreshRow = EpssRefreshRow;
 
@@ -461,8 +462,13 @@ describe('refreshEpssScores against the catalog', () => {
     if (dbTmp) await rm(dbTmp, { recursive: true, force: true });
   });
 
-  async function seedFixtures(): Promise<boolean> {
-    if (!(await isDbAvailable())) return false;
+  // FIXTURE BUILDER, called only from test bodies. It used to hand back a `false`
+  // the callers turned into an early return, so a run in which the probe missed
+  // reported all seven EPSS cases as passing — including the ones that exist
+  // because a degraded state that is only a log line is invisible. requireDb()
+  // throws instead; there is no longer a value a caller could skip on.
+  async function seedFixtures(): Promise<void> {
+    await requireDb('worker/epss-refresh.test.ts');
     await prisma.finding.deleteMany({ where: { vulnerability: { cveId: { in: ALL_FIXTURES } } } }).catch(() => {});
     await prisma.vulnerability.deleteMany({ where: { cveId: { in: ALL_FIXTURES } } }).catch(() => {});
     // Quarantine whatever else is in the table so the run sees only these rows.
@@ -474,7 +480,6 @@ describe('refreshEpssScores against the catalog', () => {
     await prisma.vulnerability.create({ data: { cveId: CVE_LATER, cvss: 6.0, publishedAt: new Date('2020-02-01T00:00:00Z') } as any });
     await prisma.vulnerability.create({ data: { cveId: CVE_SCORED, cvss: 9.0, publishedAt: new Date('2020-03-01T00:00:00Z') } as any });
     await prisma.vulnerability.create({ data: { cveId: CVE_MISS, cvss: 5.0, publishedAt: new Date('2020-04-01T00:00:00Z') } as any });
-    return true;
   }
 
   /** The CVEs the stubbed upstream was actually asked about, in order. */
@@ -491,7 +496,7 @@ describe('refreshEpssScores against the catalog', () => {
   }
 
   it('scores stale vulns and stamps epssUpdatedAt; misses stay null', async () => {
-    if (!(await seedFixtures())) return;
+    await seedFixtures();
     try {
       const r = await refreshEpssScores();
       expect(r.scored).toBeGreaterThanOrEqual(1);
@@ -511,7 +516,7 @@ describe('refreshEpssScores against the catalog', () => {
   });
 
   it('does not re-stamp a stale cached score as a fresh success while FIRST is down', async () => {
-    if (!(await seedFixtures())) return;
+    await seedFixtures();
     // A row that already carries a score, plus a stale cache entry for it. The
     // outage answer used to be the cached score, which the worker wrote back
     // and stamped as fresh: the outage was recorded as a success.
@@ -537,7 +542,7 @@ describe('refreshEpssScores against the catalog', () => {
   });
 
   it('does not re-attempt a row that failed on the next tick', async () => {
-    if (!(await seedFixtures())) return;
+    await seedFixtures();
     process.env.EPSS_REFRESH_BATCH = '1';
     fetchMock.mockImplementation(async (url: string) => {
       const cve = decodeURIComponent(String(url).split('cve=')[1] || '');
@@ -563,7 +568,7 @@ describe('refreshEpssScores against the catalog', () => {
   });
 
   it('spends the next tick on the CVE that was behind the failing row', async () => {
-    if (!(await seedFixtures())) return;
+    await seedFixtures();
     process.env.EPSS_REFRESH_BATCH = '1';
     fetchMock.mockImplementation(async (url: string) => {
       const cve = decodeURIComponent(String(url).split('cve=')[1] || '');
@@ -586,7 +591,7 @@ describe('refreshEpssScores against the catalog', () => {
   });
 
   it('does nothing at all when EPSS_REFRESH is off', async () => {
-    if (!(await seedFixtures())) return;
+    await seedFixtures();
     process.env.EPSS_REFRESH = 'off';
     process.env.EPSS_REFRESH_INTERVAL_MS = '60000';
     try {
@@ -603,7 +608,7 @@ describe('refreshEpssScores against the catalog', () => {
   });
 
   it('refuses to run with an invalid batch instead of taking zero or unbounded work', async () => {
-    if (!(await seedFixtures())) return;
+    await seedFixtures();
     process.env.EPSS_REFRESH_BATCH = '0';
     try {
       const r = await refreshEpssScores();
@@ -619,7 +624,7 @@ describe('refreshEpssScores against the catalog', () => {
   });
 
   it('reports a partial failure as degraded state, not only as a log line', async () => {
-    if (!(await seedFixtures())) return;
+    await seedFixtures();
     // One row per tick, so the only dial is the failing one and the upstream
     // verdict is not cleared by a neighbouring success.
     process.env.EPSS_REFRESH_BATCH = '1';

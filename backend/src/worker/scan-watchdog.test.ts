@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { prisma } from '../lib/prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 import { sweepScanWatchdog, SCAN_BUDGET_MS, OFFLINE_ALERT_AFTER_MS } from './scan-watchdog.js';
 
 // fix26 behavioral pin. Schema truth (BOTH providers): Scan.startedAt and
@@ -23,7 +24,10 @@ describe('scan-watchdog stuck/silent detection (fix26)', () => {
   });
 
   it('aged requested scan is failed; silent host alerts', async () => {
-    if (!(await isDbAvailable())) return;
+    // BE-036: this returned early when the probe missed, which is the exact
+    // failure this file exists to prevent — `scansFailed` staying 0 while a sweep
+    // that stopped working reported a clean zero.
+    await requireDb('worker/scan-watchdog.test.ts');
     expect(SCAN_BUDGET_MS).toBe(30 * 60 * 1000);
     expect(OFFLINE_ALERT_AFTER_MS).toBe(10 * 60 * 1000);
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });

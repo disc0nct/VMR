@@ -16,7 +16,8 @@
  * would pass just as well if the reopen never worked at all.
  */
 import { describe, it, expect } from 'vitest';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { isSqliteUrl } from '../../lib/db.js';
 import { reopenCorrelationFinding, FINDING_REOPENABLE_CAS, FINDING_REOPENABLE_STATUSES } from './routes.js';
 
@@ -26,14 +27,20 @@ const deviceIds: string[] = [];
 const vulnIds: string[] = [];
 const findingIds: string[] = [];
 
-async function ensureTenant(): Promise<boolean> {
-  if (!(await isDbAvailable())) return false;
+// This is the FIXTURE BUILDER, and it is called only from test bodies, so the
+// right guard is one that throws: a database that is missing or unreachable must
+// fail the case that needs it, not hand back a `false` the caller turns into a
+// silent pass. It returns void, so there is no longer a value a caller could skip
+// on — and the four early returns that consumed one are DELETED below rather than
+// left behind as dead skips.
+async function ensureTenant(): Promise<void> {
+  await requireDb('modules/inventory/be-017.test.ts');
   if (!tenantId) {
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    if (!t) return false;
+    // A missing seeded tenant is a broken provision, not a reason to pass.
+    if (!t) throw new Error('no tenant named `default` exists: the isolated test DB was not seeded');
     tenantId = t.id;
   }
-  return true;
 }
 
 async function seed(status: string, tag: string): Promise<{ finding: any; vuln: any; device: any }> {
@@ -79,7 +86,7 @@ describe('BE-017: a rescan reopen is a compare-and-set, not an unconditional wri
   });
 
   it('POSITIVE CONTROL: a settled finding whose state did NOT change is reopened', async () => {
-    if (!(await ensureTenant())) return;
+    await ensureTenant();
     try {
       const { finding, vuln, device } = await seed('failed', 'pos');
       // The caller's read, then the reopen - nothing in between.
@@ -91,7 +98,7 @@ describe('BE-017: a rescan reopen is a compare-and-set, not an unconditional wri
   }, 30000);
 
   it('REFUSES to reopen a finding an operator dismissed in the window', async () => {
-    if (!(await ensureTenant())) return;
+    await ensureTenant();
     try {
       const { finding, vuln, device } = await seed('failed', 'dis');
       // The caller's read happens FIRST, exactly as in the correlation path...
@@ -107,7 +114,7 @@ describe('BE-017: a rescan reopen is a compare-and-set, not an unconditional wri
   }, 30000);
 
   it('REFUSES for false_positive and risk_accepted too - not just dismissed', async () => {
-    if (!(await ensureTenant())) return;
+    await ensureTenant();
     try {
       for (const [closed, tag] of [['false_positive', 'fp'], ['risk_accepted', 'ra']] as const) {
         const { finding, vuln, device } = await seed('verified_fixed', tag);
@@ -126,7 +133,7 @@ describe('BE-017: a rescan reopen is a compare-and-set, not an unconditional wri
     // SLA date and the evidence blob all travel with the status, so a lost CAS
     // that still stamped them would leave a dismissed finding carrying a
     // freshly-computed remediation deadline.
-    if (!(await ensureTenant())) return;
+    await ensureTenant();
     try {
       const { finding, vuln, device } = await seed('failed', 'partial');
       const read: any = await prisma.finding.findUnique({ where: { id: finding.id } });

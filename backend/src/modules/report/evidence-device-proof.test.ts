@@ -220,7 +220,9 @@ describe("I3: a caller-supplied garbage signature never produces a verified row"
     ["a sha256 short hash", "sha256:deadbeef"],
     ["an empty-ish whitespace string", " "],
   ])("records %s as unverified", async (_label, callerSig) => {
-    if (!(await isDbAvailable())) return;
+    // BE-036: this case returned early when the probe missed, so a caller-supplied
+    // signature that DID produce a verified row passed for all seven shapes.
+    await requireDb("modules/report/evidence-device-proof.test.ts");
     const findingId = `f_evproof_${uid()}`;
     const result = await storeEvidence(baseRecord(findingId, { verified: true, attestationSig: callerSig }) as any);
     const diff = await readDiff(findingId, deviceId);

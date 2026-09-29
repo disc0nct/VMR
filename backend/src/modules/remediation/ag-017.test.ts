@@ -27,7 +27,8 @@ import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import crypto from 'node:crypto';
 import { app } from '../../main.js';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
 
 const isSqlite = (): boolean => (process.env.DATABASE_URL || '').startsWith('file:');
@@ -37,11 +38,15 @@ let opToken = '';
 let tenantId = '';
 let opUser = '';
 
-async function setup(): Promise<boolean> {
-  if (!(await isDbAvailable())) return false;
+// FIXTURE BUILDER, called only from test bodies. It used to hand back a `false`
+// the callers turned into an early return, so the AG-018/AG-017 cases below
+// reported success having asserted nothing. requireDb() throws instead, and a
+// missing seeded tenant is a broken provision rather than a reason to pass.
+async function setup(): Promise<void> {
+  await requireDb('modules/remediation/ag-017.test.ts');
   if (!opToken) {
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    if (!t) return false;
+    if (!t) throw new Error('no tenant named `default` exists: the isolated test DB was not seeded');
     tenantId = t.id;
     opUser = 'ag17-op-' + uid();
     // The User row must exist BEFORE the token is minted: since P1 Task 3 a
@@ -51,7 +56,6 @@ async function setup(): Promise<boolean> {
     await ensureTestUser(opUser, 'Operator', { tenantId });
     opToken = `Bearer ${testToken({ sub: opUser, role: 'Operator', tenantId })}`;
   }
-  return true;
 }
 
 async function makeDevice(tag: string): Promise<string> {
@@ -107,7 +111,7 @@ const paramsOf = async (id: string) => {
 
 describe('AG-018: the dispatch snapshot is the host\'s OBSERVED state', () => {
   it('records the installed version the host reported, not the requested target', async () => {
-    if (!(await setup())) return;
+    await setup();
     const dev = await makeDevice('obs');
     try {
       await reportInstalled(dev, 'ag17obs', '1.0.0');
@@ -127,7 +131,7 @@ describe('AG-018: the dispatch snapshot is the host\'s OBSERVED state', () => {
   }, 30000);
 
   it('records an ABSENCE honestly when the host never reported the package', async () => {
-    if (!(await setup())) return;
+    await setup();
     const dev = await makeDevice('none');
     try {
       const id = await createTask(dev, { pkg: 'ag17never', targetVersion: '2.0.0' });
@@ -145,7 +149,7 @@ describe('AG-018: the dispatch snapshot is the host\'s OBSERVED state', () => {
   }, 30000);
 
   it('REFUSES the rollback when there is no baseline, and leaves the original task intact', async () => {
-    if (!(await setup())) return;
+    await setup();
     const dev = await makeDevice('refuse');
     try {
       const id = await createTask(dev, { pkg: 'ag17refuse', targetVersion: '2.0.0' });
@@ -165,7 +169,7 @@ describe('AG-018: the dispatch snapshot is the host\'s OBSERVED state', () => {
   }, 30000);
 
   it('POSITIVE CONTROL: with an observed baseline the same rollback derives A, not B', async () => {
-    if (!(await setup())) return;
+    await setup();
     const dev = await makeDevice('ok');
     try {
       await reportInstalled(dev, 'ag17ok', '1.0.0');
@@ -188,7 +192,7 @@ describe('AG-018: the dispatch snapshot is the host\'s OBSERVED state', () => {
 
 describe('AG-017: the inverse is a remediation task and rides the dispatch gates', () => {
   it('REFUSES the inverse while another package operation is in flight on the host', async () => {
-    if (!(await setup())) return;
+    await setup();
     const dev = await makeDevice('mutex');
     try {
       await reportInstalled(dev, 'ag17mutex', '1.0.0');
@@ -214,7 +218,7 @@ describe('AG-017: the inverse is a remediation task and rides the dispatch gates
   }, 30000);
 
   it('POSITIVE CONTROL: with no competing operation the same rollback dispatches', async () => {
-    if (!(await setup())) return;
+    await setup();
     const dev = await makeDevice('gatefree');
     try {
       await reportInstalled(dev, 'ag17gate', '1.0.0');
@@ -232,7 +236,7 @@ describe('AG-017: the inverse is a remediation task and rides the dispatch gates
   }, 30000);
 
   it('the inverse is created BEFORE it is dispatched, so a refusal leaves a queued task', async () => {
-    if (!(await setup())) return;
+    await setup();
     const dev = await makeDevice('durable');
     try {
       await reportInstalled(dev, 'ag17dur', '1.0.0');

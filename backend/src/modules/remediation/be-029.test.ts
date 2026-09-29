@@ -24,7 +24,8 @@ import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import crypto from 'node:crypto';
 import { app } from '../../main.js';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
 import { FINDING_OPERATOR_CLOSED } from '../../lib/statuses.js';
 
@@ -32,17 +33,22 @@ const uid = (): string => Math.random().toString(36).slice(2, 10);
 let tenantId = '';
 let opToken = '';
 
-async function setup(): Promise<boolean> {
-  if (!(await isDbAvailable())) return false;
+// FIXTURE BUILDER, called only from test bodies. It used to hand back a `false`
+// the callers turned into an early return, so every case in this file — including
+// the POSITIVE CONTROL that exists precisely because "the response does not claim
+// verified_fixed" is also what a broken flip would produce — reported success
+// having asserted nothing. requireDb() throws instead, and a missing seeded tenant
+// is a broken provision rather than a reason to pass.
+async function setup(): Promise<void> {
+  await requireDb('modules/remediation/be-029.test.ts');
   if (!opToken) {
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } });
-    if (!t) return false;
+    if (!t) throw new Error('no tenant named `default` exists: the isolated test DB was not seeded');
     tenantId = t.id;
     const user = 'be029-op-' + uid();
     await ensureTestUser(user, 'Operator', { tenantId });
     opToken = `Bearer ${testToken({ sub: user, role: 'Operator', tenantId })}`;
   }
-  return true;
 }
 
 interface Fx { deviceId: string; findingId: string; vulnId: string; pkg: string }
@@ -109,7 +115,7 @@ async function verify(id: string) {
 
 describe('BE-029: the verify response reports the COMMITTED finding status', () => {
   it('POSITIVE CONTROL: an ordinary open finding still answers verified_fixed', async () => {
-    if (!(await setup())) return;
+    await setup();
     const fx = await seed('open', '3.0.14');
     try {
       const id = await succeededTask(fx);
@@ -125,7 +131,7 @@ describe('BE-029: the verify response reports the COMMITTED finding status', () 
 
   for (const closed of FINDING_OPERATOR_CLOSED) {
     it(`a ${closed} finding is NOT reported as verified_fixed, and says why`, async () => {
-      if (!(await setup())) return;
+      await setup();
       const fx = await seed(closed, '3.0.14');
       try {
         const id = await succeededTask(fx);
