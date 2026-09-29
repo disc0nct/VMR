@@ -136,7 +136,16 @@ func (s *vmrService) Execute(args []string, r <-chan svc.ChangeRequest, status c
 					if s.elog != nil {
 						s.elog.Info(1, "VMR Agent service stopping: no new commands accepted, in-flight work cancelled")
 					}
-					status <- svc.Status{State: svc.StopPending, WaitHint: uint32(svcStopGrace.Milliseconds())}
+					// The WaitHint is the SCM's patience for the WHOLE stop, and the
+					// whole stop is the drain PLUS the abandonment reports that
+					// follow it - `runStopProtocol` posts them after the drain has
+					// consumed its own budget. A hint of `svcStopGrace` alone
+					// expires at the instant the first report begins, and the SCM
+					// treats a service that overran its hint as hung, so the
+					// agent_stopping result the row exists to deliver is the one
+					// most likely never to arrive. Same sum as the systemd unit's
+					// TimeoutStopSec, derived from the same constants.
+					status <- svc.Status{State: svc.StopPending, WaitHint: uint32((svcStopGrace + svcStopReportBudget).Milliseconds())}
 					abandoned := runStopProtocol(s.cfg, s.deviceID, svcStopGrace)
 					if len(abandoned) == 0 {
 						if s.elog != nil {
