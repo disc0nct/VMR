@@ -53,14 +53,23 @@ func configureProcessTree(cmd *exec.Cmd) {
 
 // terminateProcessTree kills cmd and everything it started. Safe to call with
 // a cmd that has already exited, and safe to call more than once.
-func terminateProcessTree(cmd *exec.Cmd) {
+//
+// IT REPORTS WHETHER IT FOUND ANYTHING ALIVE, and that return value is not
+// cosmetic. A caller has to be able to tell "I killed the process" from "the
+// process was already gone", because the two produce completely different
+// verdicts: the first means the exit status is a CONSEQUENCE of the kill and
+// must not be reported as the command's outcome, and the second means the exit
+// status is the truth and must be reported as it. AG-028 needed that
+// distinction, and guessed it wrong twice before measuring it.
+func terminateProcessTree(cmd *exec.Cmd) bool {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return false
 	}
-	killProcessGroup(cmd)
+	found := killProcessGroup(cmd)
 	// Backstops, in order of decreasing certainty. The direct-child kill is
 	// what the pre-fix code did and is retained so a platform tree-kill that is
 	// unavailable (no taskkill.exe, no permission to signal the group) can
 	// never make the outcome WORSE than the defect being fixed.
 	_ = cmd.Process.Kill()
+	return found
 }

@@ -66,24 +66,36 @@ func applyProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CreationFlags |= createNewProcessGroup
 }
 
-func killProcessGroup(cmd *exec.Cmd) {
+// killProcessGroup runs `taskkill /T /F /PID` and REPORTS whether there was
+// anything alive to kill.
+//
+// The boolean is the liveness answer the caller needs. taskkill exits non-zero
+// with "the process ... not found" when the pid is already gone, so `false`
+// means "it had already finished" and `true` means "I just killed it". A
+// watchdog expiry reports `true` on purpose: the process WAS alive and could
+// not be killed in time, and a caller that mistook that for "already finished"
+// would report a live process's fate as its own outcome.
+func killProcessGroup(cmd *exec.Cmd) bool {
 	if cmd.Process == nil {
-		return
+		return false
 	}
 	kill := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
 	// Bounded, because this is a subprocess on a path that must stay bounded.
 	// exec has no timeout of its own, so the budget is enforced by a watchdog
 	// that kills the taskkill process itself rather than by ignoring it.
 	done := make(chan struct{})
+	var runErr error
 	go func() {
 		defer close(done)
-		_ = kill.Run()
+		runErr = kill.Run()
 	}()
 	select {
 	case <-done:
+		return runErr == nil
 	case <-time.After(processTreeKillWait):
 		if kill.Process != nil {
 			_ = kill.Process.Kill()
 		}
+		return true
 	}
 }

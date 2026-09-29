@@ -737,13 +737,32 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 	// `sh -c dpkg ...` / `cmd /C msiexec ...` left the real worker running,
 	// still holding the package lock the operator's retry then collides with.
 	configureProcessTree(cmd)
+	// AG-028: publish the child to the stop scope on BOTH sides of Start, so a
+	// stop that arrives while it is starting still reaches it (see the
+	// handshake in stopscope.go). Without this the stop is a flag, and a flag
+	// cannot terminate a 45-minute wusa pass - it can only stop noticing it.
+	scopeID := hostStopScope.attach(cmd)
 	if err := cmd.Start(); err != nil {
+		hostStopScope.release(scopeID)
 		return "start error: " + err.Error(), 1
 	}
+	defer hostStopScope.release(scopeID)
+	stoppedAtStart := hostStopScope.started(scopeID, cmd)
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
+	if stoppedAtStart {
+		// A stop landed between the decision to run and the run. terminate
+		// first so the result is a cancellation, not whatever the kill of an
+		// already-stopped service happens to look like.
+		terminateProcessTree(cmd)
+		return stopEvidence(out.String(), coerceInstallerToolMissing), stopAbortedExitCode
+	}
+	// completed renders the FINISHED result. It is a closure rather than inline
+	// code because the stop branch has to be able to PREFER it: a command that
+	// completed in the same instant the stop arrived must report what actually
+	// happened, and reporting a cancellation there would be a verdict derived
+	// from an event that did not occur.
+	completed := func() (string, int) {
 		code := cmd.ProcessState.ExitCode()
 		// Encoding choke point: raw console bytes become valid UTF-8 HERE,
 		// before any pattern-matching, markers, JSON, or server POSTs — so a
@@ -770,6 +789,38 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 			return decoded + "\nTOOL_MISSING: installer command not found (see output)", code
 		}
 		return decoded, code
+	}
+	select {
+	case <-done:
+		return completed()
+	case <-hostStopScope.stoppedCh():
+		// AG-028: the stop reached this command. The executor - not the scope
+		// - is what kills its own child, because that is the only arrangement
+		// in which it can say what the exit status MEANS. See markStopped: an
+		// executor that cannot distinguish "the stop killed this" from "this
+		// had already finished" will report one of them as the other, and both
+		// of those were measured before this was settled.
+		select {
+		case <-done:
+			return completed()
+		default:
+		}
+		// `found` is the liveness answer: false means the tree-kill located
+		// nothing alive, i.e. the process had already exited and its status is
+		// the truth rather than a consequence of the stop.
+		found := terminateProcessTree(cmd)
+		select {
+		case <-done:
+			if !found {
+				return completed()
+			}
+		case <-time.After(processTreeKillWait):
+		}
+		// Exit 124 is reused on purpose; what distinguishes this from the
+		// timeout branch is the AGENT_STOPPED marker, not the number. The
+		// partial evidence is kept for the same reason the timeout branch
+		// keeps it.
+		return stopEvidence(out.String(), coerceInstallerToolMissing), stopAbortedExitCode
 	case <-time.After(timeout):
 		// AG-014: terminate the WHOLE TREE. This used to be
 		// `cmd.Process.Kill()` with a comment explaining that it "targets the
@@ -4267,9 +4318,27 @@ type PrivilegedScriptInput struct {
 }
 
 const (
-	// scriptRunTimeout is the execution budget for a signed script
-	// (unchanged from the previous hardcoded 15m).
-	scriptRunTimeout = 15 * time.Minute
+	// scriptRunTimeout is the execution budget for a signed script.
+	//
+	// AG-014: it WAS 15 minutes, and the server's budget for the same action
+	// (`script_run_sandboxed` in backend/src/modules/remediation/timeouts.ts) is
+	// 10. Those are two numbers for one budget, in two languages, in two files,
+	// with no shared derivation and no guard - which is the row's root cause
+	// verbatim, and it was LIVE: a legitimate slow script runs for 15 minutes
+	// here while the platform's timeout sweeper fails the task at 10, re-queues
+	// a retry that collides with the still-running original, and the late result
+	// then resurrects a task the platform already failed. The agent is the side
+	// that has to move, because the sweeper's number is the CONTRACT: whatever
+	// it says, a task is failed at that point whether the agent agrees or not.
+	//
+	// 9 minutes is 10 minus a deliberate margin, not a rounder number: the agent
+	// still has to hash, sign, POST the result and release the host lease after
+	// the child exits, and a budget that consumed the whole contract would let a
+	// task that finished in time still lose its result. If the server budget
+	// moves, THIS is the number to move with it, and
+	// TestAG014TheAgentScriptBudgetFitsInsideTheServerContract is what says so -
+	// it parses the TypeScript and compares the two.
+	scriptRunTimeout = 9 * time.Minute
 	// privDirPrefix / privScriptName are the private-staging names. The
 	// directory name also carries os.MkdirTemp's random suffix, so it cannot
 	// be predicted or pre-created by another local user.
@@ -4588,9 +4657,30 @@ type inflightRegistry struct {
 	stopping bool
 	active   map[string]string // taskID -> action
 	drained  chan struct{}     // signalled when active empties
+	// scope is the cancellation HANDLE set. requestStop drives it, so a stop
+	// reaches the child process trees the in-flight commands are blocked on -
+	// which is the part a boolean cannot do. See stopscope.go for why this is
+	// a process-tree handle and not a per-task context.CancelFunc.
+	scope *stopScope
 }
 
-var inflightCommands = &inflightRegistry{active: map[string]string{}}
+// abandonedCommand is one in-flight command a drain could not finish.
+//
+// It is a struct and not a formatted string because the string form is a LOG
+// line and the struct is the INPUT TO A POST. Two representations of the same
+// list drift, and the one that drifts is the one the platform never sees.
+type abandonedCommand struct {
+	TaskID string
+	Action string
+}
+
+func (a abandonedCommand) String() string { return a.TaskID + " (" + a.Action + ")" }
+
+func newInflightRegistry(scope *stopScope) *inflightRegistry {
+	return &inflightRegistry{active: map[string]string{}, scope: scope}
+}
+
+var inflightCommands = newInflightRegistry(hostStopScope)
 
 // ErrShuttingDown is returned by begin once a stop has been requested.
 var ErrShuttingDown = errors.New("agent is shutting down")
@@ -4619,10 +4709,22 @@ func (r *inflightRegistry) end(taskID string) {
 
 // requestStop is idempotent: the SCM can deliver Stop and Shutdown, and an
 // operator can stop the service twice. Idempotence is asserted, not assumed.
-func (r *inflightRegistry) requestStop() {
+//
+// It also CANCELS, which is the half that was missing. It used to set a flag
+// and nothing else, so it told the registry to refuse new work and left
+// everything already running to run to completion: a 45-minute patch install
+// outlived a 25-second grace period because nothing held a handle on it. The
+// scope is that handle. Returns the number of running process trees the stop
+// REACHED - 0 on a repeat, which is how a caller distinguishes "this stop
+// reached the work" from "was already stopping".
+func (r *inflightRegistry) requestStop() int {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.stopping = true
+	r.mu.Unlock()
+	if r.scope != nil {
+		return r.scope.markStopped()
+	}
+	return 0
 }
 
 func (r *inflightRegistry) isStopping() bool {
@@ -4635,21 +4737,23 @@ func (r *inflightRegistry) isStopping() bool {
 // the ones that did not. The unfinished list is the observable: a stop that
 // cannot finish its work must at least SAY which work it abandoned, or the
 // server's timeout is the only record that anything happened here.
-func (r *inflightRegistry) drain(grace time.Duration) (bool, []string) {
+//
+// It returns the SAME list it is given to abandonInFlight, so the log line and
+// the POST cannot describe different sets of tasks.
+func (r *inflightRegistry) drain(grace time.Duration) (bool, []abandonedCommand) {
 	deadline := time.Now().Add(grace)
 	for {
 		r.mu.Lock()
-		pending := make([]string, 0, len(r.active))
+		pending := make([]abandonedCommand, 0, len(r.active))
 		for id, action := range r.active {
-			pending = append(pending, id+" ("+action+")")
+			pending = append(pending, abandonedCommand{TaskID: id, Action: action})
 		}
 		r.mu.Unlock()
 		if len(pending) == 0 {
 			return true, nil
 		}
 		if !time.Now().Before(deadline) {
-			sort.Strings(pending)
-			return false, pending
+			return false, sortedAbandoned(pending)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -8660,7 +8764,12 @@ func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 		}
 	}
 
-	log.Printf("Tool check complete: trivy=%v, osquery=%v.", trivyFound, osqueryFound)
+	// AG-009: the public-fallback count rides on the line an operator already
+	// reads at the end of provisioning, so "did this host take the
+	// execute-what-you-fetched path" is answered without reading a log. The
+	// summary is omitted entirely when nothing happened - a zero printed on
+	// every healthy host is noise that trains people to skip the line.
+	log.Printf("Tool check complete: trivy=%v, osquery=%v.%s", trivyFound, osqueryFound, publicFallbackSummary())
 }
 
 // --- Debian-family tool provisioning (AG-011's fourth corner) --------------
@@ -8882,7 +8991,22 @@ func installTrivyFromReleaseWith(env aptToolEnv, dlURL string) bool {
 		log.Printf("ensureTools: trivy staging refused: %v", serr)
 		return false
 	}
-	return runDebToolSteps(env.Run, steps) == nil
+	// AG-009: the switch is read BEFORE the fetch, not after, so a refused
+	// fallback never reaches the internet at all.
+	if perr := publicFallbackPolicy(); perr != nil {
+		publicFallbackRefuse("trivy", perr)
+		return false
+	}
+	// The FETCH leg only. The consumer legs (tar, chmod) must not run against a
+	// file this agent cannot account for.
+	if err := runDebToolSteps(env.Run, steps[:1]); err != nil {
+		log.Printf("ensureTools: trivy fetch failed: %v", err)
+		return false
+	}
+	if aerr := publicFallbackFetched("trivy", dlURL, mustStagePath(dir, trivyStagedFileName)); aerr != nil {
+		return false
+	}
+	return runDebToolSteps(env.Run, steps[1:]) == nil
 }
 
 // installOsqueryFromDirectDebWith is privileged staging SITE 2 of 4: fetch the
@@ -8905,7 +9029,19 @@ func installOsqueryFromDirectDebWith(env aptToolEnv, dlURL string) bool {
 		log.Printf("ensureTools: osquery staging refused: %v", serr)
 		return false
 	}
-	return runDebToolSteps(env.Run, steps) == nil
+	// AG-009: same switch, same ordering, same reason as the trivy site above.
+	if perr := publicFallbackPolicy(); perr != nil {
+		publicFallbackRefuse("osquery", perr)
+		return false
+	}
+	if err := runDebToolSteps(env.Run, steps[:1]); err != nil {
+		log.Printf("ensureTools: osquery fetch failed: %v", err)
+		return false
+	}
+	if aerr := publicFallbackFetched("osquery", dlURL, mustStagePath(dir, osqueryStagedFileName)); aerr != nil {
+		return false
+	}
+	return runDebToolSteps(env.Run, steps[1:]) == nil
 }
 
 // --- Red Hat (dnf/yum) scanner provisioning ------------------------------
@@ -8957,17 +9093,51 @@ func linuxArgvRunner(isRoot, hasSudo bool) func(name string, args []string, time
 		// timed-out `dnf install` here used to kill only dnf itself and leave
 		// the rpm child running against the rpm database lock.
 		configureProcessTree(cmd)
+		// AG-028: the same stop-scope handshake as runCmdFullEnv. Every Linux
+		// provisioning step goes through this runner, so without it a
+		// `systemctl stop` during a cold `dnf install` abandoned the whole
+		// provisioning sequence with its rpm children still running.
+		scopeID := hostStopScope.attach(cmd)
 		if err := cmd.Start(); err != nil {
+			hostStopScope.release(scopeID)
 			return err
+		}
+		defer hostStopScope.release(scopeID)
+		if hostStopScope.started(scopeID, cmd) {
+			terminateProcessTree(cmd)
+			return fmt.Errorf("%s cancelled: the agent is stopping for maintenance (outcome unknown)", name)
 		}
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
-		select {
-		case err := <-done:
+		finished := func(err error) error {
 			if err != nil {
 				return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, truncate(out.String(), 200))
 			}
 			return nil
+		}
+		select {
+		case err := <-done:
+			return finished(err)
+		case <-hostStopScope.stoppedCh():
+			// The executor owns its child's death, for the reason in
+			// runCmdFullEnv's stop branch: one owner per outcome. A step that
+			// finished microseconds before the stop arrived did finish, and
+			// reporting a cancellation there would send an operator to re-run a
+			// provisioning step that already succeeded.
+			select {
+			case err := <-done:
+				return finished(err)
+			default:
+			}
+			found := terminateProcessTree(cmd)
+			select {
+			case err := <-done:
+				if !found {
+					return finished(err)
+				}
+			case <-time.After(processTreeKillWait):
+			}
+			return fmt.Errorf("%s cancelled: the agent is stopping for maintenance (outcome unknown)", name)
 		case <-time.After(timeout):
 			terminateProcessTree(cmd)
 			return fmt.Errorf("%s timed out after %s", name, timeout)
@@ -9198,6 +9368,24 @@ func provisionTrivyRedHat(cfg Config, isRoot, hasSudo bool) (redHatProvisioning,
 		Run:     func(name string, args ...string) error { return execStep(name, args, redHatStepTimeout) },
 		Verify:  func() (string, bool) { b := findTrivyBin(cfg); return b, b != "" },
 	})
+}
+
+// mustStagePath is the staged artifact's path inside a private directory that
+// was just created for this attempt. It re-derives the path with the SAME helper
+// the step builder used rather than restating the join, because the two are
+// required to be the same path: the consumer is going to read it, and a mismatch
+// would mean accounting for one file while executing another.
+func mustStagePath(dir, name string) string {
+	p, err := privateStagedPath(dir, name)
+	if err != nil {
+		// privateStagingDir already created dir with 0700, so this cannot fail in
+		// the sequence above. If it ever does, returning the plain join makes the
+		// accounting read the file that is actually there - the safe direction,
+		// and strictly better than skipping the accounting.
+		log.Printf("AG-009: staged path for %s could not be re-derived (%v); accounting against the plain join", name, err)
+		return filepath.Join(dir, name)
+	}
+	return p
 }
 
 // httpDownloadFile fetches url to dst (atomic via .tmp). Pure Go: pre-1803
@@ -9503,41 +9691,62 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) { // winget is the primar
 			}
 			trivyVer := "0.74.0"
 			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Windows-%s.zip", trivyVer, trivyVer, archStr)
-			log.Printf("Downloading trivy from the public source (server mirror had none)...")
-			// Pure-Go download + unzip: pre-1803 Windows builds (e.g. 10240)
-			// ship neither curl.exe nor tar.exe, so shelling out fails there.
-			if derr := httpDownloadFile(dataDir+"\\trivy.zip", dlURL, 300*time.Second); derr != nil {
-				log.Printf("Trivy download failed: %s", truncate(derr.Error(), 200))
-			} else if _, uerr := unzipFile(dataDir+"\\trivy.zip", dataDir); uerr != nil {
-				log.Printf("Trivy package could not be unpacked: %s", truncate(uerr.Error(), 200))
+			// AG-009: the switch, and the accounting, on the Windows site too.
+			if perr := publicFallbackPolicy(); perr != nil {
+				publicFallbackRefuse("trivy", perr)
 			} else {
-				os.Remove(dataDir + "\\trivy.zip")
-				// Add to PATH for this session
-				os.Setenv("PATH", os.Getenv("PATH")+";"+dataDir)
-				if _, err := exec.LookPath(dataDir + "\\trivy.exe"); err == nil {
-					log.Printf("Trivy installed and ready for vulnerability scanning.")
-					trivyFound = true
+				log.Printf("Downloading trivy from the public source (server mirror had none)...")
+				// Pure-Go download + unzip: pre-1803 Windows builds (e.g. 10240)
+				// ship neither curl.exe nor tar.exe, so shelling out fails there.
+				zipPath := dataDir + "\\trivy.zip"
+				if derr := httpDownloadFile(zipPath, dlURL, 300*time.Second); derr != nil {
+					log.Printf("Trivy download failed: %s", truncate(derr.Error(), 200))
+				} else if aerr := publicFallbackFetched("trivy", dlURL, zipPath); aerr != nil {
+					os.Remove(zipPath)
+				} else if _, uerr := unzipFile(zipPath, dataDir); uerr != nil {
+					log.Printf("Trivy package could not be unpacked: %s", truncate(uerr.Error(), 200))
+				} else {
+					os.Remove(zipPath)
+					// Add to PATH for this session
+					os.Setenv("PATH", os.Getenv("PATH")+";"+dataDir)
+					if _, err := exec.LookPath(dataDir + "\\trivy.exe"); err == nil {
+						log.Printf("Trivy installed and ready for vulnerability scanning.")
+						trivyFound = true
+					}
 				}
 			}
 		}
 		if !osqueryFound {
 			dlURL := "https://pkg.osquery.io/windows/osquery-5.12.1.msi"
-			log.Printf("Downloading osquery (device inventory tool)...")
-			if derr := httpDownloadFile(dataDir+"\\osquery.msi", dlURL, 300*time.Second); derr != nil {
-				log.Printf("ensureTools: osquery download failed: %s", truncate(derr.Error(), 200))
+			// AG-009: same switch, same accounting, same reason.
+			if perr := publicFallbackPolicy(); perr != nil {
+				publicFallbackRefuse("osquery", perr)
 			} else {
-				_, c2 := runCmd(300*time.Second, "msiexec", "/i", dataDir+"\\osquery.msi", "/quiet", "/norestart")
-				if c2 == 0 {
-					if _, err := exec.LookPath("osqueryi"); err == nil {
-						log.Printf("osquery installed - detailed device inventory enabled.")
-						osqueryFound = true
+				log.Printf("Downloading osquery (device inventory tool)...")
+				msiPath := dataDir + "\\osquery.msi"
+				if derr := httpDownloadFile(msiPath, dlURL, 300*time.Second); derr != nil {
+					log.Printf("ensureTools: osquery download failed: %s", truncate(derr.Error(), 200))
+				} else if aerr := publicFallbackFetched("osquery", dlURL, msiPath); aerr != nil {
+					os.Remove(msiPath)
+				} else {
+					_, c2 := runCmd(300*time.Second, "msiexec", "/i", msiPath, "/quiet", "/norestart")
+					if c2 == 0 {
+						if _, err := exec.LookPath("osqueryi"); err == nil {
+							log.Printf("osquery installed - detailed device inventory enabled.")
+							osqueryFound = true
+						}
 					}
 				}
 			}
 		}
 	}
 
-	log.Printf("Tool check complete: trivy=%v, osquery=%v.", trivyFound, osqueryFound)
+	// AG-009: the public-fallback count rides on the line an operator already
+	// reads at the end of provisioning, so "did this host take the
+	// execute-what-you-fetched path" is answered without reading a log. The
+	// summary is omitted entirely when nothing happened - a zero printed on
+	// every healthy host is noise that trains people to skip the line.
+	log.Printf("Tool check complete: trivy=%v, osquery=%v.%s", trivyFound, osqueryFound, publicFallbackSummary())
 }
 
 // runAgent is the main agent loop - used by both console and Windows-service modes
@@ -9607,6 +9816,18 @@ func runAgent(cfg Config, deviceID string) {
 	defer scanTicker.Stop()
 	postureTicker := time.NewTicker(24 * time.Hour)
 	defer postureTicker.Stop()
+
+	// AG-028: a POSIX service stop is a SIGNAL. Until this arm existed the
+	// agent never observed one: `runAgent` was an unconditional
+	// `for { heartbeat; sleep; select tickers }` with no signal handling, so
+	// `systemctl stop vmr-agent` killed the process where it stood with
+	// whatever it was running still running, and told the platform nothing.
+	// The arm runs the IDENTICAL protocol the Windows SCM path runs; it is
+	// inert under the SCM, which owns the lifecycle there. Arm it AFTER the
+	// first inventory and posture goroutines are launched so a stop during
+	// startup still has work in the registry to report rather than exiting
+	// with nothing said.
+	armStopSignals(cfg, deviceID)
 
 	// Long-poll loop: each heartbeat blocks up to 25s server-side for pushed commands,
 	// so effective cycle is ~30s with sub-second command delivery; also acts as liveness.
