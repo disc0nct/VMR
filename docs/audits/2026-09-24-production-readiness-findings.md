@@ -15,7 +15,7 @@
 
 | Prefix | Subsystem | Assigned/merged reservation | First available ID |
 | --- | --- | --- | --- |
-| `FE` | Frontend | `FE-001`╬ô├ç├┤`FE-033` (includes remediation-phase additions) | `FE-045` |
+| `FE` | Frontend | `FE-001`╬ô├ç├┤`FE-033` (includes remediation-phase additions) | `FE-047` |
 | `BE` | Backend/API/ORM | `BE-001`-`BE-040` | `BE-060` |
 | `WK` | Workers | `WK-001`-`WK-031` (with merged alias rows) | `WK-039` |
 | `AG` | Agent | `AG-001`-`AG-030` (with merged alias rows) | `AG-038` |
@@ -33,10 +33,10 @@ The "first available ID" column was corrected on 2026-09-29: it read `BE-057`, `
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | P0 | Security breach, data loss/corruption, unsafe external action, or platform-wide outage. | 20 | 0 | 20 | 0 | 0 |
 | P1 | Incorrect state or remediation, silent failure, race, persistent inconsistency, or user-blocking runtime fault. | 113 | 2 | 111 | 0 | 0 |
-| P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 65 | 3 | 62 | 0 | 0 |
+| P2 | Significant UI/UX inconsistency, performance bottleneck, observability gap, or operational fragility. | 67 | 3 | 64 | 0 | 0 |
 | P3 | Maintainability, documentation, or cosmetic polish. | 3 | 0 | 3 | 0 | 0 |
 
-Confirmed canonical rows: **201**. **5 open, 196 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted. **P0 is 17/18** - `BE-052` is the open one. **Five P0s have now been found this session by looking rather than by being told** (`BE-044`, `BE-046`, `BE-052`, `BE-053`, and `BE-052` was itself found by mutation). `BE-053` is the durable lesson: a `git add -A` shipped a **revert of the durable-write boundary** inside a commit titled `docs(audit)`, so a configured primary that throws consulted the memory fallback again and a device create answered **201 with `source: "fallback"`** where 503 `DB_UNAVAILABLE` was required - caught by the gate, not by reading. Blast radius was measured rather than assumed: every commit from this session was audited for files outside its subject and `67abbf8` is the **sole** offender with exactly one unintended file. **THE SUMMARY TABLE'S `Open` AND `Fixed` COLUMNS WERE TRANSPOSED** in all four severity rows - a reader saw "17 open P0s" where there is 1 - and the numbers themselves were correct, which is why a numeric cross-check passed while the table still lied. `scripts/documentation-contract.test.mjs` check 13 now derives the summary from the rows; the header labels are asserted as well, because a transposition is invisible to a numbers-only check. `FE-038` remains the sharpest expression of the absence class: a predicate distinguished a fact from an unknown from **no data at all**, because a fabricated `{total: 0}` would claim "no open task" for every row.
+Confirmed canonical rows: **203**. **5 open, 198 fixed.** The summary excludes 58 lane-rejected candidates and the explicitly listed contract/runtime records; those are not silently promoted. **P0 is 17/18** - `BE-052` is the open one. **Five P0s have now been found this session by looking rather than by being told** (`BE-044`, `BE-046`, `BE-052`, `BE-053`, and `BE-052` was itself found by mutation). `BE-053` is the durable lesson: a `git add -A` shipped a **revert of the durable-write boundary** inside a commit titled `docs(audit)`, so a configured primary that throws consulted the memory fallback again and a device create answered **201 with `source: "fallback"`** where 503 `DB_UNAVAILABLE` was required - caught by the gate, not by reading. Blast radius was measured rather than assumed: every commit from this session was audited for files outside its subject and `67abbf8` is the **sole** offender with exactly one unintended file. **THE SUMMARY TABLE'S `Open` AND `Fixed` COLUMNS WERE TRANSPOSED** in all four severity rows - a reader saw "17 open P0s" where there is 1 - and the numbers themselves were correct, which is why a numeric cross-check passed while the table still lied. `scripts/documentation-contract.test.mjs` check 13 now derives the summary from the rows; the header labels are asserted as well, because a transposition is invisible to a numbers-only check. `FE-038` remains the sharpest expression of the absence class: a predicate distinguished a fact from an unknown from **no data at all**, because a fabricated `{total: 0}` would claim "no open task" for every row.
 
 **These figures are derived from the per-row Status column, not maintained by hand.** An earlier version of this table disagreed with the rows beneath it: it claimed P0 was 10/10 while all six canonical P0 rows still read `open`, and it mis-stated the P1 and P2 totals. The rows are the record. The table is a report of them. See "A process failure worth recording" below.
 
@@ -1799,7 +1799,7 @@ The 146-row appendix and 67-write classification are retained as detailed docume
 | --- | --- | ---: | --- |
 | P0 |  | 20 | 0 | 20 |
 | P1 | `BE-036`, `AG-035` | 113 | 2 | 111 |
-| P2 | `WK-010`, `WK-038`, `OP-032` | 65 | 3 | 62 |
+| P2 | `WK-010`, `WK-038`, `OP-032` | 67 | 3 | 64 |
 | P3 |  | 3 | 0 | 3 |
 
 Every queue member is a confirmed canonical row with an evidence block. Deferred and rejected records do not appear in queues.
