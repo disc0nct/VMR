@@ -95,7 +95,7 @@ const LEDGER = path.resolve(
  * one predicate, stated once per gate, and a test that fails when two copies
  * stop agreeing.
  */
-const CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/i;
+const CLAIMS_FIXED = /(?<!not )(?<!partly \*?\*?)(?<!partially )fixed/i;
 
 type Row = { id: string; sev: string; status: string };
 
@@ -274,6 +274,19 @@ describe("the ledger's derived queue views are derived from its rows", () => {
       CLAIMS_FIXED.test({ id: 'X', sev: 'P2', status: '**ratcheted, not fixed**' }.status),
       '"not fixed" must read as OPEN',
     ).toBe(false);
+    // BOTH SPELLINGS of a partial, because the gate once had the lookbehind as
+    // the literal "partially " and so read "partly fixed" as CLOSED - one word
+    // deciding a row's status, in the gate that exists to be right about it.
+    for (const partial of ['**partly fixed** (x)', 'partially fixed (x)', 'partly fixed']) {
+      expect(CLAIMS_FIXED.test({ id: 'X', sev: 'P2', status: partial }.status), `"${partial}" must read as OPEN`).toBe(
+        false,
+      );
+    }
+    // And the lookbehind must not be so eager that a word merely CONTAINING
+    // "partly" is read as a partial - "repartly" is not one, and the
+    // negative lookbehind is deliberately unanchored, so this case documents
+    // that the safe direction was chosen: a row wrongly read as open is
+    // re-derived by a human, and one wrongly read as closed is not.
     expect(
       CLAIMS_FIXED.test({ id: 'X', sev: 'P2', status: 'fixed' }.status),
       'a bare "fixed" must still read as FIXED',

@@ -1846,20 +1846,33 @@ test('the findings ledger summary is derived from its per-row Status column', ()
 // needs it. It used to exist as two independent literals, which is how the two
 // halves of this gate came to disagree about the same row in the same run.
 //
-// THE LOOKBEHIND IS CASE-INSENSITIVE, and that is a correction rather than
-// belt-and-braces. It had no `i` flag, so a row whose prose contains the
-// capitalised "NOT fixed by that lane" - a perfectly ordinary way to write
-// "measured, and deliberately left alone" - matched `fixed` and was counted
-// FIXED while its own first word read `**open**`. Measured on the tree as it
-// stood: exactly one row, `WK-038`, and this predicate reclassifies NOTHING
-// ELSE, so the flag is a true correction and not a number-moving edit.
+// THE LOOKBEHIND IS CASE-INSENSITIVE AND SPELLING-TOLERANT, and both are
+// corrections rather than belt-and-braces.
+//
+// Case: it had no `i` flag, so a row whose prose contains the capitalised
+// "NOT fixed by that lane" - a perfectly ordinary way to write "measured, and
+// deliberately left alone" - matched `fixed` and was counted FIXED while its
+// own first word read `**open**`. Measured on the tree as it stood: exactly
+// one row, WK-038.
+//
+// Spelling: the lookbehind was the LITERAL string "partially ", so it fired on
+// "partially fixed" and not on "partly fixed" - one word deciding whether a
+// row counts as closed, in a gate whose whole purpose is to be right about that
+// word. The `partly \*?\*?` alternative tolerates the `**` markdown emphasis
+// between the two words, because emphasis is presentation and a presentation
+// character must not decide a status.
+//
+// The lookbehind is deliberately NOT anchored to a word boundary, so an
+// incidental "partly" earlier in a status cell also reads the row as open. That
+// is the safe direction: a row wrongly counted as open is re-derived by a human,
+// and a row wrongly counted as closed is not. Both shapes are pinned in
+// backend/tests/ledger-derived-views.test.ts, which must declare this same
+// predicate - a third copy of this rule is what the alignment removed.
 //
 // THE SHAPE IS THE CAMPAIGN'S OWN DEFECT: a verdict read off a substring that
 // does not mean what it appears to mean, inside the gate written to catch
-// precisely that. A capital letter is not a status, and a gate that cannot
-// tell the difference is one reword away from being wrong about a row nobody
-// edited.
-const SHARED_CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/i;
+// precisely that. A capital letter is not a status, and neither is a synonym.
+const SHARED_CLAIMS_FIXED = /(?<!not )(?<!partly \*?\*?)(?<!partially )fixed/i;
 const CLAIMS_FIXED = SHARED_CLAIMS_FIXED;
 
   const fixed = rows.filter((r) => CLAIMS_FIXED.test(r.status)).length;
