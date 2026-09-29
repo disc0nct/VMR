@@ -15,20 +15,30 @@
 // import; posture-sweep daily pattern). Skipped when NODE_ENV=test - tests
 // call sweepOfflineBundles() directly with a temp baseDir.
 //
-// THE RACE THIS SWEEPER CANNOT CLOSE, STATED HERE BECAUSE THE HALF THAT IS NOT
-// FIXED IS EASIER TO MISREAD AS FIXED. The guard below reads a POINT-IN-TIME
-// reference set: non-terminal `offline_pkg_install` tasks. `fallback-resolve`
-// returns bundle params and creates NO task, so between that response and the
-// operator's later `POST /remediations` no row anywhere names the sha - and the
-// reference set cannot tell "not yet pressed the button" from "never will". Any
-// duration-shaped answer (a lease, a grace period) bounds that window rather than
-// closing it, and a lease long enough to be safe pins every bundle an operator
-// resolved and never dispatched, with nothing in this repository able to release
-// it. The decision is recorded in
-// `docs/decisions/2026-09-29-offline-bundle-gc-reservation.md`. What IS closed
-// here is the half that is closable in this file: removal is an atomic rename
-// (below), so a reader sees a complete bundle or none, and every reaper step is
-// counted in the outcome rather than being a silent filesystem effect.
+// THE RACE THIS SWEEPER STILL CANNOT CLOSE, restated because the halves that ARE
+// closed are easier to misread as closing the row.
+//
+// The guard below reads a reference set of non-terminal `offline_pkg_install`
+// TASKS. `fallback-resolve` returns bundle params and creates NO task, so between
+// that response and the operator's later `POST /remediations` no row anywhere
+// names the sha, and the reference set cannot tell "not yet pressed the button"
+// from "never will". Any duration-shaped answer (a lease, a grace period) BOUNDS
+// that window rather than closing it, and a lease long enough to be safe pins
+// every bundle an operator resolved and never dispatched, with nothing in this
+// repository able to release it. Recorded in
+// `docs/decisions/2026-09-29-offline-bundle-gc-reservation.md`, and refined in
+// `docs/decisions/2026-09-29-wk012-no-output-inside-the-window.md`.
+//
+// WHAT IS CLOSED HERE, and each half is separately true:
+//   - removal is an ATOMIC RENAME, so a reader sees a complete bundle or none;
+//   - every reaper step is counted in the outcome rather than being a silent
+//     filesystem effect;
+//   - the reference set is RE-READ immediately before this pass's first removal,
+//     so a task created while the directory walk is running is seen before the
+//     walk acts on it. That closes the "created during the sweep" window, which
+//     is bounded by one walk. It does NOT close the think-time window above,
+//     because at re-read time a task the operator has not yet created still does
+//     not exist. The row stays open.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,6 +77,34 @@ export type SweepOfflineOutcome = {
   // Tombstones from EARLIER passes that this pass finished unlinking. Non-zero is
   // the proof the reaper half works and is not merely a rename that never lands.
   tombstonesReaped: number;
+  // WK-012, wave 7. The reference set is re-read immediately before this pass's
+  // FIRST removal, because it is otherwise read once at the top of the sweep and
+  // a task created after that read is invisible to the whole walk. Counted rather
+  // than inferred, because a bundle saved by the re-read and a bundle saved by the
+  // first read are different events and folding them together makes a pass that
+  // nearly deleted live bytes look identical to a quiet one.
+  //
+  // `rereadKept` is the number of bundles the RE-READ is what saved - the task
+  // naming that sha did not exist when the pass started. A sweep that deleted ten
+  // bundles and re-read to save one is not the same run as one that deleted ten.
+  //
+  // IT COUNTS EVERY BUNDLE THE RE-READ SAVED, NOT ONLY THE FIRST. The re-read runs
+  // once, but it can add many shas, and every later candidate in the same walk is
+  // judged against the merged set. A counter that only saw the bundle the re-read
+  // was performed FOR would report 1 for a pass that saved ten, which is the same
+  // defect one level down: a number that under-reports the thing it exists to
+  // report. `rereadDone` is therefore what distinguishes the two keeps - the
+  // pre-existing `referenced.has(lower)` gate at the top of the loop is the keep
+  // the FIRST read produced, and it must not be counted here.
+  rereads: number;
+  rereadsKept: number;
+  // A re-read that could not load the reference set. The pass then deleted
+  // NOTHING and stopped, which is indistinguishable from "there was nothing to
+  // do" unless it is reported - the same absence this row is about, one level
+  // down. Never set together with a non-zero `deleted` for the same pass: the
+  // re-read happens before the first removal, so a failed re-read means the
+  // filesystem was never touched by the bundle loop at all.
+  rereadFailed: boolean;
 };
 
 // Temp-dir override for tests (VMR_OFFLINE_PKG_DIR); default mirrors
@@ -260,12 +298,29 @@ export async function referencedBundleShas(): Promise<Set<string> | null> {
 
 export async function sweepOfflineBundles(
   now: number = Date.now(),
-  opts?: { baseDir?: string; referencedShas?: Set<string> | string[] | null },
+  opts?: {
+    baseDir?: string;
+    referencedShas?: Set<string> | string[] | null;
+    /**
+     * WK-012 wave 7: how the PRE-REMOVAL re-read loads the reference set.
+     * Defaults to `referencedBundleShas`. A test injects a loader here to
+     * express the one thing a static set cannot - "the first read did not know
+     * about this task and the second one did" - which is the entire content of
+     * the window being closed. Returning `null` is the fail-closed signal and is
+     * deliberately the same value `referencedBundleShas` returns when the
+     * database is unavailable, so a test exercises the production path.
+     */
+    referencedLoader?: () => Promise<Set<string> | null>;
+  },
 ): Promise<SweepOfflineOutcome> {
   const out: SweepOfflineOutcome = {
     scanned: 0, deleted: 0, kept: 0, skippedReferenced: 0,
     tombstoned: 0, tombstonesPending: 0, tombstonesReaped: 0,
+    rereads: 0, rereadsKept: 0, rereadFailed: false,
   };
+  // Set immediately before the first removal is ATTEMPTED, so the re-read runs at
+  // most once per pass and only when the pass is about to act.
+  let rereadDone = false;
   const baseDir = opts?.baseDir || offlineBundleBaseDir();
   let referenced: Set<string> | null;
   if (opts && 'referencedShas' in opts) {
@@ -314,6 +369,81 @@ export async function sweepOfflineBundles(
       }
       if (referenced.has(lower)) {
         out.skippedReferenced++;
+        // A keep AFTER the re-read is a keep the re-read produced - the merged set
+        // is a superset of the first read's, so anything the top-of-loop gate now
+        // finds was added by the re-read. Without this the counter would only ever
+        // see the single bundle the re-read was performed for, and a pass that
+        // saved ten bundles would report 1.
+        if (rereadDone) out.rereadsKept++;
+        continue;
+      }
+      // WK-012, wave 7: RE-READ the reference set immediately before the first
+      // removal of this pass. The set above was read once, before the directory
+      // walk, and a walk over a large store is not instantaneous - so a task
+      // created by `POST /remediations` while the walk is running names a sha
+      // this pass already decided was unreferenced. Wave 4's `BUNDLE_NOT_MIRRORED`
+      // does not cover that: at create time the bytes are still on disk, so the
+      // create answers 201 and the SAME pass then removes the bundle it points
+      // at. That is the row's filed blast radius ("agent fetch failure or a
+      // partial install attempt") reached through a path nobody had named.
+      //
+      // This is a BOUND, not a closure, and it is recorded as one. It cannot see
+      // a bundle the operator has resolved but NOT yet turned into a task, which
+      // is the window `docs/decisions/2026-09-29-offline-bundle-gc-reservation.md`
+      // is about and which stays open. What it does close is the window between
+      // "the reference set was read" and "the bytes are removed", which is
+      // bounded by one directory walk rather than by operator think-time.
+      //
+      // WHY IT IS DONE ONCE AND NOT PER BUNDLE. The re-read is a database query;
+      // doing it per candidate turns one sweep into N. It runs before the FIRST
+      // removal only, which is the last moment at which a decision not yet acted
+      // on can still be corrected, and it means a pass that deletes nothing pays
+      // nothing.
+      //
+      // FAIL CLOSED. A re-read that cannot load the reference set (DB down) means
+      // every remaining candidate MIGHT now be referenced, so the pass stops with
+      // `rereadFailed` and removes nothing. It does not fall back to the stale
+      // set: a stale set is exactly the thing that is being corrected.
+      if (!rereadDone) {
+        rereadDone = true;
+        out.rereads++;
+        let fresh: Set<string> | null;
+        try {
+          // A caller that injected the set and no loader owns that set: re-reading
+          // from the database here would silently ignore the injection and make
+          // the sweep untestable against a fixed set. An explicit loader always
+          // wins, because supplying one is a statement about what the second read
+          // is allowed to see.
+          const loader = opts?.referencedLoader;
+          if (loader) {
+            fresh = await loader();
+          } else if (opts && 'referencedShas' in opts) {
+            fresh = referenced;
+          } else {
+            fresh = await referencedBundleShas();
+          }
+        } catch {
+          fresh = null;
+        }
+        if (fresh == null) {
+          out.rereadFailed = true;
+          // Stop, but REPORT what the pass had already established. Returning the
+          // outcome as it stands is honest - `scanned` counts what was examined
+          // and `kept` what survived it - and the alternative, quietly resetting
+          // the counters, would make a pass that examined a thousand bundles and
+          // then refused to delete any of them indistinguishable from one that
+          // never looked. `rereadFailed` is the flag; the counts beside it are the
+          // context that says how much work the refusal actually stopped.
+          return out;
+        }
+        // Merge rather than replace: the injected/loaded set is authoritative for
+        // what it knew, and a re-read that somehow returned fewer rows must not
+        // widen the set of things this pass is willing to delete.
+        for (const s of fresh) referenced.add(s);
+      }
+      if (referenced.has(lower)) {
+        out.skippedReferenced++;
+        out.rereadsKept++;
         continue;
       }
       // WK-012: out of the live namespace by an ATOMIC rename, then unlinked.
@@ -348,8 +478,44 @@ let shuttingDown = false;
 /** Test-only reader; production has no way to clear the latch. */
 export function offlineBundleGcShuttingDown(): boolean { return shuttingDown; }
 
+/**
+ * The one line this worker emits per pass, and the only way anyone learns what a
+ * sweep did.
+ *
+ * WHY IT EXISTS. Every counter on `SweepOfflineOutcome` was, until this pass, read
+ * only by tests: the scheduled `run` discarded the returned object on the floor.
+ * A counter nothing prints is not a report, and this worker's most important
+ * facts are exactly the ones an operator cannot currently see - a `pending`
+ * tombstone is a disk leak, a `rereadsKept` bundle is a task that nearly lost its
+ * bytes, and a `rereadFailed` pass deleted nothing because the database went away.
+ * Those three are all invisible today. That is the campaign's dominant defect
+ * class, an absence, sitting inside the fix this pass made.
+ *
+ * QUIET ON SUCCESS IS DELIBERATE. A pass that scanned, found nothing to do and
+ * touched nothing is the expected outcome of a daily tick, and logging it would
+ * train an operator to ignore the line. Anything that removed a byte, saved a
+ * byte it would have removed, or refused to act is worth a line.
+ */
+export function sweepOutcomeLine(out: SweepOfflineOutcome): string | null {
+  if (out.rereadFailed) {
+    return `[offline-bundle-gc] pass REFUSED to act: the reference set could not be re-read, so nothing was deleted (scanned=${out.scanned} kept=${out.kept} rereads=${out.rereads})`;
+  }
+  if (out.deleted || out.tombstoned || out.tombstonesPending || out.rereadsKept) {
+    return `[offline-bundle-gc] scanned=${out.scanned} deleted=${out.deleted} kept=${out.kept} ` +
+      `skippedReferenced=${out.skippedReferenced} tombstoned=${out.tombstoned} ` +
+      `tombstonesPending=${out.tombstonesPending} tombstonesReaped=${out.tombstonesReaped} ` +
+      `rereads=${out.rereads} rereadsKept=${out.rereadsKept}`;
+  }
+  return null;
+}
+
 if (process.env.NODE_ENV !== 'test') {
-  const run = () => sweepOfflineBundles().catch((e) => console.warn('[offline-bundle-gc] sweep failed', String(e).slice(0, 200)));
+  const run = () => sweepOfflineBundles()
+    .then((out) => {
+      const line = sweepOutcomeLine(out);
+      if (line) console.warn(line);
+    })
+    .catch((e) => console.warn('[offline-bundle-gc] sweep failed', String(e).slice(0, 200)));
   registerWorker({
     name: 'offline-bundle-gc',
     stop: () => { shuttingDown = true; },
