@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import fs from 'node:fs';
 import crypto from 'node:crypto';
 
 /**
@@ -50,6 +50,26 @@ import crypto from 'node:crypto';
  *   own manifest, not this function's.
  * - **Empty file is a real digest**, `e3b0c442...`, not an absence. An empty artifact exists and is
  *   worth pinning; conflating it with a failure is how an empty file becomes an unverified download.
+ *
+ * ## THE IMPORT SHAPE IS LOAD-BEARING, AND GETTING IT WRONG SILENTLY UNOBSERVES THIS MODULE
+ *
+ * `import fs from 'node:fs'` — the DEFAULT import, matching `modules/agent/routes.ts`,
+ * `modules/settings/routes.ts` and the guard in `src/modules/report/be-026.test.ts`.
+ *
+ * This was originally written as `import * as fs from 'node:fs'`, and that broke a guard that
+ * monkey-patches `(fs as any).createReadStream` to count stream reads: under vitest a namespace
+ * import and a default import of the same specifier are **different bindings**, so the patch never
+ * reached the calls made here and `be-026.test.ts` failed with `nothing was read through a stream at
+ * all: expected 0 to be greater than 0`. Attributed by running the test at this module's parent commit,
+ * where it passes — so it was a regression introduced by the CONSOLIDATION, not by anything it
+ * consolidated.
+ *
+ * Recorded because the failure is the worst shape of this defect class: **the guard was still green in
+ * every suite that did not patch `fs`, the code was correct, and the only symptom was one unrelated file
+ * going red.** It is the mirror of the `vi.spyOn`-on-CJS-exports trap this campaign has hit twice, and the
+ * general rule is the same in both directions — **an instrument that patches a module's exports observes
+ * only the bindings it shares, so a refactor that changes an import shape can silently remove an observer
+ * without changing behaviour.**
  *
  * ## WHAT THIS DOES NOT COVER
  *
