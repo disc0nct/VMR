@@ -540,6 +540,7 @@ describe('BE-059: a sweep that did not run is never silent', () => {
     audited: 0,
     auditFailed: 0,
     unaudited: 0,
+    auditBudgetExhausted: false,
     deferredInGrace: 0,
     leaseMissing: 0,
     abandonedIds: [],
@@ -690,6 +691,76 @@ describe('BE-059: a sweep that did not run is never silent', () => {
     expect(out.abandonedIds).toEqual([]);
     expect(out.unaudited).toBe(0);
   });
+
+  // THE SIBLING OF THE CASE ABOVE, AND THE ONE THAT ACTUALLY PINS THE BUDGET.
+  //
+  // MEASURED 2026-09-29: the case above is GREEN with `let budget = reclaimed`
+  // replaced by `Number.POSITIVE_INFINITY`. It cannot fail, and the reason is
+  // structural rather than a missing assertion - when `reclaimed` is 0 the
+  // dynamic import is guarded by `if (reclaimed > 0 && confirmedIds.size > 0)`,
+  // so `appendAuditFn` is null and the loop takes the `!appendAuditFn` branch.
+  // `audited` is then 0 because NOBODY COULD WRITE A RECORD, not because the
+  // budget stopped the loop. It measures the import guard, and its comment
+  // claimed it measured the budget.
+  //
+  // So the budget needs a case the import guard cannot mask: a pass that reclaims
+  // rows AND whose confirmation re-read finds MORE rows than it reclaimed. That
+  // is reachable, and it is what the two-backend interleaving looks like when the
+  // rival is not a total winner - A's `updateMany` matches 1 of the 2 rows B
+  // flipped, so A reports `abandoned: 1` and its re-read finds 2.
+  it('stops naming rows at the reclaim count when the confirmation re-read finds rows a rival flipped', async () => {
+    await requireDb('be059/audit-budget-partial');
+
+    const at = Date.now();
+    const mine = await plantCrashedRun('partial-mine', { leaseAgeMs: 2 * 60 * 60_000 }, at);
+    const rivals = await plantCrashedRun('partial-rival', { leaseAgeMs: 2 * 60 * 60_000 }, at);
+
+    // The rival lands BEFORE this pass's `updateMany`, on exactly ONE row - so
+    // `reclaimed` is 1 (non-zero, the import guard is satisfied and
+    // `appendAuditFn` is real) while the confirmation re-read finds 2. ORDER
+    // MATTERS and the first version of this got it backwards: letting the pass's
+    // own `updateMany` run first flipped BOTH rows, so `reclaimed` was 2, there
+    // was no interleaving at all, and the case failed on its own control.
+    // Injected with `vi.spyOn` at the call production makes, and every update is
+    // a REAL one: no count is faked, so `reclaimed` is a genuine statement about
+    // a statement that really ran.
+    const realUpdateMany = (prisma.operationRun as any).updateMany.bind(prisma.operationRun);
+    const spy = vi.spyOn(prisma.operationRun as any, 'updateMany').mockImplementation(async (...args: any[]) => {
+      await realUpdateMany({ where: { id: rivals }, data: { state: 'abandoned' } });
+      return realUpdateMany(...args);
+    });
+    let out: SweepAbandonedRunsOutcome;
+    try {
+      out = await sweepAbandonedRuns(at);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(out.status).toBe('ran');
+    // BOTH fixtures really are `abandoned`, so the re-read below has two rows to
+    // find and "the loop stopped early" cannot be satisfied by a re-read that
+    // only ever saw one. This is the positive control the sibling lacks: here
+    // the pass under test DID reclaim a row, so the import was not skipped.
+    expect((await getRun(mine)).state, 'the pass under test did not reclaim its own row').toBe('abandoned');
+    expect((await getRun(rivals)).state, 'the rival did not flip its row, so nothing was staged').toBe('abandoned');
+    expect(out.abandoned, 'the pass reported no reclaim, so the budget below is not exercised').toBeGreaterThanOrEqual(1);
+
+    // THE GUARD. A pass may name at most as many rows as it reclaimed. With the
+    // budget removed the loop names BOTH confirmed rows - the rival's included -
+    // and credits itself with an abandonment it did not perform, into a permanent
+    // hash chain.
+    //
+    // Stated as a RELATIONSHIP rather than as `abandoned === 1` on purpose: a
+    // sibling suite's leftover `running` row is legitimately reclaimed here, and
+    // an exact count would make this case fail for a reason that has nothing to
+    // do with the guard. The rival's exclusion is what is specific to the
+    // interleaving, so that is what is asserted.
+    expect(out.audited, 'the pass named more rows than it reclaimed').toBe(out.abandoned);
+    expect(out.abandonedIds, 'the rival row was named by a pass that did not flip it').not.toContain(rivals);
+    expect(out.abandonedIds).toContain(mine);
+    // The structural property, restated as the arithmetic that makes it visible.
+    expect(out.audited).toBeLessThanOrEqual(out.abandoned);
+  });
 });
 
 describe('BE-059: the sweeper is wired into the shipped boot and arms through the registry', () => {
@@ -821,5 +892,42 @@ describe('BE-059: the sweeper is wired into the shipped boot and arms through th
   // single-module drain (both are real child processes through tsx). 30s is a
   // ~20x margin over the measurement and deliberately BELOW runChild spawnSync 90s
   // ceiling, so a hang fails as a test timeout rather than as a silent kill.
+  }, 30_000);
+
+  // THE DRAIN IS REGISTERED, not merely implemented. `drainAbandonedRunsSweep`
+  // existing and being correct is worth nothing if the registration does not
+  // carry it, and the sibling case above is green with `drain:` deleted from the
+  // `registerWorker` call - which is exactly the shape the review described: a
+  // worker that is not a participant in the shutdown sequence, indistinguishable
+  // in the report from one that drained instantly.
+  //
+  // THIS IS THE ONLY OBSERVATION THAT CAN DISTINGUISH THE TWO. A worker with no
+  // `drain` is simply filtered out of the drain phase, so it appears in NEITHER
+  // `drained` nor `undrained`; a worker whose drain settles appears in `drained`.
+  // `main-shutdown-contract.test.ts` cannot catch the difference: its floor is
+  // `drained >= 9` (a COUNT, and "0 is a legitimate answer"), so removing a
+  // participant can only ever make that number go down, and 9 is met by the
+  // workers that remain. Reading that report is not reading this one.
+  it('the registration carries a drain, so the registry reports this worker as drained rather than omitting it', () => {
+    const r = runChild(CHILD_WORKER, { VMR_BE059_WORKER: here });
+    expect(r.error, `the worker failed to import: ${r.error ?? ''}`).toBeFalsy();
+    // POSITIVE CONTROL, before the claim. The module registered at all, and the
+    // registry really ran a shutdown that produced a report - so an empty
+    // `drained` below is this worker's doing rather than a harness that never
+    // drained anything.
+    expect(r.registered).toContain('abandoned-runs-sweep');
+    expect(r.report, 'the registry produced no shutdown report at all').toBeTruthy();
+    expect(r.report.clearedTimers ?? [], 'the registry cleared nothing, so this harness proves nothing').toContain('abandoned-runs-sweep');
+
+    // The claim. In this child the module is the ONLY registration and no pass is
+    // in flight, so a registered drain settles immediately and must be NAMED.
+    expect(r.report.drained ?? [], 'the worker registered no drain, so shutdownWorkers never waits for a pass in flight and main.ts can cut a committed reclaim in half').toContain('abandoned-runs-sweep');
+    // And it drained rather than timed out: with nothing in flight the drain
+    // resolves at once, so `undrained` here would mean the drain itself is broken.
+    expect(r.report.undrained ?? []).not.toContain('abandoned-runs-sweep');
+    expect(r.report.errors ?? []).toEqual([]);
+  // MEASUREMENT: 506 ms on this machine for the single-module child boot through
+  // tsx. 30s is a ~60x margin, deliberately BELOW runChild's 90s spawnSync ceiling
+  // so a hang fails as a test timeout rather than as a silent kill.
   }, 30_000);
 });
