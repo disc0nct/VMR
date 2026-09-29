@@ -7,6 +7,7 @@ import jwt from 'jsonwebtoken';
 import request from 'supertest';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { getEnrollSecret } from '../../lib/vault.js';
 import { testBearer } from '../../../tests/jwt-test-helper.js';
 import {
@@ -163,7 +164,7 @@ afterEach(async () => {
 
 describe('strict one-time enrollment', () => {
   it('atomically consumes one signed enrollment token under concurrency', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const token = enrollToken(TENANT);
     createdDevices.add(deviceA);
     createdDevices.add(deviceB);
@@ -192,7 +193,7 @@ describe('strict one-time enrollment', () => {
   }, 60000);
 
   it('refuses a sequential replay of the same token', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const token = enrollToken(TENANT);
     createdDevices.add(deviceA);
     createdDevices.add(deviceB);
@@ -205,7 +206,7 @@ describe('strict one-time enrollment', () => {
   }, 60000);
 
   it('returns the same committed device for a controlled retry of one token', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const token = enrollToken(TENANT);
     createdDevices.add(deviceA);
     const first = await postEnroll(enrollBody(token, deviceA));
@@ -221,7 +222,7 @@ describe('strict one-time enrollment', () => {
   }, 60000);
 
   it('never persists the enrollment token itself', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const jti = `jti-secret-${suffix}-${uid()}`;
     const token = enrollToken(TENANT, jti);
     createdDevices.add(deviceA);
@@ -238,7 +239,7 @@ describe('strict one-time enrollment', () => {
   }, 60000);
 
   it('keeps a token without a jti single-use as well', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const token = enrollToken(TENANT, null);
     createdDevices.add(deviceA);
     createdDevices.add(deviceB);
@@ -250,7 +251,7 @@ describe('strict one-time enrollment', () => {
   }, 60000);
 
   it('stamps the claim with the token tenant and creates nothing in another tenant', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const token = enrollToken(TENANT);
     createdDevices.add(deviceA);
     const res = await postEnroll(enrollBody(token, deviceA));
@@ -262,7 +263,7 @@ describe('strict one-time enrollment', () => {
   }, 60000);
 
   it('refuses an expired enrollment token without persisting anything', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const token = jwt.sign(
       { scope: 'enroll', tenantId: TENANT, jti: `jti-exp-${uid()}`, exp: Math.floor(Date.now() / 1000) - 10 },
       getEnrollSecret(),
@@ -274,7 +275,7 @@ describe('strict one-time enrollment', () => {
   }, 60000);
 
   it('refuses to re-enrol a device id owned by another tenant', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     await prisma.device.create({
       data: {
         id: otherDevice,
@@ -310,7 +311,7 @@ describe('invalid CSRs issue nothing and do not burn the token', () => {
     }],
     ['malformed', () => 'not-a-real-csr'],
   ])('rejects %s before issuance', async (kind, makeCsrInput) => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const token = enrollToken(TENANT);
     createdDevices.add(deviceA);
     const res = await postEnroll(enrollBody(token, deviceA, makeCsrInput()));
@@ -329,7 +330,7 @@ describe('invalid CSRs issue nothing and do not burn the token', () => {
 
 describe('the identity commits or nothing does', () => {
   it('commits device, agent, certificate metadata and audit together', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     createdDevices.add(deviceA);
     const token = enrollToken(TENANT);
     const res = await postEnroll(enrollBody(token, deviceA));
@@ -351,7 +352,7 @@ describe('the identity commits or nothing does', () => {
   }, 60000);
 
   it('returns a bounded retry reference and leaves nothing behind when the transaction fails', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     createdDevices.add(deviceA);
     const token = enrollToken(TENANT);
     // Fail between the device insert and the agent insert.
@@ -374,7 +375,7 @@ describe('the identity commits or nothing does', () => {
   }, 60000);
 
   it('leaves the token spendable after a rolled-back attempt', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     createdDevices.add(deviceA);
     const token = enrollToken(TENANT);
     __setEnrollmentFailurePointForTests('after-device');
@@ -387,7 +388,7 @@ describe('the identity commits or nothing does', () => {
   }, 60000);
 
   it('fails closed when the database is unavailable instead of returning an unbacked 200', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     createdDevices.add(deviceA);
     const spy = vi.spyOn(prisma, '$queryRaw').mockRejectedValue(new Error('database is locked'));
     try {
@@ -403,7 +404,7 @@ describe('the identity commits or nothing does', () => {
 
 describe('enroll marks host instantly online', () => {
   it('POST /api/v1/auth/enroll -> device lists as online with active agent heartbeat', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const host = 'enroll-online-' + uid();
     const r = await request(app).post('/api/v1/auth/enroll').send({
       enrollToken: enrollToken('t_default'), csr: makeCsr(host),
@@ -430,7 +431,7 @@ describe('enroll marks host instantly online', () => {
   }, 60000);
 
   it('POST /api/v1/enroll (one-liner mount) -> same instant-online', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const host = 'enroll-online2-' + uid();
     const r = await request(app).post('/api/v1/enroll').send({
       enrollToken: enrollToken('t_default'), csr: makeCsr(host),
@@ -521,7 +522,7 @@ describe('one-time enrollment claim exists in both provider histories', () => {
   });
 
   it('the claim table is live in the migrated test database with a unique key', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     // Behavioural, through the client: the row round-trips and the unique index
     // is a real constraint, not just a declaration in a schema file.
     const probe = `probe-${uid()}`;
@@ -552,7 +553,7 @@ describe('P3: enroll-token validation is body-POST only + login hardening', () =
     expect(missing.status).toBe(400);
   });
   it('unknown email on a seeded DB stays 401 (no demo fallback for deleted accounts)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/enroll-online.test.ts');
     const r = await request(app).post('/api/v1/auth/login').send({ email: `nosuch-${uid()}@test.local`, password: 'anything' });
     expect(r.status).toBe(401);
   });

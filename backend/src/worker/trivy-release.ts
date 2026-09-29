@@ -59,7 +59,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { Readable, Transform } from 'node:stream';
+import { Readable, Transform, Writable } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { prisma } from '../lib/prisma.js';
@@ -75,6 +75,29 @@ const SETTING_BACKOFF = 'trivy_sync_backoff';
 
 /** Bounded egress: a single release asset larger than this is refused outright. */
 export const TRIVY_MAX_ASSET_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The checksum manifest, bounded like an asset.
+ *
+ * WAVE 4, and it is the same defect the asset cap was written for, found one
+ * level up: the byte cap was applied to the ASSETS and not to the manifest they
+ * are verified against, which was read with a bare `await res.text()`. That is
+ * an UNBOUNDED read of attacker-influenceable text from a redirect-pinned but
+ * still upstream host - the one input in this verification path with no ceiling
+ * at all, and the parser then walked it line by line. A release serving a
+ * gigabyte "checksums.txt" costs this process its heap before a single digest is
+ * ever compared, and the outcome is a worker that dies rather than a worker that
+ * refuses.
+ *
+ * It is the absence class the row is filed under, pointed the other way: the
+ * check that exists (verify every asset) is real, and the thing that makes it
+ * un-runnable was invisible because nothing reported the manifest's size.
+ *
+ * The real manifest for the three assets this worker consumes is a few
+ * kilobytes; the whole trivy release's is well under 200 KB. A megabyte is
+ * generous by two orders of magnitude and still bounds a hostile origin.
+ */
+export const TRIVY_MAX_MANIFEST_BYTES = 1024 * 1024;
 /** Per-asset wall clock. Also the DNS/TLS budget, since the signal covers all three. */
 const ASSET_TIMEOUT_MS = 900 * 1000;
 /** `trivy image --download-db-only` — the child's own budget. */
@@ -360,6 +383,8 @@ export interface TrivySyncEnv {
   audit?: (e: TrivyAuditEvent) => Promise<unknown>;
   now?: () => number;
   maxAssetBytes?: number;
+  /** Ceiling on the checksum manifest. Defaults to `TRIVY_MAX_MANIFEST_BYTES`. */
+  maxManifestBytes?: number;
   /** Owns the backoff pair; supplying it also disables the durable store. */
   backoff?: { db: TrivyBackoff; engine: TrivyBackoff };
   store?: TrivySyncStateStore;
@@ -405,6 +430,7 @@ function resolveEnv(env?: TrivySyncEnv) {
     store,
     backoff,
     maxAssetBytes: env?.maxAssetBytes ?? TRIVY_MAX_ASSET_BYTES,
+    maxManifestBytes: env?.maxManifestBytes ?? TRIVY_MAX_MANIFEST_BYTES,
   };
 }
 
@@ -1037,13 +1063,9 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
     if (!manifestRes.res.ok || !manifestRes.res.body) {
       return await noteFailure({ ...fail('verify', `${manifestName}: HTTP ${manifestRes.res.status} — refusing to install an asset this server cannot verify`), version });
     }
-    let manifestText: string;
-    try {
-      manifestText = await manifestRes.res.text();
-    } catch (err: any) {
-      return await noteFailure({ ...fail('verify', `${manifestName}: unreadable: ${String(err?.message || err).slice(0, 120)}`), version });
-    }
-    const digests = parseChecksumManifest(manifestText);
+    const read = await readBoundedText(manifestRes.res, manifestName, e.maxManifestBytes);
+    if (!read.ok) return await noteFailure({ ...read, version });
+    const digests = parseChecksumManifest(read.text);
     if (digests.size === 0) {
       return await noteFailure({ ...fail('verify', `${manifestName}: no sha256 entries parsed — refusing to install unverifiable assets`), version });
     }
@@ -1185,6 +1207,55 @@ async function downloadAsset(e: ReturnType<typeof resolveEnv>, url: string, dest
   const size = artifactSize(destTmp);
   if (size === null || size === 0) return fail('download', `${asset}: empty download`);
   return { ok: true, sha256: hash.digest('hex') };
+}
+
+/**
+ * Read a response body as text, refusing anything over `cap` bytes.
+ *
+ * WHY THIS EXISTS RATHER THAN `await res.text()` (WAVE 4, WK-025). The asset
+ * path got a byte cap in P2 Task 23 and the manifest path - added later, by the
+ * same row - did not, so the verification this worker performs was gated on an
+ * UNBOUNDED read of text from a redirect-pinned but still upstream origin. That
+ * is a self-DoS on a security control: a release serving a huge "checksums.txt"
+ * exhausts this process's heap before a single digest is compared, and the
+ * worker dies rather than refusing. A cap that is silently not applied to the
+ * one input in the path is the absence class one level down from the row.
+ *
+ * The declared `content-length` is rejected first (cheap, and it catches a lying
+ * origin before the stream is touched), and the stream is metered anyway for a
+ * chunked response that declares nothing or declares a lie. A REFUSAL is a
+ * value, not a throw, and it carries the same `download` stage the asset cap
+ * uses so the operator reads one story.
+ */
+export async function readBoundedText(
+  res: Response,
+  name: string,
+  cap: number = TRIVY_MAX_MANIFEST_BYTES,
+): Promise<{ ok: true; text: string } | TrivyFailure> {
+  const declared = Number(res.headers?.get?.('content-length') ?? NaN);
+  if (Number.isFinite(declared) && declared > cap) {
+    return fail('download', `${name}: declared ${declared} bytes exceeds the ${cap} byte cap`);
+  }
+  let seen = 0;
+  const chunks: Buffer[] = [];
+  const meter = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      seen += chunk.length;
+      // A manifest this big is not a manifest. Refuse mid-stream so the buffer
+      // never approaches the cap, rather than after accumulating all of it.
+      if (seen > cap) return cb(new Error(`exceeded the ${cap} byte cap after ${seen} bytes`));
+      chunks.push(chunk);
+      cb(null, chunk);
+    },
+  });
+  try {
+    await pipeline(Readable.fromWeb(res.body as any), meter, new Writable({
+      write(_c, _e, cb) { cb(); },
+    }));
+  } catch (err: any) {
+    return fail('download', `${name}: read failed: ${String(err?.message || err).slice(0, 120)}`);
+  }
+  return { ok: true, text: Buffer.concat(chunks).toString('utf8') };
 }
 
 /**

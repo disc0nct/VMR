@@ -20,6 +20,19 @@
  *   that key is a deployment decision rather than a code one. The test below
  *   asserts the honest property, not the row.
  *
+ * WAVE 4 ADDITION, and it is the same absence class pointed the other way: the
+ * byte cap P2 Task 23 put on the ASSETS was never applied to the MANIFEST they
+ * are verified against, which was read with a bare `await res.text()`. So the one
+ * input in this verification path with no ceiling at all was attacker-
+ * influenceable text from an upstream host, and the parser walked all of it. A
+ * release serving a huge "checksums.txt" exhausted this process's heap before a
+ * single digest was compared — the worker DIED rather than refusing. `read
+ * BoundedText` applies the same two-bound shape (declared length, then a
+ * metered stream) and the tests drive `syncTrivyMirror`, because the absence was
+ * in the CALLER's choice of `res.text()` and a test of the helper alone would
+ * say nothing about that choice. This closes the bound, NOT the row: an attacker
+ * who controls upstream can still serve a self-consistent manifest under it.
+ *
  * EVERY NEGATIVE HAS ITS POSITIVE CONTROL IN THE SAME TEST. The stub fetch
  * serves a REAL checksum manifest over REAL bytes in every case; only the
  * relationship between the two is changed. A test that only ever served a
@@ -278,5 +291,135 @@ describe('WK-025: a release asset is verified against the release manifest befor
     expect(r.ok, 'an empty manifest was treated as "nothing to check"').toBe(false);
     expect(r.stage).toBe('verify');
     expect(String((r as any).error || '')).toMatch(/no sha256 entries/);
+  }, 60000);
+});
+
+/**
+ * WAVE 4: the asset path got a byte cap in P2 Task 23 and the MANIFEST path -
+ * added by this same row - did not, so `await res.text()` read an unbounded
+ * body from a redirect-pinned but still upstream host, and the parser then walked
+ * it. That is a self-DoS on a security control: a release serving a huge
+ * "checksums.txt" exhausts this process's heap before a single digest is
+ * compared, and the worker DIES rather than refusing.
+ *
+ * The unit under test is `syncTrivyMirror`, not `readBoundedText`, because the
+ * absence was in the CALLER: it chose `res.text()` where the asset path chose a
+ * metered stream, and a test of the helper alone says nothing about that choice.
+ */
+describe('WK-025 (wave 4): the checksum manifest is bounded like the assets it verifies', () => {
+  /** A stub origin whose manifest is `bytes` of attacker-chosen text. */
+  function manifestSizedStub(bytes: number, declare: boolean): { fetch: typeof fetch; seen: string[] } {
+    const seen: string[] = [];
+    // Padding of a size the worker must refuse, laid out as valid-looking
+    // comment lines so the refusal cannot be attributed to a parse failure: the
+    // parser is never reached if the cap works.
+    const filler = '# '.padEnd(98, 'x') + '\n';
+    const body = Buffer.from(filler.repeat(Math.ceil(bytes / filler.length)).slice(0, bytes), 'utf8');
+    const fetchImpl = (async (input: any) => {
+      const url = String(input);
+      seen.push(url);
+      if (url.endsWith(MANIFEST)) {
+        const headers: Record<string, string> = {};
+        if (declare) headers['content-length'] = String(body.length);
+        return new Response(new Uint8Array(body), { status: 200, headers });
+      }
+      const name = url.split('/').pop()!;
+      return new Response(new Uint8Array(assetBytes(name)), { status: 200 });
+    }) as unknown as typeof fetch;
+    return { fetch: fetchImpl, seen };
+  }
+
+  it('refuses an over-cap manifest BEFORE reading it, and never touches an asset', async () => {
+    const dir = tmp();
+    // 4 MB against a 1 MB cap: a 4x margin, so this is a bound and not a race.
+    const stub = manifestSizedStub(4 * 1024 * 1024, true);
+    const r = await syncTrivyMirror(VERSION, env({
+      dir,
+      fetch: stub.fetch,
+      maxManifestBytes: 1024 * 1024,
+      exec: (async () => { throw new Error('wk025-sentinel: extraction was reached'); }) as any,
+    }));
+    expect(r.ok, 'a 4 MB manifest was accepted and the worker read all of it').toBe(false);
+    expect(r.stage, `expected the refusal at the download stage, got: ${JSON.stringify(r).slice(0, 300)}`).toBe('download');
+    expect(String((r as any).error || '')).toMatch(/exceeds the 1048576 byte cap/);
+    // The decisive assertion: the ASSETS were never requested. A cap applied
+    // after the read would still have downloaded three ~50MB binaries first.
+    const assetRequests = stub.seen.filter((u) => ASSETS.some((a) => u.endsWith(a)));
+    expect(assetRequests, 'assets were downloaded despite an unusable manifest').toEqual([]);
+    expect(fs.existsSync(path.join(dir, 'trivy-meta.json')), 'the mirror advanced on a refused manifest').toBe(false);
+    expect(fs.existsSync(path.join(dir, 'trivy-windows-amd64.exe')), 'a binary was published from a refused manifest').toBe(false);
+  }, 60000);
+
+  it('refuses a LYING content-length too - a chunked response that declares a lie is still metered', async () => {
+    const dir = tmp();
+    // Same 4 MB body, but declaring 10 bytes: the declared check cannot catch
+    // this one, so it is the STREAM meter that has to. Without a metered read
+    // the whole 4 MB is buffered and the case passes for the wrong reason.
+    const stub = manifestSizedStub(4 * 1024 * 1024, false);
+    const fetchImpl = (async (input: any) => {
+      const url = String(input);
+      const name = url.split('/').pop()!;
+      if (url.endsWith(MANIFEST)) {
+        const filler = '# '.padEnd(98, 'x') + '\n';
+        const body = Buffer.from(filler.repeat(Math.ceil((4 * 1024 * 1024) / filler.length)), 'utf8');
+        return new Response(new Uint8Array(body), { status: 200, headers: { 'content-length': '10' } });
+      }
+      return new Response(new Uint8Array(assetBytes(name)), { status: 200 });
+    }) as unknown as typeof fetch;
+    const r = await syncTrivyMirror(VERSION, env({
+      dir,
+      fetch: fetchImpl,
+      maxManifestBytes: 1024 * 1024,
+      exec: (async () => { throw new Error('wk025-sentinel: extraction was reached'); }) as any,
+    }));
+    expect(r.ok, 'a 4 MB manifest with a lying content-length was accepted').toBe(false);
+    expect(r.stage, `expected the stream meter to refuse it, got: ${JSON.stringify(r).slice(0, 300)}`).toBe('download');
+    expect(String((r as any).error || '')).toMatch(/exceeded the 1048576 byte cap after/);
+  }, 60000);
+
+  it('POSITIVE CONTROL: an UNDER-cap manifest is read and its digests enforced - the bound is a bound, not "refuse the manifest"', async () => {
+    const dir = tmp();
+    // ~200 KB, comfortably under the cap, and generated FROM the served bytes,
+    // so the only thing that can let this through is the cap being absent from
+    // a different direction: a worker that refused everything would fail here.
+    const digests: Record<string, string> = {};
+    for (const a of ASSETS) digests[a] = createHash('sha256').update(assetBytes(a)).digest('hex');
+    const padding = '# ' + 'x'.repeat(200_000) + '\n';
+    const stub = stubOrigin({ digests });
+    const inner = stub.fetch as unknown as (i: any, o?: any) => Promise<Response>;
+    const fetchImpl = (async (input: any, opts: any) => {
+      const url = String(input);
+      if (url.endsWith(MANIFEST)) {
+        return new Response(manifestText(digests) + padding, { status: 200, headers: { 'content-length': String(manifestText(digests).length + padding.length) } });
+      }
+      return inner(input, opts);
+    }) as unknown as typeof fetch;
+
+    const r = await syncTrivyMirror(VERSION, env({
+      dir,
+      fetch: fetchImpl,
+      maxManifestBytes: 1024 * 1024,
+      exec: (async (_file: string, _args: readonly string[], _o: any, cb: any) => {
+        const dest = String(_args[_args.length - 1]);
+        fs.mkdirSync(dest, { recursive: true });
+        fs.writeFileSync(path.join(dest, 'trivy.exe'), Buffer.from('extracted'));
+        fs.writeFileSync(path.join(dest, 'trivy'), Buffer.from('extracted'));
+        cb(null);
+      }) as any,
+    }));
+    expect(r.stage, `a 200 KB manifest was refused: ${JSON.stringify(r).slice(0, 300)}`).not.toBe('download');
+    expect(fs.existsSync(path.join(dir, 'trivy-meta.json')), `a bounded manifest did not reach publication: ${JSON.stringify(r).slice(0, 300)}`).toBe(true);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'trivy-meta.json'), 'utf8')).version).toBe(VERSION);
+    // And the enforcement is still real: the same served bytes with a manifest
+    // that does NOT list them is refused, at the cap's other end.
+    const liar = stubOrigin({ digests: {} });
+    const liarRes = await syncTrivyMirror('0.98.0', env({
+      dir: tmp(),
+      fetch: liar.fetch,
+      maxManifestBytes: 1024 * 1024,
+      exec: (async () => { throw new Error('wk025-sentinel: extraction was reached'); }) as any,
+    }));
+    expect(liarRes.ok, 'an empty manifest slipped past the bounded reader').toBe(false);
+    expect(liarRes.stage).toBe('verify');
   }, 60000);
 });

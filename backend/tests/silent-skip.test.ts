@@ -64,23 +64,69 @@ import {
  *     silent-skip guards rose from 5 to 134.
  *     (scanned 308 test files; 48 carry at least one site)
  *
- * 134 is the detector's own output on the MERGED tree, and it is the number below,
- * because a baseline that disagrees with the thing enforcing it is worse than no
- * baseline at all - it converts every future silent skip into a green run that
- * reads as a debt reduction. The lesson generalises past this file: two
- * independently-green gates on one quantity is not redundancy, because both can
- * be measuring different trees.
+ * 134 is where the merged tree stood, and it was ALREADY the detector's own
+ * output rather than an arithmetic adjustment.
  *
- * THE ARITHMETIC, stated because this count is the one number here a reader is
- * entitled to trust:
+ * 51 NOW, and the arithmetic is stated because the count is the one number here a
+ * reader is entitled to trust. It was measured per file, old against new, by
+ * running the SAME detector over `git show HEAD:<file>` and over the working copy
+ * - not by subtracting the number of lines this pass edited:
  *
- *   348  the count at the start of this wave (re-counted at HEAD with the FIXED
- *         scanner below: also 348, so the two agree there)
- *  - 30  real guards migrated to requireDb() by the misc lane, all in
- *         backend/tests/**, which is that directory's whole remaining debt
- * - 184  real guards migrated by the backend lane across 46 files
+ *   134  the detector's output over the whole tree at HEAD
+ *  - 83  real guards migrated to requireDb(), across 15 whole files (listed below)
  *  ----
- *   134
+ *    51  the detector's own output on the tree now, and the number below
+ *
+ * That per-file measurement earned its place twice. It is what PROVED the total,
+ * because 83 and not "however many I touched" is the number that reconciles. And
+ * it caught this lane ADDING two sites of its own: the first draft of two
+ * explanatory comments quoted the guard verbatim, and the ratchet counts matched
+ * LINES without skipping comments - so documenting the shape in a header silently
+ * raised the very number the header was documenting. Both comments were rewritten
+ * to name the shape without spelling it.
+ *
+ * THE 15 FILES, because a ratchet change that does not say which files it
+ * touched is indistinguishable from one that lowered a number for a reason
+ * nobody wrote down. The figure is the sites removed from that file:
+ *
+ *   src/modules/auth/enroll-online.test.ts                       17
+ *   src/middleware/gate.test.ts                                   9
+ *   src/lib/hardening-campaign.test.ts                            8
+ *   src/worker/qa-hardening.test.ts                               8
+ *   src/modules/auth/session-cookie.test.ts                       7
+ *   src/worker/ingest-queue.test.ts                               7
+ *   src/worker/bulk-auto.test.ts                                  5
+ *   src/worker/kernel-purge.test.ts                               4
+ *   src/worker/scan-scheduler.test.ts                             4
+ *   src/lib/policy-scope.test.ts                                  3
+ *   src/modules/audit/audit-enrichment.test.ts                    3
+ *   src/modules/remediation/pagination.test.ts                    3
+ *   src/modules/users/last-superadmin.test.ts                     2
+ *   src/modules/auth/rbac-matrix.test.ts                          2
+ *   src/modules/remediation/compliance-snapshot-scope.test.ts     1
+ *                                                              ----
+ *                                                               83
+ *
+ * EVERY ONE OF THOSE WAS AN `it(...)` BODY, and that was MEASURED rather than
+ * assumed: an audit walk classified every `requireDb()` this lane inserted by its
+ * nearest enclosing block and required ZERO of them to sit inside a
+ * beforeAll/afterAll/beforeEach/afterEach. That check exists because the first
+ * attempt got it wrong - `compliance-snapshot-scope.test.ts` was listed with two
+ * line numbers read off a pattern scan, and both turned out to be that file's
+ * `beforeAll` and `afterAll`. A teardown that throws is worse than a teardown
+ * that does nothing, so both went back to `isDbAvailable()` and only the real
+ * test body was migrated. The 6 sites left in the files this pass touched are
+ * exactly those hooks, enumerated so the 51 is auditable rather than asserted:
+ *
+ *   modules/auth/enroll-online.test.ts                    2  (beforeEach + afterEach)
+ *   modules/remediation/compliance-snapshot-scope.test.ts 2  (beforeAll + afterAll)
+ *   modules/remediation/pagination.test.ts                1  (afterAll)
+ *   modules/users/last-superadmin.test.ts                 1  (afterAll)
+ *
+ * The other 37 are sites this lane never examined, because they were not in the
+ * plan it measured; they sit one or two at a time across 30-odd files
+ * (`worker/auto-dispatch.test.ts` alone still carries 4). The honest statement
+ * about them is that they are UNEXAMINED, not that they are acceptable.
  *
  * THE "+6 THIS RATCHET'S OWN FIXTURES" LINE THAT AN EARLIER DRAFT OF THIS HEADER
  * CARRIED IS NOT IN THE NUMBER, and that draft was this file's second mistake. It
@@ -133,7 +179,7 @@ import {
  * after it landed, catching a silent-skip guard that a lane had left behind in a
  * test file it was rewriting. Nothing else in the suite would have noticed.
  */
-const BASELINE = 134;
+const BASELINE = 51;
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 

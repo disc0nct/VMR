@@ -20,6 +20,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import { testToken, ensureTestUser } from "../../../tests/jwt-test-helper.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from "../../../tests/require-db.js";
 import type { Express } from "express";
 
 let app: Express;
@@ -94,7 +95,15 @@ afterAll(async () => {
 
 describe("compliance snapshot scope on verify", () => {
   it("writes a snapshot for the verifying task's tenant and for no other tenant", async () => {
-    if (!(await isDbAvailable())) return; // environment-gated, like its siblings
+    // BE-036: this was an `isDbAvailable()` early return, commented "environment-
+    // gated, like its siblings". Those siblings are requireDb() now and so is
+    // this one, which is the point: "environment-gated, like its siblings" is how
+    // a silent skip propagates from file to file. The beforeAll/afterAll hooks in
+    // this file keep isDbAvailable() deliberately - they set up and tear down, and
+    // a teardown that throws is worse than a teardown that does nothing. The guard
+    // is spelled out in tests/silent-skip.test.ts rather than here, because the
+    // ratchet counts matched lines and does not skip comments.
+    await requireDb('modules/remediation/compliance-snapshot-scope.test.ts');
 
     const before = await prisma.complianceReport.count({ where: { tenantId: { in: [TENANT_A, TENANT_B] } } });
 

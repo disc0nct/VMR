@@ -2,7 +2,8 @@ import { describe, it, expect, afterAll, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcryptjs';
 import { app } from '../../main.js';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 // HttpOnly session cookie (auth hardening): POST /login sets vmr_token as
 // HttpOnly (+SameSite=Lax, Path=/) so XSS cannot steal it via
@@ -26,7 +27,7 @@ describe('auth session cookie (HttpOnly hardening)', () => {
   });
 
   it('login sets an HttpOnly vmr_token cookie AND returns the JSON token', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/session-cookie.test.ts');
     await ensureUser();
     const r = await request(app).post('/api/v1/auth/login').send({ email: EMAIL, password: PASS });
     expect(r.status).toBe(200);
@@ -42,7 +43,7 @@ describe('auth session cookie (HttpOnly hardening)', () => {
   });
 
   it('logout clears the vmr_token cookie', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/session-cookie.test.ts');
     await ensureUser();
     const login = await request(app).post('/api/v1/auth/login').send({ email: EMAIL, password: PASS });
     expect(login.status).toBe(200);
@@ -62,7 +63,7 @@ describe('auth session cookie (HttpOnly hardening)', () => {
   // session (no Authorization header) used to leave its token perfectly valid
   // for the remaining 8h of token lifetime, so a stolen cookie survived logout.
   it('logout revokes the cookie-carried token, not just the browser cookie', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/session-cookie.test.ts');
     await ensureUser();
     const login = await request(app).post('/api/v1/auth/login').send({ email: EMAIL, password: PASS });
     expect(login.status).toBe(200);
@@ -88,7 +89,7 @@ describe('auth session cookie (HttpOnly hardening)', () => {
   // a role/password/enable change revokes the cookie session, not just the
   // header flow.
   it('a rotated session version invalidates a cookie-carried session', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/session-cookie.test.ts');
     await ensureUser();
     const login = await request(app).post('/api/v1/auth/login').send({ email: EMAIL, password: PASS });
     expect(login.status).toBe(200);
@@ -144,7 +145,7 @@ describe('MFA state is only reported once persisted', () => {
   });
 
   it('reports the stored state after the disable actually commits', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/session-cookie.test.ts');
     const token = await seedMfaUser();
     const res = await request(app).post('/api/v1/auth/mfa/disable').set('Authorization', `Bearer ${token}`).send({ password: PASS });
     expect(res.status).toBe(200);
@@ -156,7 +157,7 @@ describe('MFA state is only reported once persisted', () => {
   });
 
   it('never reports success when the update did not commit', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/session-cookie.test.ts');
     const token = await seedMfaUser();
     // Injected write failure: the row keeps mfaEnabled=true, so a 200 with
     // mfaEnabled:false would be a lie the operator acts on.
@@ -171,7 +172,7 @@ describe('MFA state is only reported once persisted', () => {
   });
 
   it('does not report success when the database cannot be reached at all', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/session-cookie.test.ts');
     const token = await seedMfaUser();
     const spy = vi.spyOn(prisma, '$queryRaw').mockRejectedValue(new Error('database is locked'));
     const res = await request(app).post('/api/v1/auth/mfa/disable').set('Authorization', `Bearer ${token}`).send({ password: PASS });

@@ -1,7 +1,8 @@
 import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
-import { prisma, isDbAvailable } from "../lib/prisma.js";
+import { prisma } from "../lib/prisma.js";
+import { requireDb } from '../../tests/require-db.js';
 import { app } from "../main.js";
 import { sweepBacklogAutoRem } from "./auto-dispatch.js";
 
@@ -47,7 +48,7 @@ async function cleanup() {
 
 describe('bulk-create from findings', () => {
   it('creates one pending_approval task per actionable finding, correct action per ecosystem, honest skips', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/bulk-auto.test.ts');
     const d = await dev();
     try {
       const pipF = await find(d, 'BLK1', { software: { name: 'requests', version: '2.19', vendor: 'pip' } });
@@ -65,7 +66,7 @@ describe('bulk-create from findings', () => {
   }, 25000);
 
   it('coalesces same-package findings: one task, target raised to the max fix', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/bulk-auto.test.ts');
     const d = await dev();
     const tag = uid();
     const pkg = 'coalpkg' + tag.toLowerCase();
@@ -102,7 +103,7 @@ describe('bulk-create from findings', () => {
 
 describe('backlog auto-remediation sweep', () => {
   it('retroactively queues an open finding discovered before auto-rem was enabled', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/bulk-auto.test.ts');
     const d = await dev();
     try {
       const { f } = await find(d, 'SWP1', { software: { name: 'sweep-pkg' + uid(), version: '1.0' } });
@@ -129,7 +130,7 @@ describe('backlog auto-remediation sweep', () => {
   }, 25000);
 
   it('routes pip evidence to pip_update (apt cannot fix it) when allowActions includes pip_update', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/bulk-auto.test.ts');
     const d = await dev();
     try {
       const { f } = await find(d, 'PIP1', { software: { name: 'sqlparse', version: '0.5.5', vendor: 'pip' } });
@@ -148,7 +149,7 @@ describe('backlog auto-remediation sweep', () => {
   }, 25000);
 
   it('preview reports the sweep machinery and its real enabled-state (no over-claim)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/bulk-auto.test.ts');
     const r = await request(app).post('/api/v1/remediations/preview').set('Authorization', op()).send({});
     expect(r.status).toBe(200);
     expect(typeof r.body.sweepActive).toBe('boolean');

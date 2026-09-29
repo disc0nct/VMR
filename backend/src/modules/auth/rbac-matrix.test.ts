@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
-import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { prisma } from "../../lib/prisma.js";
+import { requireDb } from "../../../tests/require-db.js";
 import { testJwtSecret } from "../../../tests/jwt-test-helper.js";
 
 // Signed with the app's own secret source (vault getJwtSecret), never a
@@ -70,7 +71,7 @@ describe("RBAC matrix: enroll-token + policy writes", () => {
 // distinction a client needs to tell "log in again" from "you may not write".
 describe("RBAC matrix + session revocation ordering", () => {
   it("a stale session version -> 401 even for a write role, before any role check", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/rbac-matrix.test.ts');
     const tid = await tenantId();
     const email = `rbac-ver-${uid()}@test.local`;
     const user = await prisma.user.create({
@@ -93,7 +94,7 @@ describe("RBAC matrix + session revocation ordering", () => {
   });
 
   it("a live read-only session still gets 403 (role denial), not 401 (re-login)", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/auth/rbac-matrix.test.ts');
     const tid = await tenantId();
     const email = `rbac-live-viewer-${uid()}@test.local`;
     const user = await prisma.user.create({

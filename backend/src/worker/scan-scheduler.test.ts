@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { prisma, isDbAvailable } from "../lib/prisma.js";
+import { prisma } from "../lib/prisma.js";
+import { requireDb } from '../../tests/require-db.js';
 import { scheduleScansByPolicy } from "./scan-scheduler.js";
 
 // GAP8 (production readiness 2026-09-15): scan_freq policies were stored,
@@ -27,7 +28,7 @@ async function pol(config: any) {
 
 describe('scan_freq scheduler', () => {
   it('sweeps EVERY same-tenant policy (multi-cron tenants keep all cadences)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/scan-scheduler.test.ts');
     const group = 'ft-sch-multi-' + uid();
     const d = await dev(group, 4);
     // A matches (crit>=1), B is NEWER but requires crit 9 (no match). A
@@ -44,7 +45,7 @@ describe('scan_freq scheduler', () => {
   }, 20000);
 
   it('requests a scan for in-scope devices when the cron tick passed', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/scan-scheduler.test.ts');
     const group = 'ft-sch-' + uid();
     const d = await dev(group, 4);
     await pol({ group, cron: '* * * * *', timezone: 'UTC', durationHours: 1 });
@@ -66,7 +67,7 @@ describe('scan_freq scheduler', () => {
   }, 20000);
 
   it('honors group scope and minimum criticality', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/scan-scheduler.test.ts');
     const group = 'ft-sch-' + uid();
     const low = await dev(group, 2);
     const high = await dev(group, 4);
@@ -82,7 +83,7 @@ describe('scan_freq scheduler', () => {
   }, 20000);
 
   it("group '*' covers every device", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/scan-scheduler.test.ts');
     const d = await dev('ft-sch-any-' + uid(), 1);
     await pol({ group: '*', cron: '* * * * *', timezone: 'UTC', durationHours: 1, criticality: 1 });
     const out = await scheduleScansByPolicy();

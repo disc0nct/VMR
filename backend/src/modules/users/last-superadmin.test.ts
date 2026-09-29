@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
@@ -45,7 +46,7 @@ afterAll(async () => {
 
 describe('users PATCH — last-SuperAdmin demotion guard', () => {
   it('allows demoting a SuperAdmin while others remain (200), then restores', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/users/last-superadmin.test.ts');
     const idA = await ensureSuper(SUPER_A);
     const idB = await ensureSuper(SUPER_B);
     createdIds.push(idA, idB);
@@ -59,7 +60,7 @@ describe('users PATCH — last-SuperAdmin demotion guard', () => {
   });
 
   it('refuses to demote the last remaining SuperAdmin with 409', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/users/last-superadmin.test.ts');
     // Arrange an exact-count scenario in a transaction-like sequence: temporarily
     // park every other SuperAdmin as Viewer, attempt the demotion, then restore.
     const others = await prisma.user.findMany({ where: { role: 'SuperAdmin', email: { not: SUPER_A } }, select: { id: true } });
