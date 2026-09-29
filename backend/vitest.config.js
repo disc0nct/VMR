@@ -36,13 +36,20 @@ const testDbPath = path.resolve(prismaDir, testDbName);
 // fileParallelism stays false: parallel workers fork the audit hash-chain
 // (two processes appending with the same prevHash) — sequential by design.
 // ORDERING CONTRACT (P2 doc): the throwaway database is provisioned ONCE per
-// run, not per file — isolation between files rests on manual deleteMany
-// cleanups + uid()-prefixed fixtures (ttr-*, tiso-*, tev-*, dev_cancel_*,
-// CVE-2099-*) plus reset.test.ts's snapshot/restore. Files run sequentially in
-// discovery order; a crashed file (or cwd bug) can leave fixtures for later
-// files, so keep the uid-prefix discipline and never assert on table-wide
-// counts without scoping to your own fixtures. The provisioned rows carry
-// reserved ids (cmt_testseed_*) — never delete or assert on them.
+// run by applying the migration history, and then CLONED PER FILE by
+// tests/per-file-test-db.ts (the FIRST setupFile below). The clone is a byte copy
+// of that one migrated+seeded database — never `db push`, never a copy of
+// dev.db — so one file's rows cannot reach a sibling's database.
+//
+// This REPLACES the rule that used to live here ("isolation between files rests
+// on manual deleteMany cleanups + uid()-prefixed fixtures"), and it replaces it
+// because that rule is a CONVENTION, not a property of the code, and WK-041 and
+// WK-038 are both times it was not kept: inventory/posture.test.ts leaves four
+// undeletable audit events per run, and one leaked scan_freq policy blinds
+// another file's positive control. Manual cleanup discipline is still worth
+// having — it is what keeps a suite's own database from filling up — but it is no
+// longer what stands between two files. The provisioned rows carry reserved ids
+// (cmt_testseed_*) — never delete or assert on them.
 export default defineConfig({
   test: {
     fileParallelism: false,
@@ -59,7 +66,19 @@ export default defineConfig({
     // Test-only Prisma middleware emulating the writers' index stamping for
     // direct-DB seeds (tests/setup-index-stamp.ts). Never loaded by the
     // running server.
-    setupFiles: ["./tests/setup-index-stamp.ts", "./tests/setup-test-identities.ts"],
+    //
+    // ORDER IS LOAD-BEARING HERE, and this is the whole point of the first entry.
+    // setupFiles are imported one after another, and ../src/lib/prisma.ts
+    // constructs the singleton PrismaClient at IMPORT time, reading DATABASE_URL
+    // as it does. So the per-file database (tests/per-file-test-db.ts) must
+    // republish DATABASE_URL before setup-index-stamp.ts and
+    // setup-test-identities.ts import the client - otherwise every file would get
+    // a database it does not read, which is isolation in appearance only.
+    setupFiles: [
+      "./tests/per-file-test-db.ts",
+      "./tests/setup-index-stamp.ts",
+      "./tests/setup-test-identities.ts",
+    ],
     env: {
       // Overridable per run: two concurrent vitest runs in one checkout must not
       // share a database file, or they rm/copy each other's copy and contaminate
