@@ -67,15 +67,16 @@ import {
  * 134 is where the merged tree stood, and it was ALREADY the detector's own
  * output rather than an arithmetic adjustment.
  *
- * 51 NOW, and the arithmetic is stated because the count is the one number here a
+ * 47 NOW, and the arithmetic is stated because the count is the one number here a
  * reader is entitled to trust. It was measured per file, old against new, by
  * running the SAME detector over `git show HEAD:<file>` and over the working copy
  * - not by subtracting the number of lines this pass edited:
  *
  *   134  the detector's output over the whole tree at HEAD
  *  - 83  real guards migrated to requireDb(), across 15 whole files (listed below)
+ *   - 4  a later wave, all of them `it(...)` bodies in one file (listed below)
  *  ----
- *    51  the detector's own output on the tree now, and the number below
+ *    47  the detector's own output on the tree now, and the number below
  *
  * That per-file measurement earned its place twice. It is what PROVED the total,
  * because 83 and not "however many I touched" is the number that reconciles. And
@@ -123,10 +124,29 @@ import {
  *   modules/remediation/pagination.test.ts                1  (afterAll)
  *   modules/users/last-superadmin.test.ts                 1  (afterAll)
  *
- * The other 37 are sites this lane never examined, because they were not in the
- * plan it measured; they sit one or two at a time across 30-odd files
- * (`worker/auto-dispatch.test.ts` alone still carries 4). The honest statement
- * about them is that they are UNEXAMINED, not that they are acceptable.
+ *   src/worker/auto-dispatch.test.ts                                  4
+ *
+ * WAVE 8, AND THE SECOND PASS'S ONE FILE: the 4 above are the only real guards
+ * `auto-dispatch.test.ts` held, all of them `it(...)` bodies, all migrated to
+ * `requireDb()` with the call as the first statement of the callback so it sits
+ * on the unconditional path. The file is gone from the detector's list entirely,
+ * and its now-dangling availability import was removed so "this file holds no
+ * guard" is checkable by reading it rather than by re-running the detector.
+ * 51 minus 4 reconciles to 47 with no unattributed remainder.
+ *
+ * The 2 sites in `src/modules/auth/enroll-online.test.ts` that appeared in an
+ * earlier brief as migratable were MEASURED and are not: they are that file's
+ * `beforeEach` and `afterEach`, not test bodies. A hook that returns early does
+ * not skip a test - it only declines to build fixtures - and 22 test declarations
+ * against 17 `requireDb` calls reconcile: the 5 without one are 2 that read
+ * migration SQL off disk, 2 that assert an HTTP status with no row assertion, and
+ * the outage case, which needs a healthy store for its own positive control and so
+ * fails loudly already. Migrating them would have lowered nothing and could only
+ * have made a teardown throw.
+ *
+ * The other 43 are sites no wave has examined, because they were not in the plan
+ * it measured; they sit one or two at a time across 35-odd files. The honest
+ * statement about them is that they are UNEXAMINED, not that they are acceptable.
  *
  * THE "+6 THIS RATCHET'S OWN FIXTURES" LINE THAT AN EARLIER DRAFT OF THIS HEADER
  * CARRIED IS NOT IN THE NUMBER, and that draft was this file's second mistake. It
@@ -265,5 +285,22 @@ describe("silent-skip guard ratchet", () => {
     // which is the point of pinning them.
     expect(countInSource("if ((!await isDbAvailable())) return;")).toBe(0);
     expect(countInSource("if (!(await isDbAvailable())) { return; }")).toBe(0);
+    // WAVE 8 ADDED THIS, AND IT CORRECTS A MISREADING WORTH RECORDING. A lane reported a THIRD
+    // gap: the UNAWAITED braced form counting 0. That is real, and it is NOT a third gap - it is
+    // the braced gap above with `await` removed, so both fail for ONE reason: the pattern requires
+    // `return` to follow the closing paren with only whitespace between, and a brace is neither.
+    // Measured across every spelling rather than reasoned from the regex, because reasoning from
+    // the regex is exactly what would have produced a "third gap" that needs a "third fix":
+    //
+    //     awaited,   bare return        1  counted (the canonical shape)
+    //     awaited,   braced return      0  gap
+    //     unawaited, bare return        1  COUNTED - removing `await` alone is not a gap
+    //     unawaited, braced return      0  the same gap as the line above it
+    //     extra paren pair, bare        0  gap
+    //     trailing comment after ;      1  counted
+    //
+    // So there are TWO gaps, and the honest count of debt below is a FLOOR. This matters because a
+    // "three gaps" reading sends the next lane looking for a third change that does not exist.
+    expect(countInSource("if (!isDbAvailable()) { return; }")).toBe(0);
   });
 });
