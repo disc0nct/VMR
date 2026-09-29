@@ -126,19 +126,43 @@ describe("DELETE /devices/:id dispatch shape (C2)", () => {
     await dropDevice(dev, [r.body.taskId]);
   });
 
-  it("re-delivers the uninstall command as a fresh signed envelope on the next heartbeat", async () => {
+  it("holds the uninstall command while its attempt is open, and re-delivers it as a fresh signed envelope once it resolves", async () => {
         await requireDb('uninstall-envelope');
     const dev = await createOnlineDevice("uninst-redeliver-" + uid());
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(202);
     const taskId = r.body.taskId;
 
+    // The DELETE already signed an envelope and pushed it to the device channel
+    // (asserted in the first case), so a durable attempt for it exists and is
+    // OPEN. AG-022: the next heartbeat must NOT re-sign it. Before that, every
+    // `dispatched` row went back on the wire every ~30s and the only thing that
+    // stopped a rebooted agent from deleting itself twice was its own
+    // process-local dedup set - which is the defect, not a safety property.
     const hb = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
     expect(hb.status).toBe(200);
     const cmd = (hb.body.commands || []).find((c: any) => c.taskId === taskId);
-    expect(cmd).toBeTruthy();
-    expect(Object.prototype.hasOwnProperty.call(cmd, "id")).toBe(false);
-    expect(verifyCommandEnvelope(cmd, serverPublicKeyB64())).toBe(true);
+    expect(cmd, "an open attempt must suppress the re-delivery").toBeFalsy();
+    // POSITIVE CONTROL: the heartbeat itself worked, and it says why it withheld.
+    // Without this, "no command" would be satisfied by a route that delivered
+    // nothing at all.
+    const held = (hb.body.suppressed || []).find((s: any) => String(s.taskId) === String(taskId));
+    expect(held, "the withheld command must be named on the wire").toBeTruthy();
+    expect(Number(held.attempt)).toBe(1);
+    expect(await prisma.commandNonce.count({ where: { taskId } })).toBe(1);
+
+    // Once the attempt is resolved (what accepting a device-signed result does),
+    // the task drains again - as a FRESH canonical envelope, never the removed
+    // legacy shape, and as a new attempt rather than a replayed nonce.
+    await prisma.commandNonce.updateMany({ where: { taskId }, data: { consumedAt: new Date() } });
+    const hb2 = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
+    expect(hb2.status).toBe(200);
+    const again = (hb2.body.commands || []).find((c: any) => c.taskId === taskId);
+    expect(again, "a resolved attempt must release the uninstall command").toBeTruthy();
+    expect(Object.prototype.hasOwnProperty.call(again, "id")).toBe(false);
+    expect(verifyCommandEnvelope(again, serverPublicKeyB64())).toBe(true);
+    expect(Number(again.nonce)).not.toBe(0);
+    expect(await prisma.commandNonce.count({ where: { taskId } })).toBe(2);
 
     await dropDevice(dev, [taskId]);
   });

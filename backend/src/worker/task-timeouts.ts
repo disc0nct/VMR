@@ -19,6 +19,10 @@ import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { isSqliteUrl } from '../lib/db.js';
 import { actionTimeoutMs, MAX_AUTO_RETRIES, type FailureClassification } from '../modules/remediation/timeouts.js';
 import { taskIndexFields } from '../lib/finding-index.js';
+// AG-022: the shared attempt-lease derivations. Imported, never restated - the
+// heartbeat that hands commands out and this sweeper must answer "is this
+// task's outcome still uncertain?" identically or one of them is lying.
+import { unresolvedAttemptCounts, deviceInContactAt, DEVICE_CONTACT_WINDOW_MS } from '../modules/agent/attempt-lease.js';
 import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 const ACTIVE_STATUSES = ['dispatched', 'executing'];
@@ -50,7 +54,42 @@ export type SweepOutcome = {
    * rather than a thing it has to go and prove against the database.
    */
   demotionSkipped?: number;
+  /**
+   * AG-022. Overdue tasks this pass left ALONE because a durable attempt for
+   * them was issued and never resolved, and their device is still in contact.
+   *
+   * It is optional and it is only present when non-zero, deliberately: a sweep
+   * that withheld nothing is exactly the sweep the P2 Task 24 contract pins with
+   * a whole-object comparison, and a permanently-present zero would be a
+   * fabricated claim that the guard ran on a sweep that never reached it. A
+   * number that only exists when it says something is a number that means
+   * something.
+   */
+  attemptsDeferred?: number;
+  /**
+   * AG-022. The bound was REACHED: an unresolved attempt on a device that is
+   * still in contact has now been deferred for the whole grace window, so the
+   * platform stopped waiting and did the ordinary fail-and-retry. Reported
+   * because a bound that is silently hit is the same defect one level down - an
+   * operator would otherwise see the retry and never learn that the guard had
+   * been holding the line until it gave up.
+   */
+  attemptLeasesExpired?: number;
 };
+
+/**
+ * AG-022: how much longer than an action's own budget the sweeper will keep
+ * waiting for a device that is demonstrably still in contact and has not
+ * accepted a result.
+ *
+ * The guard has to be bounded, because the evidence it waits for is an absence
+ * - a device that heartbeats forever and never reports would otherwise pin the
+ * task `dispatched` for good. Fifteen minutes is one heartbeat-cadence window
+ * past the budget, and it is a bound on the WAIT, never on the suppression: at
+ * `budget + DEFER_GRACE_MS` the row is handled exactly as it was before AG-022
+ * existed, and `attemptLeasesExpired` says so.
+ */
+export const DEFER_GRACE_MS = 15 * 60 * 1000;
 
 /**
  * P2 Task 24. Set by the registry's stop hook, and never cleared: once
@@ -162,6 +201,34 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
       orderBy: { updatedAt: 'asc' },
     });
 
+    // AG-022: the two pieces of evidence the concurrency guard needs, read in
+    // ONE batch the first time an overdue row asks for them (lazily, and inside
+    // the loop on purpose, so the P2 Task 24 shutdown latch above still holds:
+    // a sweep that began shutting down never issues these reads at all).
+    //
+    // `uncertain` = "the platform put an attempt on the wire for this task and
+    // never accepted a result for it", which is history and stays true after
+    // every lease has expired. `inContact` = "the device is still heartbeating",
+    // which is the only thing that distinguishes a host mid-install from a host
+    // that was powered off an hour ago. Both are required: either alone is a
+    // guard that either never fires or blocks work forever.
+    let evidencePromise: Promise<{ uncertain: Map<string, number>; beats: Map<string, Date> }> | null = null;
+    const evidence = (ids: string[], deviceIds: string[]) => {
+      if (!evidencePromise) {
+        evidencePromise = (async () => {
+          const [counts, agents] = await Promise.all([
+            unresolvedAttemptCounts(ids),
+            prisma.agent.findMany({ where: { deviceId: { in: deviceIds } }, select: { deviceId: true, lastHeartbeat: true } }),
+          ]);
+          return {
+            uncertain: counts,
+            beats: new Map(agents.map((a: any) => [String(a.deviceId), new Date(a.lastHeartbeat)] as const)),
+          };
+        })();
+      }
+      return evidencePromise;
+    };
+
   for (const t of active) {
     // P2 Task 24: re-checked PER ROW, not once per sweep. The list above is a
     // snapshot taken before shutdown may have begun, and a sweep that keeps
@@ -172,6 +239,68 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     const budget = actionTimeoutMs(String(t.action));
     const idleMs = now - new Date(t.updatedAt).getTime();
     if (idleMs <= budget) continue;
+
+    // AG-022: do not auto-create a CONCURRENT attempt for a task whose previous
+    // attempt is unresolved while its device is still in contact.
+    //
+    // The row used to be failed and a fresh retry created unconditionally on
+    // silence, and silence is not evidence of anything: it is equally what a
+    // 30-minute KB install looks like at the 10-minute mark and what a powered-
+    // off host looks like. Creating the retry anyway runs two copies of the
+    // same work on one machine - apt/dnf lock contention, a second reboot, a
+    // second package removal - which is AG-022's blast radius verbatim, and the
+    // per-action budgets in `timeouts.ts` already name it ("the sweeper fails a
+    // still-working install, auto-creates a concurrent retry (apt/dnf lock
+    // contention)").
+    //
+    // It is a DEFER, not a fail: the task is left exactly as it is, so a result
+    // that arrives still lands on a live row, and the next pass re-decides with
+    // fresh evidence. The bound is DEFER_GRACE_MS above, and reaching it is
+    // reported rather than absorbed.
+    const graceExpired = idleMs > budget + DEFER_GRACE_MS;
+    try {
+      const { uncertain, beats } = await evidence(
+        active.filter((r: any) => now - new Date(r.updatedAt).getTime() > actionTimeoutMs(String(r.action))).map((r: any) => String(r.id)),
+        Array.from(new Set(active.map((r: any) => String(r.deviceId)))),
+      );
+      const unresolved = Number(uncertain.get(String(t.id)) || 0);
+      const inContact = deviceInContactAt(beats.get(String(t.deviceId)) ?? null, now);
+      if (unresolved > 0 && inContact && !graceExpired) {
+        out.attemptsDeferred = (out.attemptsDeferred || 0) + 1;
+        console.warn(
+          `[task-timeouts] task ${String(t.id)} (${String(t.action)}) past its ${Math.round(budget / 60000)} min budget but NOT failed: ${unresolved} unresolved attempt(s) on a device that heartbeated within ${Math.round(DEVICE_CONTACT_WINDOW_MS / 60000)} min — no concurrent retry was created`,
+        );
+        continue;
+      }
+      if (unresolved > 0 && inContact && graceExpired) {
+        out.attemptLeasesExpired = (out.attemptLeasesExpired || 0) + 1;
+        console.warn(
+          `[task-timeouts] task ${String(t.id)} (${String(t.action)}) still unresolved after the ${Math.round(DEFER_GRACE_MS / 60000)} min grace window — the AG-022 concurrency bound was REACHED and the row is being failed now`,
+        );
+        try {
+          const a: any = await import('../modules/audit/routes.js');
+          await a.appendAudit({
+            action: 'remediation.attempt_lease_expired',
+            targetType: 'remediation',
+            targetId: String(t.id),
+            afterJson: {
+              deviceId: String(t.deviceId),
+              action: String(t.action),
+              unresolvedAttempts: unresolved,
+              budgetMinutes: Math.round(budget / 60000),
+              graceMinutes: Math.round(DEFER_GRACE_MS / 60000),
+              note: 'the AG-022 concurrency guard held this retry back for the whole grace window and has now released it; the device was still in contact the whole time',
+            },
+          });
+        } catch {}
+      }
+    } catch (e) {
+      // Fail TOWARD the old behaviour and say why: an unreadable attempt
+      // journal is an outage, not evidence that the outcome is resolved, and
+      // refusing every sweep on a flaky read would be a worse product than the
+      // defect. The log line is the difference between the two.
+      console.warn('[task-timeouts] attempt-journal evidence unavailable; falling back to the pre-AG-022 decision', String((e as any)?.message || e).slice(0, 200));
+    }
 
     // How many attempts has this device+action chain already burned in 24h?
     // P3: counted over the SAME terminal set as the retry-cap query below
