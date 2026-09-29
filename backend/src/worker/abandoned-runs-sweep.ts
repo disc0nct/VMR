@@ -216,23 +216,64 @@ function blankOut(status: AbandonedRunsSweepStatus, error?: string): SweepAbando
   };
 }
 
+export type AbandonedRunsSweepOptions = {
+  /**
+   * How many reclaimed rows this pass will NAME in an audit record. The flip
+   * itself is never capped (it is one statement over a set bounded by in-flight
+   * operations), so this bounds the NARRATION, not the reclaim - and a pass that
+   * reclaims more than this reports the difference in `unaudited` rather than
+   * presenting a sample as the whole event. Injectable so the behaviour is
+   * reachable in a test: a cap whose effect cannot be observed is a comment, and
+   * the first version of this suite shipped exactly that.
+   */
+  auditSample?: number;
+};
+
 /**
  * One pass. `now` is the ONLY clock: the detail read, the grace cut and the
  * `abandonExpiredRuns` call are all derived from it, so the read that decides
  * what to name and the write that decides what to flip cannot disagree.
  */
-export async function sweepAbandonedRuns(now: number = Date.now()): Promise<SweepAbandonedRunsOutcome> {
+export async function sweepAbandonedRuns(
+  now: number = Date.now(),
+  opts: AbandonedRunsSweepOptions = {},
+): Promise<SweepAbandonedRunsOutcome> {
   if (shuttingDown) return blankOut('skipped-shutdown');
   if (sweepRunning) return blankOut('skipped-overlap');
   sweepRunning = true;
+
+  // THE RECLAIM IS COUNTED OUTSIDE THE `try`, AND THAT IS THE POINT OF THE
+  // SHAPE. Once `abandonExpiredRuns` has returned, those rows ARE `abandoned`,
+  // whatever happens next - so every later exit (the latch, a throw, the end)
+  // must report THAT number. The first version of this sweeper returned
+  // `blankOut(...)` from its post-flip latch check and from its outer catch,
+  // which turned a committed reclaim into "abandoned=0, no run was reclaimed"
+  // and logged it as such: the exact fabrication this sweeper exists to end,
+  // committed by the sweeper, on the two lines a reader would trust most.
+  let reclaimed = 0;
+  const settle = (
+    status: AbandonedRunsSweepStatus,
+    patch: Partial<SweepAbandonedRunsOutcome> = {},
+    error?: string,
+  ): SweepAbandonedRunsOutcome => {
+    const out: SweepAbandonedRunsOutcome = { ...blankOut(status, error), ...patch, abandoned: reclaimed };
+    // DERIVED, never accumulated, so it is right on every exit path including a
+    // pass cut short mid-audit: a reclaim that committed and then failed to be
+    // named must be reported as a reclaim with no record, which is what
+    // `unaudited` exists for.
+    out.unaudited = Math.max(0, reclaimed - (out.audited + out.auditFailed));
+    return out;
+  };
+
   try {
-    if (!(await isDbAvailable())) return blankOut('unavailable');
+    if (!(await isDbAvailable())) return settle('unavailable');
 
     // Re-checked per statement, not once at the top: a pass that began before
     // `prisma.$disconnect()` and wrote nothing would otherwise return the zero
     // counters, which is the same fabricated outcome the P2 Task 24 latches
     // exist to prevent.
     const cutoff = new Date(now - ABANDONED_RUN_GRACE_MS);
+    const auditSample = Math.max(1, Math.floor(opts.auditSample ?? ABANDONED_RUN_AUDIT_SAMPLE));
     const sample: any[] = await prisma.operationRun.findMany({
       // The SAME predicate `abandonExpiredRuns` will use, with the grace
       // folded into its bound. This read exists to NAME rows, never to decide
@@ -241,25 +282,30 @@ export async function sweepAbandonedRuns(now: number = Date.now()): Promise<Swee
       // write is still not abandoned out from under itself.
       where: { state: 'running', leaseExpiresAt: { lt: cutoff } } as any,
       orderBy: [{ leaseExpiresAt: 'asc' }, { id: 'asc' }] as any,
-      take: ABANDONED_RUN_AUDIT_SAMPLE,
+      take: auditSample,
       select: { id: true, kind: true, targetId: true, tenantId: true, owner: true, attempt: true, startedAt: true, leaseExpiresAt: true },
     });
 
-    if (shuttingDown) return blankOut('skipped-shutdown');
+    if (shuttingDown) return settle('skipped-shutdown');
 
     // THE RECLAIM. One indexed statement, predicate inside, so a holder that
     // renewed between the read above and here is not matched.
-    const abandoned = await abandonExpiredRuns(cutoff);
+    reclaimed = await abandonExpiredRuns(cutoff);
 
-    if (shuttingDown) return blankOut('skipped-shutdown');
+    if (shuttingDown) return settle('skipped-shutdown');
 
     // The two facts the reclaim alone cannot express, both counted rather than
     // inferred. `deferredInGrace` is a HOLD (an owner past its lease, not yet
     // reclaimed) and `leaseMissing` is a row this predicate can never see;
     // neither is part of `abandoned` and neither may be folded into it.
+    //
+    // `lte`, not `lt`, on the upper bound. A lease expiring at exactly the sweep
+    // instant is past the grace by the definition the reclaim itself uses, and
+    // with `lt` here it landed in NEITHER counter for that pass - a row no
+    // reader of this outcome could account for.
     const [deferredInGrace, leaseMissing] = await Promise.all([
       prisma.operationRun.count({
-        where: { state: 'running', leaseExpiresAt: { gte: cutoff, lt: new Date(now) } } as any,
+        where: { state: 'running', leaseExpiresAt: { gte: cutoff, lte: new Date(now) } } as any,
       }),
       prisma.operationRun.count({ where: { state: 'running', leaseExpiresAt: null } as any }),
     ]);
@@ -278,9 +324,27 @@ export async function sweepAbandonedRuns(now: number = Date.now()): Promise<Swee
     const confirmedIds = new Set(confirmed.map((r: any) => String(r.id)));
     const byId = new Map(sample.map((r: any) => [String(r.id), r] as const));
 
+    // ONE module resolution for the whole pass. The dynamic import is what every
+    // worker in this directory does (the audit module is heavy and this sweeper
+    // must not pull it into the boot graph), but doing it inside the per-row
+    // loop meant 200 resolutions AFTER the reclaim had already committed. A
+    // failure to resolve is remembered and charged to every row it would have
+    // named, which is the honest accounting: one unavailable module is N missing
+    // records, not one.
+    let appendAuditFn: ((event: any) => Promise<any>) | null = null;
+    let auditImportError = '';
+    if (reclaimed > 0 && confirmedIds.size > 0) {
+      try {
+        const mod: any = await import('../modules/audit/routes.js');
+        appendAuditFn = mod.appendAudit;
+      } catch (e) {
+        auditImportError = String((e as any)?.message || e).slice(0, 200);
+      }
+    }
+
     const out: SweepAbandonedRunsOutcome = {
       status: 'ran',
-      abandoned,
+      abandoned: reclaimed,
       audited: 0,
       auditFailed: 0,
       unaudited: 0,
@@ -289,30 +353,39 @@ export async function sweepAbandonedRuns(now: number = Date.now()): Promise<Swee
       abandonedIds: [],
     };
 
-    // `unaudited` is DERIVED, never accumulated, so it is correct on the
-    // shutdown path below as well as on the normal one: a pass that was cut
-    // short mid-audit must not report a reclaim it committed and then failed to
-    // name, which is the whole class of defect this row is about.
-    const settle = (o: SweepAbandonedRunsOutcome): SweepAbandonedRunsOutcome => {
-      o.unaudited = Math.max(0, o.abandoned - (o.audited + o.auditFailed));
-      return o;
-    };
-
+    // The loop is BUDGETED BY THE RECLAIM, not by the sample. The confirmation
+    // re-read above proves a row is `abandoned`; it does NOT prove THIS pass
+    // flipped it. With two backend processes against the postgres twin, A's
+    // sample read and B's `updateMany` interleave: B matches 0, and B's re-read
+    // then finds every row A flipped - so without this budget B would report
+    // `abandoned=0 audited=N`, an arithmetically impossible set printed as a
+    // clean success, and would append a SECOND audit row per run into a
+    // permanent hash chain, crediting itself with an abandonment it did not
+    // perform. Budgeting by `reclaimed` makes `audited <= abandoned` a
+    // structural property rather than a hope about deployment topology.
+    let budget = reclaimed;
     for (const id of confirmedIds) {
       // The latch is checked per row, and the counters go out with the pass
       // rather than being reset: what the pass DID is a fact even when it did
-      // not finish.
-      if (shuttingDown) return settle(out);
+      // not finish, and a pass that reclaimed rows is not a pass that was
+      // skipped - so this returns `ran` with the shortfall in `unaudited`.
+      if (shuttingDown) return settle('ran', out);
+      if (budget <= 0) break;
       const row = byId.get(id);
+      if (!appendAuditFn) {
+        out.auditFailed += 1;
+        console.warn(`[abandoned-runs-sweep] run ${id} was abandoned but its audit record could not be written`, auditImportError || 'the audit module did not export appendAudit');
+        continue;
+      }
+      budget -= 1;
       try {
-        const audit: any = await import('../modules/audit/routes.js');
         // No `tenantId`: this is a platform-level statement about an operation
         // run, and `appendAudit` files it in the system tenant, which is what
         // every other sweeper's audit does. Inventing a tenant link here would
         // be a second, wrong answer - `OperationRun.tenantId` is nullable and
         // is null for every `scan_dispatch` run, so the run's own value is
         // carried in the payload rather than asserted as the audit's.
-        await audit.appendAudit({
+        await appendAuditFn({
           action: 'operation_run.abandoned',
           targetType: 'operation_run',
           targetId: id,
@@ -341,11 +414,14 @@ export async function sweepAbandonedRuns(now: number = Date.now()): Promise<Swee
         console.warn(`[abandoned-runs-sweep] run ${id} was abandoned but its audit record could not be written`, String((e as any)?.message || e).slice(0, 200));
       }
     }
-    return settle(out);
+    return settle('ran', out);
   } catch (e) {
-    // A pass that throws reports `failed` and no counts. Reporting the zero
-    // triple here would be indistinguishable from a platform with no dead runs.
-    return blankOut('failed', String((e as any)?.message || e).slice(0, 200));
+    // A pass that throws reports `failed` - and still reports the reclaim that
+    // had already committed, because the rows are `abandoned` whether or not a
+    // later count or re-read finished. Anything throwing after the flip is the
+    // likeliest on a busy SQLite file (`SQLITE_BUSY`), which is routine rather
+    // than exceptional here, so this path is not a formality.
+    return settle('failed', {}, String((e as any)?.message || e).slice(0, 200));
   } finally {
     sweepRunning = false;
   }
@@ -363,6 +439,10 @@ export async function sweepAbandonedRuns(now: number = Date.now()): Promise<Swee
  * sweep was never wired up" are the same line, and the second is the defect
  * this row was filed for.
  *
+ * AND A NON-`ran` PASS IS NOT ASSUMED TO HAVE RECLAIMED NOTHING. See the body:
+ * the verdict follows `abandoned`, because a pass cut short after the flip has
+ * already changed rows and must say so.
+ *
  * QUIET ON A CLEAN `ran` IS DELIBERATE, as it is in `offline-bundle-gc`: a pass
  * that reclaimed nothing is the expected outcome of a healthy platform, and
  * logging it every five minutes would train an operator to ignore the line.
@@ -370,8 +450,22 @@ export async function sweepAbandonedRuns(now: number = Date.now()): Promise<Swee
  * invisible row are both things the operator has never been shown.
  */
 export function abandonedRunsOutcomeLine(out: SweepAbandonedRunsOutcome): string | null {
+  // A PASS THAT DID NOT COMPLETE MAY STILL HAVE RECLAIMED. The first version of
+  // this function printed "no run was reclaimed" for every non-`ran` status,
+  // which is only true for a pass that stopped BEFORE the flip. A pass cut short
+  // afterwards is the case an operator most needs to read and the one the old
+  // wording erased, so the wording now follows the number rather than the
+  // status.
   if (out.status !== 'ran') {
-    return `[abandoned-runs-sweep] pass ${out.status.toUpperCase()}: no run was reclaimed and none is reported (${out.error ? `error="${out.error}" ` : ''}abandoned=${out.abandoned} deferredInGrace=${out.deferredInGrace})`;
+    const verdict = out.abandoned
+      ? `${out.abandoned} row(s) WERE reclaimed before the pass stopped and ${out.unaudited} of them have NO audit record`
+      : 'no run was reclaimed and none is reported';
+    return `[abandoned-runs-sweep] pass ${out.status.toUpperCase()}: ${verdict} ` +
+      `(reclaimed=${out.abandoned} audited=${out.audited} auditFailed=${out.auditFailed} unaudited=${out.unaudited} ` +
+      // Named as NOT READ rather than printed as 0. `blankOut` zeroes them, and a
+      // reader cannot otherwise tell a measured zero from a counter that was
+      // never asked - which is the whole distinction the counter exists to make.
+      `deferredInGrace=notRead leaseMissing=notRead${out.error ? ` error="${out.error}"` : ''})`;
   }
   if (out.abandoned || out.deferredInGrace || out.leaseMissing || out.auditFailed || out.unaudited) {
     return `[abandoned-runs-sweep] abandoned=${out.abandoned} audited=${out.audited} auditFailed=${out.auditFailed} unaudited=${out.unaudited} deferredInGrace=${out.deferredInGrace} leaseMissing=${out.leaseMissing} graceMs=${ABANDONED_RUN_GRACE_MS}` +

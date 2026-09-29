@@ -53,6 +53,7 @@ import {
   ABANDONED_RUN_GRACE_MS,
   __setAbandonedRunsSweepShutdownForTests,
   abandonedRunsOutcomeLine,
+  abandonedRunsSweepInFlight,
   abandonedRunsSweepShuttingDown,
   sweepAbandonedRuns,
   type SweepAbandonedRunsOutcome,
@@ -98,9 +99,22 @@ async function plantCrashedRun(
   return runId;
 }
 
+/**
+ * Teardown. The `OperationRun` rows go; the AUDIT rows do not, and the code says
+ * so rather than pretending otherwise.
+ *
+ * `lib/audit-chain-append-only.ts` REFUSES `AuditEvent.delete`/`deleteMany`
+ * under VITEST, by design: a delete from the middle of a hash chain is the
+ * tamper `GET /audit/verify` exists to detect, and BE-055 was filed as a P0 flake
+ * caused by exactly that. So an attempted delete here would ALWAYS throw, and
+ * the first version of this helper swallowed the throw with `.catch(() => {})` -
+ * a line that looks like cleanup, can never clean anything, and hides a genuine
+ * teardown failure if one ever appears. There is no delete call, and no
+ * swallowed refusal, in its place. Each run id is unique per test, so a retained
+ * audit row cannot be mistaken for another test's.
+ */
 async function dropRuns(ids: string[]): Promise<void> {
   for (const id of ids) {
-    await prisma.auditEvent.deleteMany({ where: { targetId: id, action: 'operation_run.abandoned' } }).catch(() => {});
     await prisma.operationRun.deleteMany({ where: { id } }).catch(() => {});
   }
 }
@@ -321,6 +335,10 @@ describe('BE-059: the abandoned-run sweeper reclaims a run whose owner is provab
       const winner = a.status === 'ran' ? a : b;
       const dropped = a.status === 'ran' ? b : a;
       expect(winner.abandoned).toBeGreaterThanOrEqual(1);
+      // The latch is released when the pass ends, or the NEXT pass on the
+      // 5-minute timer would be reported as `skipped-overlap` for ever - which
+      // is the shape of a leak that reports itself as working.
+      expect(abandonedRunsSweepInFlight(), 'the overlap latch was never released').toBe(false);
       // The dropped pass reports NOTHING, and says so - it is not handed the
       // winner's outcome, because "another pass is doing it" and "there was
       // nothing to do" are different facts.
@@ -359,6 +377,127 @@ describe('BE-059: the abandoned-run sweeper reclaims a run whose owner is provab
     } finally {
       __setAbandonedRunsSweepShutdownForTests(false);
     }
+  });
+
+  it('a pass cut short AFTER the reclaim still reports the rows it changed', async () => {
+    await requireDb('be059/cut-short');
+
+    // FINDING FROM THE REVIEW OF THE FIRST VERSION, AND IT WAS REAL. That
+    // version returned `blankOut(...)` from its post-reclaim latch check, so a
+    // shutdown arriving mid-audit reported `abandoned=0` and logged "no run was
+    // reclaimed" for a pass that had already flipped rows into `abandoned` - the
+    // exact fabrication this sweeper exists to end, on the line an operator
+    // trusts most. The reclaim is now counted outside the `try`, so every later
+    // exit reports it.
+    //
+    // The shutdown is staged at the FIRST audit append's transaction, which is
+    // between the flip and the second append: the deterministic version of "the
+    // drain signal arrived while the pass was auditing". Injected with
+    // `vi.spyOn` at the call `appendAudit` actually makes.
+    const at = Date.now();
+    const a = await plantCrashedRun('cutshort-a', { leaseAgeMs: 2 * 60 * 60_000 }, at);
+    const b = await plantCrashedRun('cutshort-b', { leaseAgeMs: 2 * 60 * 60_000 }, at);
+
+    const realTx = (prisma as any).$transaction.bind(prisma);
+    const spy = vi.spyOn(prisma as any, '$transaction').mockImplementation(async (...args: any[]) => {
+      const res = await realTx(...args);
+      __setAbandonedRunsSweepShutdownForTests(true);
+      return res;
+    });
+
+    let out: SweepAbandonedRunsOutcome;
+    try {
+      out = await sweepAbandonedRuns(at);
+    } finally {
+      spy.mockRestore();
+      __setAbandonedRunsSweepShutdownForTests(false);
+    }
+
+    // The rows really were reclaimed, so a report of zero would be false.
+    expect((await getRun(a)).state).toBe('abandoned');
+    expect((await getRun(b)).state).toBe('abandoned');
+    // The pass is `ran`, not `skipped-shutdown`: it did reclaim, and a status
+    // that says "skipped" is as untrue as a count of zero.
+    expect(out.status).toBe('ran');
+    expect(out.abandoned, 'a pass that flipped rows reported that it reclaimed none').toBeGreaterThanOrEqual(2);
+    // Exactly one audit made it in before the latch, and the other is REPORTED
+    // as a missing record rather than as a success.
+    expect(out.audited).toBe(1);
+    expect(out.unaudited, 'a reclaimed run with no audit record was not reported as one').toBe(out.abandoned - 1);
+    const line = abandonedRunsOutcomeLine(out);
+    expect(line).toContain(`unaudited=${out.unaudited}`);
+    expect(line).not.toContain('no run was reclaimed');
+  });
+
+  it('a pass that THROWS after the reclaim reports the reclaim, not a clean zero', async () => {
+    await requireDb('be059/failed-after-flip');
+
+    // The same defect class by a different route. The first version's outer
+    // `catch` returned `blankOut('failed')`, discarding `abandoned`, so a
+    // `SQLITE_BUSY` on either post-flip count - routine on a busy file, which is
+    // the state `tests/require-db.ts` documents - turned a committed reclaim
+    // into "pass FAILED ... abandoned=0, no run was reclaimed".
+    const at = Date.now();
+    const dead = await plantCrashedRun('throwafter', { leaseAgeMs: 2 * 60 * 60_000 }, at);
+    // `count` is used ONLY by the two post-flip counters here, and
+    // `isDbAvailable()` probes with `$queryRaw`, so breaking it cannot affect
+    // the reclaim or the availability check.
+    const spy = vi.spyOn(prisma.operationRun as any, 'count').mockRejectedValue(new Error('be059 count unavailable'));
+    let out: SweepAbandonedRunsOutcome;
+    try {
+      out = await sweepAbandonedRuns(at);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(out.status).toBe('failed');
+    expect(out.error).toContain('be059 count unavailable');
+    // The claim this file's whole design rests on: the flip is not undoable by
+    // a later read failing, so the report says it happened.
+    expect((await getRun(dead)).state, 'the reclaim did not happen, so this test proves nothing').toBe('abandoned');
+    expect(out.abandoned, 'a pass that flipped rows and then threw reported zero').toBeGreaterThanOrEqual(1);
+    expect(out.unaudited).toBe(out.abandoned);
+    const line = abandonedRunsOutcomeLine(out);
+    expect(line).toContain('FAILED');
+    expect(line).toContain(`reclaimed=${out.abandoned}`);
+    expect(line).toContain('WERE reclaimed');
+    expect(line).not.toContain('no run was reclaimed');
+  });
+
+  it('a pass that THROWS after the reclaim reports the reclaim, not a clean zero (sibling: the audit chain refuses)', async () => {
+    await requireDb('be059/audit-refused');
+
+    // `auditFailed` had NO coverage in the first version, even though the ledger
+    // names it as operator-visible. The injection is at `prisma.$transaction`,
+    // which is what `appendDbOnce` calls, and a non-lock error is NOT retried by
+    // `appendDb` - so the test is fast rather than paying the 500/1500 ms
+    // backoff a lock-shaped error would.
+    //
+    // This is the counter's own case: the row is reclaimed AND the record of it
+    // is refused. Reporting `abandoned` with `auditFailed: 0` would be a lie in
+    // the other direction - it would look like a fully-recorded pass.
+    const at = Date.now();
+    const dead = await plantCrashedRun('auditreject', { leaseAgeMs: 2 * 60 * 60_000 }, at);
+    const spy = vi.spyOn(prisma as any, '$transaction').mockRejectedValue(new Error('be059 audit chain unavailable'));
+    let out: SweepAbandonedRunsOutcome;
+    try {
+      out = await sweepAbandonedRuns(at);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(out.status).toBe('ran');
+    expect(out.abandoned, 'the reclaim did not happen, so the counter proves nothing').toBeGreaterThanOrEqual(1);
+    expect(out.auditFailed, 'a refused audit append was counted as a success').toBeGreaterThanOrEqual(1);
+    expect(out.audited, 'a refused audit append was counted as recorded').toBe(0);
+    expect(out.abandonedIds).toEqual([]);
+    // And the derived counter absorbs it: a refused record is not "unaudited
+    // backlog", it is a refusal that was reported.
+    expect(out.unaudited).toBe(out.abandoned - out.auditFailed);
+    const line = abandonedRunsOutcomeLine(out);
+    expect(line).toContain(`auditFailed=${out.auditFailed}`);
+    const auditRow = await prisma.auditEvent.count({ where: { action: 'operation_run.abandoned', targetId: dead } });
+    expect(auditRow, 'an audit record was written by a chain that refused every transaction').toBe(0);
   });
 
   it('reports a `running` run that has no lease at all, and never claims it', async () => {
@@ -416,13 +555,27 @@ describe('BE-059: a sweep that did not run is never silent', () => {
     expect(acted).toContain('abandoned=3');
 
     for (const status of ['unavailable', 'skipped-shutdown', 'skipped-overlap', 'failed'] as const) {
-      const line = abandonedRunsOutcomeLine(ran({ status, ...(status === 'failed' ? { error: 'boom' } : {}) }));
+      const outcome = ran({ status, ...(status === 'failed' ? { error: 'boom' } : {}) });
+      const line = abandonedRunsOutcomeLine(outcome);
       expect(line, `a pass that ended "${status}" printed nothing, so it is indistinguishable from a wired sweep that found nothing`).toBeTruthy();
       expect(line).toContain(status.toUpperCase());
-      // A non-`ran` pass reports no reclaim, and says it reclaimed nothing rather
-      // than showing a zero that reads as a clean bill of health.
+      // A non-`ran` pass reports its numbers and names the counters it never
+      // asked, rather than printing zeros that read as measurements.
+      expect(line).toContain('deferredInGrace=notRead');
+      expect(line).toContain('leaseMissing=notRead');
+      // These four stopped BEFORE the flip, so claiming nothing was reclaimed is
+      // the truth for them.
       expect(line).toContain('no run was reclaimed');
     }
+
+    // THE COUNTERWEIGHT THE FIRST VERSION OF THIS TEST GOT WRONG. It asserted
+    // "no run was reclaimed" for EVERY non-`ran` status, which is only true of a
+    // pass that stopped BEFORE the flip - so it also asserted the falsehood for
+    // a pass cut short after it, which is the case an operator most needs to
+    // read. The wording follows the number now.
+    const stoppedLate = abandonedRunsOutcomeLine(ran({ status: 'skipped-shutdown', abandoned: 3, audited: 1, unaudited: 2 }));
+    expect(stoppedLate).toContain('WERE reclaimed before the pass stopped');
+    expect(stoppedLate, 'a pass that reclaimed rows said it reclaimed none').not.toContain('no run was reclaimed');
 
     // The healthy, boring pass is quiet - and ONLY it. This is the case that
     // makes the lines above worth reading: one line per non-`ran` status is
@@ -439,11 +592,103 @@ describe('BE-059: a sweep that did not run is never silent', () => {
     expect(abandonedRunsOutcomeLine(ran({ abandoned: 1, audited: 0, auditFailed: 1 }))).toContain('auditFailed=1');
   });
 
-  it('the per-pass audit sample is a real cap, and the cap is what makes `unaudited` mean something', () => {
-    // A cap of 1 with two dead runs must leave `unaudited` at 1, because the
-    // flip is uncapped and the NAMING is not. Read off the constant rather than
-    // asserted as a literal, so a future retune cannot make this silently false.
-    expect(ABANDONED_RUN_AUDIT_SAMPLE).toBeGreaterThan(0);
+  it('the per-pass audit cap bounds the NARRATION, and the difference is reported as a backlog', async () => {
+    await requireDb('be059/audit-cap');
+
+    // THE FIRST VERSION OF THIS TEST WAS `expect(ABANDONED_RUN_AUDIT_SAMPLE)
+    // .toBeGreaterThan(0)`, with a comment describing a cap-of-1 case it never
+    // performed. It could not fail: delete the `take:`, raise the constant, or
+    // remove the cap entirely and it stayed green. That is the unfailable-test
+    // class this row exists to end, shipped inside the fix for it. This version
+    // drives the cap.
+    const at = Date.now();
+    // Pass 1: the DEFAULT cap, which must name all three. This is the positive
+    // control for the injection - without it, "audited: 1" below is satisfied by
+    // a sweep that names one row whatever the cap says, which is the shape the
+    // first version of this test had.
+    const all: string[] = [];
+    for (let i = 0; i < 3; i += 1) all.push(await plantCrashedRun(`capall${i}`, { leaseAgeMs: 2 * 60 * 60_000 }, at));
+    let unInjected: SweepAbandonedRunsOutcome;
+    try {
+      unInjected = await sweepAbandonedRuns(at);
+      expect(unInjected.status).toBe('ran');
+      expect(unInjected.abandoned, 'the default pass reclaimed nothing, so it is no control for anything').toBeGreaterThanOrEqual(3);
+      expect(unInjected.audited, 'the default cap did not name every row it reclaimed, so the injected "1" below proves nothing').toBe(unInjected.abandoned);
+      expect(unInjected.unaudited).toBe(0);
+      // Read off the constant, so a retune cannot make this silently false.
+      expect(ABANDONED_RUN_AUDIT_SAMPLE, 'the shipped cap cannot express the case this test drives').toBeGreaterThanOrEqual(3);
+    } finally {
+      await dropRuns(all);
+    }
+
+    // Pass 2: the same shape under an injected cap of 1, on FRESH rows - planted
+    // after pass 1 committed, because a row that pass already abandoned is not a
+    // candidate for this one and a test that ignored that would be measuring the
+    // first sweep's leftovers.
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i += 1) ids.push(await plantCrashedRun(`cap${i}`, { leaseAgeMs: 2 * 60 * 60_000 }, at));
+    try {
+      const out = await sweepAbandonedRuns(at, { auditSample: 1 });
+      expect(out.status).toBe('ran');
+      // The RECLAIM is not capped: all three rows are flipped. Only the naming
+      // is. That distinction is the whole reason the cap exists and the reason
+      // `unaudited` is a separate counter from `abandoned`.
+      expect(out.abandoned, 'the cap leaked into the reclaim, which is one indexed statement and must not be capped').toBeGreaterThanOrEqual(3);
+      for (const id of ids) expect((await getRun(id)).state, `row ${id} was not reclaimed`).toBe('abandoned');
+      // And the two rows the cap left unnamed are REPORTED, not quietly
+      // dropped: a sweep that names one of three and prints a tidy line is the
+      // absence this row is about, one level down.
+      expect(out.audited, 'the cap did not bound the audit loop').toBe(1);
+      expect(out.unaudited, 'two reclaimed runs were left unnamed and not reported').toBeGreaterThanOrEqual(2);
+      expect(out.unaudited).toBe(out.abandoned - (out.audited + out.auditFailed));
+      const line = abandonedRunsOutcomeLine(out);
+      expect(line).toContain(`unaudited=${out.unaudited}`);
+      // And exactly one audit row exists, for the one run that was named.
+      const rows = await prisma.auditEvent.count({ where: { action: 'operation_run.abandoned', targetId: { in: ids } } });
+      expect(rows, 'the cap bounded the loop but not the audit records it wrote').toBe(1);
+      // The structural property the budget exists for. It is what keeps a
+      // two-backend postgres deployment from printing an impossible set.
+      expect(out.audited).toBeLessThanOrEqual(out.abandoned);
+    } finally {
+      await dropRuns([...all, ...ids]);
+    }
+  });
+
+  it('never reports audited > abandoned, even when the confirmation re-read sees rows this pass did not flip', async () => {
+    await requireDb('be059/audit-budget');
+
+    // THE TWO-BACKEND INTERLEAVING, staged. The confirmation re-read proves a
+    // row is `abandoned`; it does NOT prove this pass flipped it. Here the pass
+    // reclaims nothing itself while the re-read finds rows a rival already
+    // abandoned - which is exactly what happens when two backends straddle the
+    // sample read and the `updateMany`. Budgeting the loop by the reclaim is what
+    // makes `audited <= abandoned` structural rather than a hope about topology.
+    const at = Date.now();
+    const dead = await plantCrashedRun('budget', { leaseAgeMs: 2 * 60 * 60_000 }, at);
+    // Flip the fixture out from under the pass, between the sample read and the
+    // confirmation re-read, by spying at the call production makes.
+    const realUpdateMany = (prisma.operationRun as any).updateMany.bind(prisma.operationRun);
+    const spy = vi.spyOn(prisma.operationRun as any, 'updateMany').mockImplementation(async (...args: any[]) => {
+      const res = await realUpdateMany(...args);
+      // The rival acts: our fixture becomes `abandoned` without us doing it.
+      await realUpdateMany({ where: { id: dead }, data: { state: 'abandoned' } });
+      return { count: 0 };
+    });
+    let out: SweepAbandonedRunsOutcome;
+    try {
+      out = await sweepAbandonedRuns(at);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(out.status).toBe('ran');
+    // POSITIVE CONTROL: the rival really did abandon it, so the re-read below
+    // has something to find and this is not a sweep that simply saw nothing.
+    expect((await getRun(dead)).state).toBe('abandoned');
+    expect(out.abandoned, 'the pass under test flipped a row, so the rival interleaving was not staged').toBe(0);
+    expect(out.audited, 'a pass that flipped nothing credited itself with an abandonment').toBe(0);
+    expect(out.abandonedIds).toEqual([]);
+    expect(out.unaudited).toBe(0);
   });
 });
 
@@ -554,7 +799,11 @@ describe('BE-059: the sweeper is wired into the shipped boot and arms through th
     // satisfy the next line and mean the boot was not a real boot.
     expect(r.registered.length).toBeGreaterThan(1);
     expect(r.registered).toContain('abandoned-runs-sweep');
-  }, 90_000);
+  // MEASUREMENT: 1,467 ms on this machine for the entrypoint boot and 410 ms for the
+  // single-module drain (both are real child processes through tsx). 30s is a
+  // ~20x margin over the measurement and deliberately BELOW runChild spawnSync 90s
+  // ceiling, so a hang fails as a test timeout rather than as a silent kill.
+  }, 30_000);
 
   it('the module arms its timers THROUGH the registry, and the drain clears every one of them', () => {
     const r = runChild(CHILD_WORKER, { VMR_BE059_WORKER: here });
@@ -568,5 +817,9 @@ describe('BE-059: the sweeper is wired into the shipped boot and arms through th
     expect(r.report.clearedTimers, 'the registry did not report clearing this worker\'s timers').toContain('abandoned-runs-sweep');
     expect(r.report.errors ?? []).toEqual([]);
     expect(r.armedAfter, 'a timer handle survived the drain').toBe(0);
-  }, 90_000);
+  // MEASUREMENT: 1,467 ms on this machine for the entrypoint boot and 410 ms for the
+  // single-module drain (both are real child processes through tsx). 30s is a
+  // ~20x margin over the measurement and deliberately BELOW runChild spawnSync 90s
+  // ceiling, so a hang fails as a test timeout rather than as a silent kill.
+  }, 30_000);
 });
