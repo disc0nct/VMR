@@ -615,6 +615,62 @@ describeIfNoShell("the on-prem installer migrates BEFORE it starts the applicati
     }
   });
 
+  it("provisions a build-context filter the daemon will actually read", () => {
+    // The installer used to write backend/.dockerignore AND
+    // frontend/.dockerignore. Both images build with `context: .` (OP-010), so
+    // docker reads exactly ONE file: the one at the context root. Writing two
+    // per-workspace files made the installer's "creates .dockerignore so builds
+    // are clean" claim true of nothing - the whole repository, including this
+    // deployment's .env and tls/vmr.key, went to the daemon.
+    //
+    // Asserted on what the install target CONTAINS after a real run, not on what
+    // the script's text says: this is an observable of the install, and a string
+    // search in the source could be satisfied by a comment.
+    const sandbox = makeSandbox();
+    try {
+      const run = runInstaller(sandbox, { args: ["--no-docker", "--dev"] });
+      expect(run.status, `installer failed:\n${run.stdout}\n${run.stderr}`).toBe(0);
+
+      const root = join(sandbox.dir, ".dockerignore");
+      expect(existsSync(root), `the install target has no .dockerignore at its root. The installer used to write ` +
+        `backend/.dockerignore and frontend/.dockerignore, neither of which docker can read for a \`context: .\` ` +
+        `build, so the whole repository - including this deployment's .env and tls/vmr.key - went to the daemon:\n${run.stdout}`).toBe(true);
+
+      // POSITIVE CONTROL, in the same test: the file must be a working filter,
+      // not an empty placeholder. Reading it back is the only way to know.
+      const rules = readFileSync(root, "utf8").split(/\r?\n/).map((l) => l.trim());
+      expect(rules.length, "the .dockerignore the installer wrote is empty").toBeGreaterThan(3);
+      expect(rules, "the .dockerignore the installer wrote does not exclude node_modules").toContain("node_modules");
+      expect(rules, "the .dockerignore the installer wrote does not exclude the TLS private key").toContain("tls");
+
+      // And the two files that could never have worked must be gone, so a later
+      // reader does not believe they are the build-context filter.
+      for (const dead of [join(sandbox.dir, "backend", ".dockerignore"), join(sandbox.dir, "frontend", ".dockerignore")]) {
+        expect(existsSync(dead), `${dead} was written; docker cannot read it, and its presence implies the build context is filtered when it is not`).toBe(false);
+      }
+    } finally {
+      rmSync(sandbox.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("REFUSES an install whose build context still carries key material", () => {
+    // The absence defect has to be REPORTED. A filter that is silently too loose
+    // is the same defect one level down: the build succeeds, four minutes later,
+    // with a private key in a layer.
+    const sandbox = makeSandbox();
+    try {
+      // A filter that drops the credential and key-material rules - the shape
+      // "someone trimmed the .dockerignore" produces.
+      writeFileSync(join(sandbox.dir, ".dockerignore"), "node_modules\n.git\n*.db\n", "utf8");
+      const run = runInstaller(sandbox, { args: ["--no-docker", "--dev"] });
+      expect(run.status, "an install whose build context carries tls/vmr.key must not be reported as finished").not.toBe(0);
+      expect(run.stdout + run.stderr, "the refusal must NAME what is missing from the build context").toMatch(/tls/);
+      expect(run.stdout, "a refused install must never print the READY banner").not.toMatch(/VMR ON-PREM READY/);
+    } finally {
+      rmSync(sandbox.dir, { recursive: true, force: true });
+    }
+  });
+
   it("a health check that never passes is a failed install, not a READY banner", async () => {
     const sandbox = makeSandbox();
     try {

@@ -3,8 +3,8 @@
 ## Stack map
 - `backend/` — Express 4 + Prisma 5 + TS (`src/main.ts` entry; `src/modules/<domain>/routes.ts` per domain: auth, inventory, vuln, lifecycle, remediation, policy, scan, report, audit, integration, intel, agent, posture, users, settings). Workers self-schedule on import (`src/worker/*` imported by `main.ts`: slaChecker, ingest-queue, task-timeouts, auto-dispatch, scan-scheduler, scan-watchdog, epss-refresh, msrc-refresh, posture-sweep, offline-bundle-gc, command-bus, trivy-release).
 - `frontend/` — Next 16 + React 19 + HeroUI v3 + Tailwind v4. Routes in `app/<domain>/`. Auth gate is `proxy.ts` (Next 16 convention, not `middleware.ts`) via `vmr_token` cookie.
-- `agent/supervisor/` — Go 1.25 module `vmr-agent`, zero-dep binary. `shared/types.ts` — shared domain types only (no build).
-- Root `package.json` workspaces: `backend`, `frontend`, `agent/supervisor`, `shared`. Node >= 20 everywhere.
+- `agent/supervisor/` — Go 1.27 module `vmr-agent`, zero-dep binary. `shared/types.ts` — shared domain types only (no build).
+- Root `package.json` workspaces: `backend`, `frontend`, `agent/supervisor`, `shared`. Node >= 22.19 everywhere.
 - `docs/audits/` — the canonical findings ledger; **its per-row Status column is authoritative, not the summary table above it** (the table has been wrong while the rows were right). `docs/adr/` answers "what did we ship, what is stubbed"; `docs/decisions/` (established 2026-09-25, see its README) answers "what is TRUE, and how would we know if it stopped being true" — a decision doc must be decidable on its own text against a new input, and must point at the test that would fail if it stopped holding.
 - `docs/superpowers/plans/` — remediation task definitions. **Their worked examples are illustrations, not fixtures**; 12 tasks ship an example that cannot fail (a stub returning a literal), and copying one produces a test that passes with the fix entirely absent.
 

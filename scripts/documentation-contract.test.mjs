@@ -1060,6 +1060,277 @@ test('`npm ci` is lockfile-bound and `npm install` is not - EXECUTED, not assert
     `cannot demonstrate that the install form floats. Output: ${install.out.trim().slice(0, 300)}`);
 });
 
+// ---------------------------------------------------------------------------
+// 12b-bis. Every path a Dockerfile COPYs must EXIST inside the build context
+// that service declares (OP-010, the half nobody checked).
+//
+// OP-010 moved every image to `context: .` so it could see the one tracked
+// lockfile, and its check proved exactly that: the context contains
+// package-lock.json, the recipe COPYs a lockfile, and no instruction says
+// `npm install`. It said NOTHING about the other nine COPY instructions - and the
+// backend half was never updated for the move. `COPY prisma`, `COPY src`,
+// `COPY tsconfig.json`, `COPY tsconfig.scripts.json`, `COPY certs` and
+// `COPY docker-entrypoint.sh` were still ./backend-relative, so under a ROOT
+// context they named paths that DO NOT EXIST and `docker compose build backend`
+// died at the first of them with "file not found in build context".
+//
+// `COPY scripts` was the worse one, and the reason a check over the same file
+// said nothing was wrong: the repository-root `scripts/` really does exist, so it
+// RESOLVED, copied the operator PowerShell tooling into /app/scripts, and the
+// build failed on the following line instead. A predicate that only asks "is this
+// path there" would still have said yes.
+//
+// Nothing here needs a Docker daemon, which is the point: the campaign has none,
+// the images are built on a developer's machine, and the assertion that a recipe
+// is satisfiable by its context is decidable from two real files on disk.
+// ---------------------------------------------------------------------------
+
+/** The source arguments of every COPY instruction, in file order. */
+function copySources(dockerfile) {
+  const sources = [];
+  for (const m of dockerfile.matchAll(/^[ \t]*COPY[ \t]+(.*)$/gm)) {
+    let words = m[1].trim().split(/\s+/).filter(Boolean);
+    // The JSON-array form: COPY ["a", "b", "dest"]
+    if (words[0]?.startsWith('[')) {
+      try {
+        words = JSON.parse(words.join(' '));
+      } catch {
+        return null;
+      }
+    }
+    words = words.filter((w) => !w.startsWith('--'));
+    if (words.length === 0) return null;
+    // The LAST token is the destination; everything before it is a source.
+    sources.push(...(words.length === 1 ? words : words.slice(0, -1)));
+  }
+  return sources;
+}
+
+test('every path a Dockerfile COPYs is reachable from the context that service declares', (t) => {
+  const services = composeServices();
+  const built = Object.entries(services).filter(([, s]) => s && s.build);
+  assert.ok(built.length >= 2, `only ${built.length} built service(s) parsed from docker-compose.yml - the extraction proved nothing`);
+
+  const unreached = [];
+  let checked = 0;
+  for (const [name, svc] of built) {
+    const ctxDir = resolve(repo, String(svc.build.context ?? '.'));
+    const dfPath = join(ctxDir, String(svc.build.dockerfile ?? 'Dockerfile'));
+    assert.ok(existsSync(dfPath), `${name}: its dockerfile (${dfPath}) does not exist`);
+    const sources = copySources(readFileSync(dfPath, 'utf8'));
+    assert.ok(sources, `${name}: ${dfPath} has a COPY instruction this check cannot parse`);
+    assert.ok(sources.length >= 3, `${name}: only ${sources.length} COPY source(s) found in ${dfPath} - the extraction proved nothing`);
+    for (const src of sources) {
+      // docker resolves a COPY source against the BUILD CONTEXT, never against
+      // WORKDIR. That distinction is the whole defect: a source can be a real
+      // directory of the image recipe and still be unreachable.
+      const abs = resolve(ctxDir, src);
+      checked += 1;
+      if (!existsSync(abs)) {
+        unreached.push(`${name}: ${dfPath} COPYs "${src}", which does not exist under its declared context ${String(svc.build.context)} (resolved ${abs})`);
+      }
+    }
+    t.diagnostic(`${name}: ${sources.length} COPY source(s) from context "${svc.build.context ?? '.'}"`);
+  }
+  assert.ok(checked >= 8, `only ${checked} COPY source(s) checked - the sweep proved nothing`);
+  assert.deepEqual(
+    unreached,
+    [],
+    `${unreached.length} COPY source(s) are unreachable from the declared build context. docker resolves COPY against the CONTEXT, not WORKDIR, so these fail the build with "file not found in build context" and the image never gets built:\n  ${unreached.join('\n  ')}`,
+  );
+
+  // POSITIVE CONTROL, IN THIS TEST, against a real directory in this checkout.
+  // The backend recipe with a ./backend context is the shape OP-010 moved away
+  // from, and ./backend genuinely cannot see `frontend/` or the root manifests,
+  // so this is a live discrimination rather than a fabricated fixture. A
+  // predicate that always returned [] would fail here.
+  const childCtx = join(repo, 'backend');
+  assert.ok(existsSync(childCtx), 'the positive control needs the real ./backend directory');
+  const backendSources = copySources(readFileSync(join(childCtx, 'Dockerfile'), 'utf8'));
+  const missedUnderChild = backendSources.filter((src) => !existsSync(resolve(childCtx, src)));
+  assert.ok(
+    missedUnderChild.length > 0,
+    `the same predicate found every COPY source under ./backend (${JSON.stringify(backendSources)}). It cannot tell a reachable ` +
+      `source from an unreachable one, so the assertion above is vacuous.`,
+  );
+  t.diagnostic(`positive control: ./backend context misses ${missedUnderChild.join(', ')}`);
+});
+
+// ---------------------------------------------------------------------------
+// 12b-ter. The BUILD CONTEXT is filtered, and the filter is checked.
+//
+// Moving to a root context (OP-010) means the daemon receives the whole
+// repository unless something says otherwise, and NOTHING said otherwise: there
+// was no .dockerignore anywhere in this tree. Measured on a developer checkout,
+// the unfiltered context carried a 4.74 GB node_modules that is a JUNCTION to a
+// shared checkout, the entire .git history, every per-run test database, and -
+// worst, silently - this deployment's own .env and tls/vmr.key.
+//
+// Two directions, because a filter that is too loose and a filter that is too
+// greedy fail the same way (a broken build, or a secret in a layer) and a
+// one-directional check catches only one of them:
+//   * REQUIRED: the paths that must never reach the daemon must be excluded.
+//   * FORBIDDEN: nothing a Dockerfile actually COPYs may be excluded, because
+//     docker fails that COPY with "excluded by .dockerignore".
+//
+// HONEST SCOPE: the matcher below is a reimplementation of docker's
+// .dockerignore semantics, so it is weaker evidence than the reachability check
+// above, which needs no matcher. It is here because the consequence of being
+// wrong is a private key in an image layer. Its ability to FAIL is demonstrated
+// live in this test, twice, against a `*` catch-all and against a
+// node_modules-only file.
+// ---------------------------------------------------------------------------
+
+/** One .dockerignore pattern, as a matcher over context-relative path prefixes. */
+function dockerignoreGlob(pattern) {
+  let body = '';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i];
+    if (c === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          body += '(?:.*/)?';
+          i += 2;
+        } else {
+          body += '.*';
+          i += 1;
+        }
+      } else body += '[^/]*';
+    } else if (c === '?') body += '[^/]';
+    else body += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  // A pattern containing `/` is anchored at the context root; one without a
+  // separator matches at any depth (this is why a bare `.env` also swallows
+  // frontend/.env, and why the shipped file re-includes that path explicitly).
+  return pattern.includes('/') ? `^${body}$` : `^(?:.*/)?${body}$`;
+}
+
+/** Does this .dockerignore exclude `filePath` (context-relative, forward slashes)? */
+function excludedBy(text, filePath) {
+  const rules = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const negated = line.startsWith('!');
+    let pattern = (negated ? line.slice(1) : line).replace(/^\/+/, '');
+    const dirOnly = pattern.endsWith('/');
+    if (dirOnly) pattern = pattern.replace(/\/+$/, '');
+    if (pattern === '') continue;
+    rules.push({ regex: new RegExp(dockerignoreGlob(pattern)), negated, dirOnly });
+  }
+  const segments = filePath.split('/').filter(Boolean);
+  // Every path component is tested, because excluding a DIRECTORY excludes
+  // everything under it, and the LAST matching rule wins so a `!` re-include
+  // is honoured.
+  let ignored = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    const prefix = segments.slice(0, i + 1).join('/');
+    const isDir = i < segments.length - 1;
+    for (const rule of rules) {
+      if (rule.dirOnly && !isDir) continue;
+      if (rule.regex.test(prefix)) ignored = !rule.negated;
+    }
+  }
+  return ignored;
+}
+
+// What must never reach the daemon. Each one is a real cost, not a style rule.
+const MUST_NOT_REACH_DAEMON = [
+  ['node_modules/react', 'the 4.74 GB dependency tree, and on a dev box a JUNCTION to a shared checkout'],
+  ['backend/node_modules/express', 'the same, per workspace'],
+  ['.git/config', 'the entire repository history'],
+  ['.worktrees/w3-ops/package.json', 'a nested checkout - the same recursion that made a root vitest unrunnable'],
+  ['backend/prisma/dev.db', 'the live development database'],
+  ['backend/prisma/test.db', 'a throwaway test database'],
+  ['backend/prisma/dev.db-wal', 'a SQLite sidecar'],
+  ['backend/data/pki/ca.key', 'the CA PRIVATE KEY the trust material is derived from'],
+  ['backend/backups/vmr-backup-1.zip', 'a backup archive, and therefore a database'],
+  ['tls/vmr.key', "the deployment's TLS PRIVATE KEY, provisioned by setup-onprem.sh"],
+  ['.env', 'every generated credential for this deployment'],
+  ['backend/.env', 'the same, second copy'],
+  ['backend/dist/main.js', 'compiled output the image builds itself'],
+  ['frontend/.next/BUILD_ID', 'a previous console build'],
+  ['agent/dist/vmr-agent-linux-amd64', 'prebuilt agent binaries the image must not inherit'],
+  ['coverage/lcov.info', 'a coverage report'],
+];
+
+test('the build context is filtered, and the filter excludes the secrets without breaking a COPY', (t) => {
+  const file = join(repo, '.dockerignore');
+  assert.ok(
+    existsSync(file),
+    'there is no .dockerignore at the repository root. Both images build with `context: .` ' +
+      '(OP-010), so with no filter the daemon receives the whole repository - measured at 4.74 GB of ' +
+      'node_modules on a developer checkout, plus .git, every test database, and this deployment\'s own ' +
+      '.env and tls/vmr.key. Nothing reports it; the build is merely slow and the secret is in a layer.',
+  );
+  const raw = readFileSync(file);
+  assert.equal(
+    raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf,
+    false,
+    '.dockerignore carries a UTF-8 BOM, which docker treats as part of the first pattern',
+  );
+  const text = raw.toString('utf8');
+  assert.ok(text.includes('\n'), '.dockerignore has no newlines - it cannot be excluding anything');
+
+  // POSITIVE CONTROL FIRST: the matcher must discriminate. A `*` catch-all must
+  // be reported as excluding a build input, because otherwise the FORBIDDEN loop
+  // below would be satisfied by a matcher that excludes nothing at all.
+  assert.equal(
+    excludedBy('*\n', 'package-lock.json'),
+    true,
+    'the matcher did not treat `*` as excluding package-lock.json, so it cannot detect an over-greedy filter',
+  );
+  assert.equal(
+    excludedBy('node_modules\n', 'backend/src/main.ts'),
+    false,
+    'the matcher excluded a source file it was not told to exclude, so every FORBIDDEN assertion below is unreliable',
+  );
+
+  // Direction 1: REQUIRED exclusions.
+  const leaked = MUST_NOT_REACH_DAEMON.filter(([p]) => !excludedBy(text, p)).map(([p, why]) => `${p} (${why})`);
+  assert.deepEqual(
+    leaked,
+    [],
+    `these paths are still inside the build context: ${leaked.join('; ')}. With \`context: .\` each one is ` +
+      `sent to the docker daemon and baked into an image layer.`,
+  );
+
+  // Direction 2: FORBIDDEN exclusions - derived from the real Dockerfiles.
+  const services = composeServices();
+  const built = Object.entries(services).filter(([, s]) => s && s.build);
+  const starved = [];
+  let kept = 0;
+  for (const [name, svc] of built) {
+    const ctxDir = resolve(repo, String(svc.build.context ?? '.'));
+    const sources = copySources(readFileSync(join(ctxDir, String(svc.build.dockerfile ?? 'Dockerfile')), 'utf8'));
+    for (const src of sources) {
+      const rel = String(svc.build.context ?? '.') === '.'
+        ? src.replace(/\/+$/, '')
+        : `${String(svc.build.context).replace(/\/+$/, '')}/${src.replace(/\/+$/, '')}`;
+      kept += 1;
+      if (excludedBy(text, rel)) {
+        starved.push(`${name}: ${rel} is COPYed by the recipe but excluded by .dockerignore - the build fails with "excluded by .dockerignore"`);
+      }
+    }
+  }
+  assert.ok(kept >= 8, `only ${kept} COPY source(s) checked against the filter - the sweep proved nothing`);
+  assert.deepEqual(starved, [], `${starved.length} build input(s) are excluded by .dockerignore:\n  ${starved.join('\n  ')}`);
+
+  // The one build input that is NOT a COPY source and still must survive: the
+  // console's build-time API base. This repository's previous per-workspace
+  // .dockerignore said "keep .env (needed for NEXT_PUBLIC_API_URL at build)", and
+  // a bare `.env` pattern would swallow it, because a pattern with no `/` matches
+  // at any depth. Asserted directly so that rule cannot be tightened by accident.
+  assert.equal(
+    excludedBy(text, 'frontend/.env'),
+    false,
+    '.dockerignore excludes frontend/.env. A bare `.env` rule matches at ANY depth, so this needs an explicit ' +
+      '`!frontend/.env` re-include - the file the previous per-workspace .dockerignore deliberately kept.',
+  );
+
+  for (const [p] of MUST_NOT_REACH_DAEMON) t.diagnostic(`excluded: ${p}`);
+});
+
 test('the declared Node floor and every image base tag cover the floor the lockfile demands', (t) => {
   const lock = JSON.parse(read('package-lock.json'));
   assert.ok(lock.packages && typeof lock.packages === 'object', 'package-lock.json has no packages map');
@@ -1234,78 +1505,201 @@ test('run-windows.bat forwards the launcher verdict instead of announcing its ow
 });
 
 // ---------------------------------------------------------------------------
-// 12d. The toolchain contract is CHECKED, not just restated (OP-021, partial).
+// 12d. The toolchain contract is CHECKED, not just restated (OP-021).
 //
 // OP-021's root cause is that several operational documents were updated
 // independently and no check compares any of them to the manifests. This closes
-// the part of that row whose file this lane owns: run-windows.ps1 states a
-// "Requires: Node X+, Go Y+" line in prose, and that line is now compared to the
-// two manifests that make it true - the root lockfile (Node) and go.mod (Go).
+// it for the three documents that state a toolchain FLOOR: run-windows.ps1, the
+// one file the operator reads before installing anything; AGENTS.md, which every
+// contributor and every agent reads first; and docs/install.md, which is the
+// prerequisites section an on-prem operator installs from.
 //
-// SCOPE, stated plainly because a silently narrow check is worse than none: the
-// same staleness still exists in AGENTS.md ("Go 1.25 module", against go.mod's
-// `go 1.27`) and docs/install.md ("Go 1.25", "Node 20"). Neither file belongs to
-// this lane, so this test does not pretend to cover them; they are reported in
-// the row's Status cell for the lane that owns them. Extending the same
-// derivation to those files is a one-line change per file once it is in scope.
+// SCOPE IS STATED, because a silently narrow check is worse than none. A
+// version FLOOR is what is checked here, and a floor is what a reader acts on:
+// install this runtime or the agent will not compile and the backend will not
+// load. Prose that merely mentions a version - "the seed prints this", "this
+// route returns that" - gets no gate here, because the honest gate for it would
+// be a substring search, and a substring search on prose passes for the wrong
+// reason. Those claims are reported in the row instead.
+//
+// The comparison is DERIVED (package-lock.json for Node, go.mod for Go) and a
+// stated floor below the manifests fails, naming the consequence. A stated floor
+// ABOVE them is allowed: that is a conservative choice, not a defect.
 // ---------------------------------------------------------------------------
-test("the launcher's stated toolchain floor is the one the manifests actually require", (t) => {
-  const goMod = read('agent/supervisor/go.mod');
-  const goFloor = /^go\s+(\d+)\.(\d+)/m.exec(goMod);
+
+/** The floor the two manifests actually impose, derived - never typed here. */
+function toolchainFloors() {
+  const goFloor = /^go\s+(\d+)\.(\d+)/m.exec(read('agent/supervisor/go.mod'));
   assert.ok(goFloor, 'agent/supervisor/go.mod declares no `go` directive, so there is no Go floor to check the prose against');
-  const go = `${goFloor[1]}.${goFloor[2]}`;
+  const go = [Number(goFloor[1]), Number(goFloor[2]), 0];
 
   // Node: the same derivation the image check above uses, so the two cannot
   // disagree about what "the floor" is.
   const lock = JSON.parse(read('package-lock.json'));
-  let nodeFloor = [0, 0, 0];
+  let node = [0, 0, 0];
+  let driver = 'none';
   const unparsed = [];
-  for (const pkg of Object.values(lock.packages)) {
+  for (const [path, pkg] of Object.entries(lock.packages)) {
     const range = pkg?.engines?.node;
     if (!range) continue;
     const low = minSatisfying(range);
-    if (low === null) unparsed.push(range);
-    else if (vCmp(low, nodeFloor) > 0) nodeFloor = low;
+    if (low === null) unparsed.push(`${path || '<root>'}@${pkg.version}: ${range}`);
+    else if (vCmp(low, node) > 0) {
+      node = low;
+      driver = `${path}@${pkg.version} (${range})`;
+    }
   }
-  assert.deepEqual(unparsed, [], `unparsed engines.node ranges: ${unparsed.join('; ')}`);
-  const node = `${nodeFloor[0]}.${nodeFloor[1]}`;
+  assert.deepEqual(unparsed, [], `these engines.node ranges are not shapes the floor derivation understands, so the derived floor is not a floor for the whole graph: ${unparsed.join('; ')}`);
+  assert.ok(node[0] >= 22, `the derived Node floor is ${node.join('.')} - a Node 20 claim cannot be checked by a derivation that never rises`);
+  return { node, go, driver };
+}
 
-  const launcher = read('run-windows.ps1');
-  const requires = /^#\s*Requires:\s*(.+)$/m.exec(launcher);
-  assert.ok(requires, 'run-windows.ps1 no longer states a "Requires:" toolchain line, so its silence cannot be checked');
-  const stated = requires[1];
+const BT = String.raw`[ \t` + '`' + String.raw`]*`;
+// A version that CARRIES a floor marker: a comparator, or a trailing `+`. This is
+// the only form accepted where a document is not self-declared as a floor list,
+// and the distinction is load bearing. `run-windows.ps1`'s Requires line reads
+//   Requires: Node 22.19+, Go 1.27+ (only if building agent; Go 1.20.14 at
+//   C:\tools\go-1.20.14 for the Win7 legacy artifact)
+// - "Go 1.20.14 at C:\tools\..." is the pinned LEGACY toolchain for a Windows 7
+// artifact that must be old, and it is not this project's floor. An earlier
+// version of this check collected it, plus a "a Node 20 host ... will fail to
+// LOAD the backend" aside elsewhere in the same file, and failed on all three:
+// a check that answers on prose it does not understand is a check that is wrong
+// before it is right.
+const MARKED_RE = new RegExp(
+  String.raw`\b(Node|Go)\b${BT}(?:[>=≥]+${BT})?v?(\d+)(?:\.(\d+))?(?:\.(\d+))?` + String.raw`(?:\+|${BT}[>=≥]+)`,
+  'gi',
+);
+// A bare `Go 1.27` IS a floor inside a slot the document itself labels as a list
+// of floors (a stack map, a "Version floors:" line, a prerequisites section). A
+// major-only claim reads as x.0.0, which is how it reads to npm and to the
+// operator: 20.x contains versions below 22.19.
+const BARE_RE = new RegExp(
+  String.raw`\b(Node|Go)\b${BT}(?:[>=≥]+${BT})?v?(\d+)(?:\.(\d+))?(?:\.(\d+))?`,
+  'gi',
+);
 
-  // The stated floor must be AT LEAST the manifest floor, and must name it. A
-  // floor below the manifests is the defect; a floor above them is merely
-  // conservative and is allowed, so this does not fail on a deliberate bump.
-  // A major-only claim ("Node 20+") is read as 20.0.0, which is exactly how it
-  // reads to npm and to the operator: 20.x includes versions below 22.19.
-  const nodeStated = /Node\s+(\d+)(?:\.(\d+))?\+/.exec(stated);
-  assert.ok(nodeStated, `the "Requires:" line names no Node floor: "${stated}"`);
-  const statedNode = [Number(nodeStated[1]), nodeStated[2] === undefined ? 0 : Number(nodeStated[2]), 0];
-  assert.ok(
-    vCmp(statedNode, nodeFloor) >= 0,
-    `run-windows.ps1 tells an operator to install Node ${statedNode[0]}.${statedNode[1]}, but the locked ` +
-      `dependency graph needs ${node}. An operator who follows the launcher verbatim installs a runtime that ` +
-      `cannot load the backend (src/lib/msu-egress.ts imports undici at module load).`,
-  );
-  const goStated = new RegExp(`Go\\s+(\\d+)\\.(\\d+)\\+`).exec(stated);
-  assert.ok(goStated, `the "Requires:" line names no Go floor: "${stated}"`);
-  const statedGo = [Number(goStated[1]), Number(goStated[2]), 0];
-  const manifestGo = [Number(goFloor[1]), Number(goFloor[2]), 0];
-  assert.ok(
-    vCmp(statedGo, manifestGo) >= 0,
-    `run-windows.ps1 states Go ${statedGo[0]}.${statedGo[1]}+ but agent/supervisor/go.mod requires ` +
-      `${go}.`,
-  );
-  t.diagnostic(`run-windows.ps1 Requires: "${stated}" vs manifests node ${node}, go ${go}`);
+function claimsIn(text, marked) {
+  const out = [];
+  for (const m of text.matchAll(marked ? MARKED_RE : BARE_RE)) {
+    out.push({
+      tool: m[1].toLowerCase(),
+      at: [Number(m[2]), m[3] === undefined ? 0 : Number(m[3]), m[4] === undefined ? 0 : Number(m[4])],
+      text: m[0].trim(),
+    });
+  }
+  return out;
+}
 
-  // POSITIVE CONTROL: a stated floor BELOW the manifests must be rejected, or
-  // the two comparisons above cannot fail.
-  assert.ok(
-    vCmp([20, 0, 0], nodeFloor) < 0 && vCmp([1, 25, 0], manifestGo) < 0,
-    'the comparator does not reject a below-floor claim, so the assertions above are vacuous',
+/**
+ * The places in each document where a reader is told what to install.
+ *
+ * A SLOT, not the whole file, and that is the correction the first version of
+ * this check needed: scanning a document for `Node`/`Go` and a number collects
+ * diagnostic prose and pinned legacy toolchains along with the floors. Each slot
+ * is located by structure, and a slot that has DISAPPEARED fails the check by
+ * name - which is itself the drift signal, because a document that no longer
+ * says what to install is a document with no floor.
+ */
+function toolchainSlots() {
+  const slots = [];
+  const push = (doc, label, text, marked) => {
+    assert.ok(text && text.trim(), `${doc} has no ${label} any more, so its toolchain floor can no longer be checked`);
+    slots.push({ doc, label, text: text.trim(), marked });
+  };
+
+  const requires = /^#\s*Requires:\s*(.+)$/m.exec(read('run-windows.ps1'));
+  push('run-windows.ps1', '`Requires:` toolchain line', requires?.[1], true);
+
+  const agentsLines = read('AGENTS.md').split(/\r?\n/);
+  const agentBullet = agentsLines.find((l) => /^\s*-\s*`agent\/supervisor\/`/.test(l));
+  push('AGENTS.md', '`agent/supervisor/` stack-map bullet', agentBullet, false);
+  const wsBullet = agentsLines.find((l) => /^\s*-\s*Root `package\.json` workspaces/.test(l));
+  push('AGENTS.md', '`package.json` workspaces stack-map bullet', wsBullet, false);
+
+  const install = read('docs/install.md').split(/\r?\n/);
+  const floorsLine = install.find((l) => /^>.*\bVersion floors:/.test(l));
+  push('docs/install.md', '"Version floors:" line', floorsLine, false);
+  const headingAt = install.findIndex((l) => /^#{1,4}\s/.test(l) && /version floors/i.test(l));
+  assert.ok(headingAt >= 0, 'docs/install.md no longer has a prerequisites heading that declares version floors');
+  const prereqBullet = install.slice(headingAt + 1).find((l) => /^\s*-\s+\*\*Node/.test(l));
+  push('docs/install.md', 'prerequisites bullet under its version-floors heading', prereqBullet, false);
+
+  return slots;
+}
+
+function slotClaims(slots) {
+  return slots.flatMap((s) => claimsIn(s.text, s.marked).map((c) => ({ ...c, doc: s.doc, label: s.label })));
+}
+
+const TOOLCHAIN_DOCS = ['run-windows.ps1', 'AGENTS.md', 'docs/install.md'];
+
+test('the toolchain floor every document states is the one the manifests require', (t) => {
+  const floors = toolchainFloors();
+  const node = `${floors.node[0]}.${floors.node[1]}`;
+  const go = `${floors.go[0]}.${floors.go[1]}`;
+  t.diagnostic(`manifests: node ${node} (demanded by ${floors.driver}), go ${go}`);
+
+  const slots = toolchainSlots();
+  const claims = slotClaims(slots);
+  for (const s of slots) {
+    const mine = claims.filter((c) => c.label === s.label);
+    assert.ok(mine.length > 0, `${s.doc}: ${s.label} states no toolchain version at all - the floor was removed, not corrected`);
+    t.diagnostic(`${s.doc} / ${s.label}: ${mine.map((c) => `${c.tool} ${c.at.join('.')}`).join(', ')}`);
+  }
+
+  // POSITIVE CONTROL: every document must state BOTH floors across its slots.
+  // A document that stops naming the agent toolchain tells nobody Go exists.
+  for (const doc of TOOLCHAIN_DOCS) {
+    const tools = new Set(claims.filter((c) => c.doc === doc).map((c) => c.tool));
+    for (const required of ['node', 'go']) {
+      assert.ok(tools.has(required), `${doc} no longer states a ${required} floor (it states: ${[...tools].join(', ') || 'none'})`);
+    }
+  }
+
+  // POSITIVE CONTROL on the comparator itself: it must reject below-floor claims.
+  assert.equal(vCmp([20, 0, 0], floors.node) < 0, true, 'the comparator does not reject a Node 20 floor, so the Node assertion below cannot fail');
+  assert.equal(vCmp([1, 25, 0], floors.go) < 0, true, 'the comparator does not reject a Go 1.25 claim, so the Go assertion below cannot fail');
+
+  const stale = claims
+    .filter((c) => (c.tool === 'node' ? vCmp(c.at, floors.node) : vCmp(c.at, floors.go)) < 0)
+    .map((c) => `${c.doc} (${c.label}): "${c.text}"`);
+  assert.deepEqual(
+    stale,
+    [],
+    `${stale.length} slot(s) state a toolchain floor BELOW the manifests: ${stale.join('; ')}. An operator who follows ` +
+      `the documentation verbatim installs a runtime that cannot load the backend (undici@8.10.2 declares ` +
+      `engines.node ">=${node}" and backend/src/lib/msu-egress.ts imports it at module load) or a Go toolchain ` +
+      `that cannot build the agent (go.mod declares \`go ${go}\`).`,
   );
+});
+
+test('the toolchain-floor check REJECTS a slot aged below the manifests', (t) => {
+  // A predicate that only ever runs over the CURRENT text cannot be shown to
+  // fail. This ages every claim the extractor actually found and requires the
+  // same comparison to report the drift, so the check above is evidence about a
+  // predicate rather than a snapshot of prose that happens to be true.
+  const floors = toolchainFloors();
+  const claims = slotClaims(toolchainSlots());
+  const aged = claims.map((c) => ({
+    ...c,
+    aged: [c.at[0] - 3, c.at[1], c.at[2]],
+    floor: c.tool === 'node' ? floors.node : floors.go,
+  }));
+  const detected = aged.filter((c) => vCmp(c.aged, c.floor) < 0);
+
+  // At least one per document. NOT "every claim": a document is allowed to state
+  // a floor ABOVE the manifests (that is a conservative choice, and the check
+  // above permits it), and ageing such a claim by three majors need not land
+  // below the floor - so demanding equality would fail on a legitimate bump.
+  for (const doc of TOOLCHAIN_DOCS) {
+    assert.ok(
+      detected.some((c) => c.doc === doc),
+      `ageing every ${doc} claim by three majors produced nothing below its manifest floor, so this check ` +
+        `cannot detect drift in that document`,
+    );
+  }
+  for (const c of detected) t.diagnostic(`${c.doc} (${c.label}): "${c.text}" -> ${c.aged.join('.')} is below ${c.floor.join('.')}`);
 });
 
 // ---------------------------------------------------------------------------
