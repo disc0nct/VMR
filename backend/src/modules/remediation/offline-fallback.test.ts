@@ -79,10 +79,18 @@ function stubGlobalFetch(bytes: string) {
   const g: any = globalThis as any;
   if (!g.__offlineOrigFetch) g.__offlineOrigFetch = g.fetch;
   const b = Buffer.from(bytes);
+  // BE-026: the bundle STAGING path is a STREAM, so the stub must hand the
+  // route a real body stream. A stub that only offered `arrayBuffer` would
+  // have exercised the whole-buffering shape it is supposed to be evidence
+  // against, which is how a test ends up passing for the wrong reason.
   g.fetch = async () => ({
     ok: true,
     status: 200,
+    url: 'https://deb.debian.org/debian/pool/x/x.deb',
     headers: { get: (n: string) => (String(n).toLowerCase() === 'content-length' ? String(b.length) : null) },
+    body: new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(b)); controller.close(); },
+    }),
     arrayBuffer: async () => b,
   });
 }
