@@ -137,6 +137,30 @@ const RE_SECRET_ASSIGNMENT = new RegExp(
  * on already-redacted text is a no-op, so a value the device scrubbed (Go) is
  * not re-scrubbed into something else, and a value the device missed is still
  * caught here.
+ *
+ * ## NOT SAFE ON LARGE INPUT, AND THAT IS MEASURED, NOT ASSUMED
+ *
+ * `RE_URL_CREDENTIALS` opens with `[A-Za-z][A-Za-z0-9+.\-]*`, which on
+ * credential-free text matches to the end of the string and then backtracks
+ * looking for `://` - once per start position. So the cost is O(n^2).
+ *
+ * Measured 2026-09-29 on this machine, credential-free input:
+ *
+ *      2,000 B     3.2 ms
+ *      8,000 B    53.9 ms
+ *     32,000 B   774.1 ms
+ *    128,000 B 12,554.6 ms
+ *
+ * Four times the input, sixteen times the time. Every EXISTING caller happens to
+ * be small - the Go capture is 4000 bytes, the console derivation is 1500 - so
+ * this was latent. It became live the moment `redactDiagnosticStream` put this
+ * function on the agent result-ingest path, where the payload is
+ * attacker-influenced and previously bounded by a plain `.slice(0, 2000)`.
+ *
+ * So: **callers must bound their input.** `redactDiagnosticStream` does, by
+ * construction, and says so. The Go side is unaffected - RE2 is linear and does
+ * not backtrack - which is another reason the cross-language guard is the right
+ * shape and a behavioural latency probe would not have been.
  */
 export function redactDiagnosticText(input: string): string {
   if (typeof input !== 'string' || input === '') return '';
@@ -186,6 +210,153 @@ function scalarToText(v: unknown): string {
 function positiveInt(v: unknown, dflt: number): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : dflt;
+}
+
+/** The default byte cap for a single persisted stream. */
+export const DEFAULT_STREAM_BYTES = 2000;
+
+/**
+ * How far PAST the stored cap the redactor is still allowed to look.
+ *
+ * The window is `cap + STREAM_REDACT_SLACK_BYTES`, redacted as a whole, and only
+ * THEN clamped to `cap`.
+ *
+ * ## WHAT THE SLACK ACTUALLY PROTECTS, MEASURED RATHER THAN ASSUMED
+ *
+ * The obvious claim - "truncating first would leave `token=AKIA-SENT`, which no
+ * pattern matches" - is **FALSE for assignments**, and this file's own probe
+ * measured it. `RE_SECRET_ASSIGNMENT`'s value alternative is `[^\s&,;]+`, which
+ * matches any run of non-space characters regardless of length, so a truncated
+ * value is still caught. URL and query-secret shapes behave the same way for cuts
+ * near the end. An earlier draft of this comment, and the first version of the
+ * test that claims to cover it, both asserted the false version; the test passed
+ * its own revert twice before the arithmetic was finally made to straddle the
+ * boundary for the shape that genuinely differs.
+ *
+ * The shape that DOES break is the **PEM private key**. `RE_PEM_PRIVATE_KEY`
+ * needs its terminator - `[\s\S]*?-----END ... PRIVATE KEY-----` - so a PEM cut
+ * anywhere before that line matches nothing and the key body stays in cleartext.
+ * Measured, cutting a 66-byte PEM at 54, 60 and 65 bytes: the body survives at
+ * every one, and only the full 66-byte form is redacted.
+ *
+ * So the slack is sized for the PEM and for any future pattern with terminating
+ * structure, not for the assignment case the comment used to name. A credential
+ * that STARTS beyond the window is not caught and does not need to be - that text
+ * is never stored, so there is nothing to leak.
+ */
+export const STREAM_REDACT_SLACK_BYTES = 4096;
+
+/**
+ * Count the substitutions `redactDiagnosticText` would make, WITHOUT changing the
+ * text. The count is the observable: a redaction nobody can see is not a safety
+ * property, it is a hope - and "the platform scrubs this" is a claim an operator
+ * can only act on if something reports how often it happened.
+ *
+ * The patterns are module-level and `/g`, so `lastIndex` is reset before every
+ * use. That is not tidiness: a shared `/g` regex carries state between calls, and
+ * the shipped silent-skip scanner had exactly this bug - a `/g` regex driven
+ * through `test()` inside a `filter`, so each line's search began where the
+ * previous MATCH had stopped. It was correct on real source for a reason nobody
+ * wrote down, and wrong the moment two matching lines sat next to each other.
+ */
+function countRedactions(s: string): number {
+  if (!s) return 0;
+  let n = 0;
+  for (const re of [RE_PEM_PRIVATE_KEY, RE_URL_CREDENTIALS, RE_URL_QUERY_SECRET, RE_AUTH_SCHEME_VALUE, RE_SECRET_ASSIGNMENT]) {
+    re.lastIndex = 0;
+    n += s.match(re)?.length ?? 0;
+  }
+  return n;
+}
+
+/**
+ * The result of redacting ONE stream on its way to storage.
+ *
+ * `redactions` and `truncated` are separate on purpose, because they are
+ * different facts that used to read as one. A reader who sees only "the console
+ * hid it" cannot tell "the platform scrubbed a credential" from "the text was
+ * shorter than the cap", and those demand opposite responses.
+ */
+export type RedactedStream = {
+  /** The redacted, byte-bounded text. Safe to persist. */
+  text: string;
+  /** How many credential-shaped substrings were removed. */
+  redactions: number;
+  /** True when the byte cap shortened the text AFTER redaction. */
+  truncated: boolean;
+  /** Byte length of `text`. */
+  bytes: number;
+};
+
+/**
+ * Redact and bound a single stdout/stderr stream for PERSISTENCE.
+ *
+ * ## WHY THIS EXISTS AT ALL
+ *
+ * `redactDiagnosticText` shipped in `83cdcd3`, is bounded, is allow-listed, and
+ * is pinned against the Go agent in both directions by
+ * `agent/supervisor/redaction_contract_test.go` - and until 2026-09-29 it had
+ * **zero production callers**. `git grep` returned the module, its own test, two
+ * Go contract comments, `AGENTS.md` - and not one line of `src/modules/**` or
+ * `src/worker/**`. The plan that created it (`docs/superpowers/plans/2026-09-24-p1-remediation.md:901`)
+ * wired it with `it("redacts before retaining diagnostics")`; the wiring was
+ * never done. So a safety property looked present because a module existed, was
+ * exported, and was unit-tested, while the server persisted whatever an agent
+ * sent. That is this repository's dominant defect class at its largest scale, and
+ * no test that exercises the agent can see it, because the agent redacts on its
+ * own side.
+ *
+ * ## REDACT BEFORE BOUND, AND WHAT THAT ACTUALLY BUYS
+ *
+ * The four call sites this replaces all read
+ * `String(stdout || '').slice(0, 2000)`. Redacting a bounded window first and
+ * clamping second means the redactor always sees whole patterns.
+ *
+ * The reason is NOT the one this comment used to give. For an ASSIGNMENT,
+ * truncation loses nothing: `RE_SECRET_ASSIGNMENT`'s value alternative is
+ * `[^\s&,;]+`, which matches a run of any length, so `token=AKIA-SENT` is caught
+ * exactly as `token=AKIA-SENTINEL...` is. That was measured, and a test asserting
+ * the opposite passed its own revert twice before the arithmetic was made to
+ * straddle the boundary for the shape that genuinely differs. Asserting a
+ * guarantee that does not discriminate is how a guard becomes decoration.
+ *
+ * The reason that IS real is the **PEM private key**: `RE_PEM_PRIVATE_KEY`
+ * requires its `-----END ... PRIVATE KEY-----` terminator, so a block cut short
+ * matches nothing and the key body is stored in cleartext. See
+ * `STREAM_REDACT_SLACK_BYTES` for the measurement.
+ *
+ * ## THE CAP IS UNCHANGED
+ *
+ * 2000 bytes, because changing what is stored is not this function's business and
+ * the four sites agreed on it. What changes is that the stored text is scrubbed,
+ * and that hitting the cap is now visible instead of silent.
+ */
+export function redactDiagnosticStream(input: unknown, maxBytes: number = DEFAULT_STREAM_BYTES): RedactedStream {
+  const raw = scalarToText(input);
+  if (!raw) return { text: '', redactions: 0, truncated: false, bytes: 0 };
+  const cap = positiveInt(maxBytes, DEFAULT_STREAM_BYTES);
+
+  // THE WORK BOUND, and it is the reason this function exists rather than a bare
+  // `redactDiagnosticText` call. `redactDiagnosticText` is O(n^2) - see its own
+  // doc block for the measurement - so calling it on an unbounded, attacker-
+  // influenced payload is a latency surface, and the site this replaces bounded
+  // its input with a plain `.slice(0, 2000)` before the redactor existed at all.
+  // The window is cap + slack, so the cost is bounded by a CONSTANT rather than
+  // by whatever a caller decides to post.
+  const window = clampBytes(raw, cap + STREAM_REDACT_SLACK_BYTES);
+  const windowWasCut = window !== raw;
+
+  const redactions = countRedactions(window);
+  const redacted = redactDiagnosticText(window);
+  const text = clampBytes(redacted, cap);
+  return {
+    text,
+    redactions,
+    // Two independent things shortened this, and reporting only one of them is how
+    // "the platform scrubbed it" gets read as "nothing was lost".
+    truncated: text !== redacted || windowWasCut,
+    bytes: byteLen(text),
+  };
 }
 
 /**

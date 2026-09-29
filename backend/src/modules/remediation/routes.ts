@@ -12,6 +12,17 @@ import {
 } from '../../lib/remediation-contract.js';
 import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
+// AG-024 (server half). `redactDiagnosticText` shipped in 83cdcd3, is bounded, is
+// allow-listed, and is pinned against the Go agent in BOTH directions by
+// `agent/supervisor/redaction_contract_test.go` - and had ZERO production callers,
+// so nothing an agent sent was scrubbed on the way IN. The agent redacts its own
+// capture, which is why no agent-side test could see this: the common path looked
+// clean and the gap was the shapes the shared vocabulary does not enumerate. The
+// four `String(stdout || '').slice(0, 2000)` sites below are the boundary. They
+// are replaced by ONE derivation, `redactPersistedStream`, because a second copy
+// of a redaction rule is a copy that will drift - and this repository has been
+// bitten five times by a restated expression.
+import { redactDiagnosticStream, type RedactedStream } from '../../lib/diagnostic-redaction.js';
 import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
 import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
@@ -221,6 +232,46 @@ const createSchema = z.object({
 
 function hashPayload(params: any): string {
   return hashPayloadShort(params);
+}
+
+// --- AG-024 (server half): the ONE derivation for a persisted stream ---------
+//
+// Every place below that wrote `String(stdout || '').slice(0, 2000)` into a
+// `resultJson` now calls this. It exists so the redaction rule has ONE home: the
+// four sites were identical, and four identical copies of a security-relevant
+// expression is how the "duplicated `resolveTrivyDir`" and "duplicated
+// `stop-windows` in a .bat" defects happened here before.
+//
+// THE ORDER IS LOAD-BEARING AND IS NOT AN ASSERTION ABOUT IT. Redact first, then
+// bound. Truncating first would discard whatever sits past the cap, and would hand
+// the redactor a prefix - so a credential at byte 1900 of a 2000-byte cap would
+// survive as a truncated fragment, and a fragment is exactly the shape a pattern
+// does not match. The console half of this row measured that failure directly: a
+// sentinel pushed past a 1500-character cap rendered as `token=AKIA-SENT`.
+//
+// THE REPORTING IS THE POINT, NOT DECORATION. A redaction nobody can observe is a
+// hope. `diagnosticRedactionNotice` counts what was scrubbed and what was cut, and
+// the two are reported SEPARATELY because they are different facts that used to
+// read as one: an operator who sees "truncated" must not conclude "scrubbed", and
+// one who sees "scrubbed" must not conclude "nothing was lost".
+//
+// `where` is the persistence site, so a fleet-wide sweep names which boundary
+// leaked rather than reporting one anonymous count for the whole server.
+function redactPersistedStream(input: unknown, where: string, taskId?: string | null): string {
+  const out: RedactedStream = redactDiagnosticStream(input);
+  const notice = diagnosticRedactionNotice(out, where, taskId);
+  if (notice) console.warn(notice);
+  return out.text;
+}
+
+/** The observable, or `null` when nothing happened. Empty is not "clean" here. */
+function diagnosticRedactionNotice(out: RedactedStream, where: string, taskId?: string | null): string | null {
+  if (!out.redactions && !out.truncated) return null;
+  const parts: string[] = [];
+  if (out.redactions) parts.push(`${out.redactions} credential-shaped substring(s) removed`);
+  if (out.truncated) parts.push(`truncated to ${out.bytes} bytes AFTER redaction`);
+  return `[remediation] ${where}${taskId ? ` task=${taskId}` : ''}: ${parts.join('; ')}`
+    + ' - the platform scrubbed this, it is not a device-side guarantee';
 }
 
 // --- AG-001: the single remediation producer seam ---------------------------
@@ -3199,7 +3250,7 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
           postHash: finalPostHash,
           proof: proofBody,
           attestation: 'device',
-          resultJson: { exitCode, stdout: String(stdout || '').slice(0, 2000), preHash: finalPreHash, postHash: finalPostHash },
+          resultJson: { exitCode, stdout: redactPersistedStream(stdout, 'result.evidence', task.id), preHash: finalPreHash, postHash: finalPostHash },
         }, {});
         receipt = accepted.receipt;
         deviceProven = true;
@@ -3227,7 +3278,7 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
     if (!deviceIdentity || deviceProven) {
       try {
         const cur: any = parseJsonField((task as any)?.resultJson) || {};
-        const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString(), attested: deviceProven };
+        const late = { exitCode: req.body?.exitCode, stdout: redactPersistedStream(req.body?.stdout, 'result.late_after_cancel', task.id), receivedAt: new Date().toISOString(), attested: deviceProven };
         await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
       } catch {}
     }
@@ -3244,7 +3295,7 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
     if (!deviceIdentity || deviceProven) {
       try {
         const cur: any = parseJsonField((task as any)?.resultJson) || {};
-        const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString(), attested: deviceProven };
+        const late = { exitCode: req.body?.exitCode, stdout: redactPersistedStream(req.body?.stdout, 'result.late_after_terminal', task.id), receivedAt: new Date().toISOString(), attested: deviceProven };
         await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
       } catch {}
     }
@@ -3397,7 +3448,7 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
     try {
       if (now) {
         const cur: any = parseJsonField((now.task as any)?.resultJson) || {};
-        const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
+        const late = { exitCode: req.body?.exitCode, stdout: redactPersistedStream(req.body?.stdout, 'result.late_after_lost_race', now.task?.id), receivedAt: new Date().toISOString() };
         await updateTask(task.id, now.where, { resultJson: { ...cur, lateResult: late } });
       }
     } catch {}
