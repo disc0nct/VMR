@@ -4791,9 +4791,9 @@ async function offlinePkgBaseDir(): Promise<string> {
  * (`PACKAGE_NOT_MIRRORED`) at the moment it tries to install.
  *
  * This is the half of that race the remediation module can close by itself: a
- * task may only be created for a bundle this server can still serve. The
- * durable reservation that would close the remaining window belongs to
- * `worker/offline-bundle-gc.ts`, which is not this lane's file.
+ * task may only be created for a bundle this server can still serve. The OTHER
+ * half - the durable reservation - is `reserveResolvedOfflineBundle` below, which
+ * makes the RESOLVE create the task instead of leaving the window to the operator.
  */
 export async function mirroredBundleOnDisk(sha256: unknown): Promise<{ present: boolean; sizeBytes?: number; file?: string }> {
   const sha = String(sha256 || '').trim().toLowerCase();
@@ -4813,6 +4813,224 @@ export async function mirroredBundleOnDisk(sha256: unknown): Promise<{ present: 
   } catch {
     return { present: false };
   }
+}
+
+/**
+ * WK-012: THE RESOLVE CREATES THE TASK, so the sha is named by a row from the
+ * moment the operator receives the params.
+ *
+ * THE WINDOW THIS CLOSES. `worker/offline-bundle-gc.ts` builds its reference set
+ * from TASKS (`referencedBundleShas`), so an operator who has resolved a bundle
+ * and has not yet pressed a button is indistinguishable from one who never will:
+ *
+ *   resolver returns params and creates no task -> operator think-time (UNBOUNDED)
+ *   -> POST /remediations creates the task
+ *
+ * BOTH decision records agree the OUTPUT is what decides this.
+ * `docs/decisions/2026-09-29-wk008-auto-remediate-claim-release-point.md` states
+ * the discriminator - a claim closes a row when the operation's own output has its
+ * creation instant INSIDE the claimed window - and records that `WK-012`'s output
+ * was a bundle DIRECTORY, which is not something a row can hold.
+ * `docs/decisions/2026-09-29-wk012-no-output-inside-the-window.md` narrows that to
+ * a mismatch of MEDIA: the claim is read from a DATABASE ROW and the resolver's
+ * output was on the FILESYSTEM, so "the output exists" and "the claim holds" were
+ * two different facts about two different stores. Making the resolver write a
+ * `RemediationTask` puts the output back in the store the claim is read from, which
+ * flips the answer to YES and needs no migration. This is the operator's decision;
+ * this is its implementation.
+ *
+ * --------------------------------------------------------------------------------
+ * Q1. WHAT STATE THE TASK IS CREATED IN, AND WHY IT IS ONE THE SWEEPER READS.
+ *
+ * `pending_approval`. It is a member of `OPEN_TASK_STATUSES`
+ * (`lib/remediation-contract.ts`, re-exported by `lib/remediation-dedupe.ts`),
+ * which is the same set `offline-bundle-gc.ts` reads through
+ * `NON_TERMINAL_OFFLINE_TASK_STATUSES`. A task in a state the reference set does
+ * not read protects NOTHING, and that is this row's own failure mode one level
+ * down - so the state is chosen against the sweeper's predicate, not against what
+ * reads prettiest in a queue. It is also exactly what `POST /remediations`
+ * produces today, so the approval gate is unchanged: the task exists before a human
+ * approves it in both shapes. `scheduled`/`dispatched` would be resolvable by an
+ * accidental approve, which is a worse outcome than the race this closes.
+ *
+ * --------------------------------------------------------------------------------
+ * Q2. WHAT HAPPENS WHEN THE OPERATOR DECLINES, AND WHY THE COST IS VISIBLE.
+ *
+ * The decided cost is "an operator who resolves to look and then declines leaves a
+ * task to cancel". That is only honest if the task can be FOUND and can be CLOSED,
+ * so all three halves are wired:
+ *
+ *   reported  - the resolve response carries `reservation` (id, status, `reused`, and
+ *               the exact door to decline through). A field on a response, not a
+ *               sentence in a log line nobody reads.
+ *   audited   - `remediation.created` for the task, and `remediation.fallback_resolved`
+ *               naming `reservationTaskId`, so the queue and the trail agree about
+ *               what now exists.
+ *   releasable- `POST /api/v1/remediations/:id/reject` accepts `pending_approval` and
+ *               writes `rejected` (`rejectTaskById`), and `rejected` is in NEITHER
+ *               open set - so declining RELEASES the bundle for the next sweep
+ *               instead of pinning it forever. There is deliberately NO delete door
+ *               named in the response: `deleteTaskById` is reachable only through the
+ *               bulk route, so naming it would be pointing an operator at a door
+ *               that is not on the wall.
+ *
+ * A reservation nobody can observe is not a safety property, and a reservation
+ * nobody can release is a leak. The task's own lifecycle answers both, which is
+ * also why no lease and no releaser is needed anywhere.
+ *
+ * --------------------------------------------------------------------------------
+ * Q3. WHY AN EXISTING TASK IS RE-USED, AND WHY THE PREDICATE IS NOT A SECOND LIST.
+ *
+ * Re-use is decided by `(deviceId, action=offline_pkg_install, sha256, OPEN_TASK_STATUSES)`,
+ * read INSIDE the transaction that would otherwise create it - so a second resolve,
+ * or a resolve after the operator already queued the task by hand, mints nothing and
+ * reports the task that is already holding the bytes.
+ *
+ * The status vocabulary is `OPEN_TASK_STATUSES` IMPORTED from
+ * `lib/remediation-dedupe.ts`, never restated. A restated list is the defect this
+ * repository has shipped repeatedly: the sweeper would then read a set this writer
+ * does not write into, and the reservation would hold nothing.
+ *
+ * The predicate is deliberately NOT the finding-scoped one, and `createTaskGuarded`
+ * is called with a null finding id on purpose. A reservation is a statement about
+ * BYTES, not a remediation of a finding: `duplicateTaskRefusal` refuses a closed or
+ * verified finding, and refuses a finding that has ANY open task - including a
+ * `pkg_update` that names no sha at all. Either refusal would leave the bundle
+ * unpinned, which is the defect rather than a fix for it, and reporting the refused
+ * task as "the reservation" would name a task that does not hold these bytes.
+ * `createTaskGuarded` still earns its place: it is the ONE wrapper for "check and
+ * insert in a single transaction", and its discriminated union is what makes "did I
+ * create one, or did I re-use one" un-mis-answerable at the type level.
+ *
+ * `taskIndexFields` stamps `targetCve`/`targetPkg` exactly as `POST /remediations`
+ * does, so the denormalization invariant holds at this writer too.
+ */
+export type OfflineBundleReservation = {
+  /** The task naming these bytes, or null in demo mode - see the demo note below. */
+  task: any | null;
+  taskId: string | null;
+  status: string | null;
+  /** True when an OPEN task already named this sha, so nothing new was minted. */
+  reused: boolean;
+  /** The doors this task can be declined through, named exactly. */
+  decline: string | null;
+};
+
+/**
+ * The one derivation of "is some OPEN offline task already holding these bytes?".
+ *
+ * `paramsJson` is a `String` on sqlite and native `Json` on postgres, so the sha is
+ * compared in JS on rows the (indexed) device/action/status filter already narrowed.
+ * There is deliberately NO `take`: a capped read that silently drops the row holding
+ * the reference is the exact truncation defect `referencedBundleShas` was rewritten
+ * to remove, and a duplicate reservation is cheaper than an unpinned bundle.
+ */
+async function findOpenBundleReservation(db: any, deviceId: string, sha: string): Promise<{ id: string; status: string } | null> {
+  const rows: any[] = await db.remediationTask.findMany({
+    where: { deviceId, action: 'offline_pkg_install', status: { in: [...OPEN_TASK_STATUSES] } },
+    select: { id: true, status: true, paramsJson: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  for (const r of rows) {
+    let p: any = null;
+    try { p = typeof (r as any).paramsJson === 'string' ? JSON.parse((r as any).paramsJson) : (r as any).paramsJson; } catch { p = null; }
+    if (String(p?.sha256 || '').trim().toLowerCase() === sha) {
+      return { id: String((r as any).id), status: String((r as any).status || '') };
+    }
+  }
+  return null;
+}
+
+/**
+ * Create (or re-use) the `offline_pkg_install` task that pins `sha` for this device.
+ *
+ * DEMO MODE CREATES NOTHING, deliberately. With no `DATABASE_URL` there is no
+ * database for `referencedBundleShas()` to read, and it answers `null` for an
+ * unavailable one, so the sweeper deletes nothing and there is no race to protect.
+ * An in-memory "reservation" here would be a claim nothing can see, and the response
+ * says so with `taskId: null` rather than implying a task exists.
+ */
+export async function reserveResolvedOfflineBundle(input: {
+  sourceTask: any;
+  params: any;
+}): Promise<OfflineBundleReservation> {
+  const source = input.sourceTask as any;
+  const deviceId = String(source?.deviceId || '');
+  const tenantId = String(source?.tenantId || '') || 't_default';
+  const sha = String((input.params as any)?.sha256 || '').trim().toLowerCase();
+  const findingId = String(source?.findingId ?? '').trim() || null;
+  const none: OfflineBundleReservation = { task: null, taskId: null, status: null, reused: false, decline: null };
+
+  // An un-shapeable sha cannot be pinned by name, so there is nothing honest to
+  // create. The route has already refused such params (`offlineBundleParamsError`
+  // requires 64 hex), so this is a guard, not a new refusal.
+  if (!OFFLINE_PKG_SHA_RE.test(sha)) return none;
+
+  const isSqlite = isSqliteUrl();
+  const params = input.params;
+  let payloadHash = hashPayload(params);
+  let signature = signCommand(payloadHash);
+
+  const out = await withDbWrite(async () => {
+    // `null` finding id: see Q3 above. The check-and-insert transaction is what
+    // this call is here for, and the reuse decision is made inside it.
+    const outcome = await createTaskGuarded(prisma, null, async (tx: any) => {
+      const existing = await findOpenBundleReservation(tx, deviceId, sha);
+      if (existing) return { reused: true as const, row: existing };
+      const row: any = await tx.remediationTask.create({
+        data: {
+          tenantId,
+          deviceId,
+          findingId,
+          action: 'offline_pkg_install',
+          paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+          ...taskIndexFields(params),
+          payloadHash,
+          signature,
+          status: 'pending_approval',
+          dryRun: false,
+        } as any,
+      });
+      return { reused: false as const, row };
+    });
+    if ('refusal' in outcome) return { reserved: null, reused: false };
+    const { reused, row } = outcome.created as { reused: boolean; row: any };
+    // Re-read the committed row ONCE and use it for both the envelope and the
+    // response, so the signed envelope and the serialized task are the same row
+    // rather than two reads that can disagree under a concurrent transition.
+    let fresh: any = row;
+    try { fresh = (await prisma.remediationTask.findUnique({ where: { id: String(row.id) } })) ?? row; } catch { fresh = row; }
+    if (!reused) {
+      // AG-001, the same contract the create route uses: the queued intent is
+      // signed at create time and re-signed with a reserved nonce at dispatch. A
+      // failed re-sign must not lose the row that is now holding the bytes, so it
+      // is warned rather than thrown.
+      try {
+        const envelope = await issueTaskCommand({ task: fresh, params, persistence: 'delivery', recordAttempt: false });
+        await stampTaskSignature(String(fresh.id), envelope);
+        payloadHash = envelope.payloadHash;
+        signature = envelope.signature;
+      } catch (e) {
+        warn('fallback-resolve reservation envelope', e, 200);
+      }
+    }
+    const mapped = serializeTask(fresh);
+    if (!reused) dispatch('remediation.created', { task: mapped });
+    return { reserved: mapped, reused };
+  }, () => ({ reserved: null, reused: false }));
+
+  const reserved: any = out?.reserved ?? null;
+  if (!reserved || !reserved.id) {
+    return { task: null, taskId: null, status: null, reused: false, decline: null };
+  }
+  const id = String(reserved.id);
+  return {
+    task: reserved,
+    taskId: id,
+    status: String(reserved.status || 'pending_approval'),
+    reused: !!out.reused,
+    decline: `POST /api/v1/remediations/${id}/reject (reason >= 5 chars) - moves it to rejected, which releases this bundle for the next sweep`,
+  };
 }
 
 // A failed task qualifies for fallback only when its result proves a
@@ -4935,8 +5153,15 @@ async function checkOfflinePkgDownloadAuth(req: any, res: any): Promise<{ ok: tr
 
 // POST /remediations/:id/fallback-resolve — Operator+: pin a failed
 // locate/version task's package into a content-addressed bundle and return
-// offline_pkg_install params. Creates NO task (the operator dispatches the
-// returned params as a fresh task after review).
+// offline_pkg_install params.
+//
+// WK-012: it CREATES the task, in `pending_approval`, and reports it as
+// `reservation` / `reservationTaskId`. It used to create NO task and return
+// params for an operator to press a button for, which left the sha named by
+// nothing while the operator thought - unbounded - and the GC's reference set
+// is built from tasks, so the bytes could be collected in that gap. The task IS
+// the reservation. See `reserveResolvedOfflineBundle` for the state, the decline
+// path and the re-use rule.
 remediationRouter.post('/:id/fallback-resolve', asyncHandler(async (req: any, res) => {
   const user = (req as any).user;
   if (!user) {
@@ -5122,8 +5347,49 @@ remediationRouter.post('/:id/fallback-resolve', asyncHandler(async (req: any, re
   }
   const bundleUrl = `${resolveServerUrl(req).replace(/\/$/, '')}/api/v1/agent/offline-pkg/${sha}`;
   const agentParams = { pkg, kind: resolved.kind, sha256: sha, url: bundleUrl, targetVersion };
-  await audit('remediation.fallback_resolved', task.id, { url: bundleUrl, sha, origin: resolved.origin, pkg, targetVersion, kind: resolved.kind, deviceId: task.deviceId });
-  return res.json({ taskId: task.id, params: agentParams, bundle: { sha256: sha, size: resolved.size, origin: resolved.origin, url: bundleUrl, upstreamUrl: resolved.url } });
+  // WK-012: the RESERVE. Until this call the sha was named by nothing anywhere, and
+  // `worker/offline-bundle-gc.ts` reads its reference set from tasks, so the bytes
+  // could be collected during exactly the unbounded think-time between this response
+  // and the operator's `POST /remediations`. Creating the task HERE makes the row the
+  // reservation: no lease, no releaser, no duration, and no migration. See
+  // `reserveResolvedOfflineBundle` for the three questions it answers.
+  //
+  // It THROWS rather than degrading: a resolve that cannot record a reservation must
+  // not answer 200 with params and an implied safety property it does not have.
+  // `withDbWrite` turns a failing primary into a retryable 503 DB_UNAVAILABLE, and a
+  // demo-mode resolve (no DATABASE_URL, so no sweeper can delete anything) reports
+  // `taskId: null` explicitly rather than pretending.
+  const reservation = await reserveResolvedOfflineBundle({ sourceTask: task, params: agentParams });
+  await audit('remediation.fallback_resolved', task.id, {
+    url: bundleUrl, sha, origin: resolved.origin, pkg, targetVersion, kind: resolved.kind, deviceId: task.deviceId,
+    // The two facts a reader of the trail needs and which used to be unfalsifiable:
+    // WHICH task now holds these bytes, and whether this call created it or re-used
+    // one that already did.
+    reservationTaskId: reservation.taskId,
+    reservationReused: reservation.reused,
+  });
+  return res.json({
+    taskId: task.id,
+    params: agentParams,
+    bundle: { sha256: sha, size: resolved.size, origin: resolved.origin, url: bundleUrl, upstreamUrl: resolved.url },
+    // WK-012: the DECIDED COST, made visible. `reservationTaskId` is the task that
+    // pins these bytes; `reused` says whether this call minted it; `decline` names
+    // the exact door for an operator who resolves to look and then decides against
+    // it. Without this the cost is a task nobody knows about, which sits in the
+    // queue forever and pins a bundle forever.
+    reservationTaskId: reservation.taskId,
+    reservation: {
+      taskId: reservation.taskId,
+      status: reservation.status,
+      action: 'offline_pkg_install',
+      deviceId: task.deviceId,
+      reused: reservation.reused,
+      decline: reservation.decline,
+      note: reservation.taskId
+        ? 'This task pins the bundle against worker/offline-bundle-gc until it reaches a terminal state. Approve it to install, or decline it through `decline` to release the bundle.'
+        : 'No task was created (no DATABASE_URL), so there is no sweeper reading a reference set and nothing to pin.',
+    },
+  });
 }));
 
 // GET /api/v1/agent/offline-pkg/:sha256 — stream a pinned bundle (mounted in

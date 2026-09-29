@@ -170,7 +170,7 @@ describe('POST /remediations/:id/fallback-resolve auth + guards', () => {
 });
 
 describe('fallback-resolve happy path + bundle delivery (stubbed fetch)', () => {
-  it('pins bytes content-addressed, returns offline_pkg_install params, serves via device identity; creates NO task', async () => {
+  it('pins bytes content-addressed, returns offline_pkg_install params, serves via device identity; and CREATES the reservation task', async () => {
         await requireDb('offline-fallback');
     const tag = uid();
     const { tenant, dev, fp } = await mkDevice('Ubuntu', '22.04', 'x64', tag);
@@ -190,8 +190,17 @@ describe('fallback-resolve happy path + bundle delivery (stubbed fetch)', () => 
       expect(String(r.body.params.url)).toContain(r.body.params.sha256);
       expect(r.body.bundle.origin).toBeTruthy();
       sha = String(r.body.params.sha256);
+      // WK-012, wave 8. This assertion used to be `expect(after).toBe(before)` and
+      // the case title said "creates NO task" - it PINNED the window the row is
+      // about, because a resolve that created nothing left the sha named by no row
+      // for as long as the operator thought, and the GC's reference set is built
+      // from tasks. The resolver now creates the `offline_pkg_install` task itself,
+      // so the row IS the reservation. The behavioural proof - the real sweeper
+      // keeping the bytes this resolve pinned - is
+      // src/modules/remediation/wk-012-resolve-reservation.test.ts.
       const after = await prisma.remediationTask.count({ where: { deviceId: dev.id } });
-      expect(after).toBe(before);
+      expect(after, 'the resolve created no task, so these bytes are named by nothing while the operator thinks').toBe(before + 1);
+      expect(r.body.reservationTaskId, 'the resolve did not report the task it created').toBeTruthy();
 
       const row: any = await prisma.auditEvent.findFirst({ where: { action: 'remediation.fallback_resolved', targetId: task.id }, orderBy: [{ createdAt: 'desc' }] });
       expect(row).toBeTruthy();
