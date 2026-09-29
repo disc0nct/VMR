@@ -67,7 +67,7 @@ import {
  * 134 is where the merged tree stood, and it was ALREADY the detector's own
  * output rather than an arithmetic adjustment.
  *
- * 47 NOW, and the arithmetic is stated because the count is the one number here a
+ * 43 NOW, and the arithmetic is stated because the count is the one number here a
  * reader is entitled to trust. It was measured per file, old against new, by
  * running the SAME detector over `git show HEAD:<file>` and over the working copy
  * - not by subtracting the number of lines this pass edited:
@@ -75,8 +75,28 @@ import {
  *   134  the detector's output over the whole tree at HEAD
  *  - 83  real guards migrated to requireDb(), across 15 whole files (listed below)
  *   - 4  a later wave, all of them `it(...)` bodies in one file (listed below)
+ *   - 4  a further wave, three files, and TWO OF THE SIX SITES DECLINED (below)
  *  ----
- *    47  the detector's own output on the tree now, and the number below
+ *    43  the detector's own output on the tree now, and the number below
+ *
+ * 43 minus 4 reconciles to 39, and 39 is what no wave has examined.
+ *
+ * **THE SIXTH SITE OF THE LAST WAVE WAS NOT A TEST BODY AND NOT A HOOK, AND IT IS THE
+ * ONE WORTH READING.** It sat in a `setup()` fixture builder that RETURNED FALSE, and two test bodies
+ * consumed that with an early return — so it was a silent skip the detector does not even COUNT, because
+ * the guard it was counting was not the thing skipping the test. Migrating the counted guard would have
+ * lowered the ratchet by one and left a test that reported success having asserted nothing. `setup()` now
+ * calls `requireDb()` first and returns void, and the two now-dead early returns were DELETED rather than
+ * migrated. **A fixture that returns a skip signal is a skip site that lives outside the ratchet's
+ * vocabulary, and the ratchet cannot see it however carefully it is tuned.**
+ *
+ * **TWO OF THOSE SIX WERE DECLINED, ON THE CLASSIFICATION AND NOT ON EFFORT.**
+ * `modules/remediation/pagination.test.ts` is an `afterAll` teardown, and one site in
+ * `modules/scan/pagination.test.ts` sits inside a `cleanup()` helper called from two `finally` blocks and
+ * from `afterAll`. A hook that returns early does not skip a test — it only declines to build fixtures —
+ * so migrating either would have lowered the number by two, changed nothing, and could only have made a
+ * teardown throw. **That is the third independent time a lane has declined to migrate a hook on exactly
+ * this reasoning, and the ratchet's own header already records the first instance as declined.**
  *
  * That per-file measurement earned its place twice. It is what PROVED the total,
  * because 83 and not "however many I touched" is the number that reconciles. And
@@ -144,7 +164,7 @@ import {
  * fails loudly already. Migrating them would have lowered nothing and could only
  * have made a teardown throw.
  *
- * The other 43 are sites no wave has examined, because they were not in the plan
+ * The other 39 are sites no wave has examined, because they were not in the plan
  * it measured; they sit one or two at a time across 35-odd files. The honest
  * statement about them is that they are UNEXAMINED, not that they are acceptable.
  *
