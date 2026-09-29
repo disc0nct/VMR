@@ -102,7 +102,11 @@ intelRouter.post('/import', upload.fields([{ name: 'bundle', maxCount: 1 }, { na
     const result = await ingestBundle(bundleBytes, bundleFile.originalname, sig, scope);
     lastImportMarker = result.lastImport;
     const status = { lastImport: result.lastImport, cveCount: result.cveCount, kevCount: result.kevCount, sources: INTEL_SOURCES };
-    res.json({ ok: true, imported: bundleFile.originalname, size: bundleFile.size, upserted: result.upserted, skipped: result.skipped, recomputed: result.recomputed, verified: result.verified, status, message: `Bundle ingested ${result.upserted} vulns, ${result.recomputed} findings recomputed, verified=${result.verified}` });
+    // BE-058: the response carries the NAMED state, not only the boolean, so a
+    // caller can tell "signed and checked" from "imported through the dev
+    // opt-in with nothing verified" without parsing the English message. The
+    // boolean is `verified`, and the message says which of the two it is.
+    res.json({ ok: true, imported: bundleFile.originalname, size: bundleFile.size, upserted: result.upserted, skipped: result.skipped, recomputed: result.recomputed, verified: result.verified, verifiedReason: result.verifiedReason, status, message: `Bundle ingested ${result.upserted} vulns, ${result.recomputed} findings recomputed, signature=${result.verifiedReason}` });
   } catch (e: any) {
     const status = e.status || 500;
     // P1 Task 8: carry the stable code so the console maps the answer by code
