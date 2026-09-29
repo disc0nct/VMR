@@ -1842,8 +1842,25 @@ test('the findings ledger summary is derived from its per-row Status column', ()
 // open-P1 list were all derived from that. This is the campaign's own dominant
 // defect class living inside the gate written to catch it: a verdict read off a
 // substring that does not mean what it appears to mean. A partial is not a fix, so
-// "partially fixed" must read as OPEN.
-const CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/;
+// ONE definition of "this row claims to be fixed", shared by every check that
+// needs it. It used to exist as two independent literals, which is how the two
+// halves of this gate came to disagree about the same row in the same run.
+//
+// THE LOOKBEHIND IS CASE-INSENSITIVE, and that is a correction rather than
+// belt-and-braces. It had no `i` flag, so a row whose prose contains the
+// capitalised "NOT fixed by that lane" - a perfectly ordinary way to write
+// "measured, and deliberately left alone" - matched `fixed` and was counted
+// FIXED while its own first word read `**open**`. Measured on the tree as it
+// stood: exactly one row, `WK-038`, and this predicate reclassifies NOTHING
+// ELSE, so the flag is a true correction and not a number-moving edit.
+//
+// THE SHAPE IS THE CAMPAIGN'S OWN DEFECT: a verdict read off a substring that
+// does not mean what it appears to mean, inside the gate written to catch
+// precisely that. A capital letter is not a status, and a gate that cannot
+// tell the difference is one reword away from being wrong about a row nobody
+// edited.
+const SHARED_CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/i;
+const CLAIMS_FIXED = SHARED_CLAIMS_FIXED;
 
   const fixed = rows.filter((r) => CLAIMS_FIXED.test(r.status)).length;
   const open = rows.length - fixed;
@@ -1933,7 +1950,14 @@ const CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/;
     // POSITIVE CONTROL, for the same reason as everywhere else in this file: an
     // extraction that matched nothing would make both assertions below vacuously true.
     assert.ok(rows.length >= 100, `only ${rows.length} rows parsed - this check proved nothing`);
-    const CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/;
+    // Case-insensitive, and SHARED rather than restated: this predicate was a
+    // second literal copy of the one check 13 declares, and when check 13's copy
+    // was corrected to read "NOT fixed" as open this one was not, so the two
+    // halves of the same gate disagreed about the same row on the same run -
+    // check 13 counting it open while this check counted it fixed. A restated
+    // regex is two answers to one question, and the campaign has been bitten by
+    // a restated expression four times for exactly this reason.
+    const CLAIMS_FIXED = SHARED_CLAIMS_FIXED;
     const isOpen = (r) => !CLAIMS_FIXED.test(r.status.trim());
 
     // ---- the Remediation Queues table, anchored on its OWN header text ----
