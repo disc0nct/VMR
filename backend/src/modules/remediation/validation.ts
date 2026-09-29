@@ -26,6 +26,57 @@ export type RollbackTaskParams = {
   derivable: boolean;
   /** Why `derivable` is false, or which observed reading supplied the target. */
   baseline: BaselineVerdict;
+  /**
+   * AG-017: WHICH compensating operation this is, typed rather than implied.
+   *
+   * Before this existed a rollback was `action: <the original>` plus an ad-hoc
+   * `rollback: true` / `restore: true` / `delete: true` flag, and nothing in
+   * the system could answer "does this action family have a supported inverse?"
+   * without running the thing. The vocabulary below is closed and is the only
+   * place a family is declared invertible, so a family that is not in it is
+   * refused with a NAMED reason instead of being handed its own inputs back
+   * with a flag on them.
+   */
+  compensation: Compensation;
+};
+
+/**
+ * AG-017: the closed vocabulary of compensating operations.
+ *
+ * A rollback is not "the same action with `rollback: true`". Each member is a
+ * DISTINCT operation with its own executor on the agent and its own
+ * preconditions, and a family either has one or it does not. `none` is not a
+ * member an operator can act on - it is the typed statement "this family has no
+ * automated inverse", which is a different fact from "we hold no baseline for
+ * this one" and has to be diagnosable as such.
+ */
+export type CompensatingKind =
+  | 'uninstall-kb'
+  | 'downgrade-package'
+  | 'downgrade-pip'
+  | 'downgrade-npm'
+  | 'remove-software'
+  | 're-enable-service'
+  | 'delete-firewall-rule'
+  | 'none';
+
+export type Compensation = {
+  kind: CompensatingKind;
+  /**
+   * `false` when the family has no supported inverse AT ALL. That is a property
+   * of the ACTION, not of the state this server happens to hold, so it is
+   * computed from the vocabulary and never from a snapshot.
+   */
+  supported: boolean;
+  /**
+   * Always populated, so a refusal names its cause. `typed-inverse` is the only
+   * value that means "this family can be compensated".
+   */
+  reason:
+    | 'typed-inverse'
+    | 'no-typed-inverse'
+    | 'no-baseline'
+    | 'baseline-not-invertible';
 };
 
 /**
@@ -61,6 +112,36 @@ export type BaselineVerdict = {
     | 'preState-equals-target'
     | 'observed-equals-target'
     | 'not-versioned';
+}
+
+/**
+ * AG-017: the ONE place an action family is declared invertible.
+ *
+ * `system_reboot` and `snapshot_create` are deliberately absent and are also
+ * refused earlier, by name, in the rollback route. Everything not listed here -
+ * `registry_set`, `config_hardening`, `script_run_sandboxed`, `wua_update`,
+ * `self_update`, `run_scan`, `precheck`, `postcheck`, `uninstall_agent` - has no
+ * inverse this platform can execute, and asking for one now produces a refusal
+ * that says so, instead of a task that re-runs the original operation with a
+ * flag on it.
+ */
+export const COMPENSATING_FAMILY: Readonly<Record<string, CompensatingKind>> = Object.freeze({
+  patch_install: 'uninstall-kb',
+  pkg_update: 'downgrade-package',
+  pip_update: 'downgrade-pip',
+  npm_update: 'downgrade-npm',
+  software_remove: 'remove-software',
+  offline_pkg_install: 'remove-software',
+  service_disable: 're-enable-service',
+  firewall_rule: 'delete-firewall-rule',
+});
+
+/** The typed compensation for an action family, or an explicit refusal. */
+export function compensatingOperationFor(action: string): Compensation {
+  const kind = COMPENSATING_FAMILY[String(action)] || 'none';
+  return kind === 'none'
+    ? { kind, supported: false, reason: 'no-typed-inverse' }
+    : { kind, supported: true, reason: 'typed-inverse' };
 }
 
 /** The requested target of the ORIGINAL task, which must never be the inverse's. */
@@ -105,6 +186,7 @@ export function resolveRollbackBaseline(preState: any, params: any): BaselineVer
 
 /** The result of a version-inverse with no baseline: an honest refusal shape. */
 function noBaseline(params: any, action: string, verdict: BaselineVerdict): RollbackTaskParams {
+  const op = compensatingOperationFor(action);
   return {
     action,
     params: { ...(params?.pkg ? { pkg: params.pkg } : params?.name ? { name: params.name } : {}), rollback: true },
@@ -112,6 +194,10 @@ function noBaseline(params: any, action: string, verdict: BaselineVerdict): Roll
     description: `no observed pre-execution version for ${params?.pkg || params?.name || 'the target'} - refusing to derive an inverse from the requested inputs`,
     derivable: false,
     baseline: verdict,
+    // The family CAN be compensated; this particular task cannot, because the
+    // state needed to do it was never observed. Those are different answers
+    // and an operator asking "can this ever be undone?" deserves the first one.
+    compensation: { kind: op.kind, supported: op.supported, reason: 'no-baseline' },
   };
 }
 
@@ -139,6 +225,7 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `wusa uninstall ${kb}`,
       derivable: true,
       baseline: { version: '', source: 'not-versioned' },
+      compensation: { kind: 'uninstall-kb', supported: true, reason: 'typed-inverse' },
     };
   }
 
@@ -163,6 +250,7 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `downgrade ${pkg} to ${targetVersion}`,
       derivable: true,
       baseline: verdict,
+      compensation: { kind: 'downgrade-package', supported: true, reason: 'typed-inverse' },
     };
   }
 
@@ -180,6 +268,7 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `delete firewall rule on port ${port}`,
       derivable: true,
       baseline: { version: '', source: 'not-versioned' },
+      compensation: { kind: 'delete-firewall-rule', supported: true, reason: 'typed-inverse' },
     };
   }
 
@@ -195,6 +284,7 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `re-enable service ${svc}`,
       derivable: true,
       baseline: { version: '', source: 'not-versioned' },
+      compensation: { kind: 're-enable-service', supported: true, reason: 'typed-inverse' },
     };
   }
 
@@ -208,6 +298,7 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `snap revert ${pkg}`,
       derivable: true,
       baseline: { version: '', source: 'not-versioned' },
+      compensation: { kind: 'remove-software', supported: true, reason: 'typed-inverse' },
     };
   }
 
@@ -223,6 +314,7 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `downgrade ${pkg} to ${verdict.version}`,
       derivable: true,
       baseline: verdict,
+      compensation: { kind: 'downgrade-pip', supported: true, reason: 'typed-inverse' },
     };
   }
 
@@ -238,6 +330,7 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `downgrade ${pkg} to ${verdict.version}`,
       derivable: true,
       baseline: verdict,
+      compensation: { kind: 'downgrade-npm', supported: true, reason: 'typed-inverse' },
     };
   }
 
@@ -255,16 +348,52 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       description: `remove offline-installed ${pkg}`,
       derivable: true,
       baseline: { version: '', source: 'not-versioned' },
+      compensation: { kind: 'remove-software', supported: true, reason: 'typed-inverse' },
     };
   }
 
-  // Generic rollback for other actions: restore preState. AG-017: this branch
-  // used to fire on ANY action whose snapshot was non-empty, which for a
-  // pre-AG-018 row means the task's own params - so the "compensating action"
-  // was the original action re-run with a rollback flag, and for
-  // patch_install/pkg_update it re-ran the INSTALL. There is nothing here to
-  // invert without an observed state, so it is now an explicit refusal and the
-  // caller parks the task rather than claiming a compensation.
+  // AG-017: A FAMILY WITH NO INVERSE IS A TYPED REFUSAL, NOT A FLAGGED RE-RUN.
+  //
+  // This used to be a "generic rollback" that fired on ANY action whose
+  // snapshot was non-empty and answered with `{ ...preState, rollback: true,
+  // restore: true }` - the original action, re-run, carrying a flag that says
+  // it is a compensation. It is what the row means by "an ordinary action plus
+  // ad-hoc flags", and it is a no-op dressed as an undo: `registry_set` with the
+  // same key and value, `config_hardening` with the same rules, both reported
+  // as `remediation.rollback_dispatched`. Note the old `derivable` was
+  // `!!preState.observed`, and `observed` is a TRUTHY OBJECT even when the
+  // server recorded `source: 'none'` - so this branch claimed derivability for
+  // every dispatched task whose snapshot existed.
+  //
+  // There is no honest inverse to emit for these families: a registry value
+  // that was overwritten has no recorded predecessor unless the agent captured
+  // one, and a configuration change is not the input to any other operation.
+  // So the answer is a refusal that NAMES the family, and the caller parks the
+  // task. The snapshot is still returned for the operator's own recovery - it
+  // is simply not published as a task this platform will run.
+  const op = compensatingOperationFor(action);
+  if (!op.supported) {
+    const verdict = resolveRollbackBaseline(preState, params);
+    return {
+      action,
+      // The retained snapshot, and NOTHING ELSE. There is no inverse task, so
+      // there are no inverse params: no `rollback: true` and no
+      // `restore: true`, because a flag that says "this is a compensation" on
+      // an object that compensates nothing is exactly the defect. The snapshot
+      // is here for the operator's own recovery, and the route never publishes
+      // it as work.
+      params: { ...preState },
+      command: undefined,
+      description: `no compensating operation is defined for "${action}" - this platform will not publish the original action re-run with a rollback flag as a compensation. The pre-execution snapshot is retained for manual recovery.`,
+      derivable: false,
+      baseline: verdict,
+      compensation: op,
+    };
+  }
+
+  // A snap-flagged variant of an otherwise typed family (the snap branch above
+  // does not fire for e.g. a `pkg_update` whose preState carried `snap`), which
+  // IS invertible, so it is honoured.
   if (preState && Object.keys(preState).length) {
     const verdict = resolveRollbackBaseline(preState, params);
     return {
@@ -275,16 +404,20 @@ export function buildRollbackParams(task: TaskLike): RollbackTaskParams {
       // A snapshot that is a restatement of the request is not a baseline.
       derivable: !!preState.observed || verdict.source === 'legacy-preState',
       baseline: verdict,
+      compensation: { kind: op.kind, supported: true, reason: verdict.version ? 'typed-inverse' : 'baseline-not-invertible' },
     };
   }
 
   return {
     action,
     params: { ...params, rollback: true },
-    command: `rollback ${action}`,
-    description: `generic rollback ${action}`,
+    command: undefined,
+    description: op.supported
+      ? `no pre-execution snapshot for ${action} - there is nothing to compensate from`
+      : `no compensating operation is defined for "${action}"`,
     derivable: false,
     baseline: { version: '', source: 'no-baseline' },
+    compensation: op.supported ? { kind: op.kind, supported: true, reason: 'no-baseline' } : op,
   };
 }
 

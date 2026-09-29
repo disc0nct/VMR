@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeAll, afterEach, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { isSqliteUrl } from '../../lib/db.js';
@@ -44,6 +47,17 @@ beforeAll(() => {
   process.env.SERVER_URL = BUNDLE_ORIGIN;
 });
 const shaFor = (ch: string) => ch.repeat(64);
+// WK-012: `POST /remediations` now verifies the pinned bytes are still in the
+// content-addressed store, so a fixture that asserts a 201 has to actually stage
+// them. `offlinePkgBaseDir()` is derived from `import.meta.url`, never cwd.
+const bundleBaseDir = (): string => path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'data', 'offline-pkg');
+const stageBundle = (sha: string, body = 'offline-review-fixes fixture bytes'): string => {
+  const dir = path.join(bundleBaseDir(), sha);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.deb'), body);
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ sha256: sha, size: body.length, storedAt: new Date().toISOString() }));
+  return sha;
+};
 const bundleParams = (sha: string, extra: any = {}) => ({
   pkg: 'offpkg' + uid().toLowerCase(),
   kind: 'deb',
@@ -186,6 +200,7 @@ describe('S8+B5: POST /remediations offline creation validation', () => {
     const { dev } = await mkDevice(uid());
     try {
       const sha = shaFor('0');
+      stageBundle(sha);
       const open = await request(app).post(`/api/v1/remediations${QS}`).set('Authorization', op()).send({
         deviceId: dev.id, action: 'offline_pkg_install',
         params: { pkg: 'offlib', kind: 'deb', sha256: sha, url: 'https://example.invalid/pool/offlib_1.0_amd64.deb', targetVersion: '1.0' },
@@ -203,12 +218,14 @@ describe('S8+B5: POST /remediations offline creation validation', () => {
         });
         expect(ok.status).toBe(201);
       }
+      const debSha = stageBundle(shaFor('1'));
       const deb = await request(app).post(`/api/v1/remediations${QS}`).set('Authorization', op()).send({
-        deviceId: dev.id, action: 'offline_pkg_install', params: bundleParams(shaFor('1')),
+        deviceId: dev.id, action: 'offline_pkg_install', params: bundleParams(debSha),
       });
       expect(deb.status).toBe(201);
     } finally {
       await cleanup(dev.id);
+      for (const s of [shaFor('0'), shaFor('1')]) { try { fs.rmSync(path.join(bundleBaseDir(), s), { recursive: true, force: true }); } catch {} }
     }
   });
 });

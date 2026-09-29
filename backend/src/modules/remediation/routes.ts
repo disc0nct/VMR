@@ -1277,6 +1277,28 @@ remediationRouter.post('/', asyncHandler(async (req, res) => {
   if (action === 'offline_pkg_install') {
     const bundleErr = offlineBundleParamsError(params, req);
     if (bundleErr) return res.status(400).json({ error: bundleErr, code: 'VALIDATION' });
+    // WK-012: shape-and-origin is not enough - the BYTES have to still be here.
+    // This is the create-time half of the resolver-return / GC-delete /
+    // later-create sequence: the reference set the GC reads is built from
+    // non-terminal `offline_pkg_install` tasks, so between a fallback-resolve and
+    // the operator pressing the button there is nothing holding the bundle and
+    // `rmSync` can take it. Creating the task anyway produced a task whose agent
+    // fetch 404s mid-install. Refusing here names the remedy instead.
+    const mirrored = await mirroredBundleOnDisk(params?.sha256);
+    if (!mirrored.present) {
+      await audit('remediation.offline_bundle_missing', String(deviceId), {
+        action,
+        sha256: String(params?.sha256 || '').toLowerCase(),
+        deviceId,
+        reason: 'bundle bytes are not in the content-addressed store',
+      });
+      return res.status(409).json({
+        error: `The offline bundle ${String(params?.sha256 || '').slice(0, 12)}... is not in this server's mirror any more, so a task pointing at it would fail on the host with PACKAGE_NOT_MIRRORED. Re-run POST /api/v1/remediations/:id/fallback-resolve to pin the bytes again, then create the task.`,
+        code: 'BUNDLE_NOT_MIRRORED',
+        action,
+        sha256: String(params?.sha256 || '').toLowerCase(),
+      });
+    }
   }
   // Idempotency guard: key+hash(payload) 24h, 409 duplicate
   const idemKey = getIdempotencyKeyFromReq(req);
@@ -2076,6 +2098,18 @@ function bulkRoleOrder(role: string | null): number {
   return role ? (m[role] ?? -1) : -1;
 }
 
+/**
+ * AG-020: the operator-facing text for a refused per-host package dispatch.
+ *
+ * One derivation for both the advisory read and the transactional claim, so the
+ * two cannot drift into telling an operator two different things about the same
+ * refusal. The override hint names the ROLES that may do it, not the flag: the
+ * 409 used to advertise `ignoreMutex:true` to any caller who could read it.
+ */
+function packageMutexBusyMessage(busy: { id: string; action: string }): string {
+  return `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish; a SuperAdmin or TenantAdmin may override the mutex deliberately.`;
+}
+
 // Optimized batch ops: ONE request for up to 100 tasks (single HTTP
 // round-trip; per-row indexed loads; serial hash-chained audits).
 // Bulk dispatch drives each id through the exact same dispatchTaskCore gate
@@ -2516,23 +2550,70 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // --- Per-host package-operation mutex (live E2E 2026-09-14: two package
   // tasks dispatched together hit "Could not get lock /var/lib/apt/lists/
   // lock" — apt/dpkg/wusa cannot run concurrently on one host). One in-flight
-  // package op per device; ignoreMutex:true overrides deliberately. ---
-  const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'offline_pkg_install', 'patch_install', 'wua_update'];
-  if (PKG_MUTEX_ACTIONS.includes(task.action) && req.body?.ignoreMutex !== true) {
+  // package op per device.
+  //
+  // AG-020, PART 1 — THE FAMILY NOW MATCHES THE AGENT'S EXECUTION LEASE.
+  // This list omitted `rollback`, and `agent/supervisor/hostlease.go`
+  // (`packageFamilyActions`) includes it. The consequence was not theoretical:
+  // an INVERSE (a downgrade, a removal of an offline bundle) could be DISPATCHED
+  // while a forward install was in flight, and the only thing that stopped the
+  // two package managers from colliding was the agent-side lease wave 2 added.
+  // That is exactly the row's "the only thing that stops two package managers
+  // colliding is the agent lease". The two lists are now the same family, and
+  // `ag-020-server-mutex.test.ts` asserts the server set COVERS the agent's.
+  const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'offline_pkg_install', 'patch_install', 'wua_update', 'rollback'];
+  const PKG_MUTEX_INFLIGHT: string[] = ['dispatched', 'executing'];
+  // AG-020, PART 2 — `ignoreMutex` IS A BREAK-GLASS OVERRIDE AND IS AUTHORIZED.
+  //
+  // It used to be a bare `req.body` boolean with no role check and no record:
+  // any write role could set it, the 409s merely hinted that it existed, and it
+  // rode straight through the rollback/retry clone into a task nobody approved.
+  // An override of a per-host safety property is an administrative act, so it
+  // is restricted to the two admin roles and BOTH outcomes are audited - the
+  // grant names the task, the host, the actor and the role, and the refusal
+  // names the role that was asked. A refusal nobody can observe is not a
+  // safety property, and neither is a grant.
+  const PKG_MUTEX_BREAKGLASS_ROLES = ['SuperAdmin', 'TenantAdmin'];
+  const pkgMutexApplies = PKG_MUTEX_ACTIONS.includes(String(task.action));
+  let pkgMutexOverridden = false;
+  if (pkgMutexApplies && req.body?.ignoreMutex === true) {
+    const actorRole = String((req as any).user?.role || '');
+    if (!PKG_MUTEX_BREAKGLASS_ROLES.includes(actorRole)) {
+      await audit('remediation.package_mutex_override_denied', task.id, {
+        action: String(task.action),
+        deviceId: task.deviceId,
+        role: actorRole || null,
+        required: PKG_MUTEX_BREAKGLASS_ROLES,
+      });
+      return res.status(403).json({
+        error: `Overriding the per-host package-operation mutex requires ${PKG_MUTEX_BREAKGLASS_ROLES.join(' or ')} — this dispatch would put two package managers on one host, which is the lock contention that bricks apt/dpkg/wusa. Wait for the in-flight operation to finish, or escalate to a tenant administrator.`,
+        code: 'MUTEX_OVERRIDE_FORBIDDEN',
+        role: actorRole || null,
+      });
+    }
+    pkgMutexOverridden = true;
+    await audit('remediation.package_mutex_overridden', task.id, {
+      action: String(task.action),
+      deviceId: task.deviceId,
+      role: actorRole,
+      actor: (req as any).user?.sub || (req as any).user?.email || null,
+    });
+  }
+  if (pkgMutexApplies && !pkgMutexOverridden) {
     try {
       if (where === 'db') {
         const busy: any = await prisma.remediationTask.findFirst({
-          where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: ['dispatched', 'executing'] }, action: { in: PKG_MUTEX_ACTIONS } },
+          where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: PKG_MUTEX_INFLIGHT }, action: { in: PKG_MUTEX_ACTIONS } },
           select: { id: true, action: true },
         });
         if (busy) {
-          return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+          return res.status(409).json({ error: packageMutexBusyMessage(busy), code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id, busyAction: busy.action, overrideRequires: PKG_MUTEX_BREAKGLASS_ROLES });
         }
       } else {
         const mem: any[] = (remediationRouter as any).memoryTasks || [];
-        const busy = mem.find((x: any) => x.deviceId === task.deviceId && x.id !== task.id && ['dispatched', 'executing'].includes(String(x.status)) && PKG_MUTEX_ACTIONS.includes(String(x.action)));
+        const busy = mem.find((x: any) => x.deviceId === task.deviceId && x.id !== task.id && PKG_MUTEX_INFLIGHT.includes(String(x.status)) && PKG_MUTEX_ACTIONS.includes(String(x.action)));
         if (busy) {
-          return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+          return res.status(409).json({ error: packageMutexBusyMessage(busy), code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id, busyAction: busy.action, overrideRequires: PKG_MUTEX_BREAKGLASS_ROLES });
         }
       }
     } catch { /* mutex is advisory: a DB read miss must not block dispatch */ }
@@ -2834,20 +2915,69 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     }
   }
   let updated: any = null;
+  let mutexClaimRefused: { id: string; action: string } | null = null;
+  let mutexSerializationLost = false;
   if (where === 'db' && await isDbAvailable()) {
-    try {
-      const isSqlite = isSqliteUrl();
-      const rollbackData = rollbackJson && typeof rollbackJson === 'object' && !(rollbackJson instanceof Date)
-        ? (isSqlite ? JSON.stringify(rollbackJson) : rollbackJson)
-        : rollbackJson;
-      const r = await prisma.remediationTask.updateMany({
-        where: { id: task.id, status: { in: DISPATCH_NON_TERMINAL } },
-        data: { windowId: effectiveWindowId, status: 'dispatched', rollbackJson: rollbackData, updatedAt: new Date() },
-      });
-      if (r.count === 1) {
-        updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+    const isSqlite = isSqliteUrl();
+    const rollbackData = rollbackJson && typeof rollbackJson === 'object' && !(rollbackJson instanceof Date)
+      ? (isSqlite ? JSON.stringify(rollbackJson) : rollbackJson)
+      : rollbackJson;
+    const dispatchData = { windowId: effectiveWindowId, status: 'dispatched', rollbackJson: rollbackData, updatedAt: new Date() };
+    // AG-020, PART 3 — THE MUTEX IS DECIDED IN THE SAME TRANSACTION AS THE CLAIM.
+    //
+    // The advisory read above is ~300 lines and a dozen awaited queries away from
+    // the write that actually puts this task into `dispatched`, so two operators
+    // double-clicking (or the manual Schedule button racing
+    // `worker/auto-dispatch.ts`) could both read "nothing busy" and both proceed
+    // — which is the row's "best-effort database read". Here the busy read and
+    // the status CAS are ONE serializable transaction: on Postgres
+    // `Serializable` makes the second transaction fail with a serialization
+    // error rather than commit a second in-flight package op, and on SQLite the
+    // write lock upgrade fails closed the same way. Both outcomes are the same
+    // 409 the advisory read produces, so the operator contract is unchanged.
+    //
+    // A serialization loss is REPORTED as a busy host, not swallowed: the
+    // alternative - catching it and returning the generic "task left the live
+    // queue" 409 - would tell an operator their task vanished.
+    const findBusyPackageOp = (client: any) => client.remediationTask.findFirst({
+      where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: PKG_MUTEX_INFLIGHT }, action: { in: PKG_MUTEX_ACTIONS } },
+      select: { id: true, action: true },
+    });
+    if (pkgMutexApplies && !pkgMutexOverridden) {
+      try {
+        const outcome: any = await prisma.$transaction(async (tx: any) => {
+          const busy = await findBusyPackageOp(tx);
+          if (busy) return { busy };
+          const r = await tx.remediationTask.updateMany({ where: { id: task.id, status: { in: DISPATCH_NON_TERMINAL } }, data: dispatchData });
+          if (r.count !== 1) return { lost: true };
+          const row = await tx.remediationTask.findUnique({ where: { id: task.id } });
+          return { updated: row ? serializeTask(row) : null };
+        }, { isolationLevel: 'Serializable' });
+        if (outcome?.busy) mutexClaimRefused = outcome.busy;
+        else if (outcome?.lost) updated = null;
+        else updated = outcome?.updated ?? null;
+      } catch (e: any) {
+        // Prisma surfaces a serialization failure as P2034. That means another
+        // dispatch on this host committed first, which is precisely the
+        // contention the mutex exists to serialize - so it is the busy answer,
+        // not an outage.
+        if (String((e as any)?.code || '') === 'P2034') {
+          mutexSerializationLost = true;
+        } else {
+          updated = null; // fall through to the conflict re-read
+        }
       }
-    } catch { /* fall through to conflict re-read */ }
+    } else {
+      try {
+        const r = await prisma.remediationTask.updateMany({
+          where: { id: task.id, status: { in: DISPATCH_NON_TERMINAL } },
+          data: dispatchData,
+        });
+        if (r.count === 1) {
+          updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+        }
+      } catch { /* fall through to conflict re-read */ }
+    }
   } else if (where === 'memory') {
     const mem: any[] = (remediationRouter as any).memoryTasks || [];
     const m = mem.find((x: any) => x.id === task.id);
@@ -2855,6 +2985,28 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       Object.assign(m, { windowId: effectiveWindowId, status: 'dispatched', rollbackJson, updatedAt: new Date().toISOString() });
       updated = m;
     }
+  }
+  // AG-020: the authoritative refusal, AFTER the transaction. The row was not
+  // moved, the envelope attempt above is unwound by the same path a terminal
+  // task takes, and the operator is told which host is busy.
+  if (mutexClaimRefused || mutexSerializationLost) {
+    const busy = mutexClaimRefused;
+    await audit('remediation.package_mutex_claim_refused', task.id, {
+      action: String(task.action),
+      deviceId: task.deviceId,
+      busyTaskId: busy ? busy.id : null,
+      busyAction: busy ? busy.action : null,
+      serializationLost: mutexSerializationLost,
+    });
+    return res.status(409).json({
+      error: busy
+        ? packageMutexBusyMessage(busy)
+        : `Another package operation claimed this host concurrently — apt/dpkg/wusa serialize per host, so only one may be in flight. Wait for it to finish, then re-dispatch.`,
+      code: 'PACKAGE_OP_BUSY',
+      busyTaskId: busy ? busy.id : null,
+      busyAction: busy ? busy.action : null,
+      overrideRequires: PKG_MUTEX_BREAKGLASS_ROLES,
+    });
   }
   if (!updated) {
     const now = await loadTask(task.id);
@@ -3577,21 +3729,35 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
   // rather than a 422 in a terminal nobody reads.
   const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
   if (!inverse.derivable) {
+    // AG-017: "no baseline" and "this family has no compensating operation at
+    // all" are DIFFERENT answers and the operator is told which one they got.
+    // Both used to answer `ROLLBACK_NO_BASELINE`, which sent a `registry_set`
+    // operator off to collect an inventory reading that would never help: the
+    // inverse does not exist because no inverse is defined for the family.
+    const noTypedInverse = inverse.compensation.reason === 'no-typed-inverse';
     await audit('remediation.rollback_refused', task.id, {
       action: task.action,
-      reason: 'no-inverse-baseline',
+      reason: noTypedInverse ? 'no-typed-inverse' : 'no-inverse-baseline',
+      compensation: inverse.compensation,
       baseline: inverse.baseline,
       detail: inverse.description,
     });
     return res.status(422).json({
       error: inverse.description,
-      code: 'ROLLBACK_NO_BASELINE',
+      code: noTypedInverse ? 'ROLLBACK_UNSUPPORTED_ACTION' : 'ROLLBACK_NO_BASELINE',
       action: task.action,
+      // The typed compensation, so a client can tell the families apart without
+      // parsing prose. `kind:'none'` is the whole point of AG-017: it is a
+      // value, not a missing field.
+      compensation: inverse.compensation,
       // The provenance of the (missing) baseline is part of the answer: an
       // operator reading "no observed pre-execution version" can go and collect
       // one, while `preState-equals-target` tells them the snapshot they are
       // holding is just the request restated.
       baseline: inverse.baseline,
+      // A family with no inverse never becomes one, so say what the operator CAN
+      // do instead rather than leaving them to re-read the same refusal.
+      ...(noTypedInverse ? { remedy: 'Restore from the retained pre-execution snapshot by hand, or re-apply the change as a new task after review. This platform will not derive an inverse for this action family.' } : {}),
     });
   }
   const pre = parsedRollback.preState;
@@ -3736,9 +3902,16 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
   // AG-017: the inverse is DURABLY created above; only now is it dispatched,
   // through the shared gate stack. `bulkDispatchOne` drives the same synthetic
   // req/res shim for the same reason, and the operator's own `force` /
-  // `windowId` / `ignoreMutex` ride through, so an undo outside a window stays
-  // an explicit break-glass decision by a human rather than a silent one by
-  // the server.
+  // `windowId` ride through, so an undo outside a window stays an explicit
+  // decision by a human rather than a silent one by the server.
+  //
+  // AG-020: `ignoreMutex` rides through too, and this used to be the hole the
+  // row names - the flag reached a CLONED task with no authorization of its own,
+  // because the only check was `req.body?.ignoreMutex !== true` in the core. It
+  // is now authorized in `dispatchTaskCore` against the ROLES on `user`, which
+  // is the same `user` the operator's own request carried, so an Operator
+  // cannot buy a mutex override by rolling back a task and an admin's override
+  // is still their own decision - audited on the CLONE, naming the clone.
   const inverseReq: any = {
     params: { id: rollbackTask.id },
     body: {
@@ -3797,6 +3970,11 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
     task: updated,
     rollbackTask: (inverseRes.body as any)?.task || rollbackTask,
     inverse,
+    // AG-017: WHICH compensating operation was published. `inverse` already
+    // carries it, but a top-level `compensation` is what a client can branch on
+    // without reaching into a derivation blob - and it is the field the frontend
+    // would need to say "this undo is a downgrade, not a restore".
+    compensation: inverse.compensation,
     dispatched: inverseDispatched,
     ...(inverseDispatched ? {} : { deferred: inverseRefusal }),
   });
@@ -4330,6 +4508,43 @@ async function offlinePkgBaseDir(): Promise<string> {
   return pathMod.resolve(pathMod.dirname(here), '..', '..', '..', 'data', 'offline-pkg');
 }
 
+/**
+ * WK-012: is the pinned bundle actually still ON DISK?
+ *
+ * `POST /:id/fallback-resolve` returns `offline_pkg_install` params and
+ * explicitly creates NO task; the operator reviews them and later
+ * `POST /remediations` creates the task that points at the bytes. Between those
+ * two calls `worker/offline-bundle-gc.ts` can read its reference set - built
+ * from non-terminal `offline_pkg_install` tasks, so a bundle nothing points at
+ * yet is invisible to it - and `rmSync` the directory. The task is then created
+ * against a sha whose bytes are gone, and the agent's fetch 404s
+ * (`PACKAGE_NOT_MIRRORED`) at the moment it tries to install.
+ *
+ * This is the half of that race the remediation module can close by itself: a
+ * task may only be created for a bundle this server can still serve. The
+ * durable reservation that would close the remaining window belongs to
+ * `worker/offline-bundle-gc.ts`, which is not this lane's file.
+ */
+export async function mirroredBundleOnDisk(sha256: unknown): Promise<{ present: boolean; sizeBytes?: number; file?: string }> {
+  const sha = String(sha256 || '').trim().toLowerCase();
+  if (!OFFLINE_PKG_SHA_RE.test(sha)) return { present: false };
+  const fsMod: any = await import('node:fs');
+  const pathMod: any = await import('node:path');
+  try {
+    const dir = pathMod.join(await offlinePkgBaseDir(), sha);
+    const names: string[] = fsMod.readdirSync(dir);
+    const bin = names.find((n) => /^package\./.test(n));
+    if (!bin) return { present: false };
+    const full = pathMod.join(dir, bin);
+    const st = fsMod.statSync(full);
+    // A zero-byte artifact is not a bundle: it would be served and installed.
+    if (!st.isFile() || !(st.size > 0)) return { present: false };
+    return { present: true, sizeBytes: st.size, file: full };
+  } catch {
+    return { present: false };
+  }
+}
+
 // A failed task qualifies for fallback only when its result proves a
 // locate/version failure: the manager ran but the package/version was not
 // found (apt "Unable to locate package", yum "No match", exit 127,
@@ -4553,23 +4768,81 @@ remediationRouter.post('/:id/fallback-resolve', asyncHandler(async (req: any, re
       if (Number.isFinite(len) && len > maxBytes) {
         return res.status(502).json({ error: `upstream bundle is ${len} bytes (cap ${maxBytes})`, code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
       }
-      const ab = await (dl as any).arrayBuffer();
-      const bytes = Buffer.from(ab);
-      if (!bytes.length || bytes.length > maxBytes) {
-        return res.status(502).json({ error: 'upstream bundle empty or exceeds size cap', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
-      }
+      // BE-026 (the third named site): STAGE THE BUNDLE AS A STREAM.
+      //
+      // The shape that was here read the whole upstream artifact into this
+      // process before anything was written - `await res.arrayBuffer()` then
+      // `createHash().update(bytes)` then `writeFileSync(tmp, bytes)` - so a
+      // single fallback-resolve held the ENTIRE package in memory. The cap
+      // above is `OFFLINE_PKG_MAX_BYTES`, 512 MiB by default, and a real
+      // offline mirror serves a whole distro .deb/.rpm/.msi; the identical
+      // shape was already removed from the agent manifests in wave 3 and this
+      // is the last copy of it.
+      //
+      // The digest is now produced in the SAME pass as the write, from the
+      // chunks on their way to disk, so the artifact is never resident. That
+      // also makes the cap real rather than after-the-fact: the old code could
+      // only compare `bytes.length` once 512 MiB was already allocated, so an
+      // upstream that lied about (or omitted) content-length got its whole body
+      // buffered before the refusal. The meter aborts the stream the moment
+      // the cap is crossed, and says how far it got - a bound silently reached
+      // is the same defect one level down.
       const { default: cryptoMod } = await import('node:crypto');
-      const actual = cryptoMod.createHash('sha256').update(bytes).digest('hex');
-      if (actual.toLowerCase() !== sha) {
-        return res.status(502).json({ error: 'upstream bundle hash mismatch — mirror changed mid-resolve', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
-      }
+      const { Readable, Transform } = await import('node:stream');
+      const { pipeline } = await import('node:stream/promises');
       fsMod.mkdirSync(dir, { recursive: true });
-      const tmp = `${filePath}.tmp-${Date.now()}`;
-      fsMod.writeFileSync(tmp, bytes);
+      const tmp = `${filePath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const dropTmp = () => {
+        try { fsMod.rmSync(tmp, { force: true }); } catch { /* nothing staged */ }
+        // The directory was created by THIS call, moments ago, and a failed
+        // stage leaves it empty. `rmdirSync` refuses a non-empty directory, so
+        // this can only ever remove the husk this call made - it is not a
+        // delete of a bundle some other resolve owns. An empty husk is inert
+        // (`mirroredBundleOnDisk` needs a `package.*`), but it is a
+        // content-addressed directory that claims a sha exists, and the next
+        // resolve's `existsSync(metaPath)` would find nothing and simply
+        // restage. Removing it keeps "a sha directory exists" meaning "a
+        // bundle is there".
+        try { fsMod.rmdirSync(dir); } catch { /* not empty, or already gone */ }
+      };
+      const hash = cryptoMod.createHash('sha256');
+      let written = 0;
+      const meter = new Transform({
+        transform(chunk: any, _enc: string, cb: (e?: Error | null, c?: any) => void) {
+          written += chunk.length;
+          if (written > maxBytes) {
+            cb(new Error(`upstream bundle exceeds the ${maxBytes}-byte cap (read ${written} bytes before aborting)`));
+            return;
+          }
+          hash.update(chunk);
+          cb(null, chunk);
+        },
+      });
+      let actual = '';
+      try {
+        const body = (dl as any).body;
+        if (!body || typeof body.getReader !== 'function') throw new Error('upstream response carried no readable body stream');
+        await pipeline(Readable.fromWeb(body), meter, fsMod.createWriteStream(tmp));
+        if (!written) {
+          dropTmp();
+          return res.status(502).json({ error: 'upstream bundle empty or exceeds size cap', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
+        }
+        actual = hash.digest('hex');
+      } catch (e: any) {
+        // Every refusal leaves NO staged bytes behind: an aborted or failed
+        // stream must not leave a half-written .tmp that the next resolve
+        // would treat as a complete mirror.
+        dropTmp();
+        return res.status(502).json({ error: String((e as any)?.message || 'bundle download failed').slice(0, 200), code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin, bytesRead: written, cap: maxBytes });
+      }
+      if (actual.toLowerCase() !== sha) {
+        dropTmp();
+        return res.status(502).json({ error: 'upstream bundle hash mismatch — mirror changed mid-resolve', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin, bytesRead: written });
+      }
       fsMod.renameSync(tmp, filePath);
       fsMod.writeFileSync(
         metaPath,
-        JSON.stringify({ pkg, targetVersion, distro: distroToken, arch: resolved.arch, kind: resolved.kind, origin: resolved.origin, upstreamUrl: resolved.url, sha256: sha, size: bytes.length, storedAt: new Date().toISOString() }),
+        JSON.stringify({ pkg, targetVersion, distro: distroToken, arch: resolved.arch, kind: resolved.kind, origin: resolved.origin, upstreamUrl: resolved.url, sha256: sha, size: written, storedAt: new Date().toISOString() }),
       );
     }
   } catch (e: any) {
