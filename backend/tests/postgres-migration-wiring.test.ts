@@ -135,9 +135,49 @@ describe("C3: the PostgreSQL migration runner is real build output", () => {
 describe("C3: the Docker image carries the runner", () => {
   const dockerfile = read(backend, "Dockerfile");
 
+  // WHY THE PATHS BELOW ARE DERIVED FROM THE DECLARED BUILD CONTEXT, NOT RESTATED.
+  //
+  // This test asserted the literal spellings `COPY scripts ./scripts` and
+  // `COPY tsconfig.scripts.json ./`. Those were correct while the build context was
+  // `./backend`, and became WRONG the moment OP-010 moved it to the repository ROOT - where an
+  // unprefixed `scripts` does not resolve at all, because the only `scripts` directory is
+  // `backend/scripts`. The Dockerfile was fixed to `COPY backend/scripts ./scripts`, which is
+  // correct, and this assertion was left behind asserting the spelling that no longer works.
+  //
+  // So the failure was real and the test was stale, which is the harder of the two to notice: the
+  // test was named "the Docker image carries the runner" and it was asserting that the image could
+  // not be built. A restated path is a second answer for one question, and the question here is
+  // "where does the context start" - so it is asked ONCE, from `docker-compose.yml`, and the
+  // prefix is computed from the answer.
+  //
+  // `scripts/documentation-contract.test.mjs` already checks the same property from the other side
+  // (every COPY source must be reachable under the declared context, with a positive control that
+  // the same predicate finds sources MISSING under a `./backend` context). Two gates on one quantity
+  // is not redundancy if they read it differently - which is exactly what had happened here.
+
+  /** The context `docker-compose.yml` declares for the backend image, e.g. "." or "./backend". */
+  function declaredContext(): string {
+    const compose = read(repoRoot, "docker-compose.yml");
+    const m = compose.match(/context:\s*(\S+?),\s*dockerfile:\s*backend\/Dockerfile/);
+    expect(
+      m,
+      "could not read the backend build context out of docker-compose.yml - a test that cannot " +
+        "find the fact it depends on must fail, not default to an assumption",
+    ).toBeTruthy();
+    return m![1].replace(/^["']|["']$/g, "");
+  }
+
+  /** The COPY source spelling this context requires for a file under `backend/`. */
+  function copySourceFor(backendRelative: string): RegExp {
+    const ctx = declaredContext();
+    const prefix = ctx === "." || ctx === "./" ? "backend/" : "";
+    const escaped = (prefix + backendRelative).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^COPY ${escaped} `, "m");
+  }
+
   it("copies the scripts source, the scripts tsconfig, and builds the runner", () => {
-    expect(dockerfile).toMatch(/^COPY scripts \.\/scripts$/m);
-    expect(dockerfile).toMatch(/^COPY tsconfig\.scripts\.json \.\/$/m);
+    expect(dockerfile).toMatch(copySourceFor("scripts"));
+    expect(dockerfile).toMatch(copySourceFor("tsconfig.scripts.json"));
     expect(dockerfile).toMatch(/^RUN npx tsc -p tsconfig\.scripts\.json$/m);
   });
 
@@ -145,7 +185,7 @@ describe("C3: the Docker image carries the runner", () => {
     // ENTRYPOINT (not CMD) is what guarantees ordering for any override.
     expect(dockerfile).toMatch(/^ENTRYPOINT \["\/usr\/local\/bin\/vmr-entrypoint\.sh"\]$/m);
     expect(dockerfile).toMatch(/^CMD \["node", "dist\/main\.js"\]$/m);
-    expect(dockerfile).toMatch(/^COPY docker-entrypoint\.sh \/usr\/local\/bin\/vmr-entrypoint\.sh$/m);
+    expect(dockerfile).toMatch(/^COPY backend\/docker-entrypoint\.sh \/usr\/local\/bin\/vmr-entrypoint\.sh$/m);
     expect(dockerfile).toMatch(/^RUN chmod \+x \/usr\/local\/bin\/vmr-entrypoint\.sh$/m);
   });
 
