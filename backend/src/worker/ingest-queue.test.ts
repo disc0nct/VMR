@@ -8,7 +8,7 @@ import path from 'node:path';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../main.js';
-import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { prisma } from '../lib/prisma.js';
 import { requireDb } from '../../tests/require-db.js';
 import { processInventoryJob } from '../modules/inventory/routes.js';
 import {
@@ -79,7 +79,7 @@ afterEach(() => {
 
 describe('ingest queue', () => {
   it('drains an enqueued trivy payload into findings and completes scans', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/ingest-queue.test.ts');
     const deviceId = 'dev_ing_q_' + uid();
     const cve = 'CVE-2099-INGQ' + uid().toUpperCase();
     const pkg = 'ingqpkg' + uid();
@@ -101,7 +101,7 @@ describe('ingest queue', () => {
   }, 60000);
 
   it('preserves 404 for unknown devices (route + extracted job)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/ingest-queue.test.ts');
     const missing = 'dev_ing_missing_' + uid();
     // Direct job call returns null (the route maps it to 404).
     const direct = await processInventoryJob(missing, trivyBody('CVE-2099-INGQX', 'ingqx'));
@@ -128,7 +128,7 @@ describe('ingest queue', () => {
   }, 60000);
 
   it('dead-letters a poison job after max attempts without hanging the worker', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/ingest-queue.test.ts');
     const prevBase = process.env.VMR_INGEST_RETRY_BASE_MS;
     process.env.VMR_INGEST_RETRY_BASE_MS = '100';
     const missing = 'dev_ing_gone_' + uid();
@@ -173,7 +173,7 @@ describe('ingest queue', () => {
     // payload is gone, so a completed job would read as dead. Both terminal paths
     // are checked here, and the claim carries its owner so an operator can see
     // which process ingested a host.
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/ingest-queue.test.ts');
     const prevBase = process.env.VMR_INGEST_RETRY_BASE_MS;
     process.env.VMR_INGEST_RETRY_BASE_MS = '100';
     const deviceId = 'dev_ing_q_' + uid();
@@ -236,7 +236,7 @@ describe('ingest queue', () => {
   });
 
   it('serializes same-device jobs: second waits while first processes', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/ingest-queue.test.ts');
     const deviceId = 'dev_ing_ser_' + uid();
     const cve1 = 'CVE-2099-INGQS1' + uid().toUpperCase();
     const cve2 = 'CVE-2099-INGQS2' + uid().toUpperCase();
@@ -270,7 +270,7 @@ describe('ingest queue', () => {
   }, 90000);
 
   it('GET /devices/ingest/:jobId exposes status without the payload body', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/ingest-queue.test.ts');
     const deviceId = 'dev_ing_q_' + uid();
     await createDevice(deviceId);
     try {
@@ -293,7 +293,7 @@ describe('ingest queue', () => {
     // Completed jobs have their payload file removed — the endpoint must
     // still report done/dead from the journal (this is what the E2E waits
     // on; a file-only lookup 404s and the waiter spins until timeout).
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/ingest-queue.test.ts');
     const prevDir = process.env.VMR_INGEST_QUEUE_DIR;
     const tmp = path.join(os.tmpdir(), 'vmr-ingest-test-' + uid());
     fs.mkdirSync(tmp, { recursive: true });

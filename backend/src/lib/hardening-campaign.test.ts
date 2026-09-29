@@ -34,7 +34,8 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { app } from '../main.js';
-import { prisma, isDbAvailable } from './prisma.js';
+import { prisma } from './prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
@@ -121,7 +122,7 @@ describe('fix1 auth fail-closed revocation', () => {
 // 2. MFA revocation (live: revoked token → 401 on /mfa/setup)
 describe('fix2 MFA revocation', () => {
   it('revoked token → 401 on /mfa/setup (mirror /me)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant?.id || 't_default';
     const email = `mfa-rev-${uid()}@test.local`;
@@ -143,7 +144,7 @@ describe('fix2 MFA revocation', () => {
 // 4. cookie fallback (live)
 describe('fix4 cookie fallback', () => {
   it('cookie-only request authenticates; header takes precedence', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant?.id || 't_default';
     const email = `cookie-${uid()}@test.local`;
@@ -177,7 +178,7 @@ describe('fix4 cookie fallback', () => {
 // 8. enroll resolve-only (live: unknown tenant → 400)
 describe('fix8 enroll resolve-only', () => {
   it('unknown custom tenantId → 400 UNKNOWN_TENANT, never creates tenant', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const before = await prisma.tenant.count();
     const adminTok = bearer('SuperAdmin');
     const enrollTok = await request(app).post('/api/v1/auth/enroll-token').set('Authorization', adminTok).send({ tenantId: `nope-${uid()}` });
@@ -194,7 +195,7 @@ describe('fix8 enroll resolve-only', () => {
 // 9. settings reset guards
 describe('fix9 settings reset guards', () => {
   it('requires confirm RESET + fresh token (old token → 401)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const admin = bearer('SuperAdmin');
     const noConfirm = await request(app).post('/api/v1/settings/reset').set('Authorization', admin).send({ scope: 'fleet' });
     expect(noConfirm.status).toBe(400);
@@ -217,7 +218,7 @@ describe('fix10 selfupdate unknown device 404', () => {
 // 5. posture fingerprint gate (live)
 describe('fix5 posture identity gate', () => {
   it('wrong-fingerprint JWT (read-only role) gets 403/401 on POST posture', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const dev: any = await prisma.device.create({ data: { id: 'dev_posture_gate_' + uid(), tenantId: tenant!.id, hostname: 'pg-' + uid(), os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });
     try {
@@ -282,7 +283,7 @@ describe('fix25 precheck unverified flagged', () => {
     const t = fs.readFileSync(path.resolve(__dirname, '../modules/remediation/routes.ts'), 'utf8');
     expect(t).toMatch(/unverified-default/);
     expect(t).not.toMatch(/PRECHECK_UNVERIFIED/);
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const dev: any = await prisma.device.create({ data: { id: 'dev_pre_' + uid(), tenantId: tenant!.id, hostname: 'pre-' + uid(), os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });
     try {
@@ -313,7 +314,7 @@ describe('fix25 precheck unverified flagged', () => {
 // pinned in worker/posture-sweep.test.ts; this locks the mechanism).
 describe('fix31 posture-sweep batch', () => {
   it('prunes old non-latest audits, keeps recent latest and old sole-latest', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const DAY = 24 * 60 * 60 * 1000;
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
@@ -389,7 +390,7 @@ describe('fix36/37/38 denormalize', () => {
     expect(t).toMatch(/lastId|keyset/i);
     expect(t).toMatch(/truncation/);
     expect(t).not.toMatch(/take:\s*(size|500),\s*skip/);
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/hardening-campaign.test.ts');
     const m: any = await import('./denormalize.js');
     const r = await m.denormalizeJsonIndexes({ batchSize: 50, maxRows: 200 });
     expect(r).toHaveProperty('findingsSeen');
