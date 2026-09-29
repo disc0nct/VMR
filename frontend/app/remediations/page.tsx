@@ -54,6 +54,7 @@ import {
   queryEnum,
 } from "../../lib/filter-query";
 import { dispatchOutcome, resultStatusChip } from "../../lib/remediation-contract";
+import { safeAgentOutput, outputScopeNote, proofSummary } from "../../lib/remediation-output";
 import { ResultAttestationChip, ResultProofSummary } from "../../components/remediation-proof";
 
 /**
@@ -1000,6 +1001,13 @@ export default function RemediationsPage() {
                       // vocabulary and a local copy silently rendered every
                       // device-signed success as "Unverified".
                       const chip = resultStatusChip({ status: t.status, statusLabel, resultJson: rj });
+                      // AG-024: the console renders only the REDACTED, bounded
+                      // part of an agent's output, and says which of the two
+                      // caused the shortening. Derived in lib/remediation-output
+                      // so the redaction vocabulary is the shared one rather
+                      // than a sixth copy.
+                      const safeOut = safeAgentOutput(rj);
+                      const proofs = proofSummary(rj);
                       const statusChip = <ResultAttestationChip chip={chip} />;
                       // Needs-attention flag (digest join or task-level reason):
                       // warning chip with the reason on hover; null when absent.
@@ -1292,12 +1300,21 @@ export default function RemediationsPage() {
                                     </span>
                                     {rj.receivedAt && <span className="text-text-muted"> • reported {new Date(rj.receivedAt).toLocaleString()}</span>}
                                   </div>
+                                  {/* AG-024: redacted through the SHARED
+                                      vocabulary, then bounded, then SAYING so.
+                                      The old `String(rj.stdout).slice(0, 1500)`
+                                      rendered a credential the agent's own list
+                                      did not catch, and rendered a prefix as
+                                      though it were the whole output. The
+                                      derivation is lib/remediation-output and
+                                      its test drives the real functions. */}
                                   {rj.stdout && (
                                     <div>
                                       <div className="mono text-2xs text-text-muted mb-1">Output from the agent on the host:</div>
                                       <ScrollShadow className="max-h-32 border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">
-                                        <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary">{String(rj.stdout).slice(0, 1500)}</pre>
+                                        <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary">{safeOut.text}</pre>
                                       </ScrollShadow>
+                                      <div className="mono text-2xs text-text-muted mt-1">{outputScopeNote(safeOut)}</div>
                                     </div>
                                   )}
                                   {ver && (
@@ -1306,7 +1323,11 @@ export default function RemediationsPage() {
                                     </div>
                                   )}
                                   <div className="mono text-2xs text-text-muted">
-                                    Before/after state fingerprints (tamper-evident): {String(rj.preHash || "—").slice(0, 20)}… → {String(rj.postHash || "—").slice(0, 20)}…
+                                    {/* One derivation, and the absent case is a
+                                        real "-" rather than the old "-" plus an
+                                        ellipsis, which read as a truncated
+                                        value rather than an absent one. */}
+                                    Before/after state fingerprints (tamper-evident): {proofs.pre} → {proofs.post}
                                   </div>
                                   {/* N03: the P0 result proof. Without this line an
                                       auditor cannot tell a device-signed,
