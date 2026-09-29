@@ -55,6 +55,39 @@
  * reads) is the Round-6 logic, moved into a function and not altered. This task
  * changes who may run the lookup and what the database will accept - never which
  * mappings count as valid.
+ *
+ * ---------------------------------------------------------------------------
+ * BE-030 (worker half) - an ABSENCE, and the sharpest one in this file.
+ *
+ * The wave-1 fix gated the ROUTE (`POST /lifecycle/msrc/refresh` answers 503
+ * `DB_UNAVAILABLE` before invoking the worker). That left the other caller: this
+ * worker's own 10-minute tick, armed by `main.ts` through the registry and never
+ * through the route. It read
+ *
+ *     if (!(await isDbAvailable())) return out;   // every counter zero
+ *     ...
+ *     try { await refreshMsrcKbMap(); } catch {}
+ *
+ * so an unavailable database produced the SAME all-zero stats object a genuine
+ * empty run produces, and the tick then threw it away. Six silent no-ops an hour,
+ * no log line, no counter, no audit row - while `evaluateWindowsOs` kept
+ * classifying '*'-rule Windows findings against whatever mappings were already
+ * there. That is the defect class this campaign keeps finding: a verdict derived
+ * from something that did not happen, where nothing anywhere would have told an
+ * operator the difference.
+ *
+ * WHAT CHANGED, and why a THROW rather than a sentinel:
+ *   - An unavailable database now throws `MsrcRefreshUnavailableError` instead
+ *     of resolving. A value is what the caller already knew how to misread - the
+ *     all-zero object is a legitimate result for a real run over an empty
+ *     candidate set, so "all zero" cannot mean "failed" without also breaking a
+ *     true answer.
+ *   - The tick is `msrcRefreshTick()` and it RETURNS an outcome
+ *     (`ran`, `skipped`, `stats`, `consecutiveSkips`) and LOGS. The unit under
+ *     test is the caller, because the defect was never the unavailability: it
+ *     was the silence.
+ *   - `startMsrcRefresh` arms exactly that function, so the thing tested is the
+ *     thing scheduled.
  */
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -441,6 +474,55 @@ export async function publishMsrcMapping(input: {
 /* The run                                                                     */
 /* -------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------- */
+/* BE-030, worker half: "did not run" must not read as "ran and found nothing"  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Thrown when a refresh could not look at the database at all.
+ *
+ * WHY A THROW AND NOT A VALUE. The pre-fix code answered an unavailable
+ * database with the same all-zero stats object a genuinely empty run produces,
+ * and the two are indistinguishable by construction - `tests/be-030.test.ts`
+ * asserts BOTH: a real run over an empty candidate set legitimately returns
+ * every counter at zero. So the fix cannot be "all-zero means failure"; it has
+ * to be that the function never RESOLVES in the case that means failure. There
+ * is no shape a caller can spread into a response and render as a success,
+ * because there is no value to spread.
+ *
+ * The two causes `isDbAvailable()` collapses are kept apart, because they are
+ * different operator actions and the log line an operator reads has to name
+ * one: a MISSING `DATABASE_URL` is a misconfigured process, while a set URL
+ * whose `SELECT 1` throws is (for SQLite) contention or a broken file.
+ *
+ * `retryable` is on the error rather than inferred: the next 10-minute tick
+ * tries again, and a caller that owns a retry loop should not have to parse the
+ * message to learn that.
+ */
+export class MsrcRefreshUnavailableError extends Error {
+  readonly code = 'MSRC_REFRESH_DB_UNAVAILABLE';
+  readonly retryable = true;
+  /** True when DATABASE_URL is set, i.e. the database is unreachable rather than absent. */
+  readonly databaseUrlPresent: boolean;
+  constructor(databaseUrlPresent: boolean) {
+    super(
+      'The MSRC CVE-to-KB refresh did not run: the database is unavailable (' +
+        (databaseUrlPresent
+          ? 'DATABASE_URL is set but SELECT 1 did not succeed'
+          : 'DATABASE_URL is not set, so this process has no database at all') +
+        '). No Patch row was written.',
+    );
+    this.name = 'MsrcRefreshUnavailableError';
+    this.databaseUrlPresent = databaseUrlPresent;
+  }
+}
+
+/** True when a value is the typed refusal, across a module-realm boundary. */
+export function isMsrcRefreshUnavailable(e: unknown): e is MsrcRefreshUnavailableError {
+  return e instanceof MsrcRefreshUnavailableError
+    || (typeof e === 'object' && e !== null && (e as any).code === 'MSRC_REFRESH_DB_UNAVAILABLE');
+}
+
 export interface MsrcRefreshStats {
   checked: number;
   kbRows: number;
@@ -455,10 +537,52 @@ export interface MsrcRefreshStats {
   backedOff: number;
 }
 
+/** Why a tick did not run a database-backed refresh. */
+export type MsrcRefreshSkipReason =
+  /** The dependency was there and the run still failed. */
+  | 'run-failed'
+  /** `isDbAvailable()` was false: no database, or an unreachable one. */
+  | 'db-unavailable'
+  /** A previous tick still holds the process-local overlap guard. */
+  | 'overlap'
+  /** The drain window is open (P2 Task 24): no new claim rows after shutdown begins. */
+  | 'draining';
+
+export interface MsrcRefreshTickOutcome {
+  /**
+   * TRUE only when a database-backed run actually completed its bounded work.
+   * `false` means NO CVE was looked up and NO Patch row was written - which is
+   * the fact the pre-fix `catch {}` threw away.
+   */
+  ran: boolean;
+  /** Set whenever `ran` is false. `null` on a real run. */
+  skipped: MsrcRefreshSkipReason | null;
+  /**
+   * The real run's counters, or `null` when no run happened. A caller that
+   * reads counters off a `skipped` outcome is reading zeros that describe
+   * nothing, which is why this is null rather than an all-zero object.
+   */
+  stats: MsrcRefreshStats | null;
+  /** Consecutive ticks that have not run a refresh, including this one. */
+  consecutiveSkips: number;
+  /** The message this tick logged, or null when it logged nothing. */
+  logged: string | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* The run                                                                     */
+/* -------------------------------------------------------------------------- */
+
 export async function refreshMsrcKbMap(opts?: { limit?: number; only?: string[] }): Promise<MsrcRefreshStats> {
   const out: MsrcRefreshStats = { checked: 0, kbRows: 0, noneRows: 0, failed: 0, pending: 0, quarantined: 0, held: 0, backedOff: 0 };
   if (shuttingDown) return out; // P2 Task 24: no new claim rows once shutdown begins
-  if (!(await isDbAvailable())) return out;
+  // BE-030: this used to `return out`, i.e. resolve the SAME all-zero object a
+  // successful empty run resolves, and the 10-minute tick below discarded it in
+  // a bare `catch {}`. The route half was gated in wave 1, but the tick does not
+  // go through the route, so an operator with an unreachable database saw a drip
+  // that wrote nothing and nothing anywhere said so. The refusal is now typed
+  // and cannot be read as a count.
+  if (!(await isDbAvailable())) throw new MsrcRefreshUnavailableError(!!process.env.DATABASE_URL);
   const limit = Math.max(1, Math.min(200, Number(opts?.limit ?? process.env.MSRC_REFRESH_BATCH ?? 20) || 20));
   // Pending = windows '*' rules whose CVE has neither an msrc row nor a none marker.
   // Paged (no 10k silent truncation): keyset walk over the distinct star
@@ -570,17 +694,110 @@ export async function refreshMsrcKbMap(opts?: { limit?: number; only?: string[] 
   return out;
 }
 
+/* -------------------------------------------------------------------------- */
+/* BE-030, the tick: the caller that DISCARDED the value                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Consecutive ticks that have not run a refresh, and when the last real run was.
+ *
+ * This is the counter that makes the outage legible. The pre-fix tick was
+ * `try { await refreshMsrcKbMap(); } catch {}` on a 10-minute interval, so an
+ * operator whose database was unreachable for an hour got six silent no-ops and
+ * no record anywhere that the CVE-to-KB mapping had not been refreshed - while
+ * `evaluateWindowsOs` kept classifying '*'-rule Windows findings against the
+ * mappings that were already there. A drip that writes nothing is not a status.
+ */
+let consecutiveSkips = 0;
+let lastRanAt: number | null = null;
+let lastSkippedAt: number | null = null;
+
+/** Test-only reader of the skip streak. Production reads it via the log lines. */
+export function msrcRefreshSkipState(): { consecutiveSkips: number; lastRanAt: number | null; lastSkippedAt: number | null } {
+  return { consecutiveSkips, lastRanAt, lastSkippedAt };
+}
+
+/** Test-only: forget the streak. Production has no way to clear it. */
+export function __resetMsrcRefreshSkipState(): void {
+  consecutiveSkips = 0;
+  lastRanAt = null;
+  lastSkippedAt = null;
+  running = false;
+}
+
+/** The single operator-facing sentence for a tick that did not run. */
+function skipMessage(reason: MsrcRefreshSkipReason, streak: number, now: number): string {
+  const since = lastRanAt == null ? 'this process has not run a refresh yet' : `the last one was ${Math.round((now - lastRanAt) / 60000)} min ago`;
+  const why = reason === 'db-unavailable'
+    ? 'the database is unavailable'
+    : reason === 'overlap'
+      ? 'the previous tick still holds the overlap guard'
+      : reason === 'draining'
+        ? 'the shutdown drain window is open'
+        : 'the run failed';
+  return (
+    `[worker:msrc-refresh] the MSRC CVE-to-KB run did NOT happen (#${streak} in a row; ${since}): ${why}. ` +
+    'No CVE was looked up and no Patch row was written, so the \'*\'-rule Windows findings keep being ' +
+    'classified against the mappings that are already there.'
+  );
+}
+
+/**
+ * ONE tick, and the function `startMsrcRefresh` arms.
+ *
+ * Extracted and exported so the thing that used to throw its result away is the
+ * thing under test. A test of `refreshMsrcKbMap` alone would have stayed green
+ * with the caller reverted to `catch {}` - which is precisely the shape this row
+ * is filed under: the defect is not the unavailability, it is the silence.
+ *
+ * The overlap and drain guards still return early, but they return a VALUE now:
+ * `ran: false` with a named reason, so a caller cannot mistake a declined tick
+ * for a completed one. They are not counted in `consecutiveSkips`, because a
+ * schedule decision is not a dependency outage and folding the two together
+ * would make the counter lie about which one it was.
+ */
+export async function msrcRefreshTick(now: number = Date.now()): Promise<MsrcRefreshTickOutcome> {
+  if (shuttingDown) {
+    return { ran: false, skipped: 'draining', stats: null, consecutiveSkips, logged: skipMessage('draining', consecutiveSkips, now) };
+  }
+  if (running) {
+    return { ran: false, skipped: 'overlap', stats: null, consecutiveSkips, logged: skipMessage('overlap', consecutiveSkips, now) };
+  }
+  running = true;
+  let stats: MsrcRefreshStats;
+  try {
+    stats = await refreshMsrcKbMap();
+  } catch (e) {
+    const reason: MsrcRefreshSkipReason = isMsrcRefreshUnavailable(e) ? 'db-unavailable' : 'run-failed';
+    consecutiveSkips += 1;
+    lastSkippedAt = now;
+    const logged = skipMessage(reason, consecutiveSkips, now);
+    console.warn(logged);
+    return { ran: false, skipped: reason, stats: null, consecutiveSkips, logged };
+  } finally {
+    running = false;
+  }
+  // A real run clears the streak, and says so when there WAS a streak, so the
+  // outage is closed in the log rather than ending silently at the recovery.
+  const recovered = consecutiveSkips;
+  consecutiveSkips = 0;
+  lastRanAt = now;
+  let logged: string | null = null;
+  if (recovered > 0) {
+    logged =
+      `[worker:msrc-refresh] the MSRC CVE-to-KB run is back after ${recovered} skipped tick(s): ` +
+      `checked ${stats.checked}, wrote ${stats.kbRows} KB row(s) and ${stats.noneRows} negative marker(s) from ${stats.pending} pending candidate(s).`;
+    console.warn(logged);
+  }
+  return { ran: true, skipped: null, stats, consecutiveSkips: 0, logged };
+}
+
 let scheduled = false;
 export function startMsrcRefresh() {
   if (scheduled) return;
   scheduled = true;
   if (process.env.NODE_ENV === 'test') return; // QA F2.4: never egress/write from test workers
   if (process.env.MSRC_DISABLED === '1') return;
-  const tick = async () => {
-    if (running || shuttingDown) return;
-    running = true;
-    try { await refreshMsrcKbMap(); } catch {} finally { running = false; }
-  };
   // First pass shortly after boot (let ingest/health settle), then a slow drip.
   // P2 Task 24: armed through the worker registry. This tick writes claim rows
   // (`completeMsrcClaim` / `failMsrcClaim`) after per-CVE egress, so a run cut
@@ -590,7 +807,7 @@ export function startMsrcRefresh() {
   registerWorker({
     name: 'msrc-refresh',
     stop: () => { shuttingDown = true; },
-    timers: scheduleWorkerTick('msrc-refresh', () => { void tick(); }, {
+    timers: scheduleWorkerTick('msrc-refresh', () => { void msrcRefreshTick(); }, {
       firstDelayMs: 90_000,
       intervalMs: 10 * 60_000,
       unref: true,
