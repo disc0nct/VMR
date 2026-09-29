@@ -154,7 +154,7 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 ## 7. Support & Validation
 
 - **Validation:** `python scripts/office/validate.py docs/rapport-pfe/*.docx` (XSD si docx) + `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts` (10/10) + `pandoc` pdf.
-- **Bureautique:** `npm run build` doit compiler (12 routes + proxy intact).
+- **Bureautique:** `npm run build` doit compiler (15 routes + proxy intact).
 
 ## 8. Round-3 hardening - operational deltas (2026-09-14)
 
