@@ -1,10 +1,10 @@
 # Installation — On-Prem & Windows-native (SQLite)
 
-> Cahier des charges §12 / §24 — installation, exploitation, sécurité. Palette/roles figés (§ Global Constraints). Version floors: Node 20, Prisma 5.14 (`backend/package.json`, 5.22.0 installed), Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24.
+> Cahier des charges §12 / §24 — installation, exploitation, sécurité. Palette/roles figés (§ Global Constraints). Version floors: Node 22.19, Prisma 5.14 (`backend/package.json`, 5.22.0 installed), Next 16.3.4, Go 1.27, Ansible 2.16, AWX 24.
 
 ## 1. Prérequis (version floors)
 
-- **Node ≥20**, **TypeScript 5.9**, **Prisma 5.14** (floor per `backend/package.json`; 5.22.0 installed), **Next 16.3.4** (React 19), **Go 1.25** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
+- **Node ≥22.19**, **TypeScript 5.9**, **Prisma 5.14** (floor per `backend/package.json`; 5.22.0 installed), **Next 16.3.4** (React 19), **Go 1.27** (agent), **Ansible 2.16**, **AWX 24** (optionnel, profile `lab-full`).
 - **Windows-native:** pas de WSL, pas de Docker obligatoire — `run-windows.ps1/.bat` lance la **production** (`node dist/main.js` + `next start`) (SQLite fallback). `DATABASE_URL=file:./dev.db`, `prisma/schema.sqlite.prisma` (tous `Json` → `String` via `isSqliteUrl` guard).
 - **On-prem air-gapped:** `intel/import` vérifie `Ed25519` offline bundle (`X-VMR-Bundle-Signature`), prod rejette non signé sauf `VMR_ALLOW_UNSIGNED_BUNDLES=1`.
 

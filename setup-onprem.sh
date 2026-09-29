@@ -13,7 +13,9 @@
 #   6. Creates .dockerignore so builds are clean
 #   7. Builds & starts Postgres, Redis, NATS, MinIO, backend, frontend and the
 #      console TLS terminator via docker compose
-#   8. Runs Prisma migrate + seed (real users + 4 CVEs; no fake hosts)
+#   8. Runs the one-shot migration job, then the seed: real users + 4 default
+#      policies and ZERO vulnerabilities (the CVE catalog is built by real scanner
+#      ingest, never by the seed; no fake hosts)
 #   9. Creates the MinIO evidence bucket
 #  10. Verifies /health on the API and the console over HTTPS, validating the
 #      certificate against the CA it just provisioned (no -k)
@@ -676,25 +678,73 @@ if [ "$TLS_ENABLED" -eq 1 ] && [ "$TLS_PROVISIONED" -eq 1 ]; then
 fi
 
 # ---------- 4. .dockerignore (clean builds) ----------
+# This wrote backend/.dockerignore and frontend/.dockerignore, which is the file
+# docker would read IF the build context were ./backend or ./frontend. OP-010 moved
+# every image to `context: .` (the repository root) so it could see the one tracked
+# lockfile, and that silently made both files DEAD: the daemon received the whole
+# repository, including node_modules, .git, every per-run test database and this
+# deployment's own .env / tls/vmr.key. The installer said "creates .dockerignore
+# so builds are clean" and created two files no build has read since.
+#
+# The one file that matters is the one at the CONTEXT ROOT, and the repository
+# ships a tracked copy of it. An existing one is LEFT ALONE (it is source, not
+# generated state, and clobbering an operator's edit on every re-run is the same
+# silent-rewrite defect this file was rewritten to remove elsewhere) - but it is
+# VERIFIED, and a context that would ship a private key fails the install loudly
+# instead of building for four minutes and leaking one.
+DOCKERIGNORE_FILE="$VMR_DIR/.dockerignore"
 if [ "$DRY_RUN" -eq 1 ]; then
-  info "[dry-run] would write backend/.dockerignore and frontend/.dockerignore"
+  if [ -f "$DOCKERIGNORE_FILE" ]; then
+    info "[dry-run] $DOCKERIGNORE_FILE exists; would verify it excludes the build-context secrets"
+  else
+    info "[dry-run] would write $DOCKERIGNORE_FILE (the file docker reads for a ROOT build context)"
+  fi
 else
-cat > "$BACKEND_DIR/.dockerignore" <<'EOF'
+  if [ -f "$DOCKERIGNORE_FILE" ]; then
+    info "Found an existing $DOCKERIGNORE_FILE; leaving it as-is and verifying it."
+  else
+    cat > "$DOCKERIGNORE_FILE" <<'EOF'
+# Written by setup-onprem.sh because the target had none. The repository ships a
+# tracked root .dockerignore; prefer that one.
 node_modules
-dist
+**/node_modules
 .git
+.worktrees
+**/.worktrees
+**/dist
+**/dist-scripts
+**/.next
+**/coverage
 *.db
-.env
-npm-debug.log
+*.db-wal
+*.db-shm
+*.db-journal
+/.env
+/.env.local
+/backend/.env
+/backend/.env.local
+!frontend/.env
+tls
+backend/data
+backend/backups
+.vmr-token
+agent/dist
 EOF
-cat > "$FRONTEND_DIR/.dockerignore" <<'EOF'
-node_modules
-.next
-.git
-npm-debug.log
-# keep .env (needed for NEXT_PUBLIC_API_URL at build)
-EOF
-ok ".dockerignore files written"
+    ok "$DOCKERIGNORE_FILE written (root build context: this is the file docker reads)"
+  fi
+  # Verify, and REPORT what is missing. A build context that still carries the
+  # deployment's private key material is a refusal, not a warning.
+  DOCKERIGNORE_GAPS=""
+  for required_rule in node_modules .git '*.db' '*.db-wal' backend/data tls '/.env' '/backend/.env'; do
+    grep -qxF "$required_rule" "$DOCKERIGNORE_FILE" 2>/dev/null || DOCKERIGNORE_GAPS="${DOCKERIGNORE_GAPS} ${required_rule}"
+  done
+  if [ -n "$DOCKERIGNORE_GAPS" ]; then
+    err "$DOCKERIGNORE_FILE does not exclude:${DOCKERIGNORE_GAPS}
+  The build context is the REPOSITORY ROOT, so anything not listed here is sent to the
+  docker daemon and baked into an image layer - including this deployment's tls/vmr.key
+  and backend/data/pki/. Fix the file (or restore the tracked one) and re-run."
+  fi
+  ok ".dockerignore verified: node_modules, .git, the databases, the env files and the key material are out of the build context"
 fi
 
 # ---------- 5. build & start ----------
@@ -795,7 +845,7 @@ done
 # time against a live database.
 ok "Database migrated (by the migrate service, before the application started)"
 
-info "Seeding users + CVE reference data (no fake hosts)…"
+info "Seeding users + policies (0 vulnerabilities: the CVE catalog is scanner-built)…"
 # P1 Task 34: in production the seed refuses to mint a password anyone can read in
 # a README. VMR_BOOTSTRAP_ADMIN_PASSWORD (validated in 2d, never written to .env)
 # is passed to the ONE command that seeds; without it the seed generates a unique
@@ -806,7 +856,7 @@ if [ "$DEMO" -eq 1 ]; then
   ok "Seeded WITH demo hosts (DEMO_SEED=1)"
 else
   $DC exec -T "${BOOTSTRAP_SEED_ENV[@]}" backend npx tsx src/seed.ts
-  ok "Seeded real users + CVEs only (add hosts via the wizard / agent install)"
+  ok "Seeded real users + policies, 0 CVEs (add hosts via the wizard / agent install)"
 fi
 
 # ---------- 8. minio evidence bucket ----------

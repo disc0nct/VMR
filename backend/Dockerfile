@@ -51,25 +51,45 @@ RUN mkdir -p /app/node_modules \
  && if [ -d /vmr-workspace/backend/node_modules ]; then cp -a /vmr-workspace/backend/node_modules/. /app/node_modules/; fi \
  && rm -rf /vmr-workspace
 WORKDIR /app
-COPY package.json ./
-COPY prisma ./prisma
+# EVERY source below is resolved against the BUILD CONTEXT, not against WORKDIR.
+# The context is the repository root (see above), so `COPY prisma` would look for
+# `<repo>/prisma` - which does not exist - and the build would die with
+# "file not found in build context". This block still used the ./backend-relative
+# spellings after the context moved, so the backend image was UNBUILDABLE while
+# every OP-010 check stayed green: the contract asserted the context contained the
+# lockfile, never that the paths the recipe actually COPYs exist inside it. The
+# frontend half was fixed when its context moved (`COPY frontend/ ./`); this half
+# was not, and nothing noticed because nothing executed a build.
+#
+# `package.json` is `backend/package.json`, NOT the root one, and that is load
+# bearing rather than cosmetic: tsconfig `module: NodeNext` with backend's
+# `"type": "module"` emits ESM, and Node decides how to read `/app/dist/main.js`
+# from the NEAREST package.json. The root manifest declares no `type`, so copying
+# it to /app/package.json would make `node dist/main.js` load ESM as CommonJS.
+# Locked by the build-context assertions in scripts/documentation-contract.test.mjs.
+COPY backend/package.json ./package.json
+COPY backend/prisma ./prisma
 # Generate Prisma client for the postgresql datasource (schema.prisma uses postgresql)
 RUN npx prisma generate --schema=prisma/schema.prisma
-COPY tsconfig.json ./
-COPY tsconfig.scripts.json ./
-COPY src ./src
-COPY certs ./certs
+COPY backend/tsconfig.json ./tsconfig.json
+COPY backend/tsconfig.scripts.json ./tsconfig.scripts.json
+COPY backend/src ./src
+COPY backend/certs ./certs
 RUN npx tsc -p tsconfig.json
 # The PostgreSQL migration runner. tsconfig.json is rootDir "src", so this needs
 # its own project or the runner is absent from the image entirely - and without
 # it the database has no CommandNonce / CommandResultReceipt / DeviceResultKey
-# tables (every dispatch 500s, every device result 401s).
-COPY scripts ./scripts
+# tables (every dispatch 500s, every device result 401s). This is
+# `backend/scripts`, NOT the repository-root `scripts/` (which exists and holds
+# the operator PowerShell tooling) - a root-relative `COPY scripts` would have
+# resolved, put the wrong tree in /app/scripts, and failed the build on the next
+# line instead of here.
+COPY backend/scripts ./scripts
 RUN npx tsc -p tsconfig.scripts.json
 # ENTRYPOINT (not a CMD chain) so the migration is ordered ahead of the server
 # for ANY command override, and so a migration failure stops the container
 # instead of starting a half-migrated database. See docker-entrypoint.sh.
-COPY docker-entrypoint.sh /usr/local/bin/vmr-entrypoint.sh
+COPY backend/docker-entrypoint.sh /usr/local/bin/vmr-entrypoint.sh
 RUN chmod +x /usr/local/bin/vmr-entrypoint.sh
 EXPOSE 3001
 ENTRYPOINT ["/usr/local/bin/vmr-entrypoint.sh"]
