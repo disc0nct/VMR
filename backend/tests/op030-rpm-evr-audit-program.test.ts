@@ -281,6 +281,32 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
     expect(bad.stdout, 'the refusal to write a manifest is not explained').toMatch(/NO manifest written/);
   }, SPAWN_TIMEOUT);
 
+  it('names the same outcome it exits with, on every path - the print and the status are one fact', async () => {
+    // An earlier version of the script printed `outcome: target-missing` from the decision
+    // function and then RETURNED a hand-written `{ state: 'target-missing', exitCode: 1 }`
+    // beside it. Both halves were correct that day, which is exactly why nothing noticed:
+    // "the single producer" was a claim about half the file, and the exit code is the half a
+    // script reads. These two runs are the only paths that return before the read loop, and on
+    // each one the state in the OUTPUT must be the state that produced the EXIT CODE.
+    const missing = join(work, 'op030-naming-missing.db');
+    const missingRun = await audit(['--database', fileUrl(missing)]);
+    const missingMatch = /outcome: (\S+)/.exec(missingRun.stdout);
+    expect(missingMatch, 'the missing-target run printed no outcome at all').not.toBeNull();
+    const missingState = missingMatch![1];
+    expect(AUDIT_OUTCOME_STATES, `${missingState} is not a member of the vocabulary`).toContain(missingState as never);
+    expect(missingRun.code, `${missingState} was printed but the exit code says otherwise`).toBe(auditOutcomeIsComplete(missingState as never) ? 0 : 1);
+
+    const live = join(work, 'dev.db');
+    const { dbPath } = resolveTestDatabase();
+    copyFileSync(dbPath, live);
+    const refusedRun = await audit(['--database', fileUrl(live)]);
+    const refusedMatch = /outcome: (\S+)/.exec(refusedRun.stdout);
+    expect(refusedMatch, 'the refusal printed no outcome at all').not.toBeNull();
+    const refusedState = refusedMatch![1];
+    expect(AUDIT_OUTCOME_STATES).toContain(refusedState as never);
+    expect(refusedRun.code, `${refusedState} was printed but the exit code says otherwise`).toBe(auditOutcomeIsComplete(refusedState as never) ? 0 : 1);
+  }, SPAWN_TIMEOUT);
+
   it('lists a bare rpm version it finds, and not a full EVR or a non-rpm row', async () => {
     // The other direction of the whole tool, and the one that makes `rows-found` reachable at
     // all in a subprocess test. A seeded copy of the throwaway database carries four rows: a

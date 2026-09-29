@@ -180,7 +180,12 @@ export const AUDIT_OUTCOME_STATES = Object.freeze([
 /** The two states that mean the audit actually examined the data. */
 const AUDIT_OUTCOME_COMPLETE = new Set(['clean', 'rows-found']);
 
-/** The single producer of `exitCode`, and the only thing that may decide a process status. */
+/**
+ * Did this audit actually examine the data? The only predicate permitted to decide a
+ * process status, and it is a READ of the vocabulary rather than a restatement of it -
+ * `decideAuditOutcome` above is the single producer of `exitCode`, and this is the one
+ * function allowed to contradict it (which is why the suite checks that they do not).
+ */
 export function auditOutcomeIsComplete(state) {
   return AUDIT_OUTCOME_COMPLETE.has(state);
 }
@@ -201,7 +206,8 @@ export function auditOutcomeIsComplete(state) {
  *      support a claim about the whole database, even when the rows it DID read are damning.
  */
 export function decideAuditOutcome(input) {
-  const { refused, targetExists, candidateModels, readFailures, bareRows } = input;  if (refused) {
+  const { refused, targetExists, candidateModels, readFailures, bareRows } = input;
+  if (refused) {
     return {
       state: 'refused-live',
       exitCode: 1,
@@ -291,12 +297,20 @@ async function main() {
     target = { exists: true, abs, note: `${abs}${mb}` };
   }
 
+  // Every exit path below takes its state AND its exit code from `decideAuditOutcome`. An
+  // earlier version of this file printed the state from the decision function and then
+  // RETURNED a hand-written `{ state: 'target-missing', exitCode: 1 }` beside it, which made
+  // "the single producer" a claim about half the file. The two could have drifted, and the
+  // exit code is what an operator's script reads.
+  const EMPTY = { refused: null, targetExists: true, candidateModels: [], readFailures: [], bareRows: 0 };
+
   if (refused) {
     console.log('AG-035 rpm EVR audit');
     console.log(`  mode:   ${APPLY ? 'emit manifest' : 'report only (writes nothing)'}`);
     console.log(`  target: ${target.note}`);
-    console.log(`\n  outcome: refused-live\n  ${refused}`);
-    return { state: 'refused-live', exitCode: 1 };
+    const verdict = decideAuditOutcome({ ...EMPTY, refused });
+    console.log(`\n  outcome: ${verdict.state}\n  ${verdict.detail}`);
+    return verdict;
   }
 
   console.log('AG-035 rpm EVR audit');
@@ -307,16 +321,18 @@ async function main() {
   // create. The pre-fix code printed the note and carried on, so the audit ran against an empty
   // database it had just made and called it clean.
   if (!target.exists) {
-    console.log(`\n  outcome: target-missing\n  ${decideAuditOutcome({ refused: null, targetExists: false, candidateModels: [], readFailures: [], bareRows: 0 }).detail}`);
-    return { state: 'target-missing', exitCode: 1 };
+    const verdict = decideAuditOutcome({ ...EMPTY, targetExists: false });
+    console.log(`\n  outcome: ${verdict.state}\n  ${verdict.detail}`);
+    return verdict;
   }
 
   const db = new PrismaClient({ datasources: { db: { url: DB } } });
   const candidates = [];
   const readFailures = [];
   const models = candidateModels(db._runtimeDataModel);
+  const declared = Object.keys(db._runtimeDataModel?.models ?? {}).length;
   try {
-    console.log(`  models: ${Object.keys(db._runtimeDataModel?.models ?? {}).length} declared by the Prisma client, ${models.length} carrying (${REQUIRED_FIELDS.join(', ')})`);
+    console.log(`  models: ${declared} declared by the Prisma client, ${models.length} carrying (${REQUIRED_FIELDS.join(', ')})`);
     for (const m of models) {
       let rows;
       try {
