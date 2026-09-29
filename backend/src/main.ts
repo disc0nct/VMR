@@ -49,6 +49,7 @@ import './worker/task-timeouts.js';
 import './worker/auto-dispatch.js';
 import './worker/scan-scheduler.js';
 import './worker/scan-watchdog.js';
+import './worker/abandoned-runs-sweep.js';
 import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
 import './worker/posture-sweep.js';
