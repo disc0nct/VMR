@@ -74,7 +74,7 @@ func TestDrainNamesWhatItCouldNotFinish(t *testing.T) {
 	if len(pending) != 2 {
 		t.Fatalf("the drain must name every abandoned command, got %v", pending)
 	}
-	joined := pending[0] + " " + pending[1]
+	joined := pending[0].String() + " " + pending[1].String()
 	for _, want := range []string{"task-patch", "patch_install", "task-pkg", "software_remove"} {
 		if !contains(joined, want) {
 			t.Fatalf("the abandonment report is missing %q: %v", want, pending)

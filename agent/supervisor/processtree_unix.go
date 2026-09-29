@@ -28,18 +28,26 @@ func applyProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-func killProcessGroup(cmd *exec.Cmd) {
+// killProcessGroup signals the whole group and REPORTS whether there was
+// anything alive to signal.
+//
+// The boolean is the liveness answer the caller needs: Getpgid fails with
+// ESRCH once the direct child is gone, so `false` here means "it had already
+// finished" and `true` means "I just killed it". Getting that backwards is how
+// a command that genuinely completed gets reported as one that was cancelled.
+func killProcessGroup(cmd *exec.Cmd) bool {
 	if cmd.Process == nil {
-		return
+		return false
 	}
 	pgid, err := syscall.Getpgid(cmd.Process.Pid)
 	if err != nil || pgid <= 0 {
 		// The child is already gone (or reaped). Nothing to signal, and a
 		// non-positive pgid would make Kill(-pgid) a broadcast hazard.
-		return
+		return false
 	}
 	// SIGKILL to a group is a delivery request, not a blocking operation, and
 	// processTreeKillWait is not consumed here on purpose: the wait budget
 	// exists for the Windows tree-kill, which shells out to taskkill.exe.
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	return true
 }
