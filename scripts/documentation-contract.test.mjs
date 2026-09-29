@@ -1489,6 +1489,109 @@ const CLAIMS_FIXED = /(?<!not )fixed/;
     assert.equal(numAt(idxFixed), actualFixed, `${sev}: summary says ${numAt(idxFixed)} fixed, rows contain ${actualFixed}`);
   }
 
+  // 14. The ledger's OTHER two derived views, which this file did NOT read until two
+  //     campaign merges were already wrong because of it.
+  //
+  //     THE DEFECT THIS RECORDS. Check 13 above reads the prose total, the Severity
+  //     Summary's three count columns, and (below) the reservation table. It does
+  //     NOT read the **Remediation Queues** table or the **open-P1 id list**. Both
+  //     are derived from the same rows and both were stale after a merge - and the
+  //     contract was GREEN while they were wrong, because a gate that does not read
+  //     a line cannot keep that line true. It happened twice in one campaign, and in
+  //     both cases the only thing that caught it was a person reading by hand.
+  //
+  //     WHY IT KEPT HAPPENING. Six lanes each closed rows in the same ledger file,
+  //     and every lane was told "do not touch the derived numbers, the lead
+  //     re-derives once after merging". That instruction is correct - two lanes
+  //     computing the same number from their own view of the rows is a conflict
+  //     waiting to happen - but it means the DERIVE step is one human action with no
+  //     gate, and a human action is exactly the thing that gets skipped under
+  //     pressure. Making the rule executable is the difference.
+  //
+  //     The Remediation Queues table is the sharper of the two, because of what it
+  //     also got WRONG: it declared FOUR columns (`Queue | Finding IDs | Count |
+  //     Promotion rule`) over rows carrying FIVE values, so a reader saw the label
+  //     "Promotion rule" sitting above a column of plain counts. Nothing in the
+  //     suite noticed, for the same reason - nothing read it.
+  test('the ledger\'s Remediation Queues table and open-P1 list are derived, not typed', () => {
+    const file = join(repo, 'docs', 'audits', '2026-09-24-production-readiness-findings.md');
+    const text = readFileSync(file, 'utf8');
+    const lines = text.split(/\r?\n/);
+
+    // THE SAME extraction and the SAME predicate as check 13, deliberately. A second
+    // definition of "open" in the same file is a second answer for one question, which
+    // is the exact failure mode the ledger's own width guard exists to stop.
+    const rows = [];
+    for (const line of lines) {
+      const m = /^\|\s*`((?:FE|BE|WK|AG|OP)-\d{3})`\s*\|\s*(P[0-3])\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|/.exec(line);
+      if (m) rows.push({ id: m[1], sev: m[2], status: m[4] });
+    }
+    // POSITIVE CONTROL, for the same reason as everywhere else in this file: an
+    // extraction that matched nothing would make both assertions below vacuously true.
+    assert.ok(rows.length >= 100, `only ${rows.length} rows parsed - this check proved nothing`);
+    const CLAIMS_FIXED = /(?<!not )fixed/;
+    const isOpen = (r) => !CLAIMS_FIXED.test(r.status.trim());
+
+    // ---- the Remediation Queues table, anchored on its OWN header text ----
+    const hdrIdx = lines.findIndex((l) => /^\|\s*Queue\s*\|\s*Finding IDs/.test(l));
+    assert.ok(hdrIdx >= 0, 'no "| Queue | Finding IDs | ..." Remediation Queues header to check');
+    const hdr = lines[hdrIdx].split('|').map((c) => c.trim());
+    // Named by label, not by position - a positional guess is how this table lost its
+    // header names in the first place.
+    for (const label of ['Queue', 'Finding IDs', 'Confirmed', 'Open', 'Fixed']) {
+      assert.ok(hdr.indexOf(label) >= 0,
+        `the Remediation Queues header must name a "${label}" column; got ${JSON.stringify(hdr.filter(Boolean))}`);
+    }
+    const iC = hdr.indexOf('Confirmed'), iO = hdr.indexOf('Open'), iF = hdr.indexOf('Fixed'), iIds = hdr.indexOf('Finding IDs');
+    assert.ok(iC < iO && iO < iF,
+      `Remediation Queues columns are transposed: Confirmed@${iC}, Open@${iO}, Fixed@${iF}`);
+
+    const seenQueues = [];
+    for (let i = hdrIdx + 1; i < lines.length; i++) {
+      if (/^\|\s*-{2,}:?\s*\|/.test(lines[i])) continue;
+      const m = /^\|\s*(P[0-3])\s*\|/.exec(lines[i]);
+      if (!m) break;
+      const sev = m[1];
+      seenQueues.push(sev);
+      const cells = lines[i].split('|').map((c) => c.trim());
+      const want = rows.filter((r) => r.sev === sev);
+      const wantFixed = want.filter((r) => CLAIMS_FIXED.test(r.status.trim())).length;
+      const wantOpen = want.length - wantFixed;
+      const numAt = (idx) => {
+        const v = cells[idx];
+        assert.ok(v !== undefined && /^\d+$/.test(v),
+          `${sev}: the cell under "${hdr[idx]}" is ${JSON.stringify(v)}, not a count`);
+        return Number(v);
+      };
+      assert.equal(numAt(iC), want.length, `${sev} queue: confirmed says ${numAt(iC)}, rows say ${want.length}`);
+      assert.equal(numAt(iO), wantOpen, `${sev} queue: open says ${numAt(iO)}, rows say ${wantOpen}`);
+      assert.equal(numAt(iF), wantFixed, `${sev} queue: fixed says ${numAt(iF)}, rows say ${wantFixed}`);
+
+      // And the Finding IDs cell must be the OPEN ids, because this is the queue of work
+      // that REMAINS. A stale list here reads as "this is what you still owe" and is the
+      // single most misleading number in the file.
+      const listed = [...lines[i].matchAll(/`([A-Z]{2}-\d{3})`/g)].map((mm) => mm[1]).sort();
+      const shouldBe = want.filter(isOpen).map((r) => r.id).sort();
+      assert.deepEqual(listed, shouldBe,
+        `${sev} queue lists ${listed.length} finding id(s) but ${shouldBe.length} are open. ` +
+        `stale: ${listed.filter((x) => !shouldBe.includes(x)).join(', ') || 'none'}; ` +
+        `missing: ${shouldBe.filter((x) => !listed.includes(x)).join(', ') || 'none'}`);
+    }
+    assert.deepEqual(seenQueues.sort(), ['P0', 'P1', 'P2', 'P3'],
+      `the Remediation Queues table has rows for ${seenQueues.join(', ')}, want exactly P0-P3`);
+
+    // ---- the open-P1 id list in the prose ----
+    // Not contract-checked until now, and wrong after a merge with the contract green.
+    const openP1 = rows.filter((r) => r.sev === 'P1' && isOpen(r)).map((r) => r.id).sort();
+    const listLine = lines.find((l) => /P1 security and tenant foundations/.test(l));
+    assert.ok(listLine, 'no "P1 security and tenant foundations" list to check');
+    const listed = [...listLine.matchAll(/`([A-Z]{2}-\d{3})`/g)].map((m) => m[1]).sort();
+    assert.deepEqual(listed, openP1,
+      `the open-P1 list names ${listed.length} id(s) and ${openP1.length} P1 rows are open. ` +
+      `stale (listed but fixed): ${listed.filter((x) => !openP1.includes(x)).join(', ') || 'none'}; ` +
+      `missing (open but unlisted): ${openP1.filter((x) => !listed.includes(x)).join(', ') || 'none'}`);
+  });
+
   // 3. The prefix reservation table's "First available ID", derived the same way.
   //
   // WHY: the un-derived summary this check already covers was rotted in three of five
