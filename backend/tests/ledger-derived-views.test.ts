@@ -74,8 +74,28 @@ const LEDGER = path.resolve(
  * ledger itself says is open as closed, and derive every open-queue number in
  * this file from it. It must also accept the BARE `fixed` spelling, so anchoring
  * on `**fixed**` is not the fix: that silently drops real rows instead.
+ *
+ * THE PREDICATE IS NOW IDENTICAL TO THE ONE IN
+ * `scripts/documentation-contract.test.mjs`, and it did not used to be. This file
+ * deliberately diverged: its own header calls out "two parsers of the same
+ * document with different rules" as the hazard, and then this WAS a third rule.
+ * Measured divergence, both directions real:
+ *
+ *   - it lacked `(?<!partially )`, so a row saying "partially fixed" counted as
+ *     closed here while the contract counted it open;
+ *   - it lacked the `i` flag, so WK-038's "measured and NOT fixed by that lane"
+ *     counted as closed here too. The contract's identical-shaped predicate was
+ *     corrected for exactly that on 2026-09-29, and this one was not - which is
+ *     how a single ledger edit turned two green gates into one green and one
+ *     red over the same row.
+ *
+ * A THIRD independent reading of the same column is a second answer to one
+ * question, and the campaign has been bitten by a restated expression four
+ * times. The rule that is worth keeping is the LOOKBEHIND, not the divergence:
+ * one predicate, stated once per gate, and a test that fails when two copies
+ * stop agreeing.
  */
-const CLAIMS_FIXED = /(?<!not )fixed/;
+const CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/i;
 
 type Row = { id: string; sev: string; status: string };
 
@@ -215,6 +235,49 @@ describe("the ledger's derived queue views are derived from its rows", () => {
     expect(openIdsOf(rows, "P1").length).toBeGreaterThan(0);
     expect(findQueueRow(text, "P1")).not.toBeNull();
     expect(followUpOpenP1(text)).not.toBeNull();
+  });
+
+  it("agrees with the OTHER gate on what 'fixed' means, and can say no", () => {
+    // THE THIRD-COPY DEFECT, pinned. Two gates derive the same column from the
+    // same document; when their predicates drift they disagree about the SAME
+    // row in the SAME run, and each is individually green. That is worse than
+    // either being wrong alone, because the disagreement is invisible until
+    // one of them is fixed.
+    //
+    // POSITIVE CONTROL FIRST: the two sources must both be readable and must
+    // both contain a predicate, or "they agree" is true because both were
+    // empty - which is the failure this whole file exists to prevent.
+    const contractPath = path.join(
+      import.meta.dirname,
+      "..",
+      "..",
+      "scripts",
+      "documentation-contract.test.mjs",
+    );
+    expect(fs.existsSync(contractPath), "the contract gate was not found, so this proves nothing").toBe(true);
+    const contract = fs.readFileSync(contractPath, "utf8");
+    const mine = CLAIMS_FIXED.source;
+    expect(
+      contract,
+      "the contract no longer declares a fixed-predicate, so the two gates can no longer be compared",
+    ).toContain(mine);
+
+    // And the comparison must be able to FAIL. A fixture whose status cell
+    // contains the capitalised "NOT fixed" is read OPEN by both predicates and
+    // FIXED by neither - the exact WK-038 shape, isolated from the real ledger
+    // so this cannot rot with it.
+    const rowOpen = { id: 'WK-999', sev: 'P2', status: '**open** ... measured and NOT fixed by that lane' };
+    expect(CLAIMS_FIXED.test(rowOpen.status), "the shape this pins must read as OPEN").toBe(false);
+    // The case the lookbehind was written for, kept so the fix cannot be
+    // "delete the lookbehind".
+    expect(
+      CLAIMS_FIXED.test({ id: 'X', sev: 'P2', status: '**ratcheted, not fixed**' }.status),
+      '"not fixed" must read as OPEN',
+    ).toBe(false);
+    expect(
+      CLAIMS_FIXED.test({ id: 'X', sev: 'P2', status: 'fixed' }.status),
+      'a bare "fixed" must still read as FIXED',
+    ).toBe(true);
   });
 
   for (const sev of ["P0", "P1", "P2", "P3"]) {
