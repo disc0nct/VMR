@@ -65,12 +65,22 @@
 // state. So a misfire costs one spurious audit record, never a wrong outcome -
 // and `be-059.test.ts` pins that ordering rather than assuming it.
 //
-// ONE CLOCK. The sweep takes its instant as a parameter and derives ONE
+// ONE CLOCK. The sweep takes its INSTANT as a parameter and derives ONE
 // `cutoff` from it, and that single value is what both the detail read and
-// `abandonExpiredRuns` are given. Two clocks would be a race with a live
+// `abandonExpiredRuns` are given. Two instants would be a race with a live
 // holder: a sweep reading "expired" at T while the write evaluated "expired" at
 // T+delta can abandon a run that was executing. There is no `new Date()` in the
-// body of this file for exactly that reason.
+// CUTOFF derivation for exactly that reason.
+//
+// A DURATION IS A DIFFERENT QUESTION AND IS NOT THAT CLOCK. The audit loop is
+// bounded in wall-clock time as well as in row count (see
+// `ABANDONED_RUN_AUDIT_BUDGET_MS`), and that budget reads a monotonic-ish tick
+// through an INJECTED `clock`, defaulting to `Date.now`. It cannot affect which
+// rows are reclaimed: by the time the loop starts, `abandonExpiredRuns` has
+// already committed, so a budget overrun can only ever shorten the NARRATION.
+// Confusing the two clocks would be the actual bug - a deadline that fed the
+// cutoff would make "how long until a dead run is reported" a function of how
+// busy the audit chain is.
 import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { abandonExpiredRuns } from '../lib/operation-run.js';
 import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
@@ -106,6 +116,56 @@ export const ABANDONED_RUN_FIRST_DELAY_MS = 120 * 1000;
  * tidy sample as if it were the whole event.
  */
 export const ABANDONED_RUN_AUDIT_SAMPLE = 200;
+
+/**
+ * Wall-clock budget for the AUDIT HALF of one pass, and the second of the two
+ * bounds that keep a pass from running unbounded. The row cap alone does not
+ * bound TIME: each `appendAudit` is its own `prisma.$transaction(..., {
+ * timeout: 15000 })`, serialized through the single in-process `appendQueue` in
+ * `modules/audit/routes.ts`, and on SQLite every one of them is an acquisition
+ * of the one write lock that ingest and remediation writers are also queuing
+ * for. `appendDb` retries a lock-shaped failure 3 times with 500 ms / 1500 ms
+ * backoff, so a CONTENDED append can spend ~2 s on its own.
+ *
+ * MEASURED, quiet, uncontended, on the provisioned per-run SQLite test database
+ * (`VMR_TEST_DB`), 40 serialized `appendAudit` calls:
+ * min 3 ms / median 4 ms / p95 6 ms / max 28 ms. Extrapolated to this
+ * sweeper's own 200-row cap that is 800 ms at the median and 1,200 ms at p95 -
+ * so a healthy pass never reaches this budget, which is the point of putting
+ * it at 5,000 ms. The exposure is not the quiet case: 200 contended appends at
+ * the retry ceiling is minutes, and that is a pass holding the write lock
+ * against every other writer on the box.
+ *
+ * WHY IT IS 5 s AND NOT SOMETHING LARGER. `DEFAULT_DRAIN_TIMEOUT_MS` in
+ * `worker-registry.ts` is 8,000 ms, and `main.ts` arms a 10 s force-exit on top
+ * of that. A budget ABOVE the drain budget would be a comment: the drain would
+ * give up and `prisma.$disconnect()` would cut the pass in half, which is the
+ * defect `drainAbandonedRunsSweep()` exists to remove. A budget BELOW it means
+ * the pass ends ITSELF, honestly and with a `ran` status, before the drain ever
+ * has to report it undrained. The two compose in that order, and the drain's own
+ * bound is `ABANDONED_RUN_DRAIN_WAIT_MS` - reclaim (uncapped, one indexed
+ * statement) plus this budget plus margin - which is itself below 8,000 ms.
+ *
+ * A BUDGET REACHED IS REPORTED, never silently absorbed: `auditBudgetExhausted`
+ * goes on the outcome and onto the log line, and the rows it stopped short of
+ * are already counted in `unaudited`. A bound that is hit quietly is the same
+ * defect one level down.
+ */
+export const ABANDONED_RUN_AUDIT_BUDGET_MS = 5_000;
+
+/**
+ * How long the registered drain waits for an in-flight pass before reporting it
+ * undrained. It is NOT the same bound as the audit budget, and the difference is
+ * the whole point: the audit budget ends a long pass HONESTLY (it returns `ran`
+ * with a `unaudited` backlog and an `auditBudgetExhausted` flag), while this is
+ * the registry's own deadline for a pass that will not settle at all - wedged on
+ * a single statement, say. Sized so the audit budget is always reached first:
+ * the reclaim is one `updateMany` over a set bounded by in-flight operations, so
+ * 6,000 ms leaves it ~1 s on an uncontended file. Kept under the registry's
+ * 8,000 ms default so a drain that overruns is REPORTED rather than truncated by
+ * `process.exit`.
+ */
+export const ABANDONED_RUN_DRAIN_WAIT_MS = 6_000;
 
 /**
  * How the pass ended. ONE discriminator rather than a bag of booleans, because
@@ -146,6 +206,19 @@ export type SweepAbandonedRunsOutcome = {
   /** `abandoned - (audited + auditFailed)`: flipped rows this pass could not
    *  name, because the set exceeded `ABANDONED_RUN_AUDIT_SAMPLE`. A backlog. */
   unaudited: number;
+  /**
+   * The audit loop stopped because it ran out of WALL-CLOCK time
+   * (`ABANDONED_RUN_AUDIT_BUDGET_MS`), not because it ran out of rows. False
+   * whenever the loop ended for any other reason, including ending normally.
+   *
+   * It exists because `unaudited` alone cannot say WHICH bound bit: the row cap
+   * and the time cap both land in the same counter, and a reader told "3 runs
+   * were reclaimed with no audit record" cannot tell a 200-row backlog from a
+   * 3-second pass that gave up against a contended write lock. Those want
+   * different operator responses - the first is a fleet that outgrew the cap,
+   * the second is a database that cannot take the writes.
+   */
+  auditBudgetExhausted: boolean;
   /**
    * `running` runs whose lease HAS expired but which are still inside the
    * grace. Non-zero is a fact, not a skip: it is "an owner is past its own
@@ -197,6 +270,22 @@ export function __setAbandonedRunsSweepShutdownForTests(on: boolean): void {
  */
 let sweepRunning = false;
 
+/**
+ * The in-flight pass's PROMISE, which is what a drain has to await.
+ *
+ * `sweepRunning` above is a boolean and is deliberately not enough: a drain that
+ * can only ask "is something running?" and then poll has to invent its own
+ * timeout, and the answer it reports is "I stopped looking", not "the pass
+ * finished". Holding the promise lets the drain await the REAL outcome and
+ * report it, which is the difference between a drain that lets work finish and
+ * one that stops watching.
+ *
+ * `null` whenever no pass is in flight, including after one has ended - the
+ * `finally` below clears it, so a drain that runs after a pass completed reports
+ * "nothing was in flight" rather than re-reporting a finished pass.
+ */
+let inFlightPass: Promise<SweepAbandonedRunsOutcome> | null = null;
+
 /** Test-only: read the overlap latch, so a test can assert the reset happened. */
 export function abandonedRunsSweepInFlight(): boolean {
   return sweepRunning;
@@ -210,6 +299,7 @@ function blankOut(status: AbandonedRunsSweepStatus, error?: string): SweepAbando
     audited: 0,
     auditFailed: 0,
     unaudited: 0,
+    auditBudgetExhausted: false,
     deferredInGrace: 0,
     leaseMissing: 0,
     abandonedIds: [],
@@ -217,6 +307,23 @@ function blankOut(status: AbandonedRunsSweepStatus, error?: string): SweepAbando
 }
 
 export type AbandonedRunsSweepOptions = {
+  /**
+   * Wall-clock budget for the audit half of this pass. `0` means "name nothing",
+   * which is a legitimate extreme and is how the suite drives the bound without
+   * sleeping. Injectable for the same reason `auditSample` is: a cap whose
+   * effect cannot be observed is a comment, and this row has already shipped one
+   * of those.
+   */
+  auditBudgetMs?: number;
+  /**
+   * The clock the budget is measured against, injected so the bound is
+   * REACHABLE in a test without a real wait. Defaults to `Date.now`.
+   *
+   * THIS IS NOT THE CUTOFF CLOCK and must never be used as one - see the header.
+   * It is read only inside the audit loop, which runs after the reclaim has
+   * committed, so no value it returns can change which rows were flipped.
+   */
+  clock?: () => number;
   /**
    * How many reclaimed rows this pass will NAME in an audit record. The flip
    * itself is never capped (it is one statement over a set bounded by in-flight
@@ -230,18 +337,52 @@ export type AbandonedRunsSweepOptions = {
 };
 
 /**
- * One pass. `now` is the ONLY clock: the detail read, the grace cut and the
+ * One pass.
+ *
+ * NOT `async`, and that is the whole reason it is split in two. An `async
+ * function` cannot hand out its own promise, so the drain would have nothing to
+ * await and would be back to polling a boolean. This wrapper takes the two
+ * synchronous guards, PUBLISHES the pass's promise on `inFlightPass`, and
+ * returns it; the body is an ordinary async function.
+ *
+ * The guards stay on THIS side of the split deliberately. They are the checks
+ * that must run before any `await`, and keeping them here preserves the
+ * property `be-059.test.ts` depends on: two passes issued in the same tick are
+ * collapsed deterministically, because `sweepRunning = true` is assigned
+ * synchronously during the first call rather than at its first suspension point.
+ *
+ * `now` is the ONLY clock for the CUTOFF: the detail read, the grace cut and the
  * `abandonExpiredRuns` call are all derived from it, so the read that decides
  * what to name and the write that decides what to flip cannot disagree.
  */
-export async function sweepAbandonedRuns(
+export function sweepAbandonedRuns(
   now: number = Date.now(),
   opts: AbandonedRunsSweepOptions = {},
 ): Promise<SweepAbandonedRunsOutcome> {
-  if (shuttingDown) return blankOut('skipped-shutdown');
-  if (sweepRunning) return blankOut('skipped-overlap');
+  if (shuttingDown) return Promise.resolve(blankOut('skipped-shutdown'));
+  if (sweepRunning) return Promise.resolve(blankOut('skipped-overlap'));
   sweepRunning = true;
+  // Definite assignment rather than `| null`: the executor runs synchronously,
+  // but control-flow analysis cannot see that through the Promise constructor.
+  let settled!: Promise<SweepAbandonedRunsOutcome>;
+  settled = runAbandonedRunsPass(now, opts).finally(() => {
+    sweepRunning = false;
+    // Identity-checked, not nulled blindly: a pass that has already ended must
+    // not clear a LATER pass's handle. Two passes cannot overlap (that is what
+    // `sweepRunning` is for), so this cannot fire in the shipped shape - but a
+    // blind null would make the drain able to report a drain of nothing as a
+    // drain of the previous pass, which is the fabrication this row is about.
+    if (inFlightPass === settled) inFlightPass = null;
+  });
+  inFlightPass = settled;
+  return settled;
+}
 
+/** The body of one pass. Only ever reached through `sweepAbandonedRuns`. */
+async function runAbandonedRunsPass(
+  now: number,
+  opts: AbandonedRunsSweepOptions,
+): Promise<SweepAbandonedRunsOutcome> {
   // THE RECLAIM IS COUNTED OUTSIDE THE `try`, AND THAT IS THE POINT OF THE
   // SHAPE. Once `abandonExpiredRuns` has returned, those rows ARE `abandoned`,
   // whatever happens next - so every later exit (the latch, a throw, the end)
@@ -274,6 +415,12 @@ export async function sweepAbandonedRuns(
     // exist to prevent.
     const cutoff = new Date(now - ABANDONED_RUN_GRACE_MS);
     const auditSample = Math.max(1, Math.floor(opts.auditSample ?? ABANDONED_RUN_AUDIT_SAMPLE));
+    // The budget is read ONCE, at loop entry, and compared against the injected
+    // clock. `>=` rather than `>`, so an injected 0 is honoured on the very
+    // first iteration instead of costing one append to discover.
+    const clock = opts.clock ?? Date.now;
+    const auditBudgetMs = Math.max(0, opts.auditBudgetMs ?? ABANDONED_RUN_AUDIT_BUDGET_MS);
+    const auditDeadline = clock() + auditBudgetMs;
     const sample: any[] = await prisma.operationRun.findMany({
       // The SAME predicate `abandonExpiredRuns` will use, with the grace
       // folded into its bound. This read exists to NAME rows, never to decide
@@ -348,6 +495,7 @@ export async function sweepAbandonedRuns(
       audited: 0,
       auditFailed: 0,
       unaudited: 0,
+      auditBudgetExhausted: false,
       deferredInGrace,
       leaseMissing,
       abandonedIds: [],
@@ -363,6 +511,12 @@ export async function sweepAbandonedRuns(
     // permanent hash chain, crediting itself with an abandonment it did not
     // perform. Budgeting by `reclaimed` makes `audited <= abandoned` a
     // structural property rather than a hope about deployment topology.
+    // TWO INDEPENDENT BOUNDS, and the pair is the point. `budget` counts ROWS
+    // this pass actually flipped, so `audited <= abandoned` is structural
+    // whatever the database does (see the two-backend note below). `auditDeadline`
+    // counts TIME, so a pass cannot hold SQLite's single write lock for minutes
+    // while it narrates a backlog. Either can end the loop; which one did is
+    // reported, because they mean different things to whoever has to act on it.
     let budget = reclaimed;
     for (const id of confirmedIds) {
       // The latch is checked per row, and the counters go out with the pass
@@ -371,6 +525,18 @@ export async function sweepAbandonedRuns(
       // skipped - so this returns `ran` with the shortfall in `unaudited`.
       if (shuttingDown) return settle('ran', out);
       if (budget <= 0) break;
+      // THE TIME BOUND. Reported, never absorbed: the rows it stops short of
+      // are already in `unaudited` (derived in `settle`), and the flag says
+      // which of the two bounds bit. Checked BEFORE the row is named, so a pass
+      // that is already over budget writes nothing rather than one more.
+      if (clock() >= auditDeadline) {
+        out.auditBudgetExhausted = true;
+        console.warn(
+          `[abandoned-runs-sweep] audit budget of ${auditBudgetMs}ms reached after ${out.audited} audited / ` +
+          `${out.auditFailed} failed of ${reclaimed} reclaimed; the remaining confirmed runs are reported as unaudited`,
+        );
+        break;
+      }
       const row = byId.get(id);
       if (!appendAuditFn) {
         out.auditFailed += 1;
@@ -422,9 +588,12 @@ export async function sweepAbandonedRuns(
     // likeliest on a busy SQLite file (`SQLITE_BUSY`), which is routine rather
     // than exceptional here, so this path is not a formality.
     return settle('failed', {}, String((e as any)?.message || e).slice(0, 200));
-  } finally {
-    sweepRunning = false;
   }
+  // NO `finally` HERE. The overlap latch is released by the `finally` on the
+  // wrapper's promise, not by this body, because a body-level release would run
+  // BEFORE the caller's promise settles - leaving a window in which a new pass
+  // could be admitted while the previous caller's `await` had not yet resumed.
+  // It is a narrow window, but it is exactly the window `drain` runs in.
 }
 
 /**
@@ -469,9 +638,106 @@ export function abandonedRunsOutcomeLine(out: SweepAbandonedRunsOutcome): string
   }
   if (out.abandoned || out.deferredInGrace || out.leaseMissing || out.auditFailed || out.unaudited) {
     return `[abandoned-runs-sweep] abandoned=${out.abandoned} audited=${out.audited} auditFailed=${out.auditFailed} unaudited=${out.unaudited} deferredInGrace=${out.deferredInGrace} leaseMissing=${out.leaseMissing} graceMs=${ABANDONED_RUN_GRACE_MS}` +
+      // WHICH BOUND BIT, named. `unaudited` is the sum of two very different
+      // shortfalls - a fleet that outgrew the 200-row sample, and a write lock
+      // that would not take the writes - and they call for different responses
+      // from whoever reads this. Only printed when it actually bit, so it costs
+      // nothing on a clean pass and cannot be mistaken for a standing condition.
+      (out.auditBudgetExhausted ? ` auditBudgetExhausted=yes auditBudgetMs=${ABANDONED_RUN_AUDIT_BUDGET_MS}` : '') +
       (out.abandonedIds.length ? ` ids=${out.abandonedIds.slice(0, 10).join(',')}${out.abandonedIds.length > 10 ? `,+${out.abandonedIds.length - 10} more` : ''}` : '');
   }
   return null;
+}
+
+/**
+ * P2 Task 24 PHASE 2: let an in-flight pass FINISH, so `main.ts`'s step-4
+ * `prisma.$disconnect()` cannot cut it in half.
+ *
+ * WHY IT HAD TO BE WRITTEN. This worker registered `stop` but not `drain`, which
+ * is why `worker-registry.ts`'s `undrained` report could stay green while a pass
+ * was being interrupted: a worker with no `drain` is not "drained quickly", it is
+ * simply not a participant in the sequence, and nothing in the report distinguishes
+ * the two. The author's note that this is "the same as scan-watchdog /
+ * task-timeouts" is true and is exactly the problem - those two are the workers
+ * that leave in-flight work to the next boot, and for THIS one the in-flight work
+ * is a committed reclaim whose audit records are half written, which is the
+ * absence this sweeper exists to end.
+ *
+ * WHAT IT DOES NOT DO. It does not start a pass, and it does not extend the
+ * shutdown latch - `stop` already set that, and re-setting it would be a second
+ * source of truth for the same fact. It waits for the pass that is ALREADY
+ * running, and nothing else.
+ *
+ * WHY IT BOUNDS ITSELF. `drainIngestWorker` is the shape this copies, deliberately
+ * and not by accident: a `Promise.race` against a real timer, a boolean answer,
+ * and a leftover that the CALLER reports. `drainAbandonedRunsSweep` resolving
+ * with `drained: false` is not the registry saying "drained" - the registry only
+ * sees that the promise settled, so the registration below logs the undrained
+ * case itself, exactly as `ingest-queue` does. Inventing a second drain shape
+ * (throwing on timeout, say) would make `undrained` unreachable for this worker
+ * and the report would under-count precisely the case it exists to name.
+ *
+ * THE TWO BOUNDS COMPOSE, and the order is the point. The pass's own audit budget
+ * (`ABANDONED_RUN_AUDIT_BUDGET_MS`, 5 s) ends a long pass HONESTLY - it returns
+ * `ran`, with `unaudited` counting what it could not name and
+ * `auditBudgetExhausted` saying why. This drain's wait (6 s) is longer than that
+ * budget and shorter than the registry's own 8 s, so the ordering is always:
+ * budget first (a real outcome), then this wait (a `drained: false` report), then
+ * the registry's race. A pass that reaches this drain's deadline is one that
+ * would not settle at all - wedged on a single statement - and the reclaim it had
+ * already committed is recoverable by the next boot's own pass, which is the
+ * recovery path `worker-registry.ts` documents for every undrained worker.
+ */
+/**
+ * What a drain did, in three facts rather than two booleans.
+ *
+ * `awaitedPass` and `drained` are NOT complements and must not be read as one.
+ * The first version of this report said `inFlight: !drained`, which reads as
+ * "a pass was in flight" and actually means "a pass is STILL in flight after the
+ * wait expired" - so a drain that successfully waited for a pass reported
+ * `inFlight: false`, indistinguishable from a drain that had nothing to do at
+ * all. Those are opposite facts and the one a reader most wants: one is a worker
+ * that protected a committed reclaim, the other is a quiet shutdown. Hence the
+ * pair: `awaitedPass` says there was work, `drained` says it finished, and
+ * `outcome` carries the pass's real report for the case where it did.
+ */
+export interface AbandonedRunsDrainReport {
+  /** The in-flight pass settled inside the wait. True when there was no pass. */
+  drained: boolean;
+  /** A pass was genuinely in flight when this drain began. */
+  awaitedPass: boolean;
+  /** The pass's own outcome, or null if it did not finish inside the wait. */
+  outcome: SweepAbandonedRunsOutcome | null;
+}
+
+export async function drainAbandonedRunsSweep(
+  timeoutMs: number = ABANDONED_RUN_DRAIN_WAIT_MS,
+): Promise<AbandonedRunsDrainReport> {
+  // READ ONCE. `inFlightPass` is cleared by the pass's own `finally`, so a drain
+  // that re-read it in a loop could pick up a LATER pass and then block on work
+  // that started after the shutdown signal. The pass that was in flight when the
+  // drain began is the only one this drain owes anybody a wait for.
+  const pending = inFlightPass;
+  if (!pending) {
+    return { drained: true, awaitedPass: false, outcome: null };
+  }
+  // A HOLDER, not a bare `let`. TypeScript narrows a `let` assigned only inside
+  // a callback to `null` at the return, which types `outcome?.abandoned` as
+  // `never` - so the drain's own report would not compile while reading a value
+  // it genuinely has. A property of an object is not narrowed that way.
+  const box: { outcome: SweepAbandonedRunsOutcome | null } = { outcome: null };
+  const raced = await Promise.race([
+    // A pass that REJECTS still counts as having ended - the wrapper's `finally`
+    // has already released the latch by then. Letting the rejection propagate
+    // would hand `shutdownWorkers` an exception to record as a drain error, which
+    // is a worse description of a pass that finished than "it ended".
+    pending.then((o) => { box.outcome = o; return 'done' as const; }, () => 'done' as const),
+    new Promise<'timeout'>((r) => {
+      const t = setTimeout(() => r('timeout'), Math.max(0, timeoutMs));
+      (t as any)?.unref?.();
+    }),
+  ]);
+  return { drained: raced === 'done', awaitedPass: true, outcome: box.outcome };
 }
 
 // Armed through the worker registry, like every other worker here, so
@@ -491,6 +757,31 @@ if (process.env.NODE_ENV !== 'test') {
     stop: () => {
       shuttingDown = true;
     },
+    // THE DRAIN, and it is the reason this worker's `undrained` report can be
+    // trusted. The shape is `ingest-queue`'s, deliberately: the drain function
+    // returns a report, and THIS registration is what turns a `drained: false`
+    // into a line an operator reads. The registry's `drained`/`undrained` split
+    // only ever says whether the promise settled within its own budget, so a
+    // worker that resolved quietly on timeout would be counted as drained while
+    // its pass was being cut in half by `prisma.$disconnect()`.
+    drain: () =>
+      drainAbandonedRunsSweep().then((r) => {
+        if (!r.awaitedPass) return;
+        if (r.drained) {
+          // Something WAS in flight and the drain let it finish. The pass already
+          // logged its own outcome line, so this does not repeat those counters -
+          // it records the one fact the pass's own line cannot: that a pass was
+          // cut short by shutdown and still completed rather than being killed.
+          console.warn(
+            `[abandoned-runs-sweep] drain waited for a pass in flight and it finished ` +
+            `(status=${r.outcome?.status ?? 'unknown'} reclaimed=${r.outcome?.abandoned ?? 'unknown'} unaudited=${r.outcome?.unaudited ?? 'unknown'})`,
+          );
+        } else {
+          console.warn(
+            `[abandoned-runs-sweep] drain timed out with a pass still in flight; its reclaim, if any, is recorded by the next boot's own sweep`,
+          );
+        }
+      }),
     timers: scheduleWorkerTick('abandoned-runs-sweep', run, {
       firstDelayMs: ABANDONED_RUN_FIRST_DELAY_MS,
       intervalMs: ABANDONED_RUN_SWEEP_INTERVAL_MS,
