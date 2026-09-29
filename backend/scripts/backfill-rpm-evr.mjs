@@ -61,6 +61,15 @@
  *   node scripts/backfill-rpm-evr.mjs                          # read-only report
  *   node scripts/backfill-rpm-evr.mjs --database file:./copy.db --apply
  *   node scripts/backfill-rpm-evr.mjs --i-know-this-is-dev     # read the live database
+ *
+ * KNOWN LIMIT, STATED RATHER THAN DISCOVERED. `--database` is a `file:` URL and the
+ * existence check is a filesystem check, so a non-`file:` URL (a `DATABASE_URL` inherited
+ * from a postgres deployment) is resolved as a path that does not exist and answers
+ * `target-missing` with a message about sqlite. That is a confusing answer rather than a
+ * wrong one - nothing is read and the exit is non-zero, so no false clean is produced - but
+ * it is a confusing answer, and it is recorded here instead of left for an operator to
+ * work out. Teaching this tool to audit postgres is a separate change, not a fix smuggled
+ * in behind a guard repair.
  */
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';

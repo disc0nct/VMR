@@ -370,6 +370,46 @@ describe('OP-030: the outcome vocabulary is closed, total, and decides the exit 
 
   const base = { refused: null, targetExists: true, candidateModels: ['Software'], readFailures: [], bareRows: 0 };
 
+  it('REACHES every state, and produces no state outside the list - the vocabulary is not padded', () => {
+    // A state no input can produce is a comment pretending to be a code path, which is the
+    // absence class one level down from the row's own. And the two directions are asserted
+    // together, because either alone is satisfiable by a broken function: a producer that
+    // returned `clean` for everything satisfies "every state is in the list" while reaching
+    // nothing, and a vocabulary full of states no producer emits satisfies "every state is
+    // reached" only if reachability is checked against the LIST rather than the producer.
+    const inputs = [
+      { ...base, refused: 'Refusing to audit the LIVE database' },
+      { ...base, targetExists: false },
+      { ...base, candidateModels: [] },
+      { ...base, readFailures: [{ model: 'Software', error: 'file is not a database' }] },
+      { ...base },
+      { ...base, bareRows: 1 },
+    ] as const;
+    const produced = new Set(inputs.map((i) => decideAuditOutcome(i as never).state));
+    const unreachable = AUDIT_OUTCOME_STATES.filter((s) => !produced.has(s as never));
+    expect(unreachable, 'these states are in the frozen vocabulary but no input produces them').toEqual([]);
+    for (const s of produced) expect(AUDIT_OUTCOME_STATES, `${s} is produced but is not a member of the vocabulary`).toContain(s as never);
+  });
+
+  it('agrees with itself: the predicate and the exit code cannot say different things', () => {
+    // `auditOutcomeIsComplete` is documented as the ONLY thing that may settle an exit code.
+    // That is a claim about two places in the file, and it can rot silently, so it is checked
+    // for every state the producer can return rather than asserted in prose.
+    const inputs = [
+      { ...base, refused: 'nope' },
+      { ...base, targetExists: false },
+      { ...base, candidateModels: [] },
+      { ...base, readFailures: [{ model: 'Software', error: 'boom' }] },
+      { ...base },
+      { ...base, bareRows: 1 },
+    ] as const;
+    for (const i of inputs) {
+      const v = decideAuditOutcome(i as never);
+      expect(v.exitCode, `${v.state}: the exit code and the completeness predicate disagree`).toBe(auditOutcomeIsComplete(v.state as never) ? 0 : 1);
+      expect(Number.isInteger(v.exitCode), `${v.state} produced a non-integer exit code`).toBe(true);
+    }
+  });
+
   it('answers clean only when a model was actually read and nothing was found', () => {
     const v = decideAuditOutcome({ ...base });
     expect(v.state).toBe('clean');
