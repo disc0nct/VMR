@@ -6,6 +6,7 @@ import { prisma, isDbAvailable } from "../../lib/prisma.js";
 import { msuCatalogPath } from "../../lib/msu-store.js";
 import { ensureTestUser } from '../../../tests/jwt-test-helper.js';
 import { requireDb } from '../../../tests/require-db.js';
+import { expectAuditChainIntact, expectAuditListScope, verifyEndpoint } from '../../../tests/audit-chain-assertions.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
@@ -392,11 +393,18 @@ describe("POST /api/v1/remediations/bulk (optimized batch ops)", () => {
       const au = await request(app).get("/api/v1/audit?action=remediation.approved").set("Authorization", admin());
       const mine = (au.body.events || []).filter((e: any) => ids.includes(e.targetId));
       expect(mine.length).toBe(3);
-      // chain validity is only meaningful on the UNFILTERED chain (each event
-      // seals the previous global event, not the previous filtered one)
-      const full = await request(app).get("/api/v1/audit?limit=50").set("Authorization", admin());
-      expect(full.body.chainValid).toBe(true);
-    } finally {
+      // The chain claim belongs on the endpoint that can DECIDE it - see
+      // tests/audit-chain-assertions.ts for why, and for the four other suites that
+      // asked the LIST endpoint the same unanswerable question.
+      await expectAuditChainIntact(
+        await verifyEndpoint(admin()),
+        'remediation/routes.test.ts: after a batch triage',
+      );
+      // And the list endpoint keeps the assertion it CAN make.
+      expectAuditListScope(
+        await request(app).get("/api/v1/audit?limit=50").set("Authorization", admin()),
+        'remediation/routes.test.ts: list scope after a batch triage',
+      );    } finally {
       await cleanup({ deviceId: dev.id, vulnIds });
     }
   });

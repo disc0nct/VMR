@@ -6,6 +6,7 @@ import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { fleetResetRunId, runFleetReset } from './routes.js';
 import { runIsComplete } from '../../lib/operation-run.js';
+import { expectAuditChainIntact, expectAuditListScope, verifyEndpoint } from '../../../tests/audit-chain-assertions.js';
 import {
   createDestructiveRegistry,
   resolveDestructiveTarget,
@@ -241,10 +242,16 @@ describe('settings fleet reset', () => {
         expect(emails).toContain('admin@vmr.local');
       }
 
-      // Audit chain valid and reset itself is logged (both modes)
+      // Audit chain valid and reset itself is logged (both modes).
+      // The chain claim belongs on the scope-INDEPENDENT endpoint; the list
+      // endpoint answers null by design when the page is not a certifiable
+      // contiguous slice. See tests/audit-chain-assertions.ts.
+      await expectAuditChainIntact(
+        await verifyEndpoint(bearer('SuperAdmin')),
+        'settings/reset.test.ts: the fleet wipe must not fork the audit chain',
+      );
       const audit = await request(app).get('/api/v1/audit').set('Authorization', bearer('SuperAdmin'));
-      expect(audit.status).toBe(200);
-      expect(audit.body.chainValid).toBe(true);
+      expectAuditListScope(audit, 'settings/reset.test.ts: list scope after the wipe');
       const resetEvents = await request(app).get('/api/v1/audit?action=system.reset').set('Authorization', bearer('SuperAdmin'));
       expect(resetEvents.status).toBe(200);
       expect((resetEvents.body.events || []).some((e: any) => e.action === 'system.reset')).toBe(true);

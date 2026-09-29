@@ -34,6 +34,7 @@ import { prisma, isDbAvailable } from "../../src/lib/prisma.js";
 import { computeRiskScore, computeSlaDue } from "../../src/lib/risk.js";
 import { ensureTestUsers } from "../jwt-test-helper.js";
 import { requireGateDatabase } from "./gate-db.js";
+import { expectAuditChainIntact, expectAuditListScope, verifyEndpoint } from '../audit-chain-assertions.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 function bearer(role: string, subSuffix?: string) {
@@ -581,11 +582,21 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(okCheck.checks.disk.ok).toBe(true);
     expect(okCheck.checks.connectivity.ok).toBe(true);
 
-    // Also verify audit contains dispatched with hash-chain valid
-    const audit = await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor"));
-    expect(audit.status).toBe(200);
-    expect(audit.body.chainValid).toBe(true);
+    // Also verify audit contains dispatched with hash-chain valid.
+    // The chain claim belongs on the scope-INDEPENDENT endpoint: this file
+    // asserted `body.chainValid === true` on the LIST endpoint, which is null by
+    // design when the page is not a certifiable contiguous slice. See
+    // tests/audit-chain-assertions.ts.
+    await expectAuditChainIntact(
+      await verifyEndpoint(bearer('Auditor')),
+      't01-t10.e2e.test.ts: after a dispatch',
+    );
+    expectAuditListScope(
+      await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor")),
+      't01-t10.e2e.test.ts: list scope after a dispatch',
+    );
     // Look for remediation.dispatched or precheck
+    const audit = await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor"));
     const events: any[] = audit.body.events || [];
     const dispatched = events.find((e: any) => e.action === "remediation.dispatched" || e.action === "remediation.succeeded" || e.action === "remediation.created");
     expect(dispatched).toBeTruthy();

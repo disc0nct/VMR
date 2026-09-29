@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import { app } from '../../main.js';
-import { prisma, requireDb } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 import { ensureTestUser, testBearer } from '../../../tests/jwt-test-helper.js';
 
 /**
@@ -82,10 +83,24 @@ async function restore(parked: string[]): Promise<void> {
 }
 
 beforeAll(async () => {
-  // requireDb, not `if (!(await isDbAvailable())) return;` — a silent skip here
-  // would be indistinguishable from a pass, which is the defect class this file
-  // exists to catch.
-  requireDb();
+  // There are TWO functions called `requireDb` and they are not equivalent. The one
+  // in `src/lib/prisma.ts` reads a module-level `dbAvailable` flag that
+  // `isDbAvailable()` sets to false on ANY throw, including a transient
+  // `database is locked`. So that version reports a CONTENDED file as a MISSING
+  // database, and its message says "run docker compose up" - advice for an
+  // environment problem this run does not have.
+  //
+  // The helper in `tests/require-db.ts` distinguishes the two: it refuses when
+  // DATABASE_URL is unset, and it RETRIES a locked database three times with a
+  // backoff before concluding anything. Its own header records that the
+  // indistinguishable shape appeared 373 times across 127 files, and this was
+  // the last file in the repository still importing the weak one.
+  //
+  // Observed cost of the weak import: on a loaded machine this suite failed at
+  // COLLECTION time with "Database not available", while 139 other files using
+  // the strong helper ran fine in the same process. It passed alone, so the
+  // symptom looked like a flake in this file rather than a hazard it invited.
+  await requireDb('modules/users/be018.test.ts');
   await ensureTestUser(CALLER_SUB, 'SuperAdmin');
 }, 120000);
 
