@@ -143,7 +143,7 @@ func TestAG020TwoPackageCommandsInOneDeliveryDoNotOverlap(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			withAG020TestBody(name, body(name), func() {
+			withAG020TestBodyAroundExecute(name, body(name), func() {
 				execute(Config{DataDir: t.TempDir()}, "dev-test", "pkg_update",
 					map[string]interface{}{}, name, nil, false,
 					commandDelivery{DeviceID: "dev-test", Action: "pkg_update", TaskID: name})
@@ -277,6 +277,116 @@ func TestAG020NonPackageActionsNeverTouchTheLease(t *testing.T) {
 		if elapsed > 100*time.Millisecond {
 			t.Fatalf("%s took %v while the lease was held, so it is being serialised against "+
 				"package work it does not contend with", action, elapsed)
+		}
+	}
+}
+
+// THE TWO SEAM LIFETIMES ARE DIFFERENT, AND THE DIFFERENCE IS A REBOOT.
+//
+// `withAG020TestBody` installed a body, ran a callback, and DELETED the body
+// again. That is correct for its one legitimate caller - the overlap test, which
+// wraps a synchronous `execute` call - and it is a live handler for every other
+// caller, because `execute` runs on the heartbeat's own goroutine and the
+// dispatch lands after the callback returned. A test that used it as a stand-in
+// for `system_reboot` therefore ran the real handler, and `shutdown /r` was
+// issued on the operator's machine.
+//
+// So the two lifetimes are now two differently-NAMED functions
+// (`withAG020TestBodyAroundExecute` and `installAG020TestBodyForTest`), and this
+// test pins the difference BEHAVIOURALLY rather than leaving it to a comment.
+//
+// THE POSITIVE CONTROL IS THE POINT, and it is in the same test. "The body is
+// gone afterwards" is also what a body that was never installed looks like, so an
+// assertion about the teardown alone is satisfied by a helper that does nothing.
+// Each half here first observes the body PRESENT through `ag020TestBodyFor` -
+// the same function `execute` consults - and only then observes what happened
+// after.
+func TestAG020TestBodyLifetimes(t *testing.T) {
+	const scoped = "task-scoped-lifetime"
+	const wholeTest = "task-whole-test-lifetime"
+
+	// The seam must start EMPTY, or "installed" below means nothing. Asserted, not
+	// assumed: a leaked body from an earlier test is exactly the failure this file
+	// exists to prevent, and it would make every assertion here read green.
+	for _, id := range []string{scoped, wholeTest} {
+		if ag020TestBodyFor(id) != nil {
+			t.Fatalf("a body for %q was already installed before this test ran - a previous "+
+				"test leaked its stand-in, and every assertion below would be reading that "+
+				"leaked entry", id)
+		}
+	}
+
+	// (1) THE SCOPED WRAPPER: present inside fn, GONE the moment fn returns.
+	//
+	// The control RETRIEVES AND CALLS the installed body through
+	// `ag020TestBodyFor` rather than expecting the wrapper to run it. The wrapper
+	// only INSTALLS; `execute` is what looks the body up and calls it (the seam
+	// sits inside execute, after the in-flight registration and the host lease).
+	// The first version of this control asserted that the body had run, and it
+	// failed immediately - the body never ran, because nothing consumed it. That
+	// is a probe asserting the wrong thing rather than a defect in the helper, and
+	// it is the same mis-constructed-input error in a new place. What has to be
+	// proven is that the entry is LIVE AND CALLABLE through the exact lookup
+	// execute performs, so that the teardown assertion below is about a teardown
+	// and not about an absent install.
+	seenInside := false
+	withAG020TestBodyAroundExecute(scoped, func() { seenInside = true }, func() {
+		body := ag020TestBodyFor(scoped)
+		if body == nil {
+			t.Fatalf("CONTROL FAILED: the body was not installed while fn was running, so the " +
+				"teardown assertion below would be satisfied by a helper that installs nothing")
+		}
+		body()
+	})
+	if !seenInside {
+		t.Fatalf("CONTROL FAILED: the installed body was not callable, so the seam does not hand " +
+			"a stand-in to execute at all and every stand-in in this package is inert")
+	}
+	if ag020TestBodyFor(scoped) != nil {
+		t.Fatalf("withAG020TestBodyAroundExecute left its body installed after fn returned. That " +
+			"is the SAFE direction for this helper and the DANGEROUS one to reason about wrongly: " +
+			"it is scoped to a synchronous execute call, and a caller that treats it as a " +
+			"whole-test stand-in gets a live handler instead.")
+	}
+
+	// (2) THE TEST-WIDE INSTALLER: present for the whole test, removed by Cleanup.
+	//
+	// The cleanup assertion needs its own sub-test, because `t.Cleanup` fires when
+	// the test that owns it finishes. Running it inline and asserting afterwards
+	// would compare against a body that is still installed and fail for the wrong
+	// reason - which is the same "wait for the thing you are waiting on to start"
+	// error that has already cost this repository nine silently-passing frontend
+	// tests.
+	t.Run("whole-test install survives until cleanup", func(t *testing.T) {
+		installAG020TestBodyForTest(t, wholeTest, func() {})
+		if ag020TestBodyFor(wholeTest) == nil {
+			t.Fatalf("CONTROL FAILED: installAG020TestBodyForTest installed nothing")
+		}
+		// A SECOND test-wide install for a different task must not disturb the
+		// first. The seam used to be a single package-level func and two
+		// concurrent commands fought over it; keying is what fixed that, and
+		// re-asserting it here costs one line.
+		installAG020TestBodyForTest(t, wholeTest+"-2", func() {})
+		if ag020TestBodyFor(wholeTest) == nil {
+			t.Fatalf("installing a body for a second task removed the first - the seam is keyed " +
+				"and must stay keyed, or concurrent commands overwrite each other")
+		}
+	})
+	// Back in the parent, the sub-test has finished and its cleanups have run.
+	if ag020TestBodyFor(wholeTest) != nil {
+		t.Fatalf("installAG020TestBodyForTest left its body installed after the test that " +
+			"installed it finished. A stand-in that outlives its test hands the NEXT test a " +
+			"live handler for whatever task id it collides on.")
+	}
+	if ag020TestBodyFor(wholeTest+"-2") != nil {
+		t.Fatalf("installAG020TestBodyForTest leaked the second body past its test")
+	}
+
+	// (3) The seam is empty again, which is the precondition every OTHER test in
+	// this package silently depends on.
+	for _, id := range []string{scoped, wholeTest, wholeTest + "-2"} {
+		if ag020TestBodyFor(id) != nil {
+			t.Fatalf("the seam still holds a body for %q after this test", id)
 		}
 	}
 }

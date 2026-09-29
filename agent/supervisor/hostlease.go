@@ -328,8 +328,28 @@ var ag020TestBodies = struct {
 	bodies map[string]func()
 }{bodies: map[string]func(){}}
 
-// withAG020TestBody installs one task's body for the duration of fn.
-func withAG020TestBody(taskID string, body func(), fn func()) {
+// withAG020TestBodyAroundExecute installs one task's body for the DURATION OF
+// THE `execute` CALL INSIDE `fn`, and removes it the instant `fn` returns.
+//
+// IT IS SCOPED, NOT A STAND-IN, AND THE NAME SAYS SO. The scope is one
+// synchronous call, which is exactly what TestAG020TwoPackageCommandsInOneDeliveryDoNotOverlap
+// needs and exactly what every other use of this seam must not have. The reason
+// the name matters is a reboot this package actually caused.
+//
+// A test that wanted to stand in for a command handler reached for this
+// function, because "install a body for a task" is what it reads as. But
+// `execute` runs on the heartbeat's own goroutine, so the dispatch happens AFTER
+// `fn` returns; the body was already deleted, `ag020TestBodyFor` returned nil,
+// and the REAL handler ran. For `system_reboot` that is `shutdown /r`, issued on
+// the test machine. The run had to be interrupted with `shutdown /a`.
+//
+// So: to stand in for a handler for a whole test, use
+// installAG020TestBodyForTest. This function is only for wrapping a
+// synchronous `execute` call. Both lifetimes are pinned by
+// TestAG020TestBodyLifetimes in ag020_test.go, with a positive control in the
+// same test, because "the body is gone afterwards" is also what a body that was
+// never installed looks like.
+func withAG020TestBodyAroundExecute(taskID string, body func(), fn func()) {
 	ag020TestBodies.mu.Lock()
 	ag020TestBodies.bodies[taskID] = body
 	ag020TestBodies.mu.Unlock()
@@ -339,6 +359,33 @@ func withAG020TestBody(taskID string, body func(), fn func()) {
 		ag020TestBodies.mu.Unlock()
 	}()
 	fn()
+}
+
+// installAG020TestBodyForTest installs a stand-in for `taskID` for the WHOLE
+// lifetime of `t`, and removes it in `t.Cleanup`.
+//
+// THIS IS THE ONE TO REACH FOR. It takes the `*testing.T` rather than a
+// callback precisely so the install cannot end before the work does: a teardown
+// bound to a function call is a teardown that a goroutine outlives, and the
+// failure mode when that happens is a live handler - see
+// withAG020TestBodyAroundExecute for what that cost.
+//
+// Use it for any action whose real handler would change the host, which is to
+// say every mutating one. `TestAG027`-style PATH fixtures do not help here: the
+// gap was never a missing binary, it was a missing body.
+func installAG020TestBodyForTest(t interface {
+	Cleanup(func())
+	Helper()
+}, taskID string, body func()) {
+	t.Helper()
+	ag020TestBodies.mu.Lock()
+	ag020TestBodies.bodies[taskID] = body
+	ag020TestBodies.mu.Unlock()
+	t.Cleanup(func() {
+		ag020TestBodies.mu.Lock()
+		delete(ag020TestBodies.bodies, taskID)
+		ag020TestBodies.mu.Unlock()
+	})
 }
 
 // ag020TestBodyFor returns the installed body for a task, or nil.
