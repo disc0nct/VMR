@@ -3673,11 +3673,17 @@ func executeSignedEnvelope(env CommandEnvelopeV1, serverPublicKey ed25519.Public
 	return ActionResult{ResultKind: executionResultKind, Simulated: false, DryRun: false, ExitCode: 0, Action: env.Action, TaskID: env.TaskID, Nonce: env.Nonce}, nil
 }
 
-// reportCommandResult posts one terminal result for a command, queueing it on
-// transport failure. Extracted from `execute` so the dry-run result and the
-// real result travel the identical receipt path: dryRun/simulated/resultKind
-// are preserved all the way into the server's resultJson.
-func reportCommandResult(cfg Config, taskID string, payload map[string]interface{}) {
+// postResult posts one terminal result for a command, queueing it on
+// transport failure. It is the ONE way a result leaves the device: live, or
+// durably queued for replay when the platform is unreachable.
+//
+// It is split out from `reportCommandResult` because the two callers mean
+// DIFFERENT things to the attempt journal. A real execution result COMPLETES its
+// attempt. An "I cannot say how this ended" report does NOT -- asserting a
+// completion there would replace an honest gap with a false one, and the next
+// re-delivery would be skipped with "already ran on this device" for a command
+// whose outcome this host never learned.
+func postResult(cfg Config, taskID string, payload map[string]interface{}) {
 	b, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("result marshal fail: %v", err)
@@ -3692,6 +3698,42 @@ func reportCommandResult(cfg Config, taskID string, payload map[string]interface
 	}
 	defer resp.Body.Close()
 	log.Printf("reported %s -> %d", taskID, resp.StatusCode)
+}
+
+// reportCommandResult is `postResult` plus the durable completion of this
+// attempt (AG-022). Every REAL execution result goes through here, so the
+// journal learns an outcome for exactly the attempts that produced one.
+func reportCommandResult(cfg Config, taskID string, payload map[string]interface{}) {
+	postResult(cfg, taskID, payload)
+	// AG-022: the durable `completed` write. It is HERE, immediately after the
+	// result is handed to the transport (posted or durably queued), which is the
+	// precise definition of "this attempt reached a terminal outcome" -- and not
+	// one line earlier, which would claim an outcome for a command that then
+	// crashed before reporting, and not one line later, which is a window in
+	// which a crash leaves the attempt looking unresolved when it was not.
+	markAttemptCompleted(cfg, taskID, attemptOutcomeFromPayload(payload))
+}
+
+// attemptOutcomeFromPayload renders what the device did, in its own words, for
+// the journal's `outcome` field. Derived from the payload rather than restated
+// at each call site, so a report cannot claim one thing and record another.
+func attemptOutcomeFromPayload(payload map[string]interface{}) string {
+	action, _ := payload["attemptAction"].(string)
+	code := -1
+	switch v := payload["exitCode"].(type) {
+	case int:
+		code = v
+	case float64:
+		code = int(v)
+	}
+	out := fmt.Sprintf("exit %d", code)
+	if action != "" {
+		out = action + ": " + out
+	}
+	if ec, _ := payload["errorClass"].(string); ec != "" {
+		out += " (" + ec + ")"
+	}
+	return out
 }
 
 // reportDryRunResult is the dry-run receipt. Nothing was executed, so the
@@ -4081,6 +4123,30 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		}
 	}
 
+	// AG-023: the swap is PERFORMED BEFORE the payload is built, and the result
+	// the platform receives is derived from what the swap actually did.
+	//
+	// The ORDER is the fix, and it has to be this order rather than "build the
+	// payload, swap, then patch the payload": the payload is SIGNED (AG-003), and
+	// a signature computed over a receipt that is then edited is a signature
+	// over something the device never asserted. It used to be the other way
+	// round - report exit 0, then swap - so a host that downloaded, refused the
+	// swap and went on running the old binary reported a clean success, and a
+	// fleet operator's terminal receipt for the rollout was a receipt for the
+	// DOWNLOAD.
+	var swap swapOutcome
+	swapErrClass := ""
+	if action == "self_update" && exitCode == 0 {
+		swap = performStagedSwapFn(cfg)
+		exitCode, swapErrClass = selfUpdateOutcomeFor(exitCode, swap)
+		if swapErrClass != "" {
+			// A refused swap means the host is still running the old binary and
+			// nothing is scheduled to change that, so the receipt says so in
+			// prose too. This is the evidence an operator reads before looking
+			// at an agentSha256 that never moves.
+			stdout = "self_update download and verification succeeded, but the INSTALL did not: " + swap.Detail
+		}
+	}
 	preHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(action+taskID)))[:24]
 	postHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(stdout)))[:24]
 	payload := map[string]interface{}{"exitCode": exitCode, "stdout": truncate(stdout, 4000), "preHash": preHash, "postHash": postHash, "attestationSig": ""}
@@ -4089,6 +4155,19 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	payload["resultKind"] = executionResultKind
 	payload["simulated"] = false
 	payload["dryRun"] = false
+	if swapErrClass != "" {
+		// The NAME of the branch, on the wire. `exitCode: 1` alone is
+		// indistinguishable from a download that failed, and an operator
+		// reconciling a fleet rollout needs to tell those apart without
+		// reading the agent's rolling log.
+		payload["errorClass"] = swapErrClass
+		payload["swap"] = map[string]interface{}{
+			"stage":   swap.Stage,
+			"detail":  truncate(swap.Detail, 800),
+			"backup":  swap.Backup,
+			"handoff": swap.Handoff,
+		}
+	}
 	// AG-003: sign this delivery's outcome with the device-held result key. A
 	// failure needs no proof to be believed (it fixes nothing) and is signed
 	// anyway when possible, because a SIGNED failure is authenticated too. A
@@ -4120,17 +4199,20 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		payload["managers"] = resultManagerFacts()
 	}
 	reportCommandResult(cfg, taskID, payload)
-	// self_update: swap the binary AFTER the result is reported (either posted
-	// live or queued). On success the process MUST exit: the swap helper waits
-	// for our PID, then restarts the service - without exiting, the old image
-	// keeps heartbeating from memory while the disk binary is already replaced
-	// and the update never lands (Windows Start-Service on a running service
-	// is a no-op; only the explicit exit makes the restart real).
-	if action == "self_update" && exitCode == 0 {
-		performStagedSwap(cfg)
+	// self_update: on success the process MUST exit - the swap helper waits for
+	// our PID, then restarts the service. Without exiting, the old image keeps
+	// heartbeating from memory while the disk binary is already replaced and
+	// the update never lands (Windows Start-Service on a running service is a
+	// no-op; only the explicit exit makes the restart real).
+	//
+	// It exits when the swap HANDED OFF, and not otherwise. A refused swap
+	// leaves a working agent with a staged file it has already given up on;
+	// exiting there would turn a failed update into an offline host, which is
+	// a strictly worse outcome than the one being fixed.
+	if action == "self_update" && exitCode == 0 && (swap.OK || swap.Handoff) {
 		time.Sleep(500 * time.Millisecond)
 		log.Printf("Restarting to finish the agent update...")
-		os.Exit(0)
+		exitProcess(0)
 	}
 }
 
@@ -7218,6 +7300,35 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 	if m, ok := readCertRenewalOverdue(cfg.DataDir); ok {
 		hb["certRenewalOverdue"] = m
 	}
+	// AG-022: this device's unresolved command attempts, on the wire.
+	//
+	// A COUNT, not just a list, and not a log line. The platform withholds
+	// re-deliveries while an attempt lease is open, so "the device went quiet
+	// after a reboot" and "the device has a command it cannot say the outcome
+	// of" are otherwise the same observation from outside - and the second one is
+	// the case where an operator must look at the host before anyone retries.
+	// Omitted entirely when there is nothing to say, so a clean device's
+	// heartbeat is unchanged.
+	if total, pending := unresolvedAttempts(cfg, 8); total > 0 {
+		list := make([]map[string]interface{}, 0, len(pending))
+		reported := 0
+		for _, r := range pending {
+			list = append(list, map[string]interface{}{
+				"taskId":  r.TaskID,
+				"action":  r.Action,
+				"started": r.Started,
+			})
+			if r.Reported {
+				reported++
+			}
+		}
+		hb["unresolvedAttempts"] = map[string]interface{}{
+			"count":    total,
+			"shown":    list,
+			"reported": reported,
+			"note":     "this device began these attempts and recorded no outcome; it will not re-run a non-idempotent one on its own",
+		}
+	}
 	b, _ := json.Marshal(hb)
 	hbPath := fmt.Sprintf("/api/v1/agents/%s/heartbeat?wait=25000", deviceID)
 	resp, err := tryPostPoll(cfg, hbPath, b)
@@ -7356,9 +7467,54 @@ func heartbeat(cfg Config, deviceID string) (Config, bool) {
 			log.Printf("command %s already executed recently - skipping duplicate delivery", env.TaskID)
 			continue
 		}
+		// AG-022: the DURABLE half of the dedup, and the half that survives
+		// this process.
+		//
+		// `inFlightOrDone` above is the memory map, and a memory map dies with
+		// the process: after a restart, a reboot or a service redeploy the
+		// platform re-delivers a task this host already ran, and the only thing
+		// that used to stop it was a variable that had just been zeroed. The
+		// three dispositions come from the journal on disk, which is why this
+		// is a separate check and not a bigger map.
+		//
+		// `done` is the ordinary duplicate: the attempt reached a terminal
+		// outcome and the platform already has it, so re-running it is never
+		// useful. `unresolved` is the one the row is about: this host began the
+		// attempt and never recorded an outcome, so the honest answer is to
+		// REPORT that and let the platform decide -- not to re-run a possibly
+		// half-applied reboot/uninstall/package removal, and not to go quiet
+		// and strand the task.
+		switch disp, rec := durableAttemptDisposition(cfg, env.TaskID); disp {
+		case attemptDone:
+			log.Printf("command %s already ran on this device (attempt completed %s) - skipping duplicate delivery",
+				env.TaskID, rec.Ended)
+			continue
+		case attemptUncertain:
+			if attemptReRunnable(env.Action) {
+				// Read-only or observational: a second run produces the same
+				// answer and changes nothing, so re-running is strictly better
+				// than waiting out the platform's retry budget. Falls through to
+				// the normal accept path below, which records a fresh attempt.
+				log.Printf("command %s (%s): a previous attempt began at %s with no recorded outcome, but this "+
+					"action is read-only - re-running it", env.TaskID, env.Action, rec.Started)
+			} else {
+				log.Printf("command %s (%s): a previous attempt began at %s with no recorded outcome on this "+
+					"device. NOT re-running it - reporting the uncertainty so the platform reconciles it",
+					env.TaskID, env.Action, rec.Started)
+				reportUncertainAttempt(cfg, deviceID, rec)
+				_ = markAttemptReported(cfg, env.TaskID)
+				continue
+			}
+		}
 		log.Printf("Received task from the platform: %s %s%s", humanActionName(env.Action),
 			summarizeCommandParams(env.Params), dryRunSuffix(env.DryRun))
 		markExecuted(env.TaskID)
+		// AG-022: the durable `started` write. It is here, AFTER the signature
+		// check above (an unverified envelope must never reach dedup state,
+		// durable or otherwise) and BEFORE the executor can touch the host -- a
+		// record written after the work began cannot distinguish a crash
+		// mid-command from a crash before anything ran.
+		markAttemptStarted(cfg, env.TaskID, env.Action)
 		go runSignedEnvelope(cfg, deviceID, env, serverPub)
 	}
 	return cfg, true
@@ -7984,18 +8140,179 @@ if (Test-Path $staged) {
 `, psQuote(staged), psQuote(exe), psQuote(cfgPath), strings.ToLower(wantSHA), psQuote(backup), pid)
 }
 
-// performStagedSwap runs right before process exit when a self_update staged
-// successfully: it re-hashes the staged file against the signed expectation,
-// keeps a versioned backup of the running binary, swaps, health-checks, and
-// restores the backup on failure.
+// AG-023: the swap is a SEPARATE OPERATION with its own outcome, and until it
+// returns a value the platform cannot tell a staged update from an installed
+// one.
+//
+// Before this, `performStagedSwap` returned NOTHING and logged on each of its
+// nine failure branches, and `execute` called `reportCommandResult` BEFORE
+// calling it. The two facts together mean a fleet operator could read a green
+// `self_update_succeeded` for a host that downloaded, refused the swap, and
+// carried on running the old binary forever. The staged file is a receipt for
+// the DOWNLOAD, and this row's subject is that a download receipt was being
+// read as a rollout receipt.
+//
+// The three states, and why there are three and not two:
+//
+//	swapReplaced  - the new bytes are IN PLACE and their hash was verified
+//	                against the signed expectation. The only genuinely
+//	                terminal state, and still not `verified`: post-restart
+//	                liveness is a different fact, observed by the platform
+//	                from the agentSha256 on the next heartbeat.
+//	swapHandoff   - a DETACHED helper is running and will do the move after
+//	                this process exits. The swap has been started and is NOT
+//	                observed. Reporting this as a plain success is the same
+//	                defect one level down, so it gets its own name.
+//	swapFailed*   - a named branch refused. The detail is the branch, because
+//	                "the swap did not happen" is not something an operator can
+//	                act on and "the landed hash did not match the signed
+//	                expectation, backup restored" is.
+type swapOutcome struct {
+	// Stage is the branch that produced this outcome. It is a closed
+	// vocabulary, and it is what travels to the platform.
+	Stage string
+	// OK is true only for swapReplaced. A handoff is not OK and not failed.
+	OK bool
+	// Handoff is true when a detached helper took the work over.
+	Handoff bool
+	// Backup is the versioned pre-update backup path, when one exists. It is
+	// reported so an operator's rollback does not have to go looking.
+	Backup string
+	// Detail is the human sentence, also logged.
+	Detail string
+}
+
+// The stage vocabulary. Every failure branch in performStagedSwapAt returns
+// exactly one of these, and a branch that returned a bare `return` (or a bare
+// nil) is the defect this type exists to make impossible.
+const (
+	swapNotStaged      = "not_staged"
+	swapRefused        = "refused_untrusted_staged"
+	swapExeUnresolved  = "executable_unresolved"
+	swapBackupFailed   = "backup_failed"
+	swapHelperWrite    = "helper_write_failed"
+	swapHelperSpawn    = "helper_spawn_failed"
+	swapCopyFailed     = "stage_copy_failed"
+	swapChmodFailed    = "chmod_failed"
+	swapHashDrift      = "staged_hash_drift"
+	swapImplausible    = "staged_implausible"
+	swapHealthCheck    = "health_check_failed"
+	swapRenameFailed   = "rename_failed"
+	swapLandedMismatch = "landed_hash_mismatch"
+	swapRestoreFailed  = "restore_failed"
+	swapReplaced       = "replaced"
+	swapHandoff        = "handoff_started"
+)
+
+func (o swapOutcome) errorClass() string {
+	if o.OK {
+		return ""
+	}
+	return "self_update_swap_" + o.Stage
+}
+
+// selfUpdateOutcomeFor maps (staging exit code, swap outcome) to the exit code
+// and errorClass the platform is told.
+//
+// This is the ONE place the mapping exists, and it is deliberately not inline in
+// `execute`: the mapping is the protocol, and a restatement of it at the call
+// site is how a fourth rule appears that nothing tests.
+//
+// The rules, and each one answers a specific wrong reading:
+//
+//   - a staging failure is reported as itself, unchanged. The download arm
+//     already produced a specific message and a non-zero code; rewriting it
+//     would erase the reason.
+//   - a confirmed replacement is a success, with no class.
+//   - a HANDOFF is reported as exit 0 with a NAMED class. It is not downgraded
+//     to a failure, and that is a decision with a cost worth stating: the
+//     platform's `agent.self_update_succeeded` audit is keyed on the exit code
+//     alone (backend/src/modules/remediation/routes.ts), so a failure here would
+//     file a false FAILED for every Windows host whose update then lands
+//     correctly. Instead the named class is what lets the platform - and an
+//     operator reading the result - see that the update is in flight and
+//     unobserved, which is the true state. The terminal receipt for this
+//     operation is the next heartbeat's agentSha256, and that half is already
+//     built (inventory/routes.ts `selfUpdateState`).
+//   - a NAMED FAILURE is exit 1 with the branch as its class. This is the case
+//     the row is about: today it is exit 0 plus a line in a rolling log the
+//     platform never reads.
+func selfUpdateOutcomeFor(stageExit int, o swapOutcome) (exitCode int, errorClass string) {
+	if stageExit != 0 {
+		return stageExit, ""
+	}
+	if o.OK {
+		return 0, ""
+	}
+	if o.Handoff {
+		return 0, o.errorClass()
+	}
+	return 1, o.errorClass()
+}
+
+// performStagedSwapFn is the indirection `execute` calls.
+//
+// It exists for the same reason `performStagedSwapAt` does, one level up: the
+// receipt this row is about is produced by `execute`, and `execute` calls the
+// swap, so a test that could not redirect that call would have to stage a real
+// self_update - a real 2 MB+ download and a real install of a real binary - to
+// observe a receipt. Restoring a real function rather than a closure over the
+// swap is what keeps the seam honest; `TestAG023AHostThatDownloadedButDidNotInstallReportsAFailureNotASuccess`
+// fails if the receipt is built before the swap.
+// exitProcess ends this agent process.
+//
+// It is a variable so the "a self_update exits only when the swap HANDED OFF"
+// decision is observable. `os.Exit` cannot be intercepted, and a test that
+// provoked a real one took the whole `go test` binary down with it ("panic:
+// unexpected call to os.Exit(0) during test") - which reports a crash rather
+// than a verdict, and reports it for the wrong reason. Production is `os.Exit`;
+// a test substitutes a recorder and asserts whether the exit was warranted.
+var exitProcess = os.Exit
+
+var performStagedSwapFn = performStagedSwap
+
+// performStagedSwap resolves the running binary and performs the swap.
+//
+// The indirection exists so the swap is testable against real files: every
+// failure branch below is relative to the path `os.Executable()` returns, so
+// without a parameter there is no way to point a test at a temp file that is
+// not the running test binary. (Wave 3 identified this refactor and declined
+// to land it alone; it is landed here together with the protocol change, which
+// is what makes it worth anything.)
+func performStagedSwap(cfg Config) swapOutcome {
+	exe, err := os.Executable()
+	if err != nil {
+		log.Printf("self_update swap: cannot resolve executable: %v", err)
+		return swapOutcome{Stage: swapExeUnresolved, Detail: "cannot resolve the running agent executable: " + err.Error()}
+	}
+	return performStagedSwapAt(cfg, exe)
+}
+
+// spawnDetached starts a background process and reports only whether it STARTED.
+//
+// It is a variable, not an inline `exec.Command(...).Start()`, so a test can
+// observe the Windows handoff DECISION without a real helper moving a real
+// binary. Only the decision is under test - that an unobservable handoff is
+// named as a handoff rather than reported as a completed swap - and the spawn
+// itself is one `Start()` call. Reverting this var to an inline call would make
+// the handoff case untestable, which is a real cost, so it is stated here
+// rather than left to be discovered.
+var spawnDetached = func(name string, args ...string) error {
+	return exec.Command(name, args...).Start()
+}
+
+// performStagedSwapAt performs the staged swap of `exePath`, and reports what
+// actually happened.
+//
 // Windows: the helper is a PowerShell script (hash re-verify + rename dance +
 // restore-on-mismatch, then service restart); Linux: a synchronous verified
 // rename + systemctl restart (no detached helper — see the cgroup note below).
-// Both are fire-and-forget past the verified rename.
-func performStagedSwap(cfg Config) {
+// Both are fire-and-forget past the verified rename, which is exactly why the
+// handoff is reported as its own state rather than as success.
+func performStagedSwapAt(cfg Config, exePath string) swapOutcome {
 	staged := filepath.Join(cfg.DataDir, "vmr-agent.update")
 	if _, err := os.Stat(staged); err != nil {
-		return // nothing staged
+		return swapOutcome{Stage: swapNotStaged, Detail: "no staged update to install"}
 	}
 	// TOCTOU close: re-hash immediately before rename/exec against the signed
 	// expectation recorded at stage time. Anything untrusted aborts the swap.
@@ -8003,22 +8320,17 @@ func performStagedSwap(cfg Config) {
 		log.Printf("self_update swap: %v - removing staged file, aborting swap", err)
 		os.Remove(staged)
 		os.Remove(stagedUpdateExpectPath(cfg))
-		return
+		return swapOutcome{Stage: swapRefused, Detail: "staged bytes no longer match the signed expectation: " + err.Error()}
 	}
 	b, _ := os.ReadFile(stagedUpdateExpectPath(cfg))
 	wantSHA := strings.ToLower(strings.TrimSpace(string(b)))
-	exe, err := os.Executable()
-	if err != nil {
-		log.Printf("self_update swap: cannot resolve executable: %v", err)
-		return
-	}
 	// Versioned backup BEFORE any rename: the swap restores it when its own
 	// health check fails, and it survives on disk for an operator rollback.
 	// No backup, no swap (fail closed).
-	backup, berr := backupAgentBinary(exe, cfg.DataDir)
+	backup, berr := backupAgentBinary(exePath, cfg.DataDir)
 	if berr != nil {
 		log.Printf("self_update swap: cannot back up running binary (%v) - aborting swap", berr)
-		return
+		return swapOutcome{Stage: swapBackupFailed, Detail: "cannot back up the running binary, refusing to swap: " + berr.Error()}
 	}
 	pid := os.Getpid()
 	switch runtime.GOOS {
@@ -8031,17 +8343,23 @@ func performStagedSwap(cfg Config) {
 		// The helper re-verifies the hash itself (Get-FileHash vs wantSHA)
 		// and restores the versioned backup on a post-move mismatch — see
 		// buildSelfSwapScript. Paths are psQuote'd (quote doubling).
-		content := buildSelfSwapScript(staged, exe, cfgPath, pid, wantSHA, backup)
+		content := buildSelfSwapScript(staged, exePath, cfgPath, pid, wantSHA, backup)
 		if err := os.WriteFile(script, []byte(content), 0600); err != nil {
 			log.Printf("self_update swap: write helper: %v", err)
-			return
+			return swapOutcome{Stage: swapHelperWrite, Backup: backup,
+				Detail: "cannot write the detached swap helper: " + err.Error()}
 		}
-		c := exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script)
-		if err := c.Start(); err != nil {
+		if err := spawnDetached("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script); err != nil {
 			log.Printf("self_update swap: spawn helper: %v", err)
-		} else {
-			log.Printf("Update helper running - the agent will restart on the new version in a moment.")
+			return swapOutcome{Stage: swapHelperSpawn, Backup: backup,
+				Detail: "the detached swap helper did not start, so nothing will be installed: " + err.Error()}
 		}
+		log.Printf("Update helper running - the agent will restart on the new version in a moment.")
+		// NOT a completed swap, and deliberately not reported as one: the
+		// helper has not moved a byte yet, and it will only do so after this
+		// process exits.
+		return swapOutcome{Stage: swapHandoff, Handoff: true, Backup: backup,
+			Detail: "a detached helper is installing the new binary after this process exits; not yet observed"}
 	default: // linux
 		// Synchronous swap: renaming a file over a running executable is safe
 		// on Linux (the running process keeps the old inode mapped). No
@@ -8050,15 +8368,17 @@ func performStagedSwap(cfg Config) {
 		// restart it is supposed to perform, and the staged binary silently
 		// never lands (proven live: vmr-agent.update stranded, old binary
 		// kept running across two self_update cycles).
-		newPath := exe + ".new"
+		newPath := exePath + ".new"
 		if err := copyFilePreserve(staged, newPath); err != nil {
 			log.Printf("self_update swap: stage copy: %v", err)
-			return
+			return swapOutcome{Stage: swapCopyFailed, Backup: backup,
+				Detail: "cannot copy the staged bytes next to the running binary: " + err.Error()}
 		}
 		if err := os.Chmod(newPath, 0755); err != nil {
 			log.Printf("self_update swap: chmod: %v", err)
 			os.Remove(newPath)
-			return
+			return swapOutcome{Stage: swapChmodFailed, Backup: backup,
+				Detail: "cannot make the staged copy executable: " + err.Error()}
 		}
 		// Health check BEFORE the rename: the copied bytes must still match
 		// the signed expectation (TOCTOU), carry a valid executable magic,
@@ -8069,44 +8389,61 @@ func performStagedSwap(cfg Config) {
 		if h, herr := hashFileSHA256(newPath); herr != nil || h != wantSHA {
 			log.Printf("self_update swap: staged copy hash drift (want %s got %s) - aborting", wantSHA, h)
 			os.Remove(newPath)
-			return
+			return swapOutcome{Stage: swapHashDrift, Backup: backup,
+				Detail: fmt.Sprintf("the copied bytes drifted from the signed expectation (want %s got %s)", wantSHA, h)}
 		}
 		if err := checkBinaryPlausible(newPath); err != nil {
 			log.Printf("self_update swap: staged copy implausible (%v) - aborting", err)
 			os.Remove(newPath)
-			return
+			return swapOutcome{Stage: swapImplausible, Backup: backup,
+				Detail: "the copied bytes are not a plausible agent binary: " + err.Error()}
 		}
 		if _, code := runCmd(30*time.Second, newPath, "-h"); code != 0 {
 			log.Printf("self_update swap: staged binary health check failed (exit %d) - aborting, running binary untouched", code)
 			os.Remove(newPath)
-			return
+			return swapOutcome{Stage: swapHealthCheck, Backup: backup,
+				Detail: fmt.Sprintf("the staged binary failed its own health check (exit %d); the running binary is untouched", code)}
 		}
-		if err := os.Rename(newPath, exe); err != nil {
+		if err := os.Rename(newPath, exePath); err != nil {
 			log.Printf("self_update swap: rename: %v", err)
 			os.Remove(newPath)
-			return
+			return swapOutcome{Stage: swapRenameFailed, Backup: backup,
+				Detail: "cannot replace the running binary: " + err.Error()}
 		}
 		// Post-rename verify: the landed bytes must equal the signed
 		// expectation, else restore the versioned backup over exe at once.
-		if h, herr := hashFileSHA256(exe); herr != nil || h != wantSHA {
+		if h, herr := hashFileSHA256(exePath); herr != nil || h != wantSHA {
 			log.Printf("self_update swap: landed hash mismatch (want %s got %s) - restoring backup %s", wantSHA, h, backup)
-			if rerr := copyFilePreserve(backup, exe); rerr != nil {
-				log.Printf("self_update swap: RESTORE FAILED (%v) - operator must copy %s over %s by hand", rerr, backup, exe)
+			if rerr := copyFilePreserve(backup, exePath); rerr != nil {
+				log.Printf("self_update swap: RESTORE FAILED (%v) - operator must copy %s over %s by hand", rerr, backup, exePath)
+				return swapOutcome{Stage: swapRestoreFailed, Backup: backup,
+					Detail: fmt.Sprintf("the installed bytes did not match the signed expectation (want %s got %s) AND the "+
+						"backup could not be restored: copy %s over %s by hand", wantSHA, h, backup, exePath)}
 			}
-			return
+			return swapOutcome{Stage: swapLandedMismatch, Backup: backup,
+				Detail: fmt.Sprintf("the installed bytes did not match the signed expectation (want %s got %s); the "+
+					"previous binary was restored from %s", wantSHA, h, backup)}
 		}
 		os.Remove(staged)
 		os.Remove(stagedUpdateExpectPath(cfg))
 		log.Printf("self_update swap: binary replaced and verified, restarting vmr-agent service (backup kept at %s)", backup)
-		c := exec.Command("systemctl", "restart", "vmr-agent")
-		if err := c.Start(); err != nil {
+		if err := spawnDetached("systemctl", "restart", "vmr-agent"); err != nil {
+			// The bytes ARE in place and verified; only the restart was not
+			// started. Reporting the swap as failed here would be the mirror
+			// image of the original defect - claiming a failure for work that
+			// was done - so the stage records what actually failed.
 			log.Printf("self_update swap: systemctl restart not started (non-systemd?): %v", err)
+			return swapOutcome{Stage: swapReplaced, OK: true, Handoff: true, Backup: backup,
+				Detail: "the new binary is installed and verified, but the service restart was not started (" +
+					err.Error() + "); restart the agent by hand or the old process keeps running"}
 		}
 		// The caller exits right after this; under systemd the restart above
 		// SIGTERMs us and the unit comes back on the new binary. Without
 		// systemd the operator restarts the agent manually. Post-restart
 		// liveness is observed server-side: the next heartbeat carries the
 		// new agentSha256, otherwise the server re-pushes self_update.
+		return swapOutcome{Stage: swapReplaced, OK: true, Backup: backup,
+			Detail: "the new binary is installed and verified"}
 	}
 }
 
@@ -9772,6 +10109,22 @@ func runAgent(cfg Config, deviceID string) {
 	log.Printf("  System  : %s", runtime.GOOS)
 	log.Printf("  Log file: %s (tail it live: Get-Content <file> -Wait)", logFilePath(cfg.DataDir))
 	log.Printf("==============================================================")
+
+	// AG-022: reconcile the durable attempt journal BEFORE anything else runs.
+	//
+	// It has to be first, and it has to be here rather than inside the
+	// heartbeat loop, because the only thing that can report an unresolved
+	// attempt is a device that is about to start doing work: a boot that skips
+	// the pass leaves a half-applied reboot indistinguishable from a device that
+	// was simply never asked, and the platform has no other source for it.
+	//
+	// It is also the only boot-time action that touches the network, so it runs
+	// before the inventory/posture goroutines to keep the startup order
+	// deterministic and the pass attributable in the log.
+	if n := reconcileAttemptJournal(cfg, deviceID); n > 0 {
+		log.Printf("AG-022: reconciled %d unresolved command attempt(s) from this device's journal - "+
+			"see the per-task lines above and the agent.self_update_verified-equivalent records on the platform", n)
+	}
 
 	// Silently install trivy/osquery before first inventory (runs in background, agent doesn't block)
 	go ensureTools(cfg)
