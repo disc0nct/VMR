@@ -12,6 +12,11 @@
 // 'Critical daily' = 4 => only tier-4 hosts get that cadence). group '*' or
 // omitted = all groups.
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+// WK-010: the one-inflight invariant is CLAIMED through the existing resumable-run store rather
+// than enforced by a new partial unique index. `OperationRun.id` is the `@id` and is
+// caller-derived, so the insert IS the atomic boundary - which is the migration the row asked for,
+// already in the schema. See `lib/operation-run.ts` and the comment at the claim site.
+import { runInTransaction } from '../lib/operation-run.js';
 import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 const DAY = 86400000;
@@ -79,7 +84,37 @@ export function prevCronOccurrence(cron: string, timezone: string, now: Date): D
   return null;
 }
 
-export interface ScanSchedOutcome { policies: number; requested: number; skippedInflight: number; scopeNote?: string }
+export interface ScanSchedOutcome {
+  policies: number;
+  requested: number;
+  skippedInflight: number;
+  /**
+   * WK-010: how many hosts this tick did NOT dispatch for because ANOTHER scheduler holds the
+   * one-inflight claim for that host and tick. Counted and audited, because the row's own second
+   * half is that a duplicate the cleanup resolves was invisible: an operator could not tell a
+   * normal tick from one that briefly created and deleted a row an agent had already collected.
+   * A refusal is a different fact from "nothing was needed" and deserves its own number.
+   */
+  claimRefused: number;
+  /**
+   * How many dispatches could not CLAIM at all (the run store was unreadable, or the claim
+   * threw). This is a health signal, not a skip: the host is eligible and nothing was dispatched,
+   * so a fleet-wide non-zero value is a worker that has stopped scheduling without saying so.
+   */
+  claimFailed: number;
+  scopeNote?: string;
+}
+
+/**
+ * How long a scheduler holds the one-inflight claim before the row is considered abandoned.
+ *
+ * A claim with no lease is a claim that outlives its owner: a scheduler killed mid-tick would
+ * block that host's next tick forever. A lease too long is the opposite failure - the host waits
+ * out a dead owner before anyone retries. 2 minutes is longer than the create-plus-audit work
+ * inside the claim by orders of magnitude and short enough that a crashed scheduler costs one
+ * tick, not a scan window.
+ */
+const SCAN_DISPATCH_LEASE_MS = 120_000;
 
 // L3: overlap guard. The tick fires every 5 min but a large-fleet sweep
 // (per-device count + last-scan read + create + audit) can run longer —
@@ -89,7 +124,7 @@ export interface ScanSchedOutcome { policies: number; requested: number; skipped
 let schedRunning = false;
 
 export async function scheduleScansByPolicy(now: Date = new Date()): Promise<ScanSchedOutcome> {
-  const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0, scopeNote: 'scan_freq policies are per-tenant (override); platform-default scan_frequency_hours covers `default` tenant only' };
+  const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0, claimRefused: 0, claimFailed: 0, scopeNote: 'scan_freq policies are per-tenant (override); platform-default scan_frequency_hours covers `default` tenant only' };
   if (shuttingDown) return out; // P2 Task 24: no new scan cycles after shutdown begins
   if (schedRunning) return out; // overlapping tick: the in-flight sweep owns the queue
   schedRunning = true;
@@ -151,19 +186,96 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
         if (inflight > 0) { out.skippedInflight++; continue; }
         const last: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: 'completed' }, orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } });
         if (last?.finishedAt && new Date(last.finishedAt).getTime() >= anchor.getTime()) continue; // already scanned since this tick
-        const scan: any = await prisma.scan.create({ data: { deviceId: d.id, policyId: p.id, status: 'requested' } as any });
-        // P2: cross-process duplicate guard — the inflight count above is
-        // non-atomic, so two schedulers can both insert. Oldest requested
-        // row wins; a loser deletes its own row and stays quiet (scan ids
-        // are cuids, so recency compares startedAt, not id).
+
+        // ---- WK-010: the ONE-INFLIGHT INVARIANT, claimed rather than cleaned up ----
+        //
+        // Everything below this point used to be a non-atomic
+        // `count` -> `create` -> `findFirst oldest` -> `delete loser`, and the comment above it
+        // admitted the count is non-atomic. An agent heartbeat can collect a newly created
+        // `requested` row BEFORE the oldest-row check runs, so the "loser" row was already in
+        // someone's hands; the delete then removed a scan an agent was about to run, and the
+        // duplicate was never counted or audited, so an operator could not tell a normal tick
+        // from one that briefly created and deleted a row that had been collected.
+        //
+        // THE ROW SAID THIS NEEDS A MIGRATION, and it does not. It asked for "a durable unique
+        // marker" and assumed the only such marker would be a new partial unique index on `Scan`.
+        // One already exists: `OperationRun.id` is the `@id` and is CALLER-DERIVED
+        // (`<kind>:<targetId>:<content-hash>` - see `lib/operation-run.ts`), so a plain insert IS
+        // the atomic claim, and `onConflict: 'refuse'` is already the DEFAULT for that model. The
+        // lease (`owner` + `leaseExpiresAt`) is what keeps a scheduler that died mid-tick from
+        // blocking its own device forever, which is the whole reason a naive "insert and give up"
+        // claim would have been a different defect.
+        //
+        // The bucket is the anchor, not the wall clock: a second scheduler running the SAME tick
+        // computes the same run id and is refused, while the next tick is a different id and is
+        // free. Using `now` here would let a second scheduler a millisecond later claim a
+        // different slot and create the duplicate the row is about.
+        const runId = `scan_dispatch:${d.id}:${anchor.getTime()}`;
+        let scan: any = null;
+        let refused = false;
         try {
-          const oldest: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }], select: { id: true } });
-          if (oldest && oldest.id !== scan.id) {
-            await prisma.scan.delete({ where: { id: scan.id } }).catch(() => {});
-            out.skippedInflight++;
+          const run = await runInTransaction(
+            {
+              runId,
+              kind: 'scan_dispatch',
+              targetId: d.id,
+              tenantId: p.tenantId ? String(p.tenantId) : null,
+              contentHash: `anchor:${anchor.getTime()}`,
+              leaseMs: SCAN_DISPATCH_LEASE_MS,
+              onConcurrentDuplicate: 'refuse',
+            },
+            async (ctx: any) => {
+              // The re-check is INSIDE the claim, which is the point: the count above is a fast
+              // path, and this is the authoritative one. Two schedulers can both pass the count
+              // and only one can win the row.
+              const stillInflight = await ctx.tx.scan.count({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } } });
+              if (stillInflight > 0) return null;
+              return ctx.tx.scan.create({ data: { deviceId: d.id, policyId: p.id, status: 'requested' } as any });
+            },
+            { op: 'scan-dispatch' },
+          );
+          scan = run.value;
+        } catch (e: any) {
+          // A refused duplicate THROWS `OPERATION_RUN_BUSY` - it is not a result field, which is
+          // why the first version of this code asked for `run.refused` and did not compile. That
+          // is a different fact from a claim that failed, and the two are counted apart: "another
+          // scheduler owns this host and tick" is a healthy contention outcome, while "the run
+          // store was unreadable" means this worker has stopped scheduling without saying so.
+          if (String(e?.code || '') === 'OPERATION_RUN_BUSY') refused = true;
+          else {
+            out.claimFailed++;
+            try {
+              const { appendAudit } = await import('../modules/audit/routes.js');
+              await appendAudit({
+                action: 'scan.dispatch_claim_failed', targetType: 'device', targetId: d.id,
+                afterJson: { runId, policyId: p.id, anchor: anchor.toISOString(), reason: String(e?.code || e?.message || e).slice(0, 200) },
+              } as any);
+            } catch { /* the audit is the observable, not the guard */ }
             continue;
           }
-        } catch {}
+        }
+        if (refused || !scan) {
+          // The REPORTING half the row also named. A refusal is a fact an operator can act on -
+          // "another scheduler is already dispatching for this host" is different from "nothing
+          // was needed" - and a bound reached silently is this campaign's recurring defect.
+          out.claimRefused++;
+          try {
+            const { appendAudit } = await import('../modules/audit/routes.js');
+            await appendAudit({
+              action: 'scan.dispatch_claim_refused', targetType: 'device', targetId: d.id,
+              afterJson: { runId, policyId: p.id, anchor: anchor.toISOString(), reason: 'another scheduler holds the one-inflight claim for this host and tick' },
+            } as any);
+          } catch { /* the audit is the observable, not the guard */ }
+          continue;
+        }
+        // The old cleanup is GONE, and leaving it would have been a NEW defect rather than a
+        // harmless leftover. It read "oldest requested row wins; a loser deletes its own row" -
+        // and after the claim, MY row IS legitimately the only one, so the check could only fire
+        // against a row created between my count and my claim... which the claim's own inner
+        // re-check already refuses. Worse, its `prisma.scan.delete` is unconditional on the
+        // branch: had it ever matched, it would have deleted a scan an agent had already
+        // collected, which is the exact failure this row was filed for. A superseded guard kept
+        // "just in case" is how a fix gets half-undone by a later edit.
         out.requested++;
         try {
           const { appendAudit } = await import('../modules/audit/routes.js');
