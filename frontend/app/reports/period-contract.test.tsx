@@ -26,7 +26,7 @@
  * the real one; only `fetch` is stubbed, with real `Response` objects.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHookHost, findNode, installDomStub, nodeText, renderedText, treeHasText, walk } from "../../lib/hook-host";
+import { childrenOf, createHookHost, findNode, installDomStub, nodeText, renderedText, treeHasText, walk } from "../../lib/hook-host";
 import { EmptyState } from "../../components/ui";
 
 vi.mock("next/navigation", () => ({
@@ -225,18 +225,47 @@ function emptyStateDescription(host: any, title: string): string {
   return String(el?.props.description ?? "");
 }
 
-/** The value printed on one KPI tile, by its label. */
+/**
+ * The value printed on one KPI tile, by its label.
+ *
+ * The VALUE is read STRUCTURALLY - the label cell's next sibling - not by a
+ * second text search, and that is the whole point. The previous version
+ * searched for the tile by `nodeText(e).startsWith(label)`, so every element it
+ * could return already had a NON-EMPTY read, `unrenderedSubtreeReason`
+ * short-circuited on that, and the `renderedText` below could not fire: the
+ * guard was a decorator on a read whose result it had already assumed. It is
+ * still live only because the page's tile is host markup; were the value a
+ * component element - `<Card>{value}</Card>`, which is what this codebase does
+ * everywhere else - the old read would have returned "" and the caller would
+ * have been told the tile was empty.
+ *
+ * So this must not be read as "FE-041 protects this file today". It does not:
+ * on the shipped page the tile is two plain `div`s and the refusal does not
+ * fire. What it buys is that the read no longer PRESUPPOSES its own result,
+ * which is the property that made the old one unfalsifiable - and that is
+ * asserted, because the caller compares the value EXACTLY rather than with
+ * `toContain` over a label+value concatenation.
+ */
 function kpiTile(host: any, label: string): string {
   const tile = findNode(host.tree(), (e) => nodeText(e).startsWith(label) && nodeText(e).length < 40);
-  // No `: ""` fallback, and that is the whole point of this helper. An empty
-  // string is what a caller cannot tell from "the tile is not on the page", so
-  // it satisfies every `not.toContain` aimed at it and fails every `toContain`
-  // for the wrong reason. `renderedText` then refuses the tile it did find if
-  // its text is a "" this host cannot prove - a component element the page
-  // handed the label to as a prop, which FE-041 measured at 3,650 such reads
-  // across this suite.
+  // No `: ""` fallback. An empty string is what a caller cannot tell from "the
+  // tile is not on the page", and it would satisfy a `not.toContain` aimed at
+  // it. A missing tile throws, naming the label that was not there.
   if (!tile) throw new Error(`reports page: no KPI tile reading "${label}" is in the tree`);
-  return renderedText(tile);
+  const cells = childrenOf(tile).filter((c) => isElNode(c)) as Array<{ props: Record<string, unknown> }>;
+  const at = cells.findIndex((c) => nodeText(c) === label);
+  const value = at >= 0 ? cells[at + 1] : undefined;
+  if (!value) {
+    throw new Error(
+      `reports page: the "${label}" tile is on the page but carries no value cell, so its ` +
+        `read would be "" for a reason that has nothing to do with the data`,
+    );
+  }
+  return renderedText(value);
+}
+
+function isElNode(n: unknown): boolean {
+  return !!n && typeof n === "object" && (n as { props?: unknown }).props !== undefined;
 }
 
 /* ================================================================== *
@@ -348,7 +377,11 @@ describe("a period with no data — the window is zero, the fleet is not", () =>
     expect(emptyStateTitles(host), "an empty 7-day window was rendered as a failed read").toEqual([]);
     // The dangerous half: a quiet week must not read as a quiet fleet. The
     // stocks are all-time and stay on screen at their real values.
-    expect(kpiTile(host, "Open critical")).toContain("5");
+    // EXACTLY "5", not `toContain("5")` over the tile's whole text. The
+    // concatenation the old read returned was "Open critical5", so `toContain`
+    // was satisfied by any value ending in a 5 - 15, 25, 105 - and the
+    // fixture's `criticalOpen: 5` is the whole point of the case.
+    expect(kpiTile(host, "Open critical")).toBe("5");
     expect(treeHasText(host.tree(), /412 findings/)).toBe(true);
     // ...and the page says so, rather than letting the reader assume the
     // window covers the fleet.

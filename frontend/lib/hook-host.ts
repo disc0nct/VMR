@@ -249,12 +249,15 @@ export function nodeText(node: unknown): string {
  * Decidable from the tree alone, with no list of components to drift:
  *   - a NON-EMPTY read is proven text and returns `null`, whatever the shape;
  *   - an empty read over pure host markup (`<div/>`, `<span>{[]}</span>`) is
- *     genuinely empty and returns `null` - this host rendered every node in it;
+ *     genuinely empty and returns `null` - this host rendered every node in it,
+ *     INCLUDING when that markup carries event handlers, which paint nothing;
  *   - an empty read is only unprovable when expanding the subtree would have
  *     required invoking something this host did not invoke: a component
- *     element, or a `children` that is a function. A React built-in with a
- *     SYMBOL type (Fragment, Provider) is not one of those - its text IS its
- *     `children`, which the walk already read.
+ *     element, or a function the tree will CALL to produce content. A React
+ *     built-in with a SYMBOL type (Fragment, Provider) is not one of those -
+ *     its text IS its `children`, which the walk already read. Neither is an
+ *     event handler: see `skippedComponents` for why, and for the measurement
+ *     that decided it.
  */
 export function unrenderedSubtreeReason(node: unknown): string | null {
   if (nodeText(node).trim() !== "") return null;
@@ -317,7 +320,7 @@ export function renderedText(node: unknown): string {
  * works, and a miss is then a real miss.
  */
 export function provesTextAbsent(root: unknown, want: string | RegExp): boolean {
-  const re = typeof want === "string" ? new RegExp(escapeRe(want), "i") : want;
+  const re = matcher(want);
   if (re.test(allText(root))) return false;
   if (!paintsText(root)) {
     throw new UnrenderedSubtree(
@@ -329,6 +332,53 @@ export function provesTextAbsent(root: unknown, want: string | RegExp): boolean 
     );
   }
   return true;
+}
+
+/**
+ * The obligation an absence claim about a CONTROL carries - the
+ * `provesTextAbsent` obligation, over a CONTROL rather than a string.
+ *
+ * `provesTextAbsent` answers a question about text, and it answers `false` -
+ * "the text IS on the page" - the moment the label appears anywhere. The
+ * reports page does exactly that on the one path where the claim matters: it
+ * REPLACES the Export CSV button with a sentence naming the action, so
+ * `Export CSV` is on screen precisely when the control is gone. A guard over
+ * strings therefore cannot support a claim about controls, and using it anyway
+ * produces a gate that is live in the source and dead in the run.
+ *
+ * `search` is the CALLER'S OWN reader, passed in rather than re-derived,
+ * because the obligation is about the same read: `provesTextAbsent` reads
+ * every prop while a typical control search reads `children` and requires a
+ * handler, and two readers make "absence is evidence only if the same read can
+ * also produce presence" unfalsifiable. `positiveControl` is a label `search`
+ * is known to find; it is the proof that this search can produce presence on
+ * THIS tree, and a control search that returns nothing is as uninformative as
+ * one run against a blank page.
+ */
+export function provesControlAbsent(
+  root: unknown,
+  search: (label: string) => unknown,
+  absent: string,
+  positiveControl: string,
+): void {
+  if (!paintsText(root)) {
+    throw new UnrenderedSubtree(
+      `"${absent}" was not found, but this tree paints NO text this host can see, so the ` +
+        `search cannot tell "absent" from "never rendered". Establish a positive control ` +
+        `first - a control this host CAN read, carrying known text - and only then claim ` +
+        `an absence.`,
+      root,
+    );
+  }
+  if (search(positiveControl) == null) {
+    throw new UnrenderedSubtree(
+      `"${absent}" was not found, and the positive control "${positiveControl}" was not ` +
+        `found either, so this search proved nothing on this tree: it returns nothing for ` +
+        `every label. Either the control under test is not the one the test means, or the ` +
+        `page stopped rendering controls - and "it is absent" would be true of both.`,
+      root,
+    );
+  }
 }
 
 /**
@@ -358,13 +408,38 @@ function paintsText(root: unknown): boolean {
  * A memo/forwardRef component is an OBJECT, not a function, so a bare
  * `typeof type === "function"` misses every HeroUI v3 export - which would make
  * the refusal silently vacuous on the exact library it exists for.
+ *
+ * AN EVENT HANDLER IS NOT A SKIPPED INVOCATION, and reading it as one is the
+ * over-strict failure this discriminator exists to avoid. A browser paints
+ * nothing for `onClick` either, so `<div onClick={fn}/>` is as fully accounted
+ * for as `<div/>`, and refusing it refuses markup the host CAN prove. `step`
+ * reaches every prop of every element, so the mistake is not confined to the
+ * node under test: `<div><span onClick={fn}/></div>` was refused for a
+ * descendant's handler, and with the handler's message ("a render-prop child
+ * was never invoked") it refused provably-empty host markup for a reason that
+ * is simply false. Measured over this repo's real pages that was 0 false
+ * positives - the refusals there are all earned by a genuine component element
+ * - which is exactly why it survived: the shape is only visible if a control
+ * exists for it. It is decided by React's OWN naming convention rather than a
+ * list of components or prop names, so it cannot drift with a library upgrade.
+ *
+ * A function that is NOT a handler stays refused, and that is the conservative
+ * direction the module documents: `children` as a function is a render-prop
+ * child, `renderEmptyState` produces a node, and a chart's `formatter` returns
+ * the string the chart paints. All three are text this host never saw.
  */
 function skippedComponents(node: unknown): string[] {
   const out: string[] = [];
   const seen = new Set<unknown>();
-  const step = (n: unknown) => {
-    if (Array.isArray(n)) { n.forEach(step); return; }
-    if (typeof n === "function") { out.push("a render-prop child"); return; }
+  const step = (n: unknown, isRoot: boolean) => {
+    if (Array.isArray(n)) { n.forEach((c) => step(c, false)); return; }
+    if (typeof n === "function") {
+      // The root is not a render-prop child of anything, and a message that
+      // names a relationship the tree does not have sends the reader looking
+      // for a parent that was never passed.
+      out.push(isRoot ? "the subtree's root, which is a function" : "a render-prop child");
+      return;
+    }
     if (!isEl(n) || seen.has(n)) return;
     seen.add(n);
     // A SYMBOL type is a React built-in - Fragment, Provider, Context, or the
@@ -374,11 +449,17 @@ function skippedComponents(node: unknown): string[] {
     // subtree whose text is fully determined, which is the over-strict failure
     // that gets a guard switched off.
     if (typeof n.type !== "string" && typeof n.type !== "symbol") out.push(componentLabel(n.type));
-    for (const key of Object.keys(n.props)) step((n.props as Record<string, unknown>)[key]);
+    for (const key of Object.keys(n.props)) {
+      if (EVENT_HANDLER_PROP.test(key)) continue;
+      step((n.props as Record<string, unknown>)[key], false);
+    }
   };
-  step(node);
+  step(node, true);
   return [...new Set(out)];
 }
+
+/** React's own event-handler naming convention: `on` + an uppercase letter. */
+const EVENT_HANDLER_PROP = /^on[A-Z]/;
 
 function componentLabel(type: unknown): string {
   const named = (t: unknown): string | undefined => {
@@ -393,10 +474,27 @@ function componentLabel(type: unknown): string {
   return `<${named(type) ?? "component"}>`;
 }
 
+/**
+ * The search a text query becomes, with the state that would make it lie
+ * removed.
+ *
+ * A caller-supplied `/g` or `/y` RegExp carries `lastIndex` between calls and
+ * `.test()` ADVANCES it, so one object handed to `provesTextAbsent` three
+ * times answers `false, true, false` for a string that never changed. A
+ * boolean claim that alternates is worse than one that is always wrong,
+ * because each answer looks like a measurement. The flag is dropped rather
+ * than the index reset: a sticky search is positional and a global one is not,
+ * and neither is wanted for "does this text appear in this string".
+ */
+function matcher(want: string | RegExp): RegExp {
+  if (typeof want === "string") return new RegExp(escapeRe(want), "i");
+  if (!want.global && !want.sticky) return want;
+  return new RegExp(want.source, want.flags.replace(/[gy]/g, ""));
+}
+
 /** True when the tree contains the given text anywhere. */
 export function hasText(root: unknown, text: string | RegExp): boolean {
-  const re = typeof text === "string" ? new RegExp(escapeRe(text), "i") : text;
-  return re.test(nodeText(root));
+  return matcher(text).test(nodeText(root));
 }
 
 /**
@@ -416,8 +514,7 @@ export function allText(root: unknown): string {
 
 /** `allText` + a match test. */
 export function treeHasText(root: unknown, text: string | RegExp): boolean {
-  const re = typeof text === "string" ? new RegExp(escapeRe(text), "i") : text;
-  return re.test(allText(root));
+  return matcher(text).test(allText(root));
 }
 
 /**
