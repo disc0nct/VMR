@@ -20,6 +20,17 @@
  * with the worker set: it does not know what the workers are called, only that
  * something scheduled work and that nothing schedules work after shutdown.
  *
+ * THE BOOT SET IS DERIVED FROM THE DIRECTORY, and that is the change that makes
+ * the guarantee above true for the NEXT worker. This file used to carry a
+ * hand-written array of twelve module names. `abandoned-runs-sweep.ts` landed,
+ * was wired into `main.ts`, and appeared in neither that array nor
+ * `main-shutdown-contract.test.ts` — so the harness never even imported it, and a
+ * raw `setInterval` in the newest worker would not have been caught here. The
+ * array is now `derivedWorkerModules()` (see `worker-boot-set.ts`), and the
+ * membership test asserts EXACT equality between what was booted and what
+ * registered, so a module in the directory that fails to register is a failure
+ * with its name in it rather than an absence nobody reads.
+ *
  * WHY A CHILD PROCESS. Every worker self-schedules only when
  * `NODE_ENV !== 'test'`, and the whole point is to observe the timers a real
  * boot arms. A child also gives the counters their own event loop, so the
@@ -65,24 +76,53 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  NON_REGISTERING_WORKER_MODULES,
+  derivedWorkerModules,
+  expectedRegistrationNames,
+} from './worker-boot-set.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** The worker set, in the order backend/src/main.ts imports them. */
-const WORKER_MODULES = [
-  'slaChecker.ts',
-  'ingest-queue.ts',
-  'task-timeouts.ts',
-  'auto-dispatch.ts',
-  'scan-scheduler.ts',
-  'scan-watchdog.ts',
-  'epss-refresh.ts',
-  'msrc-refresh.ts',
-  'posture-sweep.ts',
-  'offline-bundle-gc.ts',
-  'command-bus.ts',
-  'lifecycle-feed.ts',
-];
+/**
+ * THE BOOT SET IS DERIVED, NOT WRITTEN DOWN. This used to be a twelve-name
+ * array, and it was stale the moment `abandoned-runs-sweep.ts` landed: the
+ * harness never imported that module, so a worker reaching for a raw
+ * `setInterval` would not have been caught here at all. The list now comes from
+ * `worker-boot-set.ts`, which reads the directory, so a new worker is covered by
+ * a run that changed nothing.
+ *
+ * See that module for why the derivation is a DIRECTORY LISTING and not a grep
+ * for `registerWorker(` — a grep would drop exactly the worker this file exists
+ * to catch.
+ */
+const WORKER_MODULES = derivedWorkerModules();
+
+/**
+ * Workers this harness deliberately switched off, each with the environment
+ * variable that justifies it. `msrc-refresh` self-schedules only when MSRC
+ * egress is enabled, and the harness sets `MSRC_DISABLED=1` (below) so that a
+ * test performs no external network I/O. Its registry participation is therefore
+ * NOT covered here, and this is where that gap is recorded instead of being left
+ * to be assumed away.
+ *
+ * ASSERTED, not just written down: the membership test below re-reads the
+ * harness's own environment and fails if the variable that excuses a module is no
+ * longer set, so an exemption cannot outlive its reason.
+ */
+const SWITCHED_OFF_HERE: Readonly<Record<string, { env: string; value: string }>> = Object.freeze({
+  'msrc-refresh.ts': { env: 'MSRC_DISABLED', value: '1' },
+});
+
+/** The registration names a boot of the derived set must produce here. */
+const EXPECTED_REGISTRATIONS = expectedRegistrationNames(Object.keys(SWITCHED_OFF_HERE));
+
+/** Non-worker modules are still IMPORTED below, so their timers stay observed.
+ *  This is the exclusion from the registration expectation only — it is not an
+ *  exclusion from the boot, because "not imported" is how a leak hides. */
+const EXPECTED_SILENT_MODULES = derivedWorkerModules().filter(
+  (f) => f in NON_REGISTERING_WORKER_MODULES,
+);
 
 const CHILD = String.raw`
 import path from 'node:path';
@@ -122,14 +162,19 @@ const sleep = (ms) => new Promise((r) => realSetTimeoutRaw(r, ms));
 const importUrl = (f) => pathToFileURL(path.join(workerDir, f)).href;
 const modules = JSON.parse(process.env.VMR_T24_MODULES);
 
+// A module that cannot even import is itself a finding, not a reason to report a
+// clean drain — it would register nothing, arm nothing, and be indistinguishable
+// from a module that was never written. Collected and reported so the failure
+// NAMES it.
+const importFailures = {};
+
 for (const f of modules) {
   who = f.replace(/\.ts$/, '');
   try {
     await import(importUrl(f));
   } catch (e) {
-    // A worker that cannot even import is itself a finding, not a reason to
-    // report a clean drain. Recorded, never swallowed.
-    process.stderr.write('[t24] import failed for ' + f + ': ' + String(e && e.message || e) + '\n');
+    importFailures[f] = String(e && e.message || e).slice(0, 300);
+    process.stderr.write('[t24] import failed for ' + f + ': ' + importFailures[f] + '\n');
   }
 }
 who = 'boot';
@@ -171,6 +216,15 @@ const out = {
   firedBefore, armedBefore, ownersFiredBefore,
   firedAfter, armedAfter, ownersFiredAfter, stillArmed: perOwner,
   registered: registeredWorkers(),
+  booted: modules,
+  importFailures,
+  // The values, in the CHILD, of the environment variables that excuse a
+  // switched-off worker. Read here rather than in the test process because the
+  // test process is a different process with a different environment.
+  exemptEnv: JSON.parse(process.env.VMR_T24_EXEMPT_ENV || '{}').reduce((acc, k) => {
+    acc[k] = process.env[k] === undefined ? null : process.env[k];
+    return acc;
+  }, {}),
   report: {
     stopped: report.stopped.length,
     drained: report.drained.length,
@@ -193,6 +247,12 @@ interface Harness {
   ownersFiredAfter: string[];
   stillArmed: Record<string, number>;
   registered: string[];
+  /** Every module the harness was told to boot, i.e. the derived set. */
+  booted: string[];
+  /** Modules that failed to import at all, with the reason. */
+  importFailures: Record<string, string>;
+  /** The child's own value for each variable that excuses a switched-off worker. */
+  exemptEnv: Record<string, string | null>;
   report: { stopped: number; drained: number; undrained: string[]; clearedTimers: number; errors: string[] };
 }
 
@@ -223,6 +283,7 @@ function runHarness(): Harness {
         VMR_T24_DIR: dir,
         VMR_T24_WORKER_DIR: here,
         VMR_T24_MODULES: JSON.stringify(WORKER_MODULES),
+        VMR_T24_EXEMPT_ENV: JSON.stringify(Object.values(SWITCHED_OFF_HERE).map((x) => x.env)),
         VMR_T24_WINDOW_MS: '4000',
         // A configured-but-unreachable database. Every worker that reads
         // bails at its isDbAvailable() guard, so the harness observes TIMERS
@@ -300,24 +361,59 @@ describe('every worker is drained before Prisma disconnects', () => {
     expect(r.report.stopped).toBe(r.registered.length);
   }, 120_000);
 
+  it('BOOTED THE WHOLE DERIVED SET: every module in src/worker/ was imported, and every one of them that is a worker registered', () => {
+    const r = harness();
+    // THE MEMBERSHIP CLAIM, AND IT IS NO LONGER A LIST. This assertion is what
+    // makes the NEXT omission impossible: a worker added to `src/worker/` is in
+    // `booted` without anyone editing this file, and a module that is in the
+    // derived set but is absent from `registered` fails here BY NAME — which is
+    // what a worker that stopped registering, or one that never registered
+    // because it reached for a raw `setInterval`, looks like.
+    //
+    // Before this was derived, `abandoned-runs-sweep` was in neither this file
+    // nor main-shutdown-contract.test.ts, so nothing here ever booted it.
+    expect(r.booted).toEqual(WORKER_MODULES);
+    // A module that failed to import registers nothing and is indistinguishable
+    // from one that was never written, so it is reported with its reason rather
+    // than left to be inferred from the membership diff.
+    expect(r.importFailures).toEqual({});
+    // EXACT equality, not containment. Containment would let a registration the
+    // derived set does not account for pass unnoticed, and a module registering
+    // under an unexpected name is a defect in the identity this file relies on.
+    expect([...r.registered].sort()).toEqual(EXPECTED_REGISTRATIONS);
+    // The exemptions are checked in the direction that would otherwise hide a
+    // worker: a module declared non-registering that DID register is not an
+    // exemption any more, it is a library that grew a scheduler of its own.
+    const unexpected = r.registered.filter((n) => EXPECTED_SILENT_MODULES.includes(`${n}.ts`));
+    expect(unexpected).toEqual([]);
+    // And an exemption cannot outlive its reason. The CHILD reports the value of
+    // each environment variable that excuses a switched-off worker — read in the
+    // test process it would be the wrong process entirely, and asserting a value
+    // against itself is a test that cannot fail. An unset variable means the
+    // worker was never actually disabled, it is in `registered`, and the equality
+    // above already named it; this says which exemption went stale.
+    for (const [mod, { env, value }] of Object.entries(SWITCHED_OFF_HERE)) {
+      expect(
+        { module: mod, [env]: r.exemptEnv[env] },
+        `${mod} is excused from registering by ${env}, which the harness child no longer sets to ` +
+          `"${value}" — remove the exemption so the derived set covers this worker again`,
+      ).toEqual({ module: mod, [env]: value });
+    }
+  }, 120_000);
+
   it('fires NO worker timer callback and leaves NO worker timer armed after shutdownWorkers()', () => {
     const r = harness();
-    // `epss-refresh` is asserted BY NAME here rather than left to a comment in
-    // main-shutdown-contract.test.ts to claim for it. Two reasons, both
-    // measured: (a) P2 Task 19's 60s floor on EPSS_REFRESH_INTERVAL_MS means a
-    // short knob no longer arms this worker at all, so a name-in-a-comment
-    // coverage claim would be false; (b) this is the only assertion in the file
-    // that reads the registry, so it is the only place a worker that stopped
-    // registering could be noticed.
-    //   * POSITIVE CONTROL FIRST: it registered, and it armed timers. Without
-    //     this, "no epss-refresh timer survived the drain" is satisfied by a
-    //     boot in which epss-refresh armed nothing at all.
-    expect(r.registered).toContain('epss-refresh');
-    expect(r.armedBefore).toContain('epss-refresh');
-    //   * Then the property, for that worker like every other.
     // The property. A future worker that arms a raw setInterval is caught HERE,
     // and ownersFiredAfter/armedAfter name it — so the failure says which
     // module escaped instead of just reporting a count.
+    //   * POSITIVE CONTROL FIRST, on the very numbers read below. P2 Task 19's
+    //     60s floor on EPSS_REFRESH_INTERVAL_MS means a short knob no longer arms
+    //     that worker at all, so a name-in-a-comment coverage claim would have
+    //     been false; asserting it here, against the registry, is what replaced
+    //     that claim.
+    expect(r.registered).toContain('epss-refresh');
+    expect(r.armedBefore).toContain('epss-refresh');
+    //   * Then the property, for that worker like every other.
     expect({ firedAfter: r.firedAfter, owners: r.ownersFiredAfter }).toEqual({ firedAfter: 0, owners: [] });
     expect({ armedAfter: r.armedAfter, stillArmed: r.stillArmed }).toEqual({ armedAfter: [], stillArmed: {} });
     // Timers cleared is a per-worker count the registry reports; it must cover
