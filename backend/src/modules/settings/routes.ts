@@ -248,19 +248,86 @@ const STAGE_APP_RE = /^[a-z0-9._-]{1,64}$/;
 // old local `packagesDir()` probe answered with whichever of four candidates
 // happened to be an existing directory, so staging and serving could disagree.
 
+/**
+ * BE-026 (the fourth named site, the last one): a STAGED INSTALLER is HASHED AS
+ * A STREAM, not read into this process.
+ *
+ * WHAT WAS HERE. `POST /settings/packages/stage` is a multer disk-storage
+ * upload, so the bytes are already a file on disk; the route then did
+ * `installerBytes = fs.readFileSync(file.path)` ONLY so that
+ * `createHash('sha256').update(installerBytes)` could write a digest into
+ * `packages-meta.json`. `multer`'s `limits.fileSize` is 150 MiB, so one
+ * staging request put 150 MiB in the server's address space, and the route
+ * ALREADY streamed the copy (`fs.copyFileSync`) two lines later — the buffering
+ * existed for the digest alone, and the audit row and the response both wanted
+ * the length that `stat` already knows.
+ *
+ * WHAT THIS DOES INSTEAD: one sequential pass in 64 KiB windows, feeding the
+ * hash and counting the bytes. Peak residency is the window, not the file, and
+ * the answer is identical — the digest is over the same bytes that are then
+ * copied to the mirror. Peak cost is one extra read syscall per 64 KiB, which
+ * is what the old code paid too (`readFileSync` then `copyFileSync`).
+ *
+ * NOT A SHARED MODULE, DELIBERATELY, AND THE NEXT LANE SHOULD KNOW:
+ * `modules/agent/routes.ts:972` already carries a `sha256File` that is this
+ * same fix for the manifest. That file is not this lane's, so this is a second
+ * copy rather than a third, and consolidating the two is a one-line change for
+ * whoever owns `agent/routes.ts` (promote one of them into a lib and import it
+ * in both places). The window size is a fixed 64 KiB so the two copies cannot
+ * drift on a tunable.
+ */
+function streamedFileDigest(filePath: string): { sha256: string; size: number } {
+  const hash = crypto.createHash('sha256');
+  let size = 0;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    // `position: null` advances the file offset, so this is one sequential
+    // walk. 64 KiB is a page-multiple window: large enough that the syscall
+    // count is irrelevant next to the 150 MiB cap, small enough to stay in
+    // L2 and to keep the peak allocation far below a Node heap page.
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      size += n;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally {
+    try { fs.closeSync(fd); } catch { /* the descriptor is going away with the process either way */ }
+  }
+  return { sha256: hash.digest('hex'), size };
+}
+
 settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), asyncHandler(async (req: any, res) => {
   const app = String(req.body?.app || '').toLowerCase();
   const version = String(req.body?.version || '').slice(0, 32);
   const file = (req as any).file;
   if (!STAGE_APP_RE.test(app)) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'app must match [a-z0-9._-], max 64 chars', code: 'VALIDATION' }); }
   if (!version.trim()) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'version is required', code: 'VALIDATION' }); }
-  // Support both disk (path) and memory (buffer) uploads
-  let installerBytes: Buffer | null = null;
+  // BE-026: the digest and the size are produced by STREAMING the uploaded
+  // file, so a 150 MiB installer is never resident. The order of these two
+  // branches is the order of the validations that follow, and it is
+  // deliberately UNCHANGED from the whole-buffering shape: the empty-upload
+  // refusal still precedes the extension refusal, so a request that is wrong in
+  // both ways gets the same 400 body it always got.
+  //
+  // The `file.buffer` arm is not a regression - it is a multer MEMORY-storage
+  // upload, and the bytes are already allocated by the time this handler runs,
+  // so hashing them adds nothing. `stageUpload` above is disk storage, so the
+  // streaming arm is the one production takes.
+  let sha256 = '';
+  let sizeBytes = 0;
   try {
-    if (file?.buffer?.length) installerBytes = file.buffer;
-    else if (file?.path) installerBytes = fs.readFileSync(file.path);
+    if (file?.buffer?.length) {
+      sizeBytes = file.buffer.length;
+      sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+    } else if (file?.path) {
+      const d = streamedFileDigest(file.path);
+      sha256 = d.sha256;
+      sizeBytes = d.size;
+    }
   } catch {}
-  if (!installerBytes?.length) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'installer file required (field: installer)', code: 'VALIDATION' }); }
+  if (!sizeBytes) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'installer file required (field: installer)', code: 'VALIDATION' }); }
   const origExt = path.extname(String(file.originalname || '')).toLowerCase();
   if (!/^\.(msi|exe|msix|msixbundle|nupkg|zip)$/.test(origExt)) {
     try { if (file?.path) fs.unlinkSync(file.path); } catch {}
@@ -277,7 +344,7 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   // Stream copy (no double-buffer): disk tmp → final dest
   try {
     if (file?.path) fs.copyFileSync(file.path, path.join(dir, fileName));
-    else fs.writeFileSync(path.join(dir, fileName), installerBytes);
+    else fs.writeFileSync(path.join(dir, fileName), file.buffer);
   } catch (e: any) {
     try { if (file?.path) fs.unlinkSync(file.path); } catch {}
     // BE-025: the exception text is logged, never returned. `fs.copyFileSync`
@@ -291,7 +358,8 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
     return res.status(500).json({ error: 'The installer could not be staged into the package mirror.', code: 'INTERNAL', trace });
   }
   try { if (file?.path) fs.unlinkSync(file.path); } catch {}
-  const sha256 = crypto.createHash('sha256').update(installerBytes).digest('hex');
+  // `sha256` and `sizeBytes` were computed in the streaming pass above, over
+  // exactly the bytes that were just copied. Nothing is re-read here.
   let meta: any = {};
   const metaPath = path.join(dir, 'packages-meta.json');
   try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch {}
@@ -311,8 +379,8 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   // version resolve to the same file name and the same digest — so a 503 here
   // converges instead of double-staging.
   const a: any = await import('../audit/routes.js');
-  await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: installerBytes.length, sha256 } });
-  res.json({ ok: true, app, version, file: fileName, sizeBytes: installerBytes.length, sha256 });
+  await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes, sha256 } });
+  res.json({ ok: true, app, version, file: fileName, sizeBytes, sha256 });
 }));
 
 // P1 Task 13: the fleet wipe as ONE resumable run.

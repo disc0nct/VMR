@@ -535,6 +535,14 @@ export interface FetchResponseLike {
   ok: boolean;
   status: number;
   headers: FetchHeadersLike;
+  /**
+   * BE-026: the response body as a STREAM, which is what lets the resolver hash
+   * the artifact without ever holding it. Optional rather than required because
+   * the seam exists so a test can hand over a plain object, and there are
+   * existing callers that do exactly that - see `digestResBody` for what happens
+   * when it is absent, which is the honest part of this change.
+   */
+  body?: ReadableStream<Uint8Array> | null;
   arrayBuffer(): Promise<ArrayBuffer | Uint8Array>;
 }
 export type FetchImpl = (url: string, init?: Record<string, unknown>) => Promise<FetchResponseLike>;
@@ -561,6 +569,12 @@ function defaultFetch(): FetchImpl | null {
         ok: res.ok,
         status: res.status,
         headers: headersLike(res.headers),
+        // The whole point of BE-026: hand the resolver the STREAM so it can hash
+        // the artifact in one pass. `Response.body` is a web ReadableStream in
+        // every runtime this project supports (undici declares engines.node
+        // >=22.19.0), and it is null only for a response that genuinely has no
+        // body - which `digestResBody` treats as "no bytes", not as "buffer it".
+        body: (res as any).body ?? null,
         arrayBuffer: () => res.arrayBuffer(),
       };
     };
@@ -571,6 +585,69 @@ function defaultFetch(): FetchImpl | null {
 
 export function sha256Hex(bytes: Uint8Array): string {
   return crypto.createHash('sha256').update(Buffer.from(bytes)).digest('hex');
+}
+
+/**
+ * BE-026: digest a response body in ONE streaming pass, with the byte cap
+ * enforced MID-STREAM and the overshoot REPORTED.
+ *
+ * WHY THIS EXISTS, and why it is the second half of the row rather than a
+ * detail. `resolveOfflinePkg` used to run `await res.arrayBuffer()` on every
+ * mirror candidate, so the artifact was fully resident in the server process
+ * BEFORE the route at `modules/remediation/routes.ts:4655-4790` streamed it to
+ * disk. Wave 4 closed that route - the same shape is gone from the agent
+ * manifests and from `fallback-resolve` - but the resolver is UPSTREAM of it,
+ * so fixing only the route left the whole point buffered one level up. That is
+ * the "absence one level down" the row was stuck on for two waves.
+ *
+ * WHAT IT DOES. A `ReadableStream` reader pulls chunks and feeds them to the
+ * hash; nothing is retained, so peak residency is one chunk. The cap is
+ * checked as the count grows and the transfer is CANCELLED at the first chunk
+ * that crosses it, so an upstream that omits `content-length` - or lies about
+ * it, which the header check above cannot catch - never gets its body
+ * materialised. The refusal carries `bytesRead` and `cap` on the result, which
+ * is the difference between a cap and a comment: a bound reached silently is
+ * the same defect one level down, so hitting it is reported.
+ *
+ * THE FALLBACK, STATED HONESTLY. When a response carries no readable stream,
+ * this falls back to `arrayBuffer()`. That is not the production path -
+ * `defaultFetch` always forwards `res.body` - but the injected-fetch seam lets
+ * a caller hand over an object with only `arrayBuffer`, and several existing
+ * tests do exactly that. The fallback is a real cap too (the length is checked
+ * and the oversize case returns the same `UPSTREAM_UNAVAILABLE` shape), it is
+ * simply enforced after the fact rather than during the transfer, and the
+ * caller is told which happened through the `streamed` flag below.
+ */
+export async function digestResBody(
+  res: FetchResponseLike,
+  maxBytes: number,
+): Promise<{ streamed: boolean; sha256: string; size: number; bytesRead: number; over: boolean }> {
+  const body: any = (res as any)?.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const hash = crypto.createHash('sha256');
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      size += chunk.length;
+      if (size > maxBytes) {
+        // Cancel the transfer rather than draining the rest of it. Without this
+        // the "cap" would still let the whole body arrive at the socket - which
+        // is the bandwidth half of the bound this row is about, not just the
+        // memory half.
+        try { await reader.cancel(); } catch { /* already closed or errored */ }
+        return { streamed: true, sha256: '', size, bytesRead: size, over: true };
+      }
+      hash.update(chunk);
+    }
+    return { streamed: true, sha256: hash.digest('hex'), size, bytesRead: size, over: false };
+  }
+  const buf = await res.arrayBuffer();
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  return { streamed: false, sha256: sha256Hex(bytes), size: bytes.length, bytesRead: bytes.length, over: bytes.length > maxBytes };
 }
 
 export async function resolveOfflinePkg(
@@ -659,19 +736,32 @@ export async function resolveOfflinePkg(
           origin: c.origin,
         };
       }
-      const buf = await res.arrayBuffer();
-      const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-      if (!bytes.length) continue;
-      if (bytes.length > maxBytes) {
+      // BE-026: the digest is produced by the SAME pass that meters the body, so
+      // the artifact is never resident here either. This is upstream of the
+      // streaming stage in `modules/remediation/routes.ts`, so leaving it
+      // buffering would have kept the whole point in memory one level above the
+      // fix.
+      const digested = await digestResBody(res, maxBytes);
+      if (digested.over) {
+        // The cap was reached. Report the overshoot, because a bound nobody can
+        // observe being hit is the same defect one level down: `digested.over`
+        // is decided from bytes actually pulled, and `bytesRead`/`cap` travel
+        // to the caller, so an operator can tell a refused oversize mirror from
+        // an unreachable one. The two paths are distinguished in the message -
+        // the header path above reports the DECLARED size, this one reports what
+        // was actually read before the transfer was cancelled.
         return {
           ok: false,
           code: 'UPSTREAM_UNAVAILABLE',
-          reason: `upstream bundle for ${pkg} ${targetVersion} is ${bytes.length} bytes (cap ${maxBytes}) — refusing oversize download from ${c.origin}`,
+          reason: digested.streamed
+            ? `upstream bundle for ${pkg} ${targetVersion} exceeded the ${maxBytes}-byte cap after ${digested.bytesRead} bytes (transfer cancelled mid-stream) — refusing oversize download from ${c.origin}`
+            : `upstream bundle for ${pkg} ${targetVersion} is ${digested.size} bytes (cap ${maxBytes}) — refusing oversize download from ${c.origin}`,
           distro: token,
           origin: c.origin,
         };
       }
-      const sha = sha256Hex(bytes);
+      if (!digested.size) continue;
+      const sha = digested.sha256;
       if (!SHA256_RE.test(sha)) continue;
       return {
         ok: true,
@@ -682,7 +772,7 @@ export async function resolveOfflinePkg(
         kind,
         url: c.url,
         sha256: sha,
-        size: bytes.length,
+        size: digested.size,
         origin: c.origin,
       };
     } catch {
