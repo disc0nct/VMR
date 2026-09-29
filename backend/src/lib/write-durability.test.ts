@@ -38,6 +38,7 @@
  * Prisma like every other suite).
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import { testBearer, ensureTestUser, defaultTenantId } from '../../tests/jwt-test-helper.js';
 
@@ -489,6 +490,131 @@ describe('a failing primary never becomes a durable-looking success', () => {
     assertNoDurableSuccess('intel-import', out.result.status, out.result.body, out.trips);
     expect(await db.vulnerability.count({ where: { cveId: cve } })).toBe(0);
   }, 60000);
+
+  /**
+   * THE WK-012 RESERVATION ARM. This case exists because a classification went
+   * STALE without going wrong enough to fail, which is the failure class worth
+   * naming.
+   *
+   * `POST /remediations/:id/fallback-resolve` was classified NOT_A_DURABLE_WRITE
+   * with the reason "the mirror lookup is an external/filesystem read the
+   * transaction cannot cover". That stayed true of the LOOKUP and stopped being
+   * true of the ROUTE: `reserveResolvedOfflineBundle` now CREATES an
+   * `offline_pkg_install` task through `withDbWrite`, and the reason string is
+   * an allowlist entry, so a reason that no longer describes the route keeps the
+   * suite green — the entry is keyed on the route EXISTING, not on the reason
+   * being true. Nothing would have told anyone.
+   *
+   * So the route is driven with a genuinely failing primary, which is the only
+   * thing that makes the classification a claim rather than a label. The
+   * alternative was to re-word the reason and leave it just as unfalsifiable,
+   * which is the defect.
+   *
+   * WHY THE FIXTURE IS AS LARGE AS IT IS, so the next reader does not read it as
+   * ceremony: the route resolves upstream before it looks at the mirror, so a
+   * fetch stub is unavoidable; and if the resolved sha is not already staged the
+   * route STREAMS the artifact, which is the one arm that is genuinely
+   * non-transactional and is not what this case is about. Staging the exact sha
+   * the stub resolves to short-circuits the download, so the only durable write
+   * left in the route is the reservation — which is the claim.
+   */
+  it('fallback-resolve: a reservation task for bytes nothing will hold', async () => {
+    const nodeFs = await import('node:fs');
+    const nodePath = await import('node:path');
+    const nodeCrypto = await import('node:crypto');
+    const { signCommand } = await import('../lib/pki.js');
+
+    // The stub body is fixed per run so its digest — and therefore the staged
+    // directory name — is deterministic within the case. A CONSTANT FIXTURE
+    // VALUE would collide across lanes sharing one per-run database, so the
+    // package name and version carry the per-run uid.
+    const tag = uid();
+    const pkg = `vmr-op032-${tag}`;
+    const body = Buffer.from(`op032 reservation fixture ${tag}\n`);
+    const sha = nodeCrypto.createHash('sha256').update(body).digest('hex');
+
+    const host: any = await db.device.create({
+      data: { id: 'dev_op032_' + tag, tenantId, hostname: 'op032-' + tag, os: 'Ubuntu', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'lab' } as any,
+    });
+    // The route's first durable step is the reservation, and the reservation is
+    // the row that pins the bytes: the sha is named by nothing else, and
+    // `worker/offline-bundle-gc.ts` builds its reference set from tasks. A 200
+    // naming a reservation that does not exist leaves those bytes collectable.
+    const payloadHash = `op032-${tag}`;
+    const source: any = await db.remediationTask.create({
+      data: {
+        tenantId, deviceId: host.id, action: 'pkg_update',
+        paramsJson: (isSqlite() ? JSON.stringify({ pkg, targetVersion: '1.2.3' }) : { pkg, targetVersion: '1.2.3' }) as any,
+        payloadHash, signature: signCommand(payloadHash), status: 'failed', dryRun: false,
+        resultJson: (isSqlite() ? JSON.stringify({ exitCode: 100, stdout: `E: Unable to locate package ${pkg}` }) : { exitCode: 100, stdout: `E: Unable to locate package ${pkg}` }) as any,
+      } as any,
+    });
+
+    // Derived from `import.meta.url`, never `process.cwd()`: the root and
+    // workspace vitest configs collect this same file and a cwd-derived path has
+    // two answers for one file.
+    const bundleDir = nodePath.resolve(
+      nodePath.dirname(fileURLToPath(import.meta.url)),
+      '..', '..', 'data', 'offline-pkg', sha,
+    );
+    let staged = false;
+    const savedFetchHere = (globalThis as any).fetch;
+    try {
+      nodeFs.mkdirSync(bundleDir, { recursive: true });
+      nodeFs.writeFileSync(nodePath.join(bundleDir, 'package.deb'), body);
+      nodeFs.writeFileSync(nodePath.join(bundleDir, 'meta.json'), JSON.stringify({
+        sha256: sha, size: body.length, kind: 'deb', pkg, targetVersion: '1.2.3',
+        storedAt: new Date().toISOString(),
+      }));
+      staged = true;
+      // `noRedirectUpstreamFetch` bottoms out in `globalThis.fetch`, which is the
+      // instrument BE-026 measured: `vi.spyOn` does not reach a static ESM
+      // import, and patching the `node:fs` CJS exports object does not either.
+      (globalThis as any).fetch = async () => ({
+        ok: true, status: 200, url: 'https://deb.debian.org/debian/pool/x/x.deb',
+        headers: { get: (n: string) => (String(n).toLowerCase() === 'content-length' ? String(body.length) : null) },
+        arrayBuffer: async () => body, text: async () => body.toString('utf8'), blob: async () => body,
+      });
+
+      const resolve = () =>
+        request(app).post(`/api/v1/remediations/${source.id}/fallback-resolve`).set('Authorization', opAuth).send({});
+
+      // ---- POSITIVE CONTROL, same body, same store. Establishes the route
+      // reaches its reservation write and commits it. Without it, the 503 below
+      // is equally true of a route that 503s on an unrelated gate, and
+      // "no task was created" is equally true of a route that creates nothing.
+      const control = await resolve();
+      expect(control.status, `control run answered ${control.status} ${JSON.stringify(control.body).slice(0, 300)}`).toBe(200);
+      const controlId = control.body?.reservationTaskId;
+      expect(controlId, `the control run reserved no task: ${JSON.stringify(control.body).slice(0, 300)}`).toBeTruthy();
+      expect(
+        await db.remediationTask.count({ where: { id: controlId, deviceId: host.id, action: 'offline_pkg_install' } }),
+        'the control run wrote no reservation row, so the refusal below proves nothing',
+      ).toBe(1);
+      // Clean the control's row so the negative case counts a real delta. A task
+      // row, not an audit row, so this delete is not a tamper of the hash chain.
+      await db.remediationTask.deleteMany({ where: { id: controlId } });
+
+      const reservations = () => db.remediationTask.count({ where: { deviceId: host.id, action: 'offline_pkg_install' } });
+      const before = await reservations();
+      const out = await withStoreFailure('models', ['remediationTask'], resolve);
+      assertNoDurableSuccess('fallback-resolve-reservation', out.result.status, out.result.body, out.trips);
+      // THE CLAIM: the response must not NAME a reservation that is not there.
+      // A body carrying `reservationTaskId` over a refused write is the whole
+      // defect — the operator is told a task now pins these bytes, and nothing
+      // does, so the sweeper's reference set does not contain them either.
+      expect(
+        JSON.stringify(out.result.body ?? {}),
+        'a refused primary still answered with a reservation naming a task that was never written',
+      ).not.toMatch(/reservationTaskId/);
+      expect(await reservations(), 'a reservation row exists that no response names and no reference set contains').toBe(before);
+    } finally {
+      (globalThis as any).fetch = savedFetchHere;
+      if (staged) { try { nodeFs.rmSync(bundleDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+      await db.remediationTask.deleteMany({ where: { deviceId: host.id } }).catch(() => {});
+      await db.device.deleteMany({ where: { id: host.id } }).catch(() => {});
+    }
+  }, 120000);
 });
 
 describe('a security-relevant mutation never commits without its durable audit', () => {
@@ -938,6 +1064,16 @@ describe('the classified mutation surface has no unwritten route', () => {
     // commits in its own transaction with its own event, and the roll-up summary
     // is what stays best-effort.
     'POST /api/v1/remediations/bulk-create',
+    // OP-032: driven in "a failing primary never becomes a durable-looking
+    // success" with a healthy-store positive control in the same body. This route
+    // was CLASSIFIED NOT_A_DURABLE_WRITE with a reason that stopped being true
+    // when WK-012 gave it a durable write and could not notice, because the
+    // entry is keyed on the route existing rather than on the reason being
+    // right. It is here so the classification is a claim the suite checks: the
+    // reservation row is what pins the bundle against the sweeper, so a refused
+    // primary answering with a `reservationTaskId` would leave those bytes
+    // collectable while the operator is told a task holds them.
+    'POST /api/v1/remediations/:id/fallback-resolve',
   ]);
 
   /**
@@ -1055,8 +1191,7 @@ describe('the classified mutation surface has no unwritten route', () => {
     ['POST /api/v1/remediations/:id/rollback', 'creates an INVERSE task and re-signs a command envelope; the write and the dispatch side effect are already coupled by the command store'],
     ['POST /api/v1/remediations/:id/retry', 'clones a failed task into a new row; the uniqueness of that clone is BE-015'],
     ['POST /api/v1/remediations/:id/verify', 'an evidence-bearing status transition; the evidence payload is computed by a multi-source resolver before the write'],
-    ['POST /api/v1/remediations/:id/fallback-resolve', 'resolves a package fallback to a mirror artefact and stamps the task; the mirror lookup is an external/filesystem read the transaction cannot cover'],
-    ['POST /api/v1/remediations/:id/result', 'the AGENT result door: it accepts a device-signed proof and runs the uninstall_agent cascade. Its events are agent-path telemetry; the task row and the conditional updates that accept or refuse the result ARE the record'],
+    ['POST /api/v1/remediations/:id/result','the AGENT result door: it accepts a device-signed proof and runs the uninstall_agent cascade. Its events are agent-path telemetry; the task row and the conditional updates that accept or refuse the result ARE the record'],
     ['POST /api/v1/remediations/:id/schedule', 'dispatchTaskCore — the ONE dispatch core shared by the manual route and worker/auto-dispatch. Its own gate is BE-015; the command store already records the attempt that makes the dispatch durable'],
     ['POST /api/v1/remediations/breaker/reset', 'BE-013 made this FAIL-LOUD rather than transactional: the breaker is a process-local circuit breaker, not a row, so a withDurableWrite around the reset would be a ceremonial transaction holding no state. The record is now appended BEFORE the interlock is released, and a failed append refuses the reset'],
   ]);
