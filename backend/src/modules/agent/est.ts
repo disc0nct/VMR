@@ -38,14 +38,24 @@
  *     wildcards are rejected.
  *
  * Binding with NO new DB columns: the request must carry the device's
- * currently-pinned X-VMR-Cert-Fingerprint (the existing pinning), and on
- * success the device row's certFingerprint (+ agent certExpiry) is REPLACED
- * with the newly issued cert — the old pin dies at rotation. Devices with a
- * NULL stored pin (dashboard-created) rely on the enroll-token alone.
+ * currently-pinned X-VMR-Cert-Fingerprint (the existing pinning). On success the
+ * pin is REPLACED with the newly issued cert — but AG-029 changed WHEN:
+ * a rotation is a two-party transition, so for a device that already HAS a pin
+ * the server records a PENDING transition (`est-pin.ts`) and leaves the old pin
+ * and the old `certExpiry` in place. They are promoted together, as a
+ * compare-and-set, when the device next presents the new pin — which is the
+ * agent's own `X-VMR-Cert-Fingerprint` on the request after
+ * `persistIdentitySet` succeeded, and therefore the acknowledgement, on every
+ * device path (main.ts `deviceIdentityCheck`) and at
+ * `/agent/result-key/challenge`. A device with a NULL stored pin
+ * (dashboard-created) has no old pin to strand and is promoted immediately;
+ * deferring would leave it with no identity at all.
  * Unknown device ids -> 404 (Task-1 gate contract).
  *
  * Audit: simpleenroll emits `device.cert_issued`; simplereenroll emits the
- * distinct `device.cert_renewed` (with the credential used: token|cert).
+ * distinct `device.cert_renewed` (with the credential used: token|cert). Both
+ * carry `pinTransition: promoted|pending` in afterJson, and the second phase
+ * emits `device.cert_pin_promoted` when it commits.
  */
 import { Router } from 'express';
 import express from 'express';
@@ -61,6 +71,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { getEnrollLimiter } from '../auth/routes.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { openEstPinRotation, acceptEstPinPresentation, EST_PIN_PROMOTION_POLICY } from './est-pin.js';
 
 export const estRouter = Router();
 
@@ -287,9 +298,81 @@ export function estRotationResultKeyChallenge(certFingerprint: unknown): string 
 }
 
 /**
+ * The SHA-256 pin of a presented X.509 certificate, or '' if it will not parse.
+ * Used only to NAME a pending transition for promotion — never to accept the
+ * certificate. `verifyRenewalClientCert` still runs in full afterwards (CA
+ * signature + validity window + pin equality), so nothing here can let an
+ * unverified or expired certificate through.
+ */
+export function presentedCertFingerprint(clientCertPem: unknown): string {
+  if (typeof clientCertPem !== 'string' || !clientCertPem.trim()) return '';
+  try {
+    return String(new crypto.X509Certificate(clientCertPem.trim()).fingerprint256).replace(/:/g, '').toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * AG-029, cert-credential path: a device renewing with the certificate it was
+ * issued by a rotation the server has NOT yet been told about.
+ *
+ * `verifyRenewalClientCert` is deliberately NOT weakened. It still runs in full —
+ * CA signature, validity window, and equality against the device's enrolled pin —
+ * and it runs twice: once against the pin the row currently holds, and, only if
+ * that fails on PIN EQUALITY ALONE, once more after the presented certificate's
+ * pin has been promoted through the same compare-and-set every other path uses.
+ * So a renewal with a pending certificate still has to present a CA-issued,
+ * in-date certificate — it merely stops being locked out by its own success.
+ * Any other failure code (untrusted issuer, expired) is returned untouched.
+ */
+export async function verifyRenewalClientCertWithPendingPin(
+  clientCertPem: unknown,
+  storedPin: string,
+  deviceId: string,
+): Promise<VerifiedRenewalCert> {
+  try {
+    return verifyRenewalClientCert(clientCertPem, storedPin);
+  } catch (e: any) {
+    if (e?.code !== 'CERT_CREDENTIAL_MISMATCH') throw e;
+    const presented = presentedCertFingerprint(clientCertPem);
+    if (!presented) throw e;
+    const verdict = await acceptEstPinPresentation({ deviceId, storedPin, presentedPin: presented });
+    if (!verdict.ok) throw e;
+    // Re-verify in full against the pin the promotion just committed.
+    return verifyRenewalClientCert(clientCertPem, presented);
+  }
+}
+
+/**
  * Shared issuance tail (both EST routes): sign the validated CSR (1y device
- * cert), rotate the device row's certFingerprint + agent certExpiry in place
- * (no new columns), and emit the issuance audit event.
+ * cert) and BIND the device to it — with AG-029's two-phase timing.
+ *
+ * THE OLD FORM wrote `Device.certFingerprint` and `Agent.certExpiry` here, i.e.
+ * BEFORE the reply left the process, so the server had already stopped trusting
+ * the device's actual certificate by the time the agent had written any bytes.
+ * A crash between the commit and the agent's `persistIdentitySet` stranded the
+ * device permanently: the old pin no longer matched the row, the new pin was on
+ * a disk that never got written, and the JWT fallback authenticates USERS, not
+ * devices. That is the row's blast radius and it was measured, not hypothesised.
+ *
+ * THE NEW FORM, for a device that already holds a pin: write a PENDING
+ * transition (`est-pin.ts`) and touch nothing. The old pin and the old expiry
+ * stay exactly as they were, so an agent whose disk write failed is worse off by
+ * nothing at all — it keeps working on the certificate it still holds. The
+ * promotion is the agent presenting the pin the server just issued to it, which
+ * is a compare-and-set on the old pin and carries the expiry with it.
+ *
+ * THE NULL-PIN DEVICE IS NOT DEFERRED, and that is a different decision, not an
+ * exception to this one: a dashboard-created device has no old pin to strand, so
+ * there is nothing to retain, and deferring would hand it a certificate it
+ * cannot authenticate with and no pin of its own to fall back on.
+ *
+ * `pinTransition` is returned so a pending rotation is visible on the wire. A
+ * rotation nobody can see is indistinguishable from a rotation that did not
+ * happen, and "the device is mid-rotation" is the first thing an operator needs
+ * to be able to say.
+ *
  * Throws {status:400, code:'EST_ISSUANCE_FAILED'} / {status:503, code:'DB_UNAVAILABLE'}.
  */
 export async function issueAndRotateDeviceCert(opts: {
@@ -299,7 +382,9 @@ export async function issueAndRotateDeviceCert(opts: {
   auditAction: 'device.cert_issued' | 'device.cert_renewed';
   via: string;
   credential: 'token' | 'cert';
-}): Promise<ReturnType<typeof issueDeviceCert>> {
+  /** The device row's pin as read by the route, BEFORE this issuance. */
+  currentPin: string | null;
+}): Promise<ReturnType<typeof issueDeviceCert> & { pinTransition: 'promoted' | 'pending' }> {
   let issued: ReturnType<typeof issueDeviceCert>;
   try {
     issued = issueDeviceCert(opts.validated.csrPem, opts.deviceId);
@@ -309,16 +394,36 @@ export async function issueAndRotateDeviceCert(opts: {
       code: 'EST_ISSUANCE_FAILED',
     });
   }
+  const previousPin = String(opts.currentPin || '').trim();
+  let pinTransition: 'promoted' | 'pending' = 'promoted';
   try {
-    await prisma.device.update({
-      where: { id: opts.deviceId },
-      data: { certFingerprint: issued.fingerprintSha256 },
-    });
-    await (prisma as any).agent.upsert({
-      where: { deviceId: opts.deviceId },
-      update: { certExpiry: issued.expiresAt },
-      create: { deviceId: opts.deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
-    });
+    if (previousPin) {
+      const opened = await openEstPinRotation({
+        deviceId: opts.deviceId,
+        tenantId: opts.deviceTenant,
+        fromPin: previousPin,
+        toPin: issued.fingerprintSha256,
+        expiresAt: issued.expiresAt,
+      });
+      pinTransition = 'pending';
+      console.log(
+        `[est] device ${opts.deviceId}: ${opts.via} issued ${issued.serial}; pin transition ${opened.claimKey.slice(0, 12)}… is PENDING — the previous pin stays trusted until the agent presents the new one [${EST_PIN_PROMOTION_POLICY}]`,
+      );
+    } else {
+      // No pin to retain (dashboard-created device): promote now, and say so.
+      await prisma.device.update({
+        where: { id: opts.deviceId },
+        data: { certFingerprint: issued.fingerprintSha256 },
+      });
+      await (prisma as any).agent.upsert({
+        where: { deviceId: opts.deviceId },
+        update: { certExpiry: issued.expiresAt },
+        create: { deviceId: opts.deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
+      });
+      console.log(
+        `[est] device ${opts.deviceId}: ${opts.via} issued ${issued.serial}; no enrolled pin to retain, promoted immediately (pin + certExpiry)`,
+      );
+    }
   } catch {
     throw Object.assign(new Error('Database unavailable — retry shortly'), { status: 503, code: 'DB_UNAVAILABLE' });
   }
@@ -341,10 +446,35 @@ export async function issueAndRotateDeviceCert(opts: {
         via: opts.via,
         credential: opts.credential,
         deviceTenant: opts.deviceTenant,
+        // AG-029: which phase this event describes. `pending` means the pin in
+        // the row is deliberately NOT this certificate's yet.
+        pinTransition,
+        ...(pinTransition === 'pending' ? { retainedFingerprint: previousPin } : {}),
       },
     });
   } catch {}
-  return issued!;
+  return { ...issued, pinTransition };
+}
+
+/**
+ * The EST pin binding, shared by both routes and routed through the ONE
+ * pin-acceptance decision so an EST path and a device path can never disagree
+ * about whether a pin is the device's.
+ *
+ * Before AG-029 this was a bare string equality against the stored pin, which
+ * meant a device that had already persisted a pending certificate could not use
+ * it — locked out by its own success until some other request happened to
+ * promote the transition. `acceptEstPinPresentation` promotes it, which is the
+ * acknowledgement this binding is really observing.
+ */
+export async function estPinBinding(
+  deviceId: string,
+  storedPin: string | null,
+  presented: string,
+): Promise<{ ok: boolean; reason?: string; state?: string }> {
+  const verdict = await acceptEstPinPresentation({ deviceId, storedPin, presentedPin: presented });
+  if (verdict.ok) return { ok: true, state: verdict.state };
+  return { ok: false, state: verdict.state, reason: verdict.reason };
 }
 
 function readDeviceId(req: any, body: any): string {
@@ -411,11 +541,14 @@ estRouter.post('/simpleenroll', asyncHandler(estIpGuard), asyncHandler(async (re
     }
     // Fingerprint binding: the caller proves the CURRENT pin (existing
     // pinning). NULL stored pins (dashboard-created) skip this — the valid
-    // enroll-token above is their only proof, same as first enroll.
+    // enroll-token above is their only proof, same as first enroll. AG-029: a
+    // PENDING pin the server itself issued is accepted here too, and its
+    // promotion is the acknowledgement this request carries.
     const stored = dev.certFingerprint ? String(dev.certFingerprint) : '';
     if (stored) {
       const presented = ((req.headers['x-vmr-cert-fingerprint'] as string) || '').trim();
-      if (!presented || presented.toLowerCase() !== stored.toLowerCase()) {
+      const bound = presented ? await estPinBinding(deviceId, stored, presented) : { ok: false, reason: 'no pin presented' };
+      if (!bound.ok) {
         return res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'EST_FINGERPRINT_MISMATCH' });
       }
     }
@@ -426,7 +559,7 @@ estRouter.post('/simpleenroll', asyncHandler(estIpGuard), asyncHandler(async (re
     } catch (e: any) {
       return res.status(e?.status || 400).json({ error: e?.message || 'result key rejected', code: e?.code || 'RESULT_KEY_PROOF_INVALID' });
     }
-    let issued: ReturnType<typeof issueDeviceCert>;
+    let issued: ReturnType<typeof issueDeviceCert> & { pinTransition: 'promoted' | 'pending' };
     try {
       issued = await issueAndRotateDeviceCert({
         deviceId,
@@ -435,6 +568,7 @@ estRouter.post('/simpleenroll', asyncHandler(estIpGuard), asyncHandler(async (re
         auditAction: 'device.cert_issued',
         via: 'est-simpleenroll',
         credential: 'token',
+        currentPin: dev.certFingerprint ? String(dev.certFingerprint) : null,
       });
     } catch (e: any) {
       return res.status(e?.status || 400).json({ error: e?.message || 'issuance failed', code: e?.code || 'EST_ISSUANCE_FAILED' });
@@ -446,6 +580,10 @@ estRouter.post('/simpleenroll', asyncHandler(estIpGuard), asyncHandler(async (re
       certFingerprint: issued.fingerprintSha256,
       expiresAt: issued.expiresAt.toISOString(),
       tenantId: dev.tenantId,
+      // AG-029: `pending` means the device row still pins the PREVIOUS
+      // certificate and will until the agent presents this one. An operator
+      // reading a 200 has to be able to tell the two apart.
+      pinTransition: issued.pinTransition,
       ...enrollmentTrustFields(),
       // AG-003: public half only - never a result private key.
       ...(resultKey || {}),
@@ -493,6 +631,9 @@ estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (
     let tokenRole = '';
     let tokenChallenge: string | null = null;
     let credential: 'token' | 'cert' = 'token';
+    // AG-029: the pin this request proved, which is the row's pin unless a
+    // pending transition was promoted while verifying the credential.
+    let effectivePin: string | null = dev.certFingerprint ? String(dev.certFingerprint) : null;
     if (token) {
       try {
         const verified = verifyEnrollToken(token);
@@ -514,7 +655,13 @@ estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (
       // pin equality inside; any failure is a 401.
       credential = 'cert';
       try {
-        verifyRenewalClientCert(clientCert, dev.certFingerprint ? String(dev.certFingerprint) : '');
+        const verified = await verifyRenewalClientCertWithPendingPin(clientCert, dev.certFingerprint ? String(dev.certFingerprint) : '', deviceId);
+        // AG-029: the pin this request actually proved possession of, which is
+        // the row's pin UNLESS a pending transition was promoted just now. The
+        // result-key challenge below is derived from it, so a device that
+        // renewed with a pending certificate is not handed a challenge bound to
+        // a pin the server has already retired.
+        effectivePin = verified.fingerprintHex;
       } catch (e: any) {
         return res.status(401).json({ error: e?.message || 'invalid device certificate', code: e?.code || 'CERT_CREDENTIAL_INVALID' });
       }
@@ -529,12 +676,16 @@ estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (
     }
     // Token path keeps the simpleenroll pin binding (auth unchanged). The
     // cert path already proved the pin (fingerprint equality inside the
-    // credential check) — no second header is required.
+    // credential check) — no second header is required. AG-029: a PENDING pin
+    // the server issued is accepted on the token path as well, and is promoted
+    // by presenting it, so a device is never locked out by a rotation it
+    // already completed on its own disk.
     if (credential === 'token') {
       const stored = dev.certFingerprint ? String(dev.certFingerprint) : '';
       if (stored) {
         const presented = ((req.headers['x-vmr-cert-fingerprint'] as string) || '').trim();
-        if (!presented || presented.toLowerCase() !== stored.toLowerCase()) {
+        const bound = presented ? await estPinBinding(deviceId, stored, presented) : { ok: false, reason: 'no pin presented' };
+        if (!bound.ok) {
           return res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'EST_FINGERPRINT_MISMATCH' });
         }
       }
@@ -542,15 +693,18 @@ estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (
     // AG-003: the same result-key step regular enrollment performs. The
     // challenge is the credential's own value - the token jti on the token path,
     // the pinned cert fingerprint on the cert path.
-    const resultKeyChallenge = tokenChallenge || (credential === 'cert' ? estRotationResultKeyChallenge(dev.certFingerprint) : null);
+    const resultKeyChallenge = tokenChallenge || (credential === 'cert' ? estRotationResultKeyChallenge(effectivePin) : null);
     let resultKey: { resultKeyId: string; resultKeyFingerprint: string } | null = null;
     try {
       resultKey = await estResultKeyFields(body, deviceId, dev.tenantId || tokenTenant, resultKeyChallenge);
     } catch (e: any) {
       return res.status(e?.status || 400).json({ error: e?.message || 'result key rejected', code: e?.code || 'RESULT_KEY_PROOF_INVALID' });
     }
-    // Issue the fresh 1y device cert and rotate fingerprint+expiry in place.
-    let issued: ReturnType<typeof issueDeviceCert>;
+    // Issue the fresh 1y device cert. AG-029: for a device that already holds a
+    // pin this opens a PENDING transition and leaves the enrolled pin and
+    // certExpiry exactly as they were; the promotion happens when the agent
+    // presents this certificate's fingerprint.
+    let issued: ReturnType<typeof issueDeviceCert> & { pinTransition: 'promoted' | 'pending' };
     try {
       issued = await issueAndRotateDeviceCert({
         deviceId,
@@ -559,6 +713,7 @@ estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (
         auditAction: 'device.cert_renewed',
         via: 'est-simplereenroll',
         credential,
+        currentPin: effectivePin,
       });
     } catch (e: any) {
       return res.status(e?.status || 400).json({ error: e?.message || 'issuance failed', code: e?.code || 'EST_ISSUANCE_FAILED' });
@@ -570,6 +725,9 @@ estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (
       certFingerprint: issued.fingerprintSha256,
       expiresAt: issued.expiresAt.toISOString(),
       tenantId: dev.tenantId,
+      // AG-029: `pending` means the device row still pins the PREVIOUS
+      // certificate until the agent presents this one.
+      pinTransition: issued.pinTransition,
       ...enrollmentTrustFields(),
       // AG-003: public half only - never a result private key.
       ...(resultKey || {}),

@@ -290,6 +290,55 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
     const dev: any = await prisma.device.findUnique({ where: { id: deviceId }, select: { certFingerprint: true, tenantId: true, os: true, osVersion: true, osBuild: true, arch: true, agent: { select: { certExpiry: true } } } });
     // Unknown IDs fall through to the route 404 (do not 401 here).
     if (!dev) return 'fallthrough';
+    // AG-029, the EST ROLL-FORWARD, and it runs BEFORE the expiry and revocation
+    // decisions below so every one of them is made against the identity the
+    // device actually holds.
+    //
+    // A certificate rotation is a two-party transition: `est.ts` no longer
+    // rebinds `Device.certFingerprint` before the agent has written the new
+    // pair, so between the issuance and the acknowledgement the device row
+    // deliberately still pins the PREVIOUS certificate. A device that persisted
+    // the new pair dials with the new pin, which no longer matches the row, and
+    // this is where that pin is promoted.
+    //
+    // The trigger is PRESENTATION, never elapsed time. A timeout here would be
+    // promoting a replacement because nobody said otherwise, which is the same
+    // defect as reading a failed CRL check as "not revoked" (BE-009). A device
+    // that never acknowledges keeps its old pin and keeps working — the safe
+    // direction, and the reason a renewal at 80% lifetime is worth having. The
+    // policy is named in `EST_PIN_PROMOTION_POLICY`, and the claim is a
+    // compare-and-set on the pin the transition started from, so a transition
+    // this server never issued — or one the device has already moved past —
+    // cannot fire. Putting it here rather than beside the pin comparison below
+    // is what keeps a device whose OLD certificate expired moments before it
+    // acknowledged a new one from being refused for a certificate it no longer
+    // uses.
+    let fpOk = !!fpHeader && !!dev.certFingerprint && fingerprintsEqual(fpHeader, dev.certFingerprint);
+    if (!fpOk && fpHeader) {
+      const { acceptEstPinPresentation } = await import('./modules/agent/est-pin.js');
+      const verdict = await acceptEstPinPresentation({ deviceId, storedPin: dev.certFingerprint, presentedPin: fpHeader });
+      if (verdict.state === 'unavailable') {
+        // The claim set could not be read. Refuse rather than guess: a 503 is
+        // retried, a 401 is not, and this is exactly the case where guessing
+        // would be a security decision made from an absence.
+        return { status: 503, error: 'Device certificate state unavailable — retry shortly' };
+      }
+      if (verdict.ok && verdict.state === 'promoted') {
+        // Pin and expiry committed together. Re-read so the expiry, revocation
+        // and cert-vs-header decisions below are all made against the identity
+        // that is now the device's, not the one it arrived with.
+        const fresh: any = await prisma.device.findUnique({
+          where: { id: deviceId },
+          select: { certFingerprint: true, tenantId: true, os: true, osVersion: true, osBuild: true, arch: true, agent: { select: { certExpiry: true } } },
+        });
+        if (fresh) {
+          dev.certFingerprint = fresh.certFingerprint;
+          dev.tenantId = fresh.tenantId;
+          dev.agent = fresh.agent;
+        }
+        fpOk = true;
+      }
+    }
     // CRL + expiry: revoked or expired device certs are rejected even
     // with an otherwise valid identity. Dashboard-created devices with
     // null fingerprint keep working via the JWT fallback below; only
@@ -325,7 +374,10 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
     if (revocation.revoked) {
       return { status: 401, error: 'Device certificate revoked' };
     }
-    const fpOk = !!fpHeader && !!dev.certFingerprint && fingerprintsEqual(fpHeader, dev.certFingerprint);
+    // AG-029: the EST roll-forward that may have promoted a pending pin ran
+    // above, BEFORE the expiry and revocation decisions, and re-read the device
+    // row — so `fpOk`, the expiry and the revocation verdict below are all made
+    // against the identity the device actually holds.
     // A verified cert matching the enrolled pin authenticates the DEVICE
     // itself — cryptographically bound, strictly stronger than the bearer
     // header pin. Cert MUST take precedence when agents present both during
