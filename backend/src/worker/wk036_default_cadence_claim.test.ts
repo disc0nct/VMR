@@ -82,14 +82,26 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
    * the default path - so a device in that shape would exercise the per-policy path while this
    * file's name claimed otherwise.
    *
-   * THAT IS NOT THE ONLY WAY THIS FIXTURE CAN BE TAKEN OVER, and the second way is a real
-   * cross-file hazard: `scan-scheduler.test.ts` creates enabled `scan_freq` policies and has NO
-   * teardown, so with `fileParallelism: false` and one shared database a policy it leaks with
-   * `group: '*'` and `criticality: 1` matches this device and puts it in `policyCovered`. That file
-   * is not this lane's to edit, so instead of assuming the hazard away the fixture MEASURES it: if
-   * any enabled `scan_freq` policy covers this device, the fixture refuses and says so, because the
-   * honest failure is "another suite leaked a policy" rather than five cases mysteriously missing
-   * their positive control.
+   * THE CROSS-FILE HAZARD THIS FIXTURE USED TO DEFEND AGAINST IS GONE, AND THE DEFENCE WENT WITH
+   * IT. `scan-scheduler.test.ts` created enabled `scan_freq` policies with NO teardown at all
+   * (`WK-037`), so with `fileParallelism: false` and one shared database a policy it leaked with
+   * `group: '*'` and `criticality: 1` covered this device, put it in `policyCovered`, and every case
+   * below silently exercised the PER-POLICY path while its own name claimed otherwise. This fixture
+   * therefore used to query every enabled `scan_freq` policy in the `default` tenant and refuse if
+   * one covered the device.
+   *
+   * THAT DEFENCE IS DELETED RATHER THAN KEPT, because a guard that outlives its cause hides the
+   * cause's return: it would have gone on passing after a future regression reintroduced the leak,
+   * and its own passing would have read as "the hazard is still handled". The leak is now prevented
+   * where it starts - `scan-scheduler.test.ts` deletes its policies, devices, scan rows and claim
+   * rows in an `afterEach`, and two cases in that file assert the teardown really removed them (they
+   * fail both with a no-op teardown body and with the hook unwired).
+   *
+   * THE LINK WAS MEASURED BOTH WAYS rather than assumed. With the teardown body emptied back to a
+   * no-op, `scan-scheduler.test.ts` ran first, leaked its `group: '*'` policies, and the deleted
+   * defensive query fired for 6 of this file's 7 cases at what was then line 124. With the teardown
+   * restored the query finds nothing and all 7 pass. So the hazard was real, it was THIS file's
+   * hazard, and the prevention is upstream of it.
    */
   async function fixture(): Promise<{ device: string; group: string }> {
     const tag = Math.random().toString(36).slice(2, 9);
@@ -102,27 +114,6 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
       'no tenant named `default` exists, and the default path fails closed without one - so this ' +
         'file would assert against a path that never runs',
     ).toBeTruthy();
-
-    // The coverage check, done BEFORE the device is dispatched and stated as a hard failure.
-    const covering: any[] = await prisma.policy.findMany({
-      where: { type: 'scan_freq', enabled: true, tenantId: String(dflt.id) },
-      select: { id: true, name: true, configJson: true },
-    });
-    for (const p of covering) {
-      let cfg: any = {};
-      try { cfg = typeof p.configJson === 'string' ? JSON.parse(p.configJson) : (p.configJson || {}); } catch { continue; }
-      const pg = String(cfg.group || '*');
-      const minCrit = Number(cfg.criticality) > 0 ? Number(cfg.criticality) : 1;
-      const covers = (pg === '*' || pg === group) && 1 >= minCrit;
-      expect(
-        covers,
-        `an enabled scan_freq policy (id=${p.id} name=${p.name} group=${pg} criticality=${minCrit}) ` +
-          `covers the device this file needs to be UNCOVERED by, so every case below would be ` +
-          `exercising the PER-POLICY path while claiming to test the platform-default one. The ` +
-          `production seed's policy is group=servers/criticality=4 and cannot do this; a policy ` +
-          `leaked by another suite in this run can.`,
-      ).toBe(false);
-    }
 
     await prisma.platformSetting.upsert({ where: { key: 'scan_frequency_hours' }, create: { key: 'scan_frequency_hours', value: String(HOURS) }, update: { value: String(HOURS) } } as any);
     await prisma.platformSetting.upsert({ where: { key: 'default_scan_group' }, create: { key: 'default_scan_group', value: group }, update: { value: group } } as any);
@@ -336,8 +327,30 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     await prisma.scan.deleteMany({ where: { deviceId: device } });
     await prisma.operationRun.deleteMany({ where: { targetId: device } });
     const runId = claimIdFor(device, now);
+    // THE LEASE IS ANCHORED TO THE REAL CLOCK, not to `now`, and that is a fix rather
+    // than a style choice. `claimRun` evaluates liveness with `at = opts.now ?? Date.now()`
+    // (`lib/operation-run.ts:668`), and this path calls `runInTransaction` WITHOUT `opts.now`
+    // - so the comparison is against the wall clock, while `now` is a SYNTHETIC instant.
+    //
+    // It used to read `new Date(now.getTime() + 120_000)`, and `insideWindow()` places `now`
+    // at the MIDDLE of the current 24h bucket - which is in the PAST for most of the day. So
+    // the "live lease" was computed from an instant up to 12 hours stale and the claim saw an
+    // EXPIRED lease, took it over, and ran the work: the case failed at its own invariant with
+    // "a refused default-path dispatch still created 1 scan rows - the claim refused nothing",
+    // which reads as the production defect this row is about and is not one.
+    //
+    // MEASURED on this host, 2026-09-29 13:49 UTC: real now 13:49:30Z, `insideWindow()`
+    // 12:00:00Z, `leaseExpiresAt` 12:02:00Z, so `leaseExpiresAt > Date.now()` was FALSE by
+    // 6 571 seconds. The case could only pass while the real UTC clock was inside a 2-minute
+    // window at the top of the bucket - i.e. it was a coin on the wall clock, not a test.
+    const lease = new Date(Date.now() + 120_000);
+    expect(
+      lease.getTime(),
+      'the contended lease is already expired against the wall clock `claimRun` compares with, ' +
+        'so this case is asserting on a TAKEN-OVER claim rather than a refused one',
+    ).toBeGreaterThan(Date.now());
     await prisma.operationRun.create({
-      data: { id: runId, kind: 'scan_dispatch', targetId: device, tenantId: null, state: 'running', owner: 'another-scheduler', leaseExpiresAt: new Date(now.getTime() + 120_000), attempt: 1 } as any,
+      data: { id: runId, kind: 'scan_dispatch', targetId: device, tenantId: null, state: 'running', owner: 'another-scheduler', leaseExpiresAt: lease, attempt: 1 } as any,
     });
 
     const contended = await sched.scheduleScansByPolicy(new Date(now.getTime() + 1_000));
