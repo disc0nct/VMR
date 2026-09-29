@@ -20,8 +20,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import { app } from '../src/main.js';
-import { prisma, isDbAvailable } from '../src/lib/prisma.js';
+import { prisma } from '../src/lib/prisma.js';
 import { ensureTestUser, testBearer } from './jwt-test-helper.js';
+import { requireDb } from './require-db.js';
 import { OPEN_TASK_STATUSES } from '../src/lib/remediation-dedupe.js';
 
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -97,7 +98,7 @@ afterEach(async () => {
 
 describe('FE-002 - a finding gets ONE open remediation task', () => {
   it('two separate requests create ONE task; the second is refused, not silently duplicated', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("FE-002 dedupe");
     await seed('open');
 
     const first = await create();
@@ -124,7 +125,7 @@ describe('FE-002 - a finding gets ONE open remediation task', () => {
   }, 30000);
 
   it('a repeat with the SAME Idempotency-Key is still the pre-existing CONFLICT (not a new shape)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("FE-002 dedupe");
     await seed('open');
     const key = 'idem-same-' + Math.random().toString(36).slice(2);
     expect((await create({}, key)).status).toBe(201);
@@ -135,7 +136,7 @@ describe('FE-002 - a finding gets ONE open remediation task', () => {
   }, 30000);
 
   it('every OPEN task state refuses a second one', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("FE-002 dedupe");
     for (const status of OPEN_TASK_STATUSES) {
       await seed('open');
       const parked = await parkTask(status);
@@ -152,7 +153,7 @@ describe('FE-002 - a finding gets ONE open remediation task', () => {
   }, 60000);
 
   it('a DIFFERENT action for the same finding is still a duplicate (two tasks = two patch attempts)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("FE-002 dedupe");
     await seed('open');
     await parkTask('pending_approval');
     const res = await request(app)
@@ -179,7 +180,7 @@ describe('FE-002 - a TERMINAL finding is not re-remediated', () => {
   ];
   for (const [status, naming] of CASES) {
     it(`refuses ${status} with a machine-readable code and creates nothing`, async () => {
-      if (!(await isDbAvailable())) return;
+      await requireDb("FE-002 dedupe");
       await seed(status);
       const res = await create();
       expect(res.status).toBe(409);
@@ -198,7 +199,7 @@ describe('FE-002 - the legitimate re-runs STILL work', () => {
   // operator is stuck with a finding that cannot be retried.
   for (const status of ['failed', 'rolled_back', 'cancelled', 'rejected', 'success', 'verify_failed']) {
     it(`a task in ${status} does not block a fresh one`, async () => {
-      if (!(await isDbAvailable())) return;
+      await requireDb("FE-002 dedupe");
       await seed(status === 'rolled_back' ? 'open' : 'failed');
       const parked = await parkTask(status);
       const res = await create();
@@ -210,7 +211,7 @@ describe('FE-002 - the legitimate re-runs STILL work', () => {
   }
 
   it('a task with NO finding still creates freely (device-level run_scan, manual reboot)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("FE-002 dedupe");
     await seed('open');
     const body = { deviceId: dev.id, action: 'run_scan', params: {} };
     const a = await request(app).post('/api/v1/remediations').set('Authorization', BEARER())
@@ -223,7 +224,7 @@ describe('FE-002 - the legitimate re-runs STILL work', () => {
   }, 30000);
 
   it('a refusal never weakens the write-role gate', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("FE-002 dedupe");
     await seed('open');
     const viewer = await request(app).post('/api/v1/remediations')
       .set('Authorization', testBearer('Viewer'))

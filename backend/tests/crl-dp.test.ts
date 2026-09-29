@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { requireDb } from './require-db.js';
 
 // Task 3 (mTLS rollout) — CRL distribution point with stale-cache degradation.
 //
@@ -216,9 +217,12 @@ describe('CRL-DP outage + malformed handling (fail safe, never throw)', () => {
     expect(c.warnings[0].action).toBe('mtls.crl_dp_stale');
   });
 
-  it('default warning sink lands a real mtls.crl_dp_stale audit event (test.db only)', async () => {
-    const { isDbAvailable, prisma } = await import('../src/lib/prisma.js');
-    if (!(await isDbAvailable())) return; // off-DB runners still prove no-throw below
+  it('default warning sink lands a real mtls.crl_dp_stale audit event', async () => {
+    const { prisma } = await import('../src/lib/prisma.js');
+    // requireDb, not a `return` guard: the early return skipped the `verdict`
+    // assertion AND the audit-row assertion below, so an off-DB runner reported
+    // this case as a pass having proven nothing. (BE-036, this pass.)
+    await requireDb('crl-dp default warning sink');
     process.env.VMR_CRL_DP_URL = DP_URL;
     const before = Date.now();
     // Default deps: injected outage fetch (no egress), real file check, real

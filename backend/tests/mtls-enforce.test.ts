@@ -25,7 +25,8 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app, deviceIdentityCheck } from "../src/main.js";
-import { prisma, isDbAvailable } from "../src/lib/prisma.js";
+import { prisma } from "../src/lib/prisma.js";
+import { requireDb } from "./require-db.js";
 import { parseJsonField } from "../src/lib/db.js";
 import {
   mtlsEnforceTenants,
@@ -209,7 +210,7 @@ describe("enforce flag parsing (default-off, hermetic)", () => {
 
 describe("device gate under enforce (isolated test.db)", () => {
   it("default-off is byte-identical: fp ok + mismatch 401 shape + jwt ok", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     const tenant = await makeTenant("off");
     const dev = await createDevice("enf-off-" + uid(), { tenantId: tenant.id });
     const fp: string = dev.certFingerprint;
@@ -230,7 +231,7 @@ describe("device gate under enforce (isolated test.db)", () => {
   }, 30000);
 
   it("enforced tenant: fingerprint-only -> 401 (revocation denial class), verified cert -> ok", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     const tenant = await makeTenant("canary");
     process.env.MTLS_ENFORCE_TENANTS = tenant.id;
     const dev = await createDevice("enf-canary-" + uid(), { tenantId: tenant.id });
@@ -257,7 +258,7 @@ describe("device gate under enforce (isolated test.db)", () => {
   }, 30000);
 
   it("non-listed tenant is unchanged while another tenant is enforced", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     const enforced = await makeTenant("listed");
     const plain = await makeTenant("plain");
     process.env.MTLS_ENFORCE_TENANTS = enforced.id;
@@ -279,7 +280,7 @@ describe("device gate under enforce (isolated test.db)", () => {
   }, 30000);
 
   it("global MTLS_ENFORCE=true rejects fingerprint on any tenant, accepts cert", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     const tenant = await makeTenant("global");
     process.env.MTLS_ENFORCE = "true";
     const dev = await createDevice("enf-global-" + uid(), { tenantId: tenant.id });
@@ -296,7 +297,7 @@ describe("device gate under enforce (isolated test.db)", () => {
   }, 30000);
 
   it("legacy family keeps fingerprint fallback under enforce; strict list removes it", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     const tenant = await makeTenant("legacy");
     process.env.MTLS_ENFORCE_TENANTS = tenant.id;
     let legacy: any = null;
@@ -327,7 +328,7 @@ describe("device gate under enforce (isolated test.db)", () => {
   }, 30000);
 
   it("device-path JWT fallback is denied under enforce (device credential, not operator path)", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     const tenant = await makeTenant("jwtdev");
     process.env.MTLS_ENFORCE_TENANTS = tenant.id;
     // Dashboard-created device (null pin): JWT is its only device-path credential.
@@ -345,7 +346,7 @@ describe("device gate under enforce (isolated test.db)", () => {
   }, 30000);
 
   it("human JWT operator paths are NEVER affected by enforce (even global)", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     process.env.MTLS_ENFORCE = "true";
     const tenant = await makeTenant("human");
     const dev = await createDevice("enf-human-" + uid(), { tenantId: tenant.id });
@@ -364,7 +365,7 @@ describe("device gate under enforce (isolated test.db)", () => {
   }, 30000);
 
   it("rollback: unsetting the flags restores fingerprint acceptance mid-suite", async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb("mTLS enforce device gate");
     const tenant = await makeTenant("rollback");
     const dev = await createDevice("enf-rollback-" + uid(), { tenantId: tenant.id });
     const fp: string = dev.certFingerprint;
