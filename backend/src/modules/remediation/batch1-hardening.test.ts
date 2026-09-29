@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
 import { normalizeActionParams } from "./routes.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Field-test round 3 hardening (2026-09-14):
@@ -56,7 +57,7 @@ describe("batch1: param normalization", () => {
 
 describe("batch1: package-op mutex + stale verify + pip flag", () => {
   it("second package task on a busy device gets 409 PACKAGE_OP_BUSY; ignoreMutex overrides", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('batch1-hardening');
     const dev = await device();
     try {
       const a = await createApproveSchedule(dev.id, 'pkg_update', { pkg: 'alpha-pkg', targetVersion: '1.1' });
@@ -70,7 +71,7 @@ describe("batch1: package-op mutex + stale verify + pip flag", () => {
     } finally { await cleanup(dev.id); }
   }, 20000);
 
-  it("verify against stale (never-rescanned) inventory keeps the task success and reports stale", async () => {    if (!(await isDbAvailable())) return;
+  it("verify against stale (never-rescanned) inventory keeps the task success and reports stale", async () => {      await requireDb('batch1-hardening');
       const dev = await device();
       try {
         const vuln = await prisma.vulnerability.create({ data: { cveId: 'CVE-2099-B1X' + uid().toUpperCase(), cvss: 7.5, fixedVersion: '2.0' } as any });
@@ -102,7 +103,7 @@ describe("batch1: package-op mutex + stale verify + pip flag", () => {
   }, 20000);
 
   it("pip_update success with dependency ERROR lines is flagged needsAttention", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('batch1-hardening');
     const dev = await device();
     try {
       const { id, sched } = await createApproveSchedule(dev.id, 'pip_update', { pkg: 'b1lib', targetVersion: '3.1.6' });
@@ -118,7 +119,7 @@ describe("batch1: package-op mutex + stale verify + pip flag", () => {
 
 describe("batch1: scan lifecycle audit", () => {
   it("trigger writes scan.requested; ingest closes with scan.completed", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('batch1-hardening');
     const dev = await device();
     try {
       const t = await request(app).post("/api/v1/scans/trigger").set("Authorization", sa()).send({ deviceId: dev.id });

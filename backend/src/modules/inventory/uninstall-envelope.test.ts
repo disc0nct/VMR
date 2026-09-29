@@ -26,6 +26,7 @@ import { waitForCommands, hasWaiter } from "../../lib/realtime.js";
 import { verifyCommandEnvelope } from "../../lib/command-envelope.js";
 import { serverPublicKeyB64 } from "../../lib/pki.js";
 import { hashCommandNonce } from "../../lib/command-store.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 const bearer = (role: string) =>
@@ -63,7 +64,7 @@ const ENVELOPE_FIELDS = [
 
 describe("DELETE /devices/:id dispatch shape (C2)", () => {
   it("pushes a real signed envelope, never the removed legacy command shape", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('uninstall-envelope');
     const dev = await createOnlineDevice("uninst-envelope-" + uid());
 
     // A registered long-poll waiter IS an agent: it receives the exact array the
@@ -126,7 +127,7 @@ describe("DELETE /devices/:id dispatch shape (C2)", () => {
   });
 
   it("re-delivers the uninstall command as a fresh signed envelope on the next heartbeat", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('uninstall-envelope');
     const dev = await createOnlineDevice("uninst-redeliver-" + uid());
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(202);

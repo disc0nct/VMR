@@ -1833,7 +1833,17 @@ test('the findings ledger summary is derived from its per-row Status column', ()
 // The predicate must also accept the BARE `fixed` spelling (some cells are not
 // bolded), so anchoring on `**fixed**` is not the fix - it would silently drop
 // real rows instead, which is the same class of error pointing the other way.
-const CLAIMS_FIXED = /(?<!not )fixed/;
+//
+// AND THE SECOND HALF OF THE SAME BUG, FOUND BY THE GATE ITSELF ON 2026-09-29.
+// `(?<!not )fixed` is satisfied by "**partially fixed — 2 of the 3 named sites
+// closed; the settings staging site is NOT closed**", so TWO rows that the
+// ledger explicitly says are only partly done - BE-026 and WK-012 - were counted
+// as CLOSED, and the prose total, the severity table, the queue table and the
+// open-P1 list were all derived from that. This is the campaign's own dominant
+// defect class living inside the gate written to catch it: a verdict read off a
+// substring that does not mean what it appears to mean. A partial is not a fix, so
+// "partially fixed" must read as OPEN.
+const CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/;
 
   const fixed = rows.filter((r) => CLAIMS_FIXED.test(r.status)).length;
   const open = rows.length - fixed;
@@ -1923,7 +1933,7 @@ const CLAIMS_FIXED = /(?<!not )fixed/;
     // POSITIVE CONTROL, for the same reason as everywhere else in this file: an
     // extraction that matched nothing would make both assertions below vacuously true.
     assert.ok(rows.length >= 100, `only ${rows.length} rows parsed - this check proved nothing`);
-    const CLAIMS_FIXED = /(?<!not )fixed/;
+    const CLAIMS_FIXED = /(?<!not )(?<!partially )fixed/;
     const isOpen = (r) => !CLAIMS_FIXED.test(r.status.trim());
 
     // ---- the Remediation Queues table, anchored on its OWN header text ----

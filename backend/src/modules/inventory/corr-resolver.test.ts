@@ -5,6 +5,7 @@ import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getRun, runIsComplete } from '../../lib/operation-run.js';
 import { inventoryIngestRunId } from './routes.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 // Round-6 LIVE E2E regression (the purged-package class): correlation findings
 // whose evidence package DISAPPEARS from a later inventory must resolve to
@@ -23,7 +24,7 @@ async function bearer() {
 
 describe('correlation absence resolver (trivy-optional)', () => {
   it('closes correlation finding when its package vanishes from a NO-TRIVY inventory', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('corr-resolver');
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const pkgName = 'ft-vanish-' + uid();
     const dev: any = await prisma.device.create({ data: { id: 'dev_vn_' + uid(), tenantId: t!.id, hostname: 'vn-' + uid(), os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });

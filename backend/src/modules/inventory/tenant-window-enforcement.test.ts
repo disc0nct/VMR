@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
 import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Field-test round 3 permanent guards:
@@ -57,7 +58,7 @@ async function cleanupCreated(deviceId: string | null | undefined, tenantId?: st
 
 describe("device creation binds one tenant/device identity (P1 Task 6)", () => {
   it("files a host under the CALLER's tenant, not the platform default, and audits the creation", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tenant-window-enforcement');
     const tag = uid();
     const tenantId = `t6c-tenant-${tag}`;
     const sub = `t6c-user-${tag}`;
@@ -92,7 +93,7 @@ describe("device creation binds one tenant/device identity (P1 Task 6)", () => {
   });
 
   it("refuses an unresolvable tenant claim instead of defaulting the host", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tenant-window-enforcement');
     const tag = uid();
     const tenantId = `t6c-tenant-${tag}`;
     const sub = `t6c-user-${tag}`;
@@ -118,7 +119,7 @@ describe("device creation binds one tenant/device identity (P1 Task 6)", () => {
   });
 
   it("only a platform request may name a target tenant, and the target must resolve", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tenant-window-enforcement');
     const tag = uid();
     const tenantId = `t6c-tenant-${tag}`;
     const otherTenant = `t6c-other-${tag}`;
@@ -160,7 +161,7 @@ function ghostForPlatform(tag: string): string {
 
 describe("tenant scoping on console routes (TN2)", () => {
   it("foreign-tenant device detail/create/scan/posture-request are 404 to tenant A", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tenant-window-enforcement');
     const tA = await mkTenant('iso-a-' + uid());
     const tB = await mkTenant('iso-b-' + uid());
     const devB = await mkDevice(tB.id);
@@ -185,7 +186,7 @@ describe("tenant scoping on console routes (TN2)", () => {
 
 describe("maintenance-window enforcement", () => {
   it("out-of-window immediate schedule without force -> 423; force -> 200; setting off -> 200", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tenant-window-enforcement');
     const t = await mkTenant('win-t-' + uid());
     const dev = await mkDevice(t.id);
     const now = new Date();

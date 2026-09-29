@@ -27,26 +27,37 @@ import path from "node:path";
  * trailing comment - the detector's own number is the baseline, because a
  * baseline that disagrees with the thing enforcing it is worse than none.
  *
- * 348 now, and the drop is LARGER than the 18 sites this lane migrated, which is
- * the measurement worth recording: re-running the detector after the edits reads
- * 348 where the committed baseline claimed 372, so the baseline was itself 6
- * stale (over-counted) before this pass. The lesson is the one this file already
- * states - a baseline that disagrees with the thing enforcing it is worse than
- * none - and it is why the number below is the detector's own output on the
- * current tree rather than an arithmetic adjustment.
+ * 348 after wave 2 (18 sites migrated), and 158 after THIS pass, which migrated
+ * 190 more across 46 files. Both numbers are the detector's own output on the
+ * tree at the time, re-run after the edits - never an arithmetic adjustment,
+ * which is the failure this file's own header records happening twice already.
  *
- * Migrated in this pass, all to `requireDb()` (which cannot return a boolean, so
- * there is nothing a caller could skip with):
- *   src/modules/vuln/bulk.test.ts                  (2)
- *   src/modules/vuln/kb-reverse-search.test.ts      (1)
- *   src/modules/vuln/search-exactness.test.ts       (3)
- *   src/modules/vuln/severity-case.test.ts          (1)
- *   src/modules/vuln/severity-scope.test.ts         (1)
- *   src/modules/posture/posture-lifecycle.test.ts  (10)
- * The `afterAll` / `sweep()` uses of `isDbAvailable()` in those files were
- * deliberately LEFT ALONE: they are "clean up if there is a store", not "pass
- * without asserting", and a teardown that throws is worse than a teardown that
- * does nothing. The same distinction is why
+ * Migrated in THIS pass, all to `requireDb()` (which cannot return a boolean, so
+ * there is nothing a caller could skip with), 190 sites across 46 files:
+ *   src/modules/remediation/{finding-binding (15), param-validation (14),
+ *     result-attestation (14), offline-review-fixes (9), routes (8),
+ *     finding-status-flow (7), offline-fallback (6), auto-verify (4),
+ *     batch1-hardening (4), self-update (4), tool-missing (4),
+ *     approve-gate-preview (3), not-applicable (3), reject-scheduled (3),
+ *     counts (2), dry-run-contract (2), retry (2), schedule-terminal-guard (2),
+ *     suggest-finding (2), manager-facts-reconcile (1), manager-gate (1),
+ *     preview (1), preview-empty-pkg (1), sort (1), status-filter (1),
+ *     action-vocabulary-refusal (1)}.test.ts
+ *   src/modules/inventory/{device-delete (7), posture (5),
+ *     tenant-window-enforcement (5), trivy-package (5), provision-alert (4),
+ *     auto-rem-hardening (3), ip-persist (3), pip-dedup (3), ports-services (3),
+ *     dedup (3), software-prune (3), trivy-auto-rem (3), pending-reboot-ingest (2),
+ *     uninstall-envelope (2), resolve (2), verify-reopen-loop (2),
+ *     corr-resolver (1)}.test.ts
+ *   src/modules/report/{evidence-device-proof (13), evidence-ownership (4),
+ *     totals-clarity (2)}.test.ts
+ *
+ * The `afterAll` / `sweep()` uses of `isDbAvailable()` in the files this pass
+ * touched were deliberately LEFT ALONE (9 sites, in `trivy-package`,
+ * `dedup`, `ports-services`, `resolve`, `verify-reopen-loop`,
+ * `compliance-snapshot-scope`, `evidence-device-proof`): they are "clean up if
+ * there is a store", not "pass without asserting", and a teardown that throws
+ * is worse than a teardown that does nothing. The same distinction is why
  * `src/modules/lifecycle/releases.test.ts` and `summary.test.ts` were not
  * migrated either - both of their counted lines are inside a cleanup helper.
  *
@@ -54,7 +65,7 @@ import path from "node:path";
  * after it landed, catching a silent-skip guard that a lane had left behind in a
  * test file it was rewriting. Nothing else in the suite would have noticed.
  */
-const BASELINE = 348;
+const BASELINE = 158;
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 

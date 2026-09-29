@@ -884,11 +884,12 @@ function trivyEngineUnavailableReason(goos: string, arch: string): string | null
   return null;
 }
 
-function mirroredTrivyEngine(goos: string, arch: string): TrivyEngineArtifact | null {
+async function mirroredTrivyEngine(goos: string, arch: string): Promise<TrivyEngineArtifact | null> {
   if (trivyEngineUnavailableReason(goos, arch) !== null) return null;
   const file = trivyFileForPlatform(goos, arch)!;
   const p = path.join(mirrorTrivyDir(), file);
-  return { file, path: p, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+  const facts = await artifactFacts(p);
+  return facts ? { file, path: p, ...facts } : null;
 }
 
 function trivyMeta(): Record<string, any> {
@@ -899,13 +900,14 @@ function trivyMeta(): Record<string, any> {
 
 // GET /agent/trivy/manifest?os=windows&arch=amd64 — agent asks what is
 // available for its platform BEFORE downloading (saves a 50MB miss).
-agentRouter.get('/trivy/manifest', (req, res) => {
+agentRouter.get('/trivy/manifest', asyncHandler(async (req, res) => {
   const goos = String(req.query.os || '').toLowerCase();
   const arch = String(req.query.arch || 'amd64').toLowerCase();
   if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
-  const engine = mirroredTrivyEngine(goos, arch);
+  const engine = await mirroredTrivyEngine(goos, arch);
   const dbFile = path.join(mirrorTrivyDir(), 'trivy-db.tar.gz');
-  const db = fs.existsSync(dbFile) ? { file: 'trivy-db.tar.gz', sizeBytes: fs.statSync(dbFile).size, sha256: sha256File(dbFile) } : null;
+  const dbFacts = await artifactFacts(dbFile);
+  const db = dbFacts ? { file: 'trivy-db.tar.gz', ...dbFacts } : null;
   const meta = trivyMeta();
   res.json({
     available: !!engine,
@@ -918,14 +920,14 @@ agentRouter.get('/trivy/manifest', (req, res) => {
     // agent can only log the reason it is given.
     unavailableReason: engine ? null : trivyEngineUnavailableReason(goos, arch),
   });
-});
+}));
 
 // GET /agent/trivy/binary?os=&arch= — stream the trivy binary.
-agentRouter.get('/trivy/binary', (req, res) => {
+agentRouter.get('/trivy/binary', asyncHandler(async (req, res) => {
   const goos = String(req.query.os || '').toLowerCase();
   const arch = String(req.query.arch || 'amd64').toLowerCase();
   if (!['windows', 'linux'].includes(goos)) return res.status(400).json({ error: 'os must be windows|linux' });
-  const engine = mirroredTrivyEngine(goos, arch);
+  const engine = await mirroredTrivyEngine(goos, arch);
   if (!engine) {
     return res.status(404).json({
       error: `trivy binary not usable for this platform: ${trivyFileForPlatform(goos, arch)}`,
@@ -937,7 +939,7 @@ agentRouter.get('/trivy/binary', (req, res) => {
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename="${engine.file}"`);
   return res.sendFile(engine.path);
-});
+}));
 
 // GET /agent/trivy/db — stream the trivy-db seed archive (trivy --download-db-only cache).
 agentRouter.get('/trivy/db', (_req, res) => {
@@ -949,8 +951,48 @@ agentRouter.get('/trivy/db', (_req, res) => {
 });
 
 // sha256 helper (hex) used by the manifest — same digest the agent pins.
-function sha256File(p: string): string {
-  return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+//
+// BE-026. This used to be `crypto.createHash('sha256').update(fs.readFileSync(p))`
+// — the WHOLE artifact read into memory, synchronously, on the event loop. The
+// files it hashes are the ones this same server serves to the fleet: a ~50MB
+// trivy engine, a ~50MB trivy-db seed, a Lynis tarball, a staged installer. A
+// handful of agents asking for their manifest at boot - which is exactly when
+// a whole fleet asks - serialised that many synchronous multi-megabyte reads
+// through the one thread, and every other request in the process (heartbeats,
+// inventory POSTs, the console) waited for them. The work was never "an
+// absence" so much as a stall nobody could attribute, because nothing said a
+// manifest was being computed.
+//
+// STREAMED and ASYNC: the digest is identical (the agent pins the same value,
+// and the manifest test asserts the exact hex), the file is never resident, and
+// the event loop stays free to answer the heartbeat that the blocked thread
+// would otherwise have delayed. A hash that cannot complete is an ERROR, not a
+// silent `null`: an absent digest must never reach a manifest, because an agent
+// that pins nothing pins nothing.
+async function sha256File(p: string): Promise<string> {
+  const h = crypto.createHash('sha256');
+  const stream = fs.createReadStream(p);
+  await new Promise<void>((resolve, reject) => {
+    stream.on('data', (chunk) => h.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve());
+  });
+  return h.digest('hex');
+}
+
+/** size + digest of one mirrored artifact, or null if it is not readable. */
+async function artifactFacts(p: string): Promise<{ sizeBytes: number; sha256: string } | null> {
+  try {
+    const st = await fs.promises.stat(p);
+    if (!st.isFile()) return null;
+    return { sizeBytes: st.size, sha256: await sha256File(p) };
+  } catch {
+    // An unreadable artifact is an ABSENCE, and reporting it as "no size, no
+    // digest" would let a manifest describe a file it never read. It is null
+    // here, and every call site treats null as "not available" rather than
+    // inventing a value.
+    return null;
+  }
 }
 
 // --- Posture auditing tools from the SERVER (air-gapped-safe) ---
@@ -971,7 +1013,7 @@ function postureMeta(): Record<string, any> {
   } catch { return {}; }
 }
 
-export function postureArtifact(kind: 'lynis' | 'apotrope'): { file: string; sizeBytes: number; sha256: string } | null {
+export async function postureArtifact(kind: 'lynis' | 'apotrope'): Promise<{ file: string; sizeBytes: number; sha256: string } | null> {
   const entry = postureMeta()?.[kind];
   const file = kind === 'lynis' ? entry?.tarball?.file : entry?.exe?.file;
   if (!file || typeof file !== 'string') return null;
@@ -979,42 +1021,43 @@ export function postureArtifact(kind: 'lynis' | 'apotrope'): { file: string; siz
   if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
   const p = path.join(mirrorPostureDir(), file);
   if (!fs.existsSync(p)) return null;
-  return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+  const facts = await artifactFacts(p);
+  return facts ? { file, ...facts } : null;
 }
 
 // GET /agent/posture/manifest — what posture tools are mirrored (and their
 // pinned digests)? Agents check this before downloading anything.
-agentRouter.get('/posture/manifest', (_req, res) => {
+agentRouter.get('/posture/manifest', asyncHandler(async (_req, res) => {
   const meta = postureMeta();
-  const lynis = postureArtifact('lynis');
-  const apotrope = postureArtifact('apotrope');
+  const lynis = await postureArtifact('lynis');
+  const apotrope = await postureArtifact('apotrope');
   res.json({
     available: !!(lynis || apotrope),
     lynis: lynis ? { ...lynis, version: meta?.lynis?.version || null } : null,
     apotrope: apotrope ? { ...apotrope, version: meta?.apotrope?.version || null } : null,
     source: 'server-mirror',
   });
-});
+}));
 
 // GET /agent/posture/lynis — stream the Lynis tarball (extract on the agent).
-agentRouter.get('/posture/lynis', (_req, res) => {
-  const artifact = postureArtifact('lynis');
+agentRouter.get('/posture/lynis', asyncHandler(async (_req, res) => {
+  const artifact = await postureArtifact('lynis');
   if (!artifact) return res.status(404).json({ error: 'lynis tarball not mirrored', hint: 'scripts/sync-posture.ps1' });
   res.setHeader('Content-Type', 'application/gzip');
   res.setHeader('X-Posture-SHA256', artifact.sha256);
   res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
   return res.sendFile(path.join(mirrorPostureDir(), artifact.file));
-});
+}));
 
 // GET /agent/posture/apotrope — stream the Apotrope exe.
-agentRouter.get('/posture/apotrope', (_req, res) => {
-  const artifact = postureArtifact('apotrope');
+agentRouter.get('/posture/apotrope', asyncHandler(async (_req, res) => {
+  const artifact = await postureArtifact('apotrope');
   if (!artifact) return res.status(404).json({ error: 'apotrope exe not mirrored', hint: 'scripts/sync-posture.ps1' });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('X-Posture-SHA256', artifact.sha256);
   res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
   return res.sendFile(path.join(mirrorPostureDir(), artifact.file));
-});
+}));
 
 // --- Built-in package managers from the SERVER (v2, air-gapped-safe) ---
 // Winget (Windows 1809+) + Chocolatey (all Windows builds incl. 1507/Win7)
@@ -1042,7 +1085,7 @@ function managersMeta(): Record<string, any> {
 // kind 'choco-legacy' maps to the camelCase meta key (URL-safe name).
 const MANAGER_META_KEY: Record<string, string> = { winget: 'winget', choco: 'choco', 'choco-legacy': 'chocoLegacy' };
 
-export function managerArtifact(kind: 'winget' | 'choco' | 'choco-legacy'): { file: string; sizeBytes: number; sha256: string } | null {
+export async function managerArtifact(kind: 'winget' | 'choco' | 'choco-legacy'): Promise<{ file: string; sizeBytes: number; sha256: string } | null> {
   const entry = managersMeta()?.[MANAGER_META_KEY[kind]];
   const file = entry?.file;
   if (!file || typeof file !== 'string') return null;
@@ -1050,16 +1093,17 @@ export function managerArtifact(kind: 'winget' | 'choco' | 'choco-legacy'): { fi
   if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
   const p = path.join(mirrorManagersDir(), file);
   if (!fs.existsSync(p)) return null;
-  return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+  const facts = await artifactFacts(p);
+  return facts ? { file, ...facts } : null;
 }
 
 // GET /agent/managers/manifest — which managers are mirrored (and their
 // pinned digests)? Agents check this before downloading anything.
-agentRouter.get('/managers/manifest', (_req, res) => {
+agentRouter.get('/managers/manifest', asyncHandler(async (_req, res) => {
   const meta = managersMeta();
-  const winget = managerArtifact('winget');
-  const choco = managerArtifact('choco');
-  const chocoLegacy = managerArtifact('choco-legacy');
+  const winget = await managerArtifact('winget');
+  const choco = await managerArtifact('choco');
+  const chocoLegacy = await managerArtifact('choco-legacy');
   res.json({
     available: !!(winget || choco || chocoLegacy),
     winget: winget ? { ...winget, version: meta?.winget?.version || null } : null,
@@ -1067,19 +1111,19 @@ agentRouter.get('/managers/manifest', (_req, res) => {
     chocoLegacy: chocoLegacy ? { ...chocoLegacy, version: meta?.chocoLegacy?.version || null } : null,
     source: 'server-mirror',
   });
-});
+}));
 
 // GET /agent/managers/winget|choco|choco-legacy — stream the manager installer.
-agentRouter.get('/managers/:kind', (req, res) => {
+agentRouter.get('/managers/:kind', asyncHandler(async (req, res) => {
   const kind = String(req.params.kind || '').toLowerCase();
   if (kind !== 'winget' && kind !== 'choco' && kind !== 'choco-legacy') return res.status(400).json({ error: 'kind must be winget|choco|choco-legacy', code: 'VALIDATION' });
-  const artifact = managerArtifact(kind as 'winget' | 'choco' | 'choco-legacy');
+  const artifact = await managerArtifact(kind as 'winget' | 'choco' | 'choco-legacy');
   if (!artifact) return res.status(404).json({ error: `${kind} installer not mirrored`, hint: 'scripts/sync-managers.ps1' });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('X-Manager-SHA256', artifact.sha256);
   res.setHeader('Content-Disposition', `attachment; filename="${artifact.file}"`);
   return res.sendFile(path.join(mirrorManagersDir(), artifact.file));
-});
+}));
 
 // --- Per-app package mirror from the SERVER (v2, ON-DEMAND) ---
 // Nothing is pre-staged: apps enter agent/dist/packages/ only when first
@@ -1117,17 +1161,17 @@ export function listMirroredPackages(): Record<string, { version: string; file: 
 // app (lowercase + strip everything outside the app-id vocabulary, e.g.
 // "7zip" → "7zip"). Returns null when nothing staged matches — the caller
 // keeps the legacy winget/choco path.
-export function resolveMirroredPackage(pkgName: string): { app: string; version: string; file: string; sha256: string; sizeBytes: number } | null {
+export async function resolveMirroredPackage(pkgName: string): Promise<{ app: string; version: string; file: string; sha256: string; sizeBytes: number } | null> {
   const norm = String(pkgName || '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
   if (!norm) return null;
   const staged = listMirroredPackages();
   if (!staged[norm]) return null;
-  const artifact = packageArtifact(norm);
+  const artifact = await packageArtifact(norm);
   if (!artifact) return null;
   return { app: norm, version: staged[norm].version, file: artifact.file, sha256: artifact.sha256, sizeBytes: artifact.sizeBytes };
 }
 
-export function packageArtifact(app: string): { file: string; sizeBytes: number; sha256: string } | null {
+export async function packageArtifact(app: string): Promise<{ file: string; sizeBytes: number; sha256: string } | null> {
   if (!APP_ID_RE.test(app)) return null;
   const entry = packagesMeta()?.apps?.[app];
   const file = entry?.file;
@@ -1136,7 +1180,8 @@ export function packageArtifact(app: string): { file: string; sizeBytes: number;
   if (file.includes('/') || file.includes('\\') || file.includes('..')) return null;
   const p = path.join(mirrorPackagesDir(), file);
   if (!fs.existsSync(p)) return null;
-  return { file, sizeBytes: fs.statSync(p).size, sha256: sha256File(p) };
+  const facts = await artifactFacts(p);
+  return facts ? { file, ...facts } : null;
 }
 
 // GET /agent/packages/manifest — which apps are staged (and digests)?
@@ -1145,7 +1190,7 @@ agentRouter.get('/packages/manifest', asyncHandler(async (_req, res) => {
   const apps: Record<string, any> = {};
   const staged = meta?.apps && typeof meta.apps === 'object' ? meta.apps : {};
   for (const name of Object.keys(staged)) {
-    const a = packageArtifact(name);
+    const a = await packageArtifact(name);
     if (a) apps[name] = { ...a, version: staged[name]?.version || null };
   }
   let retained = true;
@@ -1160,7 +1205,7 @@ agentRouter.get('/packages/manifest', asyncHandler(async (_req, res) => {
 agentRouter.get('/packages/:app', asyncHandler(async (req, res) => {
   const app = String(req.params.app || '').toLowerCase();
   if (!APP_ID_RE.test(app)) return res.status(400).json({ error: 'invalid app id (use [a-z0-9._-], max 64 chars)', code: 'VALIDATION' });
-  const artifact = packageArtifact(app);
+  const artifact = await packageArtifact(app);
   if (!artifact) return res.status(404).json({ error: `package not mirrored: ${app}`, code: 'PACKAGE_NOT_MIRRORED', hint: 'stage it on demand: scripts/sync-packages.ps1 -App <name> -Version <ver> or POST /api/v1/settings/packages/stage' });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('X-Package-SHA256', artifact.sha256);

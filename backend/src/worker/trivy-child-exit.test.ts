@@ -35,6 +35,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   runChecked,
   extractZip,
@@ -453,13 +454,35 @@ describe('D. the engine mirror never advances on a failed child', () => {
     'trivy_9.9.9_Linux-ARM64.tar.gz',
   ];
 
-  /** A fetch double serving every requested release asset. */
+  /** A fetch double serving every requested release asset, plus the
+   * release's own sha256 manifest (WK-025). The manifest is generated FROM
+   * the bytes served, so this stub models a release whose digests are
+   * correct; a stub modelling a BAD release is `wk-025.test.ts`'s job. */
   function fakeFetch(bytes = 8): typeof fetch {
+    const body = Buffer.alloc(bytes, 0x41);
+    const digest = createHash('sha256').update(body).digest('hex');
     return (async (url: any) => {
       const name = String(url).split('/').pop()!;
+      if (/checksums\.txt$/.test(name)) {
+        return new Response(['# stub release manifest', ...ASSETS.map((a) => `${digest}  ${a}`), ''].join('\n'), { status: 200 });
+      }
       if (!ASSETS.includes(name)) return new Response('nope', { status: 404 });
-      const body = Buffer.alloc(bytes, 0x41);
       return new Response(body, { status: 200, headers: { 'content-length': String(body.length) } });
+    }) as unknown as typeof fetch;
+  }
+
+  /** Every response this harness's fetch gives is the same bytes, so the
+   *  manifest can be generated for them too - used by the two cap tests,
+   *  which must still fail at `download` (the cap is checked before the
+   *  digest, so a matching manifest does not move the stage). */
+  function uniformFetch(body: Buffer, headers?: Record<string, string>): typeof fetch {
+    const digest = createHash('sha256').update(body).digest('hex');
+    return (async (url: any) => {
+      const name = String(url).split('/').pop()!;
+      if (/checksums\.txt$/.test(name)) {
+        return new Response(['# stub release manifest', ...ASSETS.map((a) => `${digest}  ${a}`), ''].join('\n'), { status: 200 });
+      }
+      return new Response(new Uint8Array(body), { status: 200, headers });
     }) as unknown as typeof fetch;
   }
 
@@ -484,7 +507,7 @@ describe('D. the engine mirror never advances on a failed child', () => {
   it('refuses a download whose declared length exceeds the byte cap', async () => {
     const dir = tmp('cap'); dirs.push(dir);
     const h = harness({ dir, cacheDir: tmp('capc'), outcomes: [] });
-    h.env.fetch = (async () => new Response(Buffer.alloc(64), { status: 200, headers: { 'content-length': '64' } })) as any;
+    h.env.fetch = uniformFetch(Buffer.alloc(64, 0x41), { 'content-length': '64' });
     h.env.maxAssetBytes = 16;
 
     const r = await syncTrivyMirror('9.9.9', h.env);
@@ -501,7 +524,7 @@ describe('D. the engine mirror never advances on a failed child', () => {
     const dir = tmp('liar'); dirs.push(dir);
     const h = harness({ dir, cacheDir: tmp('liarc'), outcomes: [] });
     h.env.maxAssetBytes = 32;
-    h.env.fetch = (async () => new Response(Buffer.alloc(4096, 7), { status: 200 })) as any;
+    h.env.fetch = uniformFetch(Buffer.alloc(4096, 7));
 
     const r = await syncTrivyMirror('9.9.9', h.env);
 

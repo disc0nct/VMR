@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import request from 'supertest';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * P1 Task 5 — evidence ownership is READ, never synthesized.
@@ -60,7 +61,7 @@ beforeAll(async () => {
   storeEvidence = mod.storeEvidence;
   getEvidenceDiff = mod.getEvidenceDiff;
   app = (await import('../../main.js')).app;
-  if (!(await isDbAvailable())) return;
+    await requireDb('evidence-ownership');
 
   const existing: any = await prisma.tenant.findFirst({ where: { name: 'default' } });
   const tenant = existing || (await prisma.tenant.create({ data: { name: 'default' } } as any));
@@ -117,7 +118,7 @@ function shapedProof(dev: string, taskId: string) {
 
 describe('report/evidence.ts: an unreadable command store is unavailable, not a verdict', () => {
   it('storeEvidence reports the store as unavailable and writes NOTHING to the evidence tree', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-ownership');
     const taskId = `task-evown-${uid()}`;
     const rec: any = {
       deviceId,
@@ -149,7 +150,7 @@ describe('report/evidence.ts: an unreadable command store is unavailable, not a 
   }, 30000);
 
   it('a readable store that genuinely issued nothing still records an unverified row', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-ownership');
     const taskId = `task-evown-absent-${uid()}`;
     const orphan = `fnd_evown_orphan_${uid()}`;
     const result = await storeEvidence({
@@ -182,7 +183,7 @@ describe('report/routes.ts: an unreadable owner is unavailable, never synthesize
   });
 
   it('an evidence WRITE with no readable tenant store is refused and plants no files', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-ownership');
     const fnd = `fnd_evown_nodb_${uid()}`;
     const bearer = `Bearer ${testToken({ sub: operator, role: 'Operator', tenantId })}`;
     delete process.env.DATABASE_URL;

@@ -10,6 +10,7 @@ import { waitForCommands } from "../../lib/realtime.js";
 import { registerDeviceResultKey } from "../../lib/command-store.js";
 import { signResultProof, issueResultKeyChallenge } from "../../lib/result-proof.js";
 import type { CommandEnvelopeV1 } from "../../lib/command-envelope.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * AG-003 - the result-attestation contract at the HTTP boundary.
@@ -204,7 +205,7 @@ async function snapshot(taskId: string, deviceId: string, findingId: string) {
 
 describe("AG-003 device-signed result receipts", () => {
   it("accepts a fresh, command-bound device proof and records exactly one receipt", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask();
     const before = await snapshot(d.taskId, d.fixture.dev.id, d.findingId);
     const { body } = signedBody(d.fixture, d.envelope);
@@ -231,7 +232,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("refuses an unsigned device success and changes nothing at all", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask();
     const before = await snapshot(d.taskId, d.fixture.dev.id, d.findingId);
     const { body } = signedBody(d.fixture, d.envelope, {}, { sign: false });
@@ -245,7 +246,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("refuses every forged or mis-bound proof, leaving task, finding, receipt and device state untouched", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask();
     const before = await snapshot(d.taskId, d.fixture.dev.id, d.findingId);
     // A second, unrelated device keypair: a proof that is perfectly valid for a
@@ -274,7 +275,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 120000);
 
   it("returns the original receipt for a replayed nonce and performs no second transition", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask();
     const { body } = signedBody(d.fixture, d.envelope);
     const first = await post(d.fixture.dev, d.taskId, body);
@@ -293,7 +294,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("does not strand a result whose delivery was superseded by a re-delivery", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     // A heartbeat re-delivery mints a FRESH nonce for the same task (the stored
     // projection is non-dispatchable). A result answering EITHER delivery must be
     // accepted exactly once, on its own nonce.
@@ -323,7 +324,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("accepts an unsigned device FAILURE (it fixes nothing) and never invents evidence", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask();
     const r = await post(d.fixture.dev, d.taskId, { exitCode: 1, stdout: "E: Version not found", preHash: "sha256:pre", postHash: "sha256:post" });
     expect(r.status).toBe(200);
@@ -336,7 +337,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("refuses a signed failure whose proof does not verify (a forged failure is a forgery too)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask();
     const before = await snapshot(d.taskId, d.fixture.dev.id, d.findingId);
     const { body } = signedBody(d.fixture, d.envelope, { exitCode: 1 }, { sign: true });
@@ -348,7 +349,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("records an operator-posted success as operator-claimed and never server-signed", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask();
     const r = await request(app).post(`/api/v1/remediations/${d.taskId}/result`).set("Authorization", op()).send({ exitCode: 0, stdout: "operator applied it" });
     expect(r.status).toBe(200);
@@ -362,7 +363,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("refuses a device success when the device has no enrolled result key", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask({ withKey: false });
     const before = await snapshot(d.taskId, d.fixture.dev.id, d.findingId);
     // Sign with the key the device DID generate, but never registered: proof of a
@@ -375,7 +376,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("refuses a kernel-purge success that does not report the running kernel state", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask({ action: "software_remove", params: { name: "linux-headers-5.15.0-46-generic", purge: true } });
     const before = await snapshot(d.taskId, d.fixture.dev.id, d.findingId);
     // (a) No kernelState at all: the device asserted nothing about the kernel it
@@ -430,7 +431,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 120000);
 
   it("does not delete a device on an unverified uninstall result", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask({ action: "uninstall_agent", params: {} });
     const r = await request(app).post(`/api/v1/remediations/${d.taskId}/result`).set("Authorization", op()).send({ exitCode: 0, stdout: "removed" });
     expect(r.status).toBe(200);
@@ -441,7 +442,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("deletes the device only on a verified, signed uninstall result", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask({ action: "uninstall_agent", params: {} });
     const { body } = signedBody(d.fixture, d.envelope);
     const r = await post(d.fixture.dev, d.taskId, body);
@@ -451,7 +452,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("keeps a dry-run result a dry run: a signed simulation is not recorded as a fix", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const d = await dispatchTask({ dryRun: true });
     const { body } = signedBody(d.fixture, d.envelope, { resultKind: "dry_run", simulated: true });
     body.resultKind = "dry_run";
@@ -469,7 +470,7 @@ describe("AG-003 device-signed result receipts", () => {
   }, 60000);
 
   it("applies the same receipt contract to posture commands", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('result-attestation');
     const fixture = await createDeviceWithResultKey("p0-posture-" + uid());
     fixtures.push(fixture);
     const rem: any = await prisma.postureRemediation.create({

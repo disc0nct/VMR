@@ -6,6 +6,7 @@ import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
 import { simulateEnvelope, isSignedDryRun, MAX_SIMULATION_PLAN_STEPS } from "../../lib/command-envelope.js";
 import { triggerAwxJob } from "./awx.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * AG-002 - signed dry-run semantics.
@@ -229,7 +230,7 @@ describe("signed dry run: producer hops preserve the value", () => {
   }
 
   it("a retry of a signed dry-run task stays a dry run", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('dry-run-contract');
     let tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: "default" } } as any);
     const dev: any = await makeDevice(tenant.id);
@@ -249,7 +250,7 @@ describe("signed dry run: producer hops preserve the value", () => {
   });
 
   it("a rollback inverse of a signed dry-run task stays a dry run", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('dry-run-contract');
     let tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: "default" } } as any);
     const dev: any = await makeDevice(tenant.id);

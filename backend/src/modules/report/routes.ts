@@ -923,6 +923,26 @@ reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analys
   const render = (findings: any[]) => header + findings
     .map((f: any) => `${f.id},${f.vulnerability?.cveId ?? ''},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device?.hostname || '')}`)
     .join('\n');
+  // BE-026. The export was an UNBOUNDED read: one `findMany` with no `take`,
+  // every row of the caller's tenant with two relations included, all of it
+  // materialised as one JS array and then one JS string, and the string went
+  // into `res.send()`. On a real fleet that is the request that takes the
+  // process down, and it is an ABSENCE twice over: no cap anyone reports
+  // reaching, and no statement in the file that the file is not everything.
+  //
+  // The cap is keyedset-paged (no `skip`, which shifts under concurrent
+  // inserts — the same reason `worker/slaChecker` and the offline-bundle GC
+  // walk by id), the walk STOPS as soon as the byte budget is reached rather
+  // than after the fact, and — the part that matters — reaching the cap is
+  // REPORTED three ways, so "this file is not the whole fleet" is a fact in
+  // the artifact rather than something an operator has to notice by comparing
+  // row counts:
+  //   - an `X-VMR-Export-Truncated: true` response header,
+  //   - a `X-VMR-Export-Rows` / `X-VMR-Export-Limit` pair on every response,
+  //   - and a final CSV COMMENT line carrying the same numbers, which is the
+  //     one that survives being emailed, opened in a spreadsheet and re-saved.
+  const EXPORT_MAX_ROWS = Number(process.env.VMR_EXPORT_MAX_ROWS || 50_000);
+  const EXPORT_MAX_BYTES = Number(process.env.VMR_EXPORT_MAX_BYTES || 64 * 1024 * 1024);
   // A failed export is UNKNOWN. Both fallbacks below used to be reachable
   // after a CONFIGURED database had already failed, which is the same defect
   // the EOL page's KEV tonnage had one door over: a file whose contents did not
@@ -952,14 +972,52 @@ reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analys
     if (await isDbAvailable()) {
       const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
       const tWhere: any = tenantId ? { tenantId } : {};
-      const findings: any[] = await prisma.finding.findMany({ where: tWhere, include: { vulnerability: true, device: true } });
+      // Paged under a shared byte/row budget. `header.length` seeds the budget
+      // so the cap is on the WHOLE file, not on the data rows only.
+      const parts: string[] = [];
+      let bytes = header.length;
+      let rows = 0;
+      let truncated = false;
+      let lastId = '';
+      for (;;) {
+        const page: any[] = await prisma.finding.findMany({
+          where: { ...tWhere, ...(lastId ? { id: { gt: lastId } } : {}) },
+          include: { vulnerability: true, device: true },
+          orderBy: { id: 'asc' },
+          take: 1000,
+        });
+        if (!page.length) break;
+        for (const f of page) {
+          const line = `${f.id},${f.vulnerability?.cveId ?? ''},${cell(deriveFindingPackage(f.evidenceJson))},${f.riskScore},${f.status},${f.deviceId},${cell(f.device?.hostname || '')}`;
+          // Stop BEFORE writing the row that would cross either budget, so the
+          // cap is a real bound and not a post-hoc truncation of a string that
+          // was already built.
+          if (rows >= EXPORT_MAX_ROWS || bytes + line.length + 1 > EXPORT_MAX_BYTES) { truncated = true; break; }
+          parts.push(line);
+          bytes += line.length + 1;
+          rows++;
+          lastId = String(f.id);
+        }
+        if (truncated) break;
+        if (page.length < 1000) break;
+      }
+      if (truncated) {
+        const note = `# TRUNCATED: this export stopped at ${rows} row(s) / the server's export budget and is NOT the whole fleet; narrow the scope or raise VMR_EXPORT_MAX_ROWS/VMR_EXPORT_MAX_BYTES`;
+        parts.push(note);
+        console.warn(`[report/export-csv] TRUNCATED at ${rows} rows (row cap ${EXPORT_MAX_ROWS}, byte cap ${EXPORT_MAX_BYTES}) for scope ${tenantId || 'platform'}`);
+        res.setHeader('X-VMR-Export-Truncated', 'true');
+      }
+      res.setHeader('X-VMR-Export-Rows', String(rows));
+      res.setHeader('X-VMR-Export-Limit', String(EXPORT_MAX_ROWS));
       res.setHeader('Content-Type', 'text/csv');
-      return res.send(render(findings));
+      return res.send(header + parts.join('\n') + '\n');
     }
     // Demo mode: no DATABASE_URL was configured, so the in-memory fleet IS the
     // source. Reachable only from that branch above.
     const vulnMod: any = await import('../vuln/routes.js');
     const memory: any[] = Array.isArray(vulnMod.findings) ? vulnMod.findings : [];
+    res.setHeader('X-VMR-Export-Rows', String(memory.length));
+    res.setHeader('X-VMR-Export-Limit', String(EXPORT_MAX_ROWS));
     res.setHeader('Content-Type', 'text/csv');
     return res.send(render(memory));
   } catch (e) {

@@ -61,6 +61,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { prisma } from '../lib/prisma.js';
 import { compareVersions } from '../lib/version.js';
 import { trivyDir } from '../lib/agent-mirror.js';
@@ -1008,11 +1009,64 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
   const stage = makeStagingDir(e.dir, 'engine');
   try {
     fs.mkdirSync(e.dir, { recursive: true });
+
+    // ------------------------------------------------------------------
+    // WK-025, and the limit of what this can be, stated before the code
+    // rather than in a comment at the bottom of it.
+    //
+    // The release publishes its own digest manifest. Verifying each asset
+    // against it closes the half of the row that is about the BYTES: a
+    // truncated download, a corrupted mirror, a CDN that served the wrong
+    // object, and a man-in-the-middle who altered one response and not the
+    // other, all become a refusal instead of a published binary this worker
+    // then EXECUTES.
+    //
+    // It is NOT signature verification, and the row stays OPEN for that
+    // reason. The manifest and the assets come from the SAME origin, so an
+    // upstream that is compromised — or a GitHub account that is phished —
+    // controls both halves and this check is satisfied by the attacker's own
+    // digest. Closing the row properly needs a digest signed by a key this
+    // repository does not currently carry (and shipping that key is a
+    // deployment decision, not a code one). What follows is the honest
+    // partial, and a REFUSAL is its success: an asset with no manifest entry,
+    // or a digest that does not match, is never extracted and never published.
+    // ------------------------------------------------------------------
+    const manifestName = `trivy_${version}_checksums.txt`;
+    const manifestRes = await fetchPinned(e, `${base}/${manifestName}`, manifestName);
+    if (!manifestRes.ok) return await noteFailure({ ...manifestRes, version });
+    if (!manifestRes.res.ok || !manifestRes.res.body) {
+      return await noteFailure({ ...fail('verify', `${manifestName}: HTTP ${manifestRes.res.status} — refusing to install an asset this server cannot verify`), version });
+    }
+    let manifestText: string;
+    try {
+      manifestText = await manifestRes.res.text();
+    } catch (err: any) {
+      return await noteFailure({ ...fail('verify', `${manifestName}: unreadable: ${String(err?.message || err).slice(0, 120)}`), version });
+    }
+    const digests = parseChecksumManifest(manifestText);
+    if (digests.size === 0) {
+      return await noteFailure({ ...fail('verify', `${manifestName}: no sha256 entries parsed — refusing to install unverifiable assets`), version });
+    }
+
     const staged: Array<{ staged: string; out: string }> = [];
     for (const t of targets) {
       const assetTmp = path.join(stage, `${t.out}${t.isExe ? '.zip' : '.tar.gz'}`);
       const dl = await downloadAsset(e, `${base}/${t.asset}`, assetTmp, t.asset);
       if (!dl.ok) return await noteFailure({ ...dl, version });
+
+      // The comparison. A MISSING entry is a refusal, not a pass: "we did not
+      // look it up" and "it matched" are the two answers a naive
+      // `if (expected && actual !== expected)` collapses into one, and that
+      // collapse is the absence this check exists to remove.
+      const expected = digests.get(t.asset);
+      if (!expected) {
+        try { fs.rmSync(assetTmp, { force: true }); } catch {}
+        return await noteFailure({ ...fail('verify', `${t.asset}: no sha256 in ${manifestName} — refusing to extract an asset this server cannot verify`), version });
+      }
+      if (dl.sha256.toLowerCase() !== expected) {
+        try { fs.rmSync(assetTmp, { force: true }); } catch {}
+        return await noteFailure({ ...fail('verify', `${t.asset}: sha256 ${dl.sha256} does not match the release manifest (${expected}) — refusing to extract`), version });
+      }
 
       const extractDir = path.join(stage, `x-${t.out}`);
       fs.mkdirSync(extractDir, { recursive: true });
@@ -1083,19 +1137,25 @@ function writeMetaAtomically(stage: string, published: string, meta: unknown): v
 /**
  * Fetch one release asset to `destTmp`, refusing anything over the byte cap.
  *
- * Two bounds, because one is not enough: the declared `content-length` is
- * rejected before a single byte is written, and the stream itself is metered so
- * a lying (or chunked) response is cut off at the cap. Previously there was no
- * size bound at all — the response was streamed straight to disk, so a hostile
- * or misconfigured origin could fill the volume.
+ * Three bounds, because one is not enough: the declared `content-length` is
+ * rejected before a single byte is written, the stream itself is metered so
+ * a lying (or chunked) response is cut off at the cap, and - WK-025 - the
+ * redirect chain is walked by hand with every hop pinned to
+ * `TRIVY_ASSET_HOSTS`, so a 302 to an arbitrary host cannot carry the bytes this
+ * worker later EXECUTES. Previously there was no size bound at all — the
+ * response was streamed straight to disk, so a hostile or misconfigured origin
+ * could fill the volume.
+ *
+ * Returns the file's SHA-256, which the caller compares against the release's
+ * own checksum file. That comparison is a real integrity check and it is NOT
+ * signature verification: both the asset and the checksum file come from the
+ * same origin, so an upstream that is compromised controls both. The row stays
+ * open for exactly that reason; see `runMirrorSync`.
  */
-async function downloadAsset(e: ReturnType<typeof resolveEnv>, url: string, destTmp: string, asset: string): Promise<{ ok: true } | TrivyFailure> {
-  let res: Response;
-  try {
-    res = await e.fetch(url, { signal: AbortSignal.timeout(ASSET_TIMEOUT_MS) });
-  } catch (err: any) {
-    return fail('download', `${asset}: request failed: ${String(err?.message || err).slice(0, 120)}`);
-  }
+async function downloadAsset(e: ReturnType<typeof resolveEnv>, url: string, destTmp: string, asset: string): Promise<{ ok: true; sha256: string } | TrivyFailure> {
+  const followed = await fetchPinned(e, url, asset);
+  if (!followed.ok) return followed;
+  const res = followed.res;
   if (!res.ok || !res.body) return fail('download', `${asset}: HTTP ${res.status}`);
   const declared = Number(res.headers?.get?.('content-length') ?? NaN);
   if (Number.isFinite(declared) && declared > e.maxAssetBytes) {
@@ -1109,15 +1169,99 @@ async function downloadAsset(e: ReturnType<typeof resolveEnv>, url: string, dest
       cb(null, chunk);
     },
   });
+  // Metered AND digested in the same pass: hashing the file afterwards would
+  // mean reading it whole a second time, which is exactly the whole-file read
+  // this worker no longer does anywhere else.
+  const hash = createHash('sha256');
+  const digest = new Transform({
+    transform(chunk: Buffer, _enc, cb) { hash.update(chunk); cb(null, chunk); },
+  });
   try {
-    await pipeline(Readable.fromWeb(res.body as any), meter, fs.createWriteStream(destTmp));
+    await pipeline(Readable.fromWeb(res.body as any), meter, digest, fs.createWriteStream(destTmp));
   } catch (err: any) {
     try { fs.rmSync(destTmp, { force: true }); } catch {}
     return fail('download', `${asset}: download failed: ${String(err?.message || err).slice(0, 120)}`);
   }
   const size = artifactSize(destTmp);
   if (size === null || size === 0) return fail('download', `${asset}: empty download`);
-  return { ok: true };
+  return { ok: true, sha256: hash.digest('hex') };
+}
+
+/**
+ * WK-025 — the hosts a release-asset request may end on.
+ *
+ * `github.com` serves a release asset as a 302 to one of the two
+ * `*.githubusercontent.com` hosts, so those are named rather than guessed.
+ * Everything else is refused, which is the whole point: a redirect is an
+ * attacker-chosen URL, and a worker that EXECUTES what it downloaded must not
+ * follow one to an arbitrary origin.
+ */
+export const TRIVY_ASSET_HOSTS = Object.freeze([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+/** A redirect chain longer than this is a loop or a chain, not a CDN hop. */
+const MAX_REDIRECTS = 5;
+
+type PinnedFetch = { ok: true; res: Response } | TrivyFailure;
+
+/**
+ * Follow a release-asset URL with EVERY hop pinned to `TRIVY_ASSET_HOSTS`.
+ *
+ * `redirect: 'manual'` is load-bearing: with the default `follow`, `fetch`
+ * resolves the whole chain itself and the handler never sees the intermediate
+ * URLs, so there is nothing left to check.
+ */
+async function fetchPinned(e: ReturnType<typeof resolveEnv>, url: string, asset: string): Promise<PinnedFetch> {
+  let current = url;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    let host: string;
+    try { host = new URL(current).hostname.toLowerCase(); } catch {
+      return fail('download', `${asset}: unparseable URL`);
+    }
+    if (!TRIVY_ASSET_HOSTS.includes(host)) {
+      return fail('download', `${asset}: refusing to fetch from off-host ${host} (allowed: ${TRIVY_ASSET_HOSTS.join(', ')})`);
+    }
+    let res: Response;
+    try {
+      res = await e.fetch(current, { signal: AbortSignal.timeout(ASSET_TIMEOUT_MS), redirect: 'manual' } as any);
+    } catch (err: any) {
+      return fail('download', `${asset}: request failed: ${String(err?.message || err).slice(0, 120)}`);
+    }
+    const status = Number(res.status || 0);
+    if (status >= 300 && status < 400) {
+      const next = String(res.headers?.get?.('location') || '');
+      if (!next) return fail('download', `${asset}: HTTP ${status} with no Location`);
+      current = new URL(next, current).toString();
+      continue;
+    }
+    return { ok: true, res };
+  }
+  return fail('download', `${asset}: more than ${MAX_REDIRECTS} redirects`);
+}
+
+/**
+ * Parse a `<sha256>  <filename>` checksum manifest.
+ *
+ * Exported and pure so the PARSER is testable without a network: a manifest is
+ * attacker-influenced text, and the failure mode that matters is a line this
+ * parser quietly fails to understand and therefore does not enforce. Unknown
+ * line shapes are skipped, and a caller that finds no entry for its asset must
+ * REFUSE rather than proceed (see `runMirrorSync`).
+ */
+export function parseChecksumManifest(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    // `<64 hex><whitespace><one or two asterisks><name>` is what sha256sum emits.
+    const m = line.match(/^([0-9a-fA-F]{64})\s+\*?(.+)$/);
+    if (!m) continue;
+    out.set(m[2].trim(), m[1].toLowerCase());
+  }
+  return out;
 }
 
 /**

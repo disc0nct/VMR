@@ -3,6 +3,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 // Posture audit ingestion (Lynis/Apotrope): validation, replace-dedupe,
 // gate behavior, GET latest. Uses the real HTTP app; when the DB is
@@ -112,7 +113,7 @@ const postPosture = (deviceId: string, tenantId: string, body: any) =>
 
 describe("POST /api/v1/devices/:id/posture server grade + freshness + tenant guards", () => {
   it("server grade overrides the client grade (claims A with score 10 -> stores F)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('posture');
     const t = await mkTenant('posture-g-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -131,7 +132,7 @@ describe("POST /api/v1/devices/:id/posture server grade + freshness + tenant gua
   });
 
   it("stale auditedAt (>48h) -> 409 STALE_REPORT with no writes", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('posture');
     const t = await mkTenant('posture-stale-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -150,7 +151,7 @@ describe("POST /api/v1/devices/:id/posture server grade + freshness + tenant gua
   });
 
   it("fresh auditedAt -> 200; unparseable/future auditedAt -> 409 (fail closed)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('posture');
     const t = await mkTenant('posture-fresh-' + uid());
     const dev = await mkDevice(t.id);
     try {
@@ -177,7 +178,7 @@ describe("POST /api/v1/devices/:id/posture server grade + freshness + tenant gua
   });
 
   it("cross-tenant POST -> 404 (no existence leak)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('posture');
     const tA = await mkTenant('posture-xa-' + uid());
     const tB = await mkTenant('posture-xb-' + uid());
     const devB = await mkDevice(tB.id);
@@ -199,7 +200,7 @@ describe("POST /api/v1/devices/:id/posture server grade + freshness + tenant gua
   });
 
   it("moderate-size payload (~150 findings) ingests 200", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('posture');
     const t = await mkTenant('posture-perf-' + uid());
     const dev = await mkDevice(t.id);
     try {

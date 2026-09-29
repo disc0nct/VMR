@@ -10,6 +10,7 @@ import {
   MAX_PORTS_SNAPSHOT,
   MAX_SERVICES_SNAPSHOT,
 } from './routes.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
@@ -60,7 +61,7 @@ describe('inventory ports/services snapshots', () => {
   }
 
   it('persists collectors.ports/services and exposes them in device detail', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('ports-services');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     await prisma.device.create({ data: { id: devId, tenantId: tenant.id, hostname: 'ports-host', os: 'Linux', osVersion: '1.0', arch: 'x64', group: 'servers', criticality: 2 } as any }).catch(() => null);
@@ -78,7 +79,7 @@ describe('inventory ports/services snapshots', () => {
   });
 
   it('latest-only: a cycle without the collectors keeps the previous snapshot; a new one overwrites', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('ports-services');
     const keep = await postInventory({ software: [{ name: swName, version: '1.0' }] });
     expect(keep.status).toBe(200);
     let d = await deviceDetail();
@@ -97,7 +98,7 @@ describe('inventory ports/services snapshots', () => {
   });
 
   it('falls back to osquery enrichment and caps oversized snapshots', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('ports-services');
     const r = await postInventory({
       software: [{ name: swName, version: '1.0' }],
       osquery: { ports: [{ port: 53 }], services: [{ name: 'dns' }] },

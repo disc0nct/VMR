@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const bearer = (role = 'Operator') => `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
@@ -45,7 +46,7 @@ async function names(devId: string) {
 // (pip/npm enrichment is fail-soft) can never wipe another scope.
 describe('software prune on uninstall (R8 BUG-1)', () => {
   it('removes a row absent from a later full cycle, keeps the rest', { timeout: 120000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('software-prune');
     const { dev } = await setup();
     try {
       await ingest(dev.id, [
@@ -61,7 +62,7 @@ describe('software prune on uninstall (R8 BUG-1)', () => {
   });
 
   it('never prunes scopes absent from the payload (partial-reporter safety)', { timeout: 120000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('software-prune');
     const { dev } = await setup();
     try {
       await ingest(dev.id, [
@@ -78,7 +79,7 @@ describe('software prune on uninstall (R8 BUG-1)', () => {
   });
 
   it('an empty software array never wipes stored rows', { timeout: 120000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('software-prune');
     const { dev } = await setup();
     try {
       await ingest(dev.id, [{ name: 'r8-prune-safe', version: '1.0', vendor: 'deb' }]);

@@ -3,6 +3,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
@@ -51,7 +52,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("OFFLINE device: deletes immediately with cascade", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('del-offline-' + uid(), false);
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(200);
@@ -63,7 +64,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("ONLINE device: dispatches signed uninstall_agent (202); an UNPROVEN success does not remove the device", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('del-online-' + uid(), true);
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(202);
@@ -97,7 +98,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("ONLINE device, failed uninstall: device stays for retry/force", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('del-fail-' + uid(), true);
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(202);
@@ -116,7 +117,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("heartbeat advertises serverPublicKey so keyless agents self-heal", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('hb-pub-' + uid(), true);
     const r = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
     expect(r.status).toBe(200);
@@ -126,7 +127,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("run_scan commands are canonical signed envelopes and are not re-delivered", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('scan-sig-' + uid(), true);
     const trig = await request(app).post("/api/v1/scans/trigger").set("Authorization", op()).send({ deviceId: dev.id });
     expect(trig.status).toBe(201);
@@ -153,7 +154,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("agent KEV flag propagates: trivy kev:true creates KEV vuln + higher-risk finding than non-KEV twin", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('kev-prop-' + uid(), true);
     const tag = uid().toUpperCase().slice(0, 5);
     const cveK = 'CVE-2099-K' + tag, cveN = 'CVE-2099-N' + tag;
@@ -176,7 +177,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("trivy full description is stored whole (not title-sliced) and upgrades shorter text", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('desc-' + uid(), true);
     const cve = 'CVE-2099-D' + uid().toUpperCase().slice(0, 5);
     const longDesc = 'Full NVD-style description. ' + 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(20); // ~1100 chars

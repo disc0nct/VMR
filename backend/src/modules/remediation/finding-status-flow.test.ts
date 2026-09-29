@@ -5,6 +5,7 @@ import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
 import { checkOverdue } from "../../worker/slaChecker.js";
 import { FINDING_REOPENABLE_STATUSES } from "../inventory/routes.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Production-readiness batch S (2026-09-15):
@@ -52,7 +53,7 @@ async function findingStatus(id: string) {
 
 describe('finding lifecycle granularity', () => {
   it('approve -> remediation_approved; dispatch -> in_progress; verify -> verified_fixed; rollback -> open', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-status-flow');
     const { dev, finding, pkg } = await fixture();
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', sa()).send({ deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg, targetVersion: '2.0' } });
@@ -91,7 +92,7 @@ describe('finding lifecycle granularity', () => {
   }, 30000);
 
   it('reject of an approved-never-dispatched task resets the finding to open', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-status-flow');
     const { dev, finding, pkg } = await fixture();
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', sa()).send({ deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg, targetVersion: '2.0' } });
@@ -113,7 +114,7 @@ describe('finding lifecycle granularity', () => {
 
 describe('false_positive + risk_accepted statuses', () => {
   it('analyst may mark false_positive with a reason; row hidden by default, visible with includeDismissed', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-status-flow');
     const { dev, finding } = await fixture();
     try {
       const r = await request(app).post(`/api/v1/findings/${finding.id}/triage`).set('Authorization', analyst()).send({ status: 'false_positive', dismissedReason: 'vendor backported the fix' });
@@ -127,7 +128,7 @@ describe('false_positive + risk_accepted statuses', () => {
   });
 
   it('risk_accepted requires Operator+ and a reason', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-status-flow');
     const { dev, finding } = await fixture();
     try {
       const bad = await request(app).post(`/api/v1/findings/${finding.id}/triage`).set('Authorization', analyst()).send({ status: 'risk_accepted', dismissedReason: 'accepted' });
@@ -141,7 +142,7 @@ describe('false_positive + risk_accepted statuses', () => {
   });
 
   it('overdue SLA sweep skips operator-closed statuses', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-status-flow');
     const fp = await fixture({ status: 'false_positive', slaPast: true });
     const ra = await fixture({ status: 'risk_accepted', slaPast: true });
     const op = await fixture({ status: 'open', slaPast: true });
@@ -159,7 +160,7 @@ describe('false_positive + risk_accepted statuses', () => {
 
 describe('auto-verify park semantics', () => {
   it('a failed execution resets an in_progress finding to failed (no zombie in-progress)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-status-flow');
     const { dev, finding, pkg } = await fixture();
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', sa()).send({ deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg, targetVersion: '2.0' } });
@@ -174,7 +175,7 @@ describe('auto-verify park semantics', () => {
   }, 25000);
 
   it('inconclusive verifies park as verify_failed (not failed) and reset the finding', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-status-flow');
     const { dev, finding, pkg } = await fixture();
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', sa()).send({ deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg, targetVersion: '9.9' } });

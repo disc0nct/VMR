@@ -6,6 +6,7 @@ import { prisma, isDbAvailable } from "../../lib/prisma.js";
 import { getDispatchLogs } from "../integration/dispatcher.js";
 import { webhooks } from "../integration/routes.js";
 import { PROVISION_FAIL_ALERT_AFTER } from "../../lib/provision-health.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 // Wiring: heartbeat `provision` blocks drive per-device+kind streaks persisted
 // on Agent; manager.provision_failed fires once at the threshold,
@@ -53,7 +54,7 @@ async function agentRow(deviceId: string) {
 
 describe("heartbeat provision-failure alerting", () => {
   it("counts failures without firing below threshold", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('provision-alert');
     const dev = await createDevice('prov-count-' + uid());
     const stub: any = { id: 'wh_provc_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true, global: true };
     webhooks.push(stub);
@@ -75,7 +76,7 @@ describe("heartbeat provision-failure alerting", () => {
   });
 
   it("fires exactly once at threshold, then stays quiet on further failures", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('provision-alert');
     const dev = await createDevice('prov-fire-' + uid());
     const stub: any = { id: 'wh_prov_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true, global: true };
     webhooks.push(stub);
@@ -95,7 +96,7 @@ describe("heartbeat provision-failure alerting", () => {
   });
 
   it("success after a streak recovers, resets, and stays silent when clean", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('provision-alert');
     const dev = await createDevice('prov-ok-' + uid());
     const stubF: any = { id: 'wh_pwf_' + uid(), url: 'https://siem.local/prov', event: FAIL_EVT, enabled: true, global: true };
     const stubR: any = { id: 'wh_pwr_' + uid(), url: 'https://siem.local/prov', event: OK_EVT, enabled: true, global: true };
@@ -121,7 +122,7 @@ describe("heartbeat provision-failure alerting", () => {
   });
 
   it("garbage or missing provision blocks are ignored (200, counters untouched)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('provision-alert');
     const dev = await createDevice('prov-garbage-' + uid());
     try {
       for (const body of [{ status: 'online' }, { status: 'online', provision: null }, { status: 'online', provision: { kind: 42, ok: 'maybe' } }, { status: 'online', provision: { ok: false } }]) {

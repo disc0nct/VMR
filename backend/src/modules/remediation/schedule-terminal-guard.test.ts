@@ -3,6 +3,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Terminal-state guard on schedule + timeout-evidence preservation (live
@@ -46,7 +47,7 @@ async function makeScheduledTask(deviceId: string) {
 
 describe("schedule terminal-state guard", () => {
   it("refuses to schedule a failed task (409 CONFLICT)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('schedule-terminal-guard');
     const { dev } = await setup();
     try {
       const id = await makeScheduledTask(dev.id);
@@ -68,7 +69,7 @@ describe("schedule terminal-state guard", () => {
   });
 
   it("still schedules a scheduled task (idempotent re-dispatch path intact)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('schedule-terminal-guard');
     const { dev } = await setup();
     try {
       const id = await makeScheduledTask(dev.id);

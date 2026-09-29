@@ -5,6 +5,7 @@ import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
 import { msuCatalogPath } from "../../lib/msu-store.js";
 import { ensureTestUser } from '../../../tests/jwt-test-helper.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
@@ -82,7 +83,7 @@ async function ensureKevPolicy(): Promise<{ id: string; owned: boolean }> {
 
 describe('remediation routes — approve auth/SoD + result attestation', () => {
   it('happy path: create→approve→schedule→result→verify→rollback', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-happy-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'H');
     // Precheck honesty (fix25): dispatch needs fresh agent-reported disk.
@@ -135,7 +136,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   }, 30000);
 
   it('approve: anonymous → 401 (never a random approver); spoofed approverId → 409, nothing recorded', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-auth-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'A');
     try {
@@ -171,7 +172,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   });
 
   it('KEV quorum: same-actor retry is idempotent, distinct second approver schedules', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-kev-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'K', { kev: true, risk: 95 });
     const ens = await ensureKevPolicy();
@@ -206,7 +207,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   }, 25000); // full 6-step chain on a 100k-audit DB exceeds the 5s default under load
 
   it('L1: concurrent approvers never lose a quorum vote (optimistic merge)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-race-' + uid());
     const vulnIds: string[] = [];
     await ensureKevPolicy();
@@ -251,7 +252,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   }, 60000);
 
   it('result: malformed attestationSig → 400; provenance is honest and the server never signs a success', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-att-' + uid());
     const { vuln } = await createVulnFinding(dev.id, (tenant as any).id, 'S');
     try {
@@ -452,7 +453,7 @@ describe("KB catalog stamping + wusa-exit verification", () => {
   const catalogPath = msuCatalogPath();
 
   it("stamps msuUrl+sha256 into patch_install params when the KB is catalogued", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const crypto = require("node:crypto");
     const sha = crypto.createHash("sha256").update("MSU-TEST-BYTES").digest("hex");
     // Save + restore the surrounding catalog (the KB gate reads it live): a
@@ -477,7 +478,7 @@ describe("KB catalog stamping + wusa-exit verification", () => {
   });
 
   it("does NOT stamp msuUrl when the catalog entry lacks sha256 (agent fail-closes) — records msuSkipped", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "8888888": { file: "KB8888888.msu" } }));
     const { tenant, dev } = await createDevice("rt-msu-nosha-" + uid());
@@ -498,7 +499,7 @@ describe("KB catalog stamping + wusa-exit verification", () => {
   });
 
   it("verifies a KB patch_install from the wusa exit code (0 or 3010)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice("rt-kb-verify-" + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, "V");
     try {

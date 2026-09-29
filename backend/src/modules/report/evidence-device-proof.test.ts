@@ -27,6 +27,7 @@ import { signResultProof, issueResultKeyChallenge } from "../../lib/result-proof
 import { registerDeviceResultKey } from "../../lib/command-store.js";
 import { getEnrollSecret } from "../../lib/vault.js";
 import { randomUUID } from "node:crypto";
+import { requireDb } from '../../../tests/require-db.js';
 
 // EVIDENCE_ROOT is read at module load, so it has to be set before evidence.ts
 // is imported.
@@ -90,7 +91,7 @@ beforeAll(async () => {
   expect(typeof serverHashPairAttestation, "evidence.ts must expose a clearly-named server attestation helper").toBe("function");
   expect((mod as any).signEvidencePair, "the old signEvidencePair name must be gone, so no caller can keep using it").toBeUndefined();
 
-  if (!(await isDbAvailable())) return;
+    await requireDb('evidence-device-proof');
   // A fresh checkout has no dev.db, so the throwaway test DB is schema-only
   // with no seeded tenant. Create it rather than letting the device INSERT fail
   // on the tenant FK.
@@ -194,7 +195,7 @@ describe("I3: the server's own attestation can never satisfy a verified predicat
   });
 
   it("never lets it mark a row verified, even when the caller asks", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const findingId = `f_evproof_${uid()}`;
     const rec: any = baseRecord(findingId, { verified: true });
     const result = await storeEvidence(rec);
@@ -231,7 +232,7 @@ describe("I3: a caller-supplied garbage signature never produces a verified row"
   });
 
   it("ignores a signature in the historical agent: form as well", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const findingId = `f_evproof_${uid()}`;
     await storeEvidence(baseRecord(findingId, { verified: true, attestationSig: `agent:${"A".repeat(86)}` }) as any);
     expect((await readDiff(findingId, deviceId)).verified).toBe(false);
@@ -240,7 +241,7 @@ describe("I3: a caller-supplied garbage signature never produces a verified row"
 
 describe("I3: only a real device-signed proof marks evidence verified", () => {
   it("accepts a genuine result proof bound to the device, task and action", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const findingId = `f_evproof_${uid()}`;
     // The nonce must be one the platform actually issued, so this proof rides a
     // real recorded attempt (see the "nonce the store never issued" block).
@@ -257,7 +258,7 @@ describe("I3: only a real device-signed proof marks evidence verified", () => {
   });
 
   it("refuses a proof signed by a key the platform never enrolled", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const findingId = `f_evproof_${uid()}`;
     const issued = await issueRecordedAttempt(deviceId, tenantId, "pkg_update");
     const rec: any = baseRecord(findingId, { verified: true, taskId: issued.taskId });
@@ -275,7 +276,7 @@ describe("I3: only a real device-signed proof marks evidence verified", () => {
   });
 
   it("refuses a proof bound to a different device, task, action or nonce", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const issued = await issueRecordedAttempt(deviceId, tenantId, "pkg_update");
     const rec: any = baseRecord(`f_evproof_${uid()}`, { verified: true, taskId: issued.taskId });
     const nonce = issued.nonce;
@@ -293,7 +294,7 @@ describe("I3: only a real device-signed proof marks evidence verified", () => {
   });
 
   it("refuses a proof whose device differs from the evidence row's device", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const issued = await issueRecordedAttempt(deviceId, tenantId, "pkg_update");
     const rec: any = baseRecord(`f_evproof_${uid()}`, { verified: true, taskId: issued.taskId });
     const nonce = issued.nonce;
@@ -310,7 +311,7 @@ describe("I3: only a real device-signed proof marks evidence verified", () => {
   });
 
   it("refuses a proof when the evidence row names no action at all", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const issued = await issueRecordedAttempt(deviceId, tenantId, "pkg_update");
     const rec: any = baseRecord(`f_evproof_${uid()}`, { verified: true, taskId: issued.taskId });
     const actionless: any = { ...rec };
@@ -325,7 +326,7 @@ describe("I3: only a real device-signed proof marks evidence verified", () => {
   });
 
   it("refuses a tampered proof signature", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const findingId = `f_evproof_${uid()}`;
     const issued = await issueRecordedAttempt(deviceId, tenantId, "pkg_update");
     const rec: any = baseRecord(findingId, { verified: true, taskId: issued.taskId });
@@ -336,7 +337,7 @@ describe("I3: only a real device-signed proof marks evidence verified", () => {
   });
 
   it("records the row as unverified when the caller does not even ask", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const findingId = `f_evproof_${uid()}`;
     const issued = await issueRecordedAttempt(deviceId, tenantId, "pkg_update");
     const rec: any = baseRecord(findingId, { taskId: issued.taskId });
@@ -349,7 +350,7 @@ describe("I3: only a real device-signed proof marks evidence verified", () => {
 
 describe("I3: a proof over a nonce the store never issued is refused", () => {
   it("requires a recorded command attempt for the task/device/action", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const rec: any = baseRecord(`f_evproof_${uid()}`, { verified: true });
     // A perfectly valid signature by the DEVICE's key, over a nonce the store
     // has no record of. Without the attempt lookup this would verify: the
@@ -364,7 +365,7 @@ describe("I3: a proof over a nonce the store never issued is refused", () => {
   });
 
   it("accepts the same proof once the attempt row exists", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const { issueCommandEnvelope } = await import("../../lib/command-store.js");
     const issued = await issueRecordedAttempt(deviceId, tenantId, "pkg_update");
     const rec: any = baseRecord(`f_evproof_${uid()}`, { verified: true, taskId: issued.taskId });
@@ -378,7 +379,7 @@ describe("I3: a proof over a nonce the store never issued is refused", () => {
 
 describe("I3: an unsigned row is still readable and still says it is unverified", () => {
   it("stores the pre/post artifacts and reports verified:false through the reader", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('evidence-device-proof');
     const findingId = `f_evproof_${uid()}`;
     await storeEvidence(baseRecord(findingId, { verified: true }));
     expect(existsSync(join(evidenceRoot, deviceId, findingId, "pre.json"))).toBe(true);

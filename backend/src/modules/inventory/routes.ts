@@ -1755,15 +1755,44 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
       console.warn('[inventory] windows-os evaluate failed:', String(e).slice(0, 200));
     }
     // Mark any requested/running scans for this device as completed (real scan cycle)
+    //
+    // WK-011. This completion is a CONDITIONAL state transition, never a write by
+    // primary key. The read above and the write below are two statements, and
+    // `worker/scan-watchdog.ts` owns the SAME column: it fails any requested/
+    // running scan older than SCAN_BUDGET_MS with its own
+    // `updateMany({ where: { id, status: { in: ['requested','running'] } } })`.
+    // The old `prisma.scan.update({ where: { id } })` named no status, so it
+    // would happily take a row the watchdog had just failed and stamp it
+    // `completed` - and then write a `scan.completed` audit event saying so. The
+    // audit trail held BOTH `scan.failed` and `scan.completed` for one scan, and
+    // the terminal state depended on which of two writers ran last.
+    //
+    // The claim is the WHERE clause, the write is `updateMany`, and BOTH the
+    // completion audit and the count move ONLY when the claim was won
+    // (`count === 1`). A lost race is not an error - the watchdog's `failed` is
+    // the truth and it already audited that - so it is counted and LOGGED, which
+    // is what makes "this ingest arrived after the budget expired" something an
+    // operator can see instead of something the audit chain has to be
+    // cross-referenced to discover.
     try {
       const openScans = await prisma.scan.findMany({ where: { deviceId: updated.id, status: { in: ['requested', 'running'] } } });
+      let scanRaced = 0;
       for (const sc of openScans) {
         const reportHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(parsed.data.collectors?.software || [])).digest('hex').slice(0, 16);
-        await prisma.scan.update({ where: { id: sc.id }, data: { status: 'completed', finishedAt: new Date(), reportHash } });
+        // Conditional claim: no status predicate, no count check, and a
+        // `scan.completed` audit for a row someone else already failed.
+        const claimed = await prisma.scan.updateMany({
+          where: { id: sc.id, status: { in: ['requested', 'running'] } },
+          data: { status: 'completed', finishedAt: new Date(), reportHash },
+        }).catch(() => ({ count: 0 }));
+        if (claimed.count !== 1) { scanRaced++; continue; }
         // Scan lifecycle auditability (field-test round 3: scans had ZERO audit
         // events and startedAt was rewritten at delivery, so scan timing was
         // not forensically reconstructable).
         await appendAuditSafe({ action: 'scan.completed', targetType: 'scan', targetId: sc.id, afterJson: { deviceId: updated.id, requestedAt: sc.startedAt, reportHash } });
+      }
+      if (scanRaced > 0) {
+        console.warn(`[inventory] scan watchdog won ${scanRaced} completion claim(s) for device ${updated.id} - a late ingest did not overwrite scan.failed`);
       }
     } catch {}
     // Record the ingest itself as a completed scan row: the agent inventory

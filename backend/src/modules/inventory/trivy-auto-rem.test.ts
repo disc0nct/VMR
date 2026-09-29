@@ -15,6 +15,7 @@ let tenantId = '';
 const cveIds: string[] = [];
 
 import { afterAll } from "vitest";
+import { requireDb } from '../../../tests/require-db.js';
 afterAll(async () => {
   if (!deviceId) return;
   await prisma.remediationTask.deleteMany({ where: { deviceId } }).catch(() => {});
@@ -38,7 +39,7 @@ async function autoOff() {
 
 describe('trivy-path auto-remediation', () => {
   it('creates+promotes through the shared trigger for a trivy-discovered package', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('trivy-auto-rem');
     let t = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!t) t = await prisma.tenant.create({ data: { name: 'default' } as any });
     tenantId = t.id;
@@ -75,7 +76,7 @@ describe('trivy-path auto-remediation', () => {
   }, 30000);
 
   it('trivy row whose only package identity is a TARGET FILE never spawns a doomed pkg_update', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('trivy-auto-rem');
     const cve = 'CVE-2099-TRI2' + uid().toUpperCase();
     cveIds.push(cve);
     try {
@@ -96,7 +97,7 @@ describe('trivy-path auto-remediation', () => {
   }, 30000);
 
   it('requireApproval=true parks the auto task at pending_approval and leaves the finding open', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('trivy-auto-rem');
     const cve = 'CVE-2099-TRI3' + uid().toUpperCase();
     cveIds.push(cve);
     const pkg = 'tripkg3' + uid();
