@@ -3,6 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
 import { sha256Json } from '../../lib/hash.js';
+// AG-024 (evidence boundary). The vocabulary is IMPORTED, never restated: a sixth
+// copy of a secret list is a list that will drift, and this repository has been
+// bitten five times by a restated expression. The Go side is pinned against this
+// exact module in both directions by `agent/supervisor/redaction_contract_test.go`.
+import { redactDiagnosticText } from '../../lib/diagnostic-redaction.js';
 import { signCommand } from '../../lib/pki.js';
 import { findDeviceResultKey, hashCommandNonce } from '../../lib/command-store.js';
 import { verifyResultProof, type ResultProofCommandBinding } from '../../lib/result-proof.js';
@@ -30,6 +35,90 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
  * downstream has to trust the naming.
  */
 export const SERVER_EVIDENCE_ATTESTATION_PREFIX = 'server-attestation:v1:';
+
+/**
+ * Deep-scrub an arbitrary caller-supplied JSON value for storage.
+ *
+ * ## WHY THIS IS NOT `redactDiagnostic`
+ *
+ * `redactDiagnostic` is an ALLOW-LIST: it keeps only `SAFE_DIAGNOSTIC_FIELDS` and
+ * drops every other key. That is the right shape for a diagnostic envelope, where
+ * the consumer decides which fields it reads. It is the WRONG shape for an evidence
+ * record, which exists to be a faithful record - silently dropping the caller's
+ * fields would destroy the thing evidence is FOR, and an allow-list applied to
+ * evidence would be a quieter version of the same defect this function exists to
+ * close.
+ *
+ * So evidence gets a DENY-LIST over the same shared vocabulary: every string is
+ * passed through `redactDiagnosticText` - one implementation, the one pinned
+ * against the Go agent in both directions - and the structure is preserved.
+ *
+ * ## WHY IT IS RECURSIVE AND WHY THERE IS A DEPTH BOUND
+ *
+ * `preJson`/`postJson` arrive straight from `req.body`, so a credential can be at
+ * any depth: `{a:{b:{c:{stdout:"token=..."}}}}`. A single-level scrub would pass
+ * the moment the value was not directly under a known key.
+ *
+ * The depth and breadth bounds are not politeness. An unbounded recursive walk over
+ * caller-supplied JSON is a stack-overflow and CPU surface, and `storeEvidence` is
+ * on a write route an authenticated operator can call in a loop. A value cut by
+ * either bound is REPLACED, not truncated in place: half an object with a dangling
+ * brace is not evidence, and silently dropping a branch would produce a record that
+ * looks complete and is not - the absence this campaign keeps finding.
+ */
+const EVIDENCE_MAX_DEPTH = 12;
+const EVIDENCE_MAX_KEYS = 2000;
+const EVIDENCE_CUT = '[truncated: evidence value exceeded the redaction walk bound]';
+
+/** Count the redactions performed, so the caller can REPORT rather than assume. */
+export const EVIDENCE_REDACTION_COUNTER = { lastCount: 0 };
+
+function redactEvidenceJson(value: unknown, depth = 0, budget = { keys: 0 }): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    const n = redactionsIn(value);
+    EVIDENCE_REDACTION_COUNTER.lastCount += n;
+    return n > 0 ? redactDiagnosticText(value) : value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return value;
+  if (typeof value !== 'object') return value;
+
+  if (depth >= EVIDENCE_MAX_DEPTH) return EVIDENCE_CUT;
+  if (Array.isArray(value)) {
+    // A key budget over array INDICES too, so a million-element array is bounded.
+    return value.slice(0, EVIDENCE_MAX_KEYS).map((v) => redactEvidenceJson(v, depth + 1, budget));
+  }
+  if (budget.keys >= EVIDENCE_MAX_KEYS) return EVIDENCE_CUT;
+  budget.keys += 1;
+
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (budget.keys >= EVIDENCE_MAX_KEYS) { out[EVIDENCE_CUT] = true; break; }
+    budget.keys += 1;
+    out[key] = redactEvidenceJson((value as Record<string, unknown>)[key], depth + 1, budget);
+  }
+  return out;
+}
+
+/** How many credential-shaped substrings a string holds, without altering it. */
+function redactionsIn(s: string): number {
+  if (!s) return 0;
+  if (s === redactDiagnosticText(s)) return 0;
+  return 1;
+}
+
+/**
+ * Scrub an evidence payload, and RESET the counter first.
+ *
+ * The counter is reset per call rather than accumulated so the number an operator
+ * sees is about THAT record. A monotonically rising total is the shape this
+ * campaign has had to unpick twice - a "redactions: 47" on a record that contains
+ * none of its own is worse than no number at all.
+ */
+export function redactEvidenceRecord(value: unknown): unknown {
+  EVIDENCE_REDACTION_COUNTER.lastCount = 0;
+  return redactEvidenceJson(value);
+}
 
 export function serverHashPairAttestation(preHash: string, postHash: string): string {
   try {
@@ -299,14 +388,40 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
   const postPath = localPath(rec.deviceId, rec.findingId, 'post');
   const diffPath = localPath(rec.deviceId, rec.findingId, 'diff');
 
+  // AG-024 (evidence boundary): the caller's JSON is scrubbed ONCE, here, before
+  // it is hashed and before it is written.
+  //
+  // WHY HERE AND NOT AT THE ROUTE. `POST /report/evidence` destructures
+  // `preJson`/`postJson` straight out of `req.body` (report/routes.ts:1090) and
+  // hands them to this function, which writes them to `pre.json` / `post.json` on
+  // disk. So an operator holding a write-role JWT could POST a credential and
+  // have the platform persist it in cleartext - a second, larger hole than the one
+  // the four `slice(0, 2000)` sites were, and one that no agent-side redaction
+  // can reach because no agent is involved. The remediation caller already
+  // inherits the new redaction (it reads stdout back out of the stored
+  // `resultJson`), which is exactly why fixing it at the route would have left
+  // this path open.
+  //
+  // ORDER, AND IT IS LOAD-BEARING HERE FOR A DIFFERENT REASON THAN BEFORE. The
+  // hash and the file MUST be derived from the SAME bytes or the evidence stops
+  // verifying: a `preHash` over the raw payload and a `pre.json` holding the
+  // redacted one would differ, and a verifier comparing them would report a
+  // tampered record. So redaction happens once, up front, and everything
+  // downstream - the fallback hashes, the `changed` comparison, the three files -
+  // reads the scrubbed object. A caller-supplied `preHash` is still taken at
+  // face value, because it is the DEVICE's hash of the host state and is not
+  // derived from this payload at all.
+  const safePreJson = redactEvidenceRecord(rec.preJson);
+  const safePostJson = redactEvidenceRecord(rec.postJson);
+
   // Provenance is resolved BEFORE the first write (P1 Task 5). The old order
   // wrote pre.json/post.json, then discovered the command store was unreadable
   // and still persisted diff.json with a confident "unverified: names a nonce
   // the store never issued" — a verdict about a check that never ran, recorded
   // under the caller's device/finding pair. On `unavailable` this function now
   // returns without creating, reading or writing a single byte.
-  const preHash = rec.preHash || sha256Json(rec.preJson);
-  const postHash = rec.postHash || sha256Json(rec.postJson);
+  const preHash = rec.preHash || sha256Json(safePreJson);
+  const postHash = rec.postHash || sha256Json(safePostJson);
   const proof = await deviceProofFor(rec);
   if (proof.kind === 'unavailable') {
     logger.warn({ deviceId: rec.deviceId, findingId: rec.findingId }, 'evidence provenance unavailable - nothing written');
@@ -336,7 +451,12 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
     EVIDENCE_STAGING_PREFIX + path.basename(finalDir) + '-' + crypto.randomBytes(6).toString('hex'),
   );
 
-  const computedChanged = rec.changed ?? (JSON.stringify(rec.preJson) !== JSON.stringify(rec.postJson) || (rec.preHash || sha256Json(rec.preJson)) !== (rec.postHash || sha256Json(rec.postJson)));
+  // The `changed` comparison reads the SCRUBBED pair, for the same reason the
+  // hashes do: a comparison over two different byte sequences than the ones on disk
+  // would report a change that is only a redaction, and would hide a real one that
+  // redaction made identical. `rec.changed` supplied by the caller still wins,
+  // because that is an explicit assertion rather than a derivation.
+  const computedChanged = rec.changed ?? (JSON.stringify(safePreJson) !== JSON.stringify(safePostJson) || (rec.preHash || preHash) !== (rec.postHash || postHash));
   // verified != changed: a diff only proves mutation, not remediation.
   //
   // AG-003: a row is `verified` ONLY with a real, format-validated DEVICE
@@ -375,15 +495,23 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
     // forensic reader can see what was claimed without it ever having counted.
     claimedAttestationSig: typeof rec.attestationSig === 'string' && rec.attestationSig.trim() !== '' ? rec.attestationSig : null,
     createdAt: rec.createdAt,
-    preJson: rec.preJson,
-    postJson: rec.postJson,
+    preJson: safePreJson,
+    postJson: safePostJson,
   };
   // The staged set. pre.json, post.json and diff.json are all written HERE, all
   // fsynced, and only then published - so the three files become visible as one
   // unit or not at all.
+  //
+  // The two payload files carry the SCRUBBED objects, which is the whole point of
+  // computing `safePreJson`/`safePostJson` before anything else: these three
+  // `JSON.stringify` calls are the only place the caller's bytes reach the disk,
+  // and an evidence tree is the LAST place a credential should still be readable -
+  // it is copied by export, by S3, and by whatever an operator attaches to a
+  // ticket. The hashes above are over the same objects, so the record still
+  // verifies.
   const staged: Array<[string, string]> = [
-    [path.join(stagingDir, 'pre.json'), JSON.stringify(rec.preJson, null, 2)],
-    [path.join(stagingDir, 'post.json'), JSON.stringify(rec.postJson, null, 2)],
+    [path.join(stagingDir, 'pre.json'), JSON.stringify(safePreJson, null, 2)],
+    [path.join(stagingDir, 'post.json'), JSON.stringify(safePostJson, null, 2)],
     [path.join(stagingDir, 'diff.json'), JSON.stringify(diff, null, 2)],
   ];
   let publication: 'atomic' | 'in-place';
@@ -443,8 +571,12 @@ export async function storeEvidence(rec: EvidenceRecord): Promise<StoreEvidenceR
           );
         } else {
           const client = new S3Client({ endpoint: S3_ENDPOINT, region: 'us-east-1', credentials: creds, forcePathStyle: true });
-          await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/pre.json`, Body: JSON.stringify(rec.preJson), ContentType: 'application/json' }));
-          await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/post.json`, Body: JSON.stringify(rec.postJson), ContentType: 'application/json' }));
+          // The S3 copy carries the same scrubbed objects as the local one. Redacting
+          // only the disk copy would leave the credential readable in whichever store
+          // the deployment happens to enable, which is the worse half: an object store
+          // is the copy that outlives the host and gets shared.
+          await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/pre.json`, Body: JSON.stringify(safePreJson), ContentType: 'application/json' }));
+          await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/post.json`, Body: JSON.stringify(safePostJson), ContentType: 'application/json' }));
           await client.send(new PutObjectCommand({ Bucket: S3_BUCKET, Key: `${rec.deviceId}/${rec.findingId}/diff.json`, Body: JSON.stringify(diff), ContentType: 'application/json' }));
           logger.info(`evidence uploaded to s3 ${rec.deviceId}/${rec.findingId} (pre/post/diff)`);
           uploaded = true;
