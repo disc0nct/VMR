@@ -31,7 +31,7 @@
  * real one; only `fetch` is stubbed, with real `Response` objects.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHookHost, findNode, installDomStub, nodeText, provesTextAbsent, treeHasText, walk } from "../../lib/hook-host";
+import { createHookHost, findNode, installDomStub, nodeText, provesControlAbsent, treeHasText, walk } from "../../lib/hook-host";
 import { Alert } from "@heroui/react";
 
 vi.mock("next/navigation", () => ({
@@ -187,19 +187,33 @@ function control(host: any, label: string): any {
   return el;
 }
 
-/** Optional form: null when absent, so an absence claim can be made explicitly. */
-function maybeControl(host: any, label: string): any {
-  const found = findNode(host.tree(), (e) => typeof e.props.onClick === "function" && nodeText(e).includes(label));
+/**
+ * Optional form: null when absent, so an absence claim can be made explicitly.
+ *
+ * `control` is the ONE reader, and it is the reader `provesControlAbsent` is
+ * given, so the gate is over the same read that made the claim. `positiveLabel`
+ * is a control this page is known to render for EVERY role: it is the proof
+ * that this search can produce presence on this tree, without which "the export
+ * control is gone" is satisfied by a page that rendered no controls at all.
+ */
+const POSITIVE_CONTROL_LABEL = "Generate compliance PDF";
+
+function maybeControl(host: any, label: string, positiveLabel: string = POSITIVE_CONTROL_LABEL): any {
+  const search = (l: string) =>
+    findNode(host.tree(), (e) => typeof e.props.onClick === "function" && nodeText(e).includes(l));
+  const found = search(label);
   if (found) return found;
   // A `null` from here is an ABSENCE claim, and absence is only evidence if the
   // same read can also produce presence. `nodeText` answers "" for every
   // component element the page never rendered, so on a page that stopped
-  // painting readable text this search returns null for everything - and
-  // "the export control is gone" would be satisfied by a page that rendered
-  // nothing at all. `provesTextAbsent` refuses that case instead (FE-041); the
-  // role tests below already establish a readable positive control, so this
-  // gate is the backstop for the ones that do not.
-  provesTextAbsent(host.tree(), label);
+  // painting readable text this search returns null for everything.
+  // `provesTextAbsent` is the WRONG guard for this claim and the difference is
+  // not cosmetic: the page replaces the Export CSV button with a refusal
+  // sentence that NAMES the action, so "Export CSV" is readable on the page
+  // exactly when the control is gone, and a string-shaped gate short-circuits
+  // on the label it was asked about. It returns a boolean this used to discard,
+  // which made `false` and `true` indistinguishable - both yielded `null`.
+  provesControlAbsent(host.tree(), search, label, positiveLabel);
   return null;
 }
 
@@ -305,8 +319,32 @@ describe("the findings CSV export — the gate matches the route's requireRole",
     expect(treeHasText(host.tree(), /Requires the Analyst role/i), `${role} was not told the minimum is an Analyst`).toBe(true);
   });
 
-  it("states the requirement from the canonical table, not a second copy of it", async () => {
-    // The drift this closes: `EXPORT_ROLES` in lib/report-exports and
+  it("refuses to report the export as absent when the search itself proves nothing", async () => {
+    // THE MISSING PROOF, and the reason this gate is not decorative. Every
+    // other test in this file asks a question the page can answer: the PDF
+    // control is present, so the search is known to work, so "the CSV control
+    // is gone" is a fact. Delete the `provesControlAbsent` call and the whole
+    // file still passes - measured - because no test in it ever reached a state
+    // where the gate could refuse.
+    //
+    // So drive the CALLER into that state: the same absence claim, with a
+    // positive control the page does not render. `null` here would mean "the
+    // search returned nothing for every label, including the one it was told
+    // this page ships" - a page with no controls, which is not what the test
+    // meant to say.
+    const host = await mountAs("Viewer");
+
+    // ---- POSITIVE CONTROL. The control the search is pointed at really is on
+    // the page, so the refusal below is about the search going blind and not
+    // about a control that was never there.
+    expect(control(host, POSITIVE_CONTROL_LABEL), "the positive control must be on the page for this test to mean anything").toBeTruthy();
+    expect(maybeControl(host, "Export CSV"), "the control under test is genuinely absent for a Viewer").toBeNull();
+    // ...and now the same claim, with that control renamed to one the page does
+    // not ship. The absence is still true; the PROOF of it is gone.
+    expect(() => maybeControl(host, "Export CSV", "A control this page never rendered"), "a search that finds nothing proved no absence").toThrow();
+  });
+
+  it("states the requirement from the canonical table, not a second copy of it", async () => {    // The drift this closes: `EXPORT_ROLES` in lib/report-exports and
     // `PERM_MAP.export_reports` in components/rbac both answered "who may
     // export". This asserts the console and the table cannot disagree — if the
     // minimum role in PERM_MAP changes, the copy on screen changes with it.

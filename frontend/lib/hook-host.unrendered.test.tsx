@@ -20,19 +20,33 @@ import {
   allText,
   createHookHost,
   findNode,
+  hasText,
   nodeText,
+  provesControlAbsent,
   provesTextAbsent,
   renderedText,
+  treeHasText,
   unrenderedSubtreeReason,
 } from "./hook-host";
 
 /**
- * A DELEGATING component, written out rather than borrowed: it renders `label`,
- * and the host never invokes it, so its element's `props.children` is undefined
- * and `nodeText` over it is `""`.
+ * A DELEGATING component, written out rather than borrowed: it renders what it
+ * was given, and the host never invokes it, so its element's `props.children`
+ * is undefined and `nodeText` over it is `""`.
+ *
+ * `children` FIRST, and that order is load-bearing rather than incidental. The
+ * fixture used to be `props.label ?? props.children`, which makes the component
+ * DISCARD its children whenever a label is present - so the test that blesses
+ * "a component given children as text reads that text" was shipping a
+ * component that paints `label` and a test asserting it paints the children.
+ * The fixture was a counter-example to the rationale it was written to
+ * support, and no assertion could see it: `nodeText` reads `props.children`
+ * without consulting the component body at all, so replacing this body with
+ * `return null` leaves that test passing. What the test claims is about the
+ * reader, so the fixture has to agree with the reader about the browser.
  */
 function Delegating(props: { label?: string; children?: ReactNode }) {
-  return <span>{props.label ?? props.children}</span>;
+  return <span>{props.children ?? props.label}</span>;
 }
 
 /** The same component behind `memo`, so its element type is an OBJECT. */
@@ -110,6 +124,33 @@ describe("renderedText refuses a '' it cannot prove", () => {
       // exactly the string `nodeText` would, untrimmed, or it is a second lie.
       expect(nodeText(el!).trim(), `"${cls}" is genuinely empty`).toBe("");
       // And the refusal stays out of it.
+      expect(unrenderedSubtreeReason(el!), `"${cls}" is provably empty, so there is nothing to refuse`).toBeNull();
+      expect(renderedText(el!), `"${cls}" must answer without refusing`).toBe(nodeText(el!));
+    }
+  });
+
+  it("does NOT throw for a HOST element carrying only a function prop", () => {
+    // M7 — the negative control the shipped suite stopped one property short of.
+    // Every shape above is PROP-FREE, so nothing in it carries a function, and
+    // `skippedComponents` names a function it finds through `Object.keys(props)`.
+    // A handler is not a render prop: the browser paints nothing for it either.
+    function Page() {
+      return (
+        <div className="page">
+          <span className="host-handler" onClick={() => {}} />
+          <div className="host-descendant-handler">
+            <b className="inner" onMouseEnter={() => {}} />
+          </div>
+        </div>
+      );
+    }
+    const host = createHookHost(Page, {});
+    host.render();
+
+    for (const cls of ["host-handler", "host-descendant-handler"]) {
+      const el = findNode(host.tree(), (e) => e.props.className === cls);
+      expect(el, `the "${cls}" element must be rendered`).toBeTruthy();
+      expect(nodeText(el!).trim(), `"${cls}" is genuinely empty`).toBe("");
       expect(unrenderedSubtreeReason(el!), `"${cls}" is provably empty, so there is nothing to refuse`).toBeNull();
       expect(renderedText(el!), `"${cls}" must answer without refusing`).toBe(nodeText(el!));
     }
@@ -204,6 +245,11 @@ describe("renderedText refuses a '' it cannot prove", () => {
     // passed as children really is what that subtree holds, and reading it is
     // the whole point of the host. Refusing here would be over-strict and would
     // push authors onto the less informative prop assertions.
+    //
+    // The `label` on the next line is a LABEL THE COMPONENT IGNORES, and that
+    // is the point of the fixture: the element carries a prop the browser never
+    // paints as text AND the children the browser does paint, so the two
+    // candidate answers are different strings and the assertion picks one.
     function Page() {
       return (
         <div className="page">
@@ -215,6 +261,9 @@ describe("renderedText refuses a '' it cannot prove", () => {
     host.render();
     const el = findNode(host.tree(), (e) => e.type === Delegating);
     expect(el, "the delegating element must be in the page's own output").toBeTruthy();
+    // The competing answer is really on the element, so the assertion below is
+    // choosing between two strings rather than matching the only one present.
+    expect((el as { props: { label?: string } }).props.label).toBe("IGNORED-LABEL");
     expect(nodeText(el!)).toBe("VISIBLE-CHILD-TEXT");
     expect(unrenderedSubtreeReason(el!), "a non-empty read is proven text and is never refused").toBeNull();
     expect(renderedText(el!)).toBe("VISIBLE-CHILD-TEXT");
@@ -348,5 +397,113 @@ describe("provesTextAbsent refuses an absence it cannot support", () => {
     // Absence: a different string is not there, and the tree's readability is
     // what makes that a fact rather than a shrug.
     expect(provesTextAbsent(host.tree(), "NEVER-ON-SCREEN")).toBe(true);
+  });
+
+  it("answers the same way every time for a /g regex, which .test() would advance", () => {
+    // A caller-supplied global RegExp carries `lastIndex` between calls and
+    // `.test()` advances it, so the SAME object answered `false, true, false`
+    // for a tree that never changed. A boolean claim that alternates is worse
+    // than one that is always wrong, because each answer looks like a
+    // measurement rather than a leak of the previous one.
+    function Page() {
+      return (
+        <div className="page">
+          <span className="readable">HISTOGRAM</span>
+        </div>
+      );
+    }
+    const host = createHookHost(Page, {});
+    host.render();
+    const span = findNode(host.tree(), (e) => e.props.className === "readable");
+    expect(span, "the readable span must be rendered").toBeTruthy();
+
+    const global = /HIST/g;
+    // One object, three questions, about one unchanging tree.
+    expect(provesTextAbsent(host.tree(), global), "the string IS present").toBe(false);
+    expect(provesTextAbsent(host.tree(), global), "the second call must not answer differently").toBe(false);
+    expect(provesTextAbsent(host.tree(), global), "the third call must not answer differently").toBe(false);
+    expect(hasText(host.tree(), global), "hasText must not alternate either").toBe(true);
+    expect(treeHasText(host.tree(), global), "treeHasText must not alternate either").toBe(true);
+
+    // POSITIVE CONTROL, and the direction that matters: the guard must still
+    // REFUSE a real absence claim on a tree it cannot read, i.e. dropping the
+    // flag must not have been replaced by a "return true and stop asking".
+    const blank = createHookHost(DelegatedPage, {});
+    blank.render();
+    expect(() => provesTextAbsent(blank.tree(), "PAINTED-BY-THE-COMPONENT")).toThrow(UnrenderedSubtree);
+  });
+});
+
+describe("provesControlAbsent refuses an absence it cannot support", () => {
+  /** The reader a control search uses: a handler, and the label as children. */
+  const byClickableLabel = (host: { tree(): unknown }, label: string) =>
+    findNode(host.tree(), (e) => typeof e.props.onClick === "function" && nodeText(e).includes(label));
+
+  it("refuses when the tree paints no text this host can see", () => {
+    const host = createHookHost(DelegatedPage, {});
+    host.render();
+
+    // ---- POSITIVE CONTROL. The text really is on the page — in a prop the
+    // narrow reader cannot see — so this refusal is about the unreadable tree
+    // and not about an empty fixture.
+    const el = findNode(host.tree(), (e) => e.type === Delegating);
+    expect(el, "the delegating element must be in the page's own output").toBeTruthy();
+    expect((el as { props: { label?: string } }).props.label).toBe("PAINTED-BY-THE-COMPONENT");
+    expect(nodeText(host.tree()).trim(), "nothing in this tree is readable as text").toBe("");
+
+    expect(() => provesControlAbsent(host.tree(), (l) => byClickableLabel(host, l), "A CONTROL", "A CONTROL")).toThrow(UnrenderedSubtree);
+    expect(() => provesControlAbsent(host.tree(), (l) => byClickableLabel(host, l), "A CONTROL", "A CONTROL")).toThrow(/positive/);
+  });
+
+  it("refuses when the caller's own search finds nothing, even on a readable tree", () => {
+    // The half that a string-shaped guard cannot do. The tree PAINTS, so a
+    // `paintsText` check alone passes — and "I found nothing" is then the only
+    // evidence, which is exactly what it is: a search that returns null for
+    // every label has proved no absence at all. This is the case the reports
+    // page's own control search hits whenever the page stops rendering
+    // controls, and it is why the guard takes the caller's reader.
+    function Page() {
+      return (
+        <div className="page">
+          <span className="readable">PLAIN TEXT, NO CONTROLS</span>
+        </div>
+      );
+    }
+    const host = createHookHost(Page, {});
+    host.render();
+
+    // POSITIVE CONTROL: the tree is readable, so this is not the paints-nothing
+    // refusal wearing a different message.
+    const span = findNode(host.tree(), (e) => e.props.className === "readable");
+    expect(span, "the readable span must be rendered").toBeTruthy();
+    expect(nodeText(span!)).toBe("PLAIN TEXT, NO CONTROLS");
+    expect(hasText(host.tree(), "PLAIN TEXT"), "the tree must paint text").toBe(true);
+
+    expect(() => provesControlAbsent(host.tree(), (l) => byClickableLabel(host, l), "Export CSV", "Generate compliance PDF"))
+      .toThrow(/proved nothing/);
+  });
+
+  it("answers for a tree where the caller's search CAN produce presence, in both directions", () => {
+    // The control the two refusals above are measured against. With a real
+    // clickable control on the page, the same call is silent — so the refusals
+    // are about a search going blind, not about the guard refusing everything.
+    function Page() {
+      return (
+        <div className="page">
+          <span className="readable">PLAIN TEXT</span>
+          <button className="control" onClick={() => {}}>Export CSV</button>
+        </div>
+      );
+    }
+    const host = createHookHost(Page, {});
+    host.render();
+
+    // POSITIVE CONTROL: the search finds the control it is pointed at.
+    const btn = byClickableLabel(host, "Export CSV");
+    expect(btn, "the clickable control must be in the page's own output").toBeTruthy();
+    expect(nodeText(btn!)).toBe("Export CSV");
+
+    // Same guard, same tree, positive control present: it does not throw.
+    expect(() => provesControlAbsent(host.tree(), (l) => byClickableLabel(host, l), "A CONTROL THAT IS NOT HERE", "Export CSV")).not.toThrow();
   });
 });
