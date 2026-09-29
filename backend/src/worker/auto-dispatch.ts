@@ -431,6 +431,14 @@ export interface SweepOutcome {
   pages?: number;
   /** Passes started in this process. A pass is one full ordered walk. */
   passes?: number;
+  /**
+   * Findings this tick DEFERRED because another owner's `auto_remediate` claim
+   * was live (WK-008). Reported, never silently dropped, and it is NOT a
+   * `queued`: a deferral means this sweep created no task and the holder may
+   * still roll back. A sweep that counted only `queued` would report a
+   * contended fleet as a fleet with nothing to do.
+   */
+  claimContended?: number;
 }
 
 // Starvation rotation (QA HIGH-4): permanently pre-skipped rows (action not
@@ -466,7 +474,13 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
   const out: SweepOutcome = { evaluated: 0, queued: 0, rejectedDurable: 0, processedIds: [], blocked: 0, repeats: 0, deferred: 0, pages: 0, passes: 0 };
   if (shuttingDown) return out;
   if (!(await isDbAvailable())) return out;
-  const { maybeAutoRemediate } = await import('../modules/inventory/routes.js');
+  const { maybeAutoRemediate, autoRemediateClaimStats } = await import('../modules/inventory/routes.js');
+  // WK-008: contention is counted where it happens and read back as a DELTA
+  // here, so a number on this outcome is this tick's deferrals and not the
+  // process's lifetime total. Without it a contended tick is indistinguishable
+  // from a tick that had nothing to do - the same absence the offset-rotation
+  // bug lived behind.
+  const contendedAtEntry = autoRemediateClaimStats().contended;
   const { isAutoRemediationEnabled } = await import('../modules/settings/routes.js');
   if (!(await isAutoRemediationEnabled())) return out;
   // R6-4: per-tenant auto_remediate policies (override mode). SQL prefilter
@@ -624,10 +638,13 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
     } catch { blocked(); /* per-finding failures are covered by the trigger's own audit */ }
   }
   // One line per tick, and the numbers that were previously invisible: what the
-  // walk READ, what it queued, and what it could not deliver this pass. A
-  // backlog whose `deferred` climbs is a fleet whose churn outruns one pass, and
-  // before this the only evidence of that was a silently missing remediation.
-  console.log(`[auto-dispatch] backlog-sweep read=${out.evaluated} queued=${out.queued} blocked=${out.blocked} repeats=${out.repeats} deferred=${out.deferred} pass=${out.passes}`);
+  // walk READ, what it queued, what it could not deliver this pass, and what it
+  // DEFERRED onto somebody else's live claim. A backlog whose `deferred` climbs
+  // is a fleet whose churn outruns one pass, and before this the only evidence
+  // of that was a silently missing remediation. A `contended` that climbs is two
+  // processes racing for the same finding, which is a different fact again.
+  out.claimContended = autoRemediateClaimStats().contended - contendedAtEntry;
+  console.log(`[auto-dispatch] backlog-sweep read=${out.evaluated} queued=${out.queued} blocked=${out.blocked} repeats=${out.repeats} deferred=${out.deferred} contended=${out.claimContended} pass=${out.passes}`);
   return out;
 }
 
