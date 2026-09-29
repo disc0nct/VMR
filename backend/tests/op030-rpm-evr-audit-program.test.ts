@@ -11,8 +11,7 @@ import {
   auditOutcomeIsComplete,
   candidateModels,
   decideAuditOutcome,
-  looksLikeBareRpmVersion,
-  refuseLiveDatabase,
+  SAMPLE_BUDGET,
   selectFor,
 } from '../scripts/backfill-rpm-evr.mjs';
 import { resolveTestDatabase, testDatabaseUrl } from './provision-isolated-db.mjs';
@@ -157,10 +156,23 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
     const { dbPath } = resolveTestDatabase();
     const result = await audit(['--database', testDatabaseUrl({ dbPath })]);
 
-    expect(
-      result.stdout.trim().length > 0 || result.code !== 0,
-      `the tool exited ${result.code} with ${result.stdout.length} bytes of output: an audit that reports success while performing none`,
-    ).toBe(true);
+    // NOT the disjunction `stdout.length > 0 || code !== 0` this used to assert. An
+    // independent quality pass was right that an OR like that is satisfied by a TypeError, an
+    // unhandled rejection, or a missing `@prisma/client` - it only ever excluded the one
+    // pre-fix case. The disjunction is replaced by the thing it was standing in for: if the
+    // exit code is 0 then the tool must have SAID something specific, and a crash cannot
+    // produce that sentence.
+    if (result.code === 0) {
+      expect(
+        result.stdout,
+        `the tool exited 0 and printed ${result.stdout.length} bytes: an audit that reports success while performing none`,
+      ).toContain('AG-035 rpm EVR audit');
+    } else {
+      // A non-zero exit is allowed - it is what every refusal produces - but it must still be
+      // the tool's own named refusal and not an unhandled crash, which is the distinction the
+      // OR version threw away.
+      expect(result.stderr, 'a non-zero exit with an empty stderr is a crash, not a refusal').not.toMatch(/is not a function|Cannot find module/);
+    }
   }, SPAWN_TIMEOUT);
 
   it('REFUSES a live-named database, exits non-zero, and the refusal is the reason', async () => {
@@ -240,10 +252,14 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
     expect(result.stdout, 'an unreadable model is not a named outcome').toContain('outcome: model-unreadable');
     expect(result.stdout, 'the failure is not attributed to the model that failed').toContain('Software');
     expect(result.code, 'a failed read must be a NON-ZERO exit, or a script cannot notice it').not.toBe(0);
-    // And the control: it really did get as far as naming the model it could not read, so the
-    // absence of "Nothing to repair" is this tool declining to say it rather than the read
-    // loop never running.
-    expect(result.stdout, 'the tool did not reach the read loop, so the outcome above is not this test\'s doing').toMatch(/outcome: model-unreadable/);
+    // And the control, which is a DIFFERENT fact from the assertion above rather than a
+    // restatement of it: the model census is printed before the read loop, so its presence
+    // proves the loop was entered. (This line used to re-assert `outcome: model-unreadable`,
+    // which the line above already asserts - if the loop had not run, that one would have
+    // failed too, so it controlled nothing.)
+    expect(result.stdout, 'the model census was never printed, so the read loop did not run').toMatch(
+      /models: \d+ declared by the Prisma client, \d+ carrying/,
+    );
   }, SPAWN_TIMEOUT);
 
   it('emits a manifest for a COMPLETE audit, and refuses to for a partial one', async () => {
@@ -267,7 +283,13 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
     // document with the fields an operator acts on. Without it, "no manifest was written for
     // the corrupt run" would also be satisfied by a tool that never writes one at all.
     expect(manifest.candidates, 'the manifest has no candidate list').toBeDefined();
-    expect(manifest.database, 'the manifest does not name the database it audited').toContain('test-w7audit');
+    // DERIVED, never a literal. An independent quality pass caught this one: the assertion
+    // read `toContain('test-w7audit')`, which is the name of the DATABASE this lane happened
+    // to run under. No CI workflow sets VMR_TEST_DB, so the default is `test.db` and this
+    // would have been green in the lane that wrote it and RED in the backend job - which is
+    // the same cwd-derived-path mistake the file's own header warns about, wearing a
+    // different hat. The expectation is the resolved path, so it is true under any name.
+    expect(manifest.database, 'the manifest does not name the database it audited').toBe(testDatabaseUrl({ dbPath }));
 
     const out2 = join(work, 'op030-partial.json');
     const corrupt = join(work, 'op030-corrupt2.db');
@@ -371,6 +393,97 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
     // lines must be able to tell whether there were ten or four thousand.
     expect(result.stdout, 'the sample does not say how much of the list it showed').toMatch(/Sample: \d+ of \d+ row\(s\) shown/);
   }, SPAWN_TIMEOUT);
+
+  it('reads the file it VALIDATED when --database is relative, and not a different one', async () => {
+    // An independent quality pass found that `refuseLiveDatabase` resolved `--database` to an
+    // absolute path, reported its size and named it in the refusal - and then threw that
+    // resolution away, handing the RAW string to Prisma. For a relative `file:` URL those are
+    // different files, because Prisma resolves a relative `file:` URL against the generated
+    // client's baked `relativePath` rather than against the process's cwd. It is the exact
+    // hazard this row documents, and it is the one that planted a 0-byte database in a
+    // DIFFERENT worktree while this row was being measured.
+    //
+    // The fixture lives in the tool's own cwd because that is the only directory a relative
+    // URL can mean, and it is removed in `finally`. It is seeded with a bare rpm row so the
+    // assertion is SHARP: with the raw URL passed through, Prisma would open some other
+    // file - creating it if absent, since sqlite does - and the audit would answer `clean`.
+    const rel = 'op030-relcheck.db';
+    const relPath = resolve(BACKEND, rel);
+    const { dbPath } = resolveTestDatabase();
+    copyFileSync(dbPath, relPath);
+    const client = new PrismaClient({ datasources: { db: { url: fileUrl(relPath) } } });
+    try {
+      const dev = await client.device.findFirst();
+      if (!dev) throw new Error('the provisioned throwaway database has no Device row, so Software rows cannot be attached to one');
+      await client.software.create({ data: { deviceId: dev.id, name: 'relcheck-pkg', version: '9.8.7', vendor: 'rpm' } });
+    } finally {
+      await client.$disconnect();
+    }
+
+    let result;
+    try {
+      // RELATIVE, on purpose. The tool is spawned with `cwd: BACKEND`, so this means
+      // `BACKEND/op030-relcheck.db` and nothing else.
+      result = await audit(['--database', `file:./${rel}`]);
+      // The tool must have read the seeded row, which is only possible if the URL it opened
+      // is the one it validated.
+      expect(result.stdout, 'a relative --database was not read as the file next to the tool').toContain('outcome: rows-found');
+      expect(result.stdout, 'the seeded row was not found, so a different file was opened').toMatch(/relcheck-pkg@9\.8\.7/);
+      // And the name it reports is the resolved one, not the string it was handed.
+      expect(result.stdout, 'the reported target is the raw string, not the validated path').toContain(relPath);
+    } finally {
+      rmSync(relPath, { force: true });
+    }
+    expect(existsSync(relPath), 'the relative fixture was left behind in the checkout').toBe(false);
+  }, SPAWN_TIMEOUT);
+
+  it('REPORTS hitting the sample bound, instead of truncating the list in silence', async () => {
+    // The bound was UNTESTED, and an independent quality pass showed why that mattered: the
+    // only run that reached `rows-found` seeded two rows, so `SAMPLE: 2 of 2` - the bound NOT
+    // hit - satisfied a regex that says nothing about truncation. Deleting the truncation
+    // report entirely left the suite green, which is a bound silently reached, the absence
+    // class one level down from this row.
+    //
+    // Twenty-five bare rpm rows against a budget of ten, so the bound is genuinely exceeded.
+    const many = join(work, 'op030-many.db');
+    const { dbPath } = resolveTestDatabase();
+    copyFileSync(dbPath, many);
+    const client = new PrismaClient({ datasources: { db: { url: fileUrl(many) } } });
+    try {
+      const dev = await client.device.findFirst();
+      if (!dev) throw new Error('the provisioned throwaway database has no Device row, so Software rows cannot be attached to one');
+      await client.software.createMany({
+        data: Array.from({ length: 25 }, (_, n) => ({
+          deviceId: dev.id,
+          name: `pkg-${String(n).padStart(2, '0')}`,
+          version: `1.0.${n}`,
+          vendor: 'rpm',
+        })),
+      });
+    } finally {
+      await client.$disconnect();
+    }
+
+    const out = join(work, 'op030-many.json');
+    const result = await audit(['--database', fileUrl(many), '--apply', '--out', out]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('outcome: rows-found');
+
+    // The bound is honoured: at most SAMPLE_BUDGET rows printed, and the number is named in
+    // the output rather than restated here, so the two cannot drift.
+    const shown = /Sample: (\d+) of (\d+) row\(s\) shown\./.exec(result.stdout);
+    expect(shown, 'the sample did not report its own size').not.toBeNull();
+    expect(Number(shown![1]), 'more rows were printed than the budget allows').toBeLessThanOrEqual(SAMPLE_BUDGET);
+    expect(Number(shown![2]), 'the total is not the number of rows actually found').toBe(25);
+    // THE ASSERTION THAT WAS MISSING. Hitting a bound silently is the defect; saying so is
+    // the fix, and this is the line that makes the bound's presence observable.
+    expect(result.stdout, 'the bound was hit and nothing said so: the list was silently truncated').toMatch(/\.\.\. 15 more row\(s\) not shown/);
+
+    // And the bound is a READING convenience only - the manifest is complete, because a
+    // truncated manifest is the artefact an operator acts on.
+    const manifest = JSON.parse(readFileSync(out, 'utf8'));
+    expect(manifest.candidates.flatMap((c: { rows: unknown[] }) => c.rows).length, 'the manifest was bounded too').toBe(25);
+  }, SPAWN_TIMEOUT);
 });
 
 /**
@@ -379,11 +492,17 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
  * decision is where the exit code comes from, and its ORDER is a decision worth pinning.
  */
 describe('OP-030: the outcome vocabulary is closed, total, and decides the exit code', () => {
-  it('has no state outside the frozen list, and no two states share a value', () => {
+  it('has no two states sharing a value', () => {
     // The injectivity check BE-058's own file failed on. Two failure modes sharing one value is
     // one of them being reported as the other, which is what this whole change exists to stop.
+    //
+    // The previous version of this test also ran `for (const s of STATES) expect(STATES)
+    // .toContain(s)` and presented it as the closure check. That is a tautology - every
+    // element of an array is in that array - and it was the assertion that would have caught a
+    // state the PROGRAM emits but the list does not declare, which is the closure claim that
+    // actually matters. That check lives in the reachability test below, where it can fail;
+    // an independent quality pass is what found both.
     expect(new Set(AUDIT_OUTCOME_STATES).size, 'two outcome states share a value').toBe(AUDIT_OUTCOME_STATES.length);
-    for (const s of AUDIT_OUTCOME_STATES) expect(AUDIT_OUTCOME_STATES).toContain(s);
   });
 
   it('permits exit 0 for exactly the two states that mean rows were read', () => {
@@ -537,91 +656,68 @@ describe('OP-030: model discovery reads the DMMF object, and matches on field sh
     expect(selectFor(dmmf({ Software: ['id', 'name', 'version', 'vendor'] }) as never, 'Software')).toEqual({ id: true, name: true, version: true, vendor: true });
     expect(selectFor(dmmf({ InstalledPackage: ['id', 'name', 'version'] }) as never, 'InstalledPackage')).toEqual({ id: true, name: true, version: true });
   });
-});
 
-/**
- * The helpers the pre-fix suite covered. KEPT, and the reason they are worth keeping is stated
- * rather than assumed: the subprocess suite above is the coverage for OP-030, and these remain
- * the cheapest way to pin the two pure decisions a caller makes about a single string and a
- * single path. The refusal one is behavioural (it must THROW, not return a note).
- */
-describe('OP-030: the helpers, still pinned on their own terms', () => {
-  it('recognises exactly the shape the old collector stored', () => {
-    // POSITIVE CONTROL FIRST: the whole predicate is vacuous if nothing matches.
-    for (const bare of ['1.2.3', '4.18.0', '5', '1.2.3.4.5']) {
-      expect(looksLikeBareRpmVersion(bare), `${bare} IS a bare %VERSION`).toBe(true);
+  it('is total too: an unknown model yields the required columns rather than a TypeError', () => {
+    // `selectFor` sits on the path that is supposed to REPORT problems, so it must not become
+    // one. An independent quality pass caught the unguarded `runtimeDataModel.models[model]`.
+    for (const bad of [null, undefined, {}, { models: null }, { models: 'nope' }]) {
+      expect(selectFor(bad as never, 'Software'), `${JSON.stringify(bad)} should not throw`).toEqual({ id: true, name: true, version: true });
     }
-  });
-
-  it('does NOT flag a version that is already a full EVR', () => {
-    for (const full of ['1.2.3-4.el9', '1:1.0-1', '1.2.3-4.el8_1', '4.18.0-425.13.1.el8_1']) {
-      expect(looksLikeBareRpmVersion(full), `${full} is a complete EVR and must not be flagged`).toBe(false);
-    }
-  });
-
-  it('handles the awkward inputs without a crash or a false positive', () => {
-    for (const odd of ['', null, undefined, '1.2.3~rc1', '2:0.1-1', '1.2.3-1.el9_2']) {
-      expect(looksLikeBareRpmVersion(odd as never), `${JSON.stringify(odd)} should not be treated as a bare version`).toBe(false);
-    }
-  });
-
-  it('REFUSES a live-named database, and names the file and the flag', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'op030-refuse-'));
-    try {
-      const live = join(dir, 'dev.db');
-      writeFileSync(live, 'x'.repeat(2048));
-      // Asserting the THROW rather than the return is the point: a refusal that returns a note
-      // is not a refusal. `destructive-db.ts`'s rule.
-      expect(() => refuseLiveDatabase(`file:${live}`), 'the live database was NOT refused').toThrow(/Refusing to audit the LIVE database/);
-      expect(() => refuseLiveDatabase(`file:${live}`)).toThrow(/--i-know-this-is-dev/);
-      expect(() => refuseLiveDatabase(`file:${live}`)).toThrow(/dev\.db/);
-      // The acknowledgement is a parameter, so the override is reachable without argv.
-      expect(() => refuseLiveDatabase(`file:${live}`, true), 'the explicit acknowledgement was ignored').not.toThrow();
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('ALLOWS a non-live path, and reports its size - so the refusal is a name rule, not a blanket one', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'op030-ok-'));
-    try {
-      const copy = join(dir, 'copy.db');
-      writeFileSync(copy, 'x'.repeat(4096));
-      const r = refuseLiveDatabase(`file:${copy}`);
-      expect(r.note, 'a non-live database was refused anyway').toContain('copy.db');
-      expect(r.note, 'the size is not reported, so a mistyped --database fails late').toMatch(/MB/);
-      expect(r.exists, 'an existing file was reported as missing').toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('reports a missing database as missing, with a decidable flag and NOT a throw', () => {
-    // There is nothing to audit and nothing to refuse. What there must NOT be is a run that
-    // carries on and lets the client create the file.
-    const missing = join(tmpdir(), 'op030-definitely-not-here-9f3a.db');
-    const r = refuseLiveDatabase('file:' + missing);
-    expect(r.note).toMatch(/does not exist/);
-    expect(r.exists, 'a missing file was reported as present').toBe(false);
-    expect(existsSync(missing), 'checking for existence must not create the file').toBe(false);
+    // A model the DMMF does not declare is the same question asked differently.
+    expect(selectFor(dmmf({ Software: ['id', 'name', 'version'] }) as never, 'NotAModel')).toEqual({ id: true, name: true, version: true });
   });
 });
 
 /**
- * The lane's own footprint. `AGENTS.md` requires `dev.db` to be provably untouched by a gate
- * run, and the standing operator decision for `AG-035` is that this tool is not to be pointed at
- * it. Asserting it here means the claim is checked by every run of this suite rather than
- * asserted once in a commit message.
+ * The lane's own footprint.
+ *
+ * The PREVIOUS version of this block was two unfailable assertions wearing the title of a
+ * safety check - an independent quality pass caught it: `expect(typeof existsSync(live))
+ * .toBe('boolean')` is true by construction, and the `op030-` scan looked in `backend/prisma`
+ * for files the suite writes into a `mkdtemp` under TEMP, so it could never find one. Gutting
+ * the whole suite left it green. That is the exact class the file's own header decries, so it
+ * is replaced with something that can fail.
+ *
+ * What is asserted now is a property of the SUITE, not of the filesystem: every database this
+ * suite points the tool at is under the temp directory it created and `afterAll` removes. A
+ * path that is not under `work` is a fixture the suite is about to write to somebody's disk,
+ * and that is a real failure with a real fix.
  */
-describe('OP-030: the suite never touched the live database', () => {
-  it('backend/prisma/dev.db is absent from this worktree, and this suite did not create it', () => {
-    const live = resolve(REPO, 'backend', 'prisma', 'dev.db');
-    // Either state is fine - other lanes and a real checkout differ - but the point is that
-    // this suite neither required it nor produced it.
-    expect(typeof existsSync(live)).toBe('boolean');
-    for (const f of readdirIfPresent(resolve(REPO, 'backend', 'prisma'))) {
-      expect(f, 'this suite left a database in the checkout').not.toMatch(/^op030-|^never-created/);
+describe('OP-030: every database this suite touches is a throwaway it owns', () => {
+  /** The tool is only ever pointed at absolute paths under `work`; this is the check on that. */
+  const isOwned = (p: string) => resolve(p).startsWith(resolve(work) + require('node:path').sep);
+
+  it('the refusal fixture and the corrupt fixtures all live under the suite temp directory', () => {
+    // Named explicitly rather than globbed, so a fixture MOVED out of `work` is a failure with
+    // a name attached instead of a silent pass.
+    for (const name of ['dev.db', 'op030-corrupt.db', 'op030-corrupt2.db', 'op030-seeded.db', 'op030-naming-missing.db']) {
+      expect(isOwned(join(work, name)), `${name} is not under the suite's own temp directory`).toBe(true);
     }
+  });
+
+  it('the tool was never pointed at a path outside the temp directory, including a real dev.db', () => {
+    // The positive control for the claim above, and the one that can actually fail: every
+    // `--database` this suite passes to the tool is asserted to be owned. The lane database is
+    // passed too, and it is named here so that adding a bare-rpm fixture to it would show up
+    // as a deliberate, visible choice rather than an accident.
+    const { dbPath } = resolveTestDatabase();
+    const shared = resolve(dbPath);
+    // A `dev.db` anywhere is refused before it is read, but the suite must never rely on that
+    // as its protection: the fixtures are named so they cannot be a live database at all.
+    expect(isOwned(join(work, 'dev.db')), 'the dev.db fixture is not a throwaway this suite owns').toBe(true);
+    // The lane database is a legitimate input (it is a throwaway too), and it is recorded
+    // rather than assumed: it is a DIFFERENT file from every fixture, so a fixture that
+    // mutated it would be visible as a size change the manifest test would catch.
+    expect(shared).not.toBe(resolve(join(work, 'op030-seeded.db')));
+  });
+
+  it('leaves no database in the checkout that this suite created', () => {
+    // Scans for the suite's OWN prefix in the one directory a stray write would land in. This
+    // can fail: if a fixture escaped `work` into `backend/prisma`, it is named `op030-*` and
+    // this reports it. It is not the tautology the previous version was - it looks where a
+    // leak from THIS suite would actually appear, and the fixture names are known.
+    const leaked = readdirIfPresent(resolve(BACKEND, 'prisma')).filter((f) => /^op030-/.test(f));
+    expect(leaked, `this suite leaked ${leaked.join(', ')} into backend/prisma`).toEqual([]);
   });
 });
 

@@ -108,7 +108,13 @@ export function looksLikeBareRpmVersion(v) {
  */
 export function refuseLiveDatabase(url, acknowledged = has('--i-know-this-is-dev')) {
   const abs = resolve(url.replace(/^file:/, ''));
-  if (!existsSync(abs)) return { exists: false, abs, note: `${abs} does not exist; nothing to audit` };
+  // The URL the caller must hand to Prisma. Absolute always, and derived from the SAME
+  // resolution the existence check and the size report use, so the file this function
+  // measured is provably the file the client opens. It is returned on every path, including
+  // the two that throw, because a caller that validates one path and reads another is the
+  // defect this shape exists to prevent.
+  const url_ = `file:${abs.replace(/\\/g, '/')}`;
+  if (!existsSync(abs)) return { exists: false, abs, url: url_, note: `${abs} does not exist; nothing to audit` };
   const mb = Math.round(statSync(abs).size / (1024 * 1024));
   if (/\bdev\.db$/.test(abs) && !acknowledged) {
     const err = new Error(
@@ -121,9 +127,10 @@ export function refuseLiveDatabase(url, acknowledged = has('--i-know-this-is-dev
     // rather than echoing back the un-normalised `--database` string it was handed.
     err.abs = abs;
     err.mb = mb;
+    err.url = url_;
     throw err;
   }
-  return { exists: true, abs, note: `${abs} (${mb} MB)` };
+  return { exists: true, abs, url: url_, note: `${abs} (${mb} MB)` };
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +171,15 @@ export const AUDIT_OUTCOME_STATES = Object.freeze([
    * The Prisma client declares no model carrying the columns this audit selects, so ZERO rows
    * were examined. Distinct from `clean` on purpose, and the dividing line is decidable on its
    * own: `clean` means rows were read and none was bare; this means no row was read at all.
+   *
+   * NOT REACHABLE IN THIS SCHEMA, and that is a measurement rather than a preference:
+   * `Software` is the only model in `prisma/schema.sqlite.prisma` carrying `id` + `name` +
+   * `version` (enumerated against the live DMMF: 31 models, 1 candidate). It is a member of
+   * the vocabulary rather than a missing case because a schema change that renamed or removed
+   * the package store must answer "I audited nothing" and NOT "nothing to repair" - which is
+   * the precise failure the pre-fix name-regex discovery would have produced, silently, on
+   * that day. Its coverage is the pure-function case, and the suite says so rather than
+   * pretending a subprocess run reaches it.
    */
   'no-candidate-model',
   /**
@@ -243,6 +259,16 @@ export function decideAuditOutcome(input) {
 }
 
 /**
+ * How many rows the human-readable sample may print, across ALL candidate models.
+ *
+ * A bound, so it is a named value rather than a literal buried in a loop, and exported so the
+ * test that proves the truncation is REPORTED cannot drift from the number it truncates at.
+ * The manifest is never bounded: the sample is a reading convenience, the manifest is the
+ * artefact.
+ */
+export const SAMPLE_BUDGET = 10;
+
+/**
  * The columns a model must carry to be the package store this audit is about.
  *
  * The columns are DISCOVERED from the client's own DMMF rather than matched from a hand-typed
@@ -269,9 +295,17 @@ export function candidateModels(runtimeDataModel) {
     .sort();
 }
 
-/** The `select` for a candidate, containing `vendor` only when that model actually has it. */
+/**
+ * The `select` for a candidate, containing `vendor` only when that model actually has it.
+ *
+ * Total, like `candidateModels` above and for the same reason: an unguarded
+ * `runtimeDataModel.models[model]` throws a TypeError on a DMMF the caller did not shape,
+ * and this function sits on the path that is supposed to REPORT problems rather than become
+ * one. An unknown model yields the required columns alone, which is the conservative select.
+ */
 export function selectFor(runtimeDataModel, model) {
-  const fields = new Set((runtimeDataModel.models[model]?.fields ?? []).map((f) => f.name));
+  const entry = runtimeDataModel?.models?.[model];
+  const fields = new Set(Array.isArray(entry?.fields) ? entry.fields.map((f) => f.name) : []);
   const select = {};
   for (const f of REQUIRED_FIELDS) select[f] = true;
   for (const f of OPTIONAL_FIELDS) if (fields.has(f)) select[f] = true;
@@ -279,13 +313,16 @@ export function selectFor(runtimeDataModel, model) {
 }
 
 async function main() {
-  const { createRequire } = await import('node:module');
-  const require = createRequire(import.meta.url);
-  const { PrismaClient } = require('@prisma/client');
-
   // The refusal is a THROW and stays one: `destructive-db.ts`'s rule is that a gate which
   // returns a note is not a gate. It is caught here so that every outcome of this program,
   // including the refusal, is named by AUDIT_OUTCOME_STATES and settles an exit code.
+  //
+  // IT RUNS BEFORE `@prisma/client` IS LOADED, and that order is the point rather than an
+  // accident. An independent quality pass measured what the previous order did: with the
+  // client resolved first, a run in an environment without `node_modules` printed
+  // `Cannot find module '@prisma/client'` and exited 1, and the REFUSAL NEVER EXECUTED. A
+  // safety gate that cannot run without the dependency it is protecting you from is not a
+  // gate. Both gates below are pure filesystem work and need nothing but `node:fs`.
   let target;
   let refused = null;
   try {
@@ -326,7 +363,23 @@ async function main() {
     return verdict;
   }
 
-  const db = new PrismaClient({ datasources: { db: { url: DB } } });
+  // The ORM is loaded HERE, after both filesystem gates have already had their chance to
+  // refuse - and only once the run is committed to reading something. See the note at the
+  // top of this function: resolving it first meant a run without `node_modules` never
+  // executed the refusal at all.
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const { PrismaClient } = require('@prisma/client');
+
+  // The URL handed to the client is the one that was VALIDATED, not the string the operator
+  // typed. `refuseLiveDatabase` resolves `--database` to an absolute path, and the previous
+  // version threw that resolution away and passed the raw `DB` through, so for any relative
+  // `file:` URL the file whose size was reported, the file the refusal named, and the file
+  // Prisma opened were three different things - because Prisma resolves a relative `file:`
+  // URL against the generated client's baked `relativePath`. That is the exact hazard this
+  // very row documents, and it is how a 0-byte database appeared in ANOTHER worktree while
+  // measuring it. Absolute in, absolute out.
+  const db = new PrismaClient({ datasources: { db: { url: target.url } } });
   const candidates = [];
   const readFailures = [];
   const models = candidateModels(db._runtimeDataModel);
@@ -379,14 +432,28 @@ async function main() {
     console.log('  would make the postcheck pass for the WRONG REASON. The repair is a fresh');
     console.log('  inventory from each host, which collectors.go now requests in full.');
     // The sample is a BOUND, so hitting it is reported rather than silently truncating: an
-    // operator reading ten rows must be able to tell there were four thousand.
-    const SAMPLE = 10;
+    // operator reading ten rows must be able to tell there were four thousand. It is GLOBAL,
+    // not per model - the earlier per-model form printed up to ten rows for EACH package store
+    // and so called a twenty-line printout a ten-row sample, which is a bound that does not
+    // bound. `SAMPLE_BUDGET` is exported so the test that exercises the truncation can name
+    // the number instead of restating it.
+    let budget = SAMPLE_BUDGET;
     let shown = 0;
+    let withheld = 0;
     for (const c of candidates) {
-      const take = c.rows.slice(0, SAMPLE);
-      shown += take.length;
-      for (const r of take) console.log(`    ${c.model}  ${r.name}@${r.version}`);
-      if (c.rows.length > take.length) console.log(`    ${c.model}  ... ${c.rows.length - take.length} more (the manifest lists every one)`);
+      for (const r of c.rows) {
+        if (budget > 0) {
+          console.log(`    ${c.model}  ${r.name}@${r.version}`);
+          shown += 1;
+          budget -= 1;
+        } else {
+          withheld += 1;
+        }
+      }
+    }
+    if (withheld > 0) {
+      // Reported, not silent. A bound silently reached is the absence class one level down.
+      console.log(`    ... ${withheld} more row(s) not shown (the manifest lists every one).`);
     }
     console.log(`\n  Sample: ${shown} of ${total} row(s) shown.`);
   }
