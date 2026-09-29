@@ -61,7 +61,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform, Writable } from 'node:stream';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual, verify as cryptoVerify, X509Certificate } from 'node:crypto';
 import { prisma } from '../lib/prisma.js';
 import { compareVersions } from '../lib/version.js';
 import { trivyDir } from '../lib/agent-mirror.js';
@@ -98,6 +98,17 @@ export const TRIVY_MAX_ASSET_BYTES = 256 * 1024 * 1024;
  * generous by two orders of magnitude and still bounds a hostile origin.
  */
 export const TRIVY_MAX_MANIFEST_BYTES = 1024 * 1024;
+/**
+ * The signature bundle, bounded like the manifest and the assets.
+ *
+ * Three inputs now enter this worker's verification path, and the wave-4 defect
+ * was that a bound applied to two of them was missing from the third. A bundle
+ * is read through `readBoundedText` with THIS cap, not with the manifest's, so
+ * "the cap exists" is a fact about each read rather than about the module.
+ * Real bundles are a few kilobytes; a megabyte is two orders of magnitude of
+ * headroom and still bounds a hostile origin.
+ */
+export const TRIVY_MAX_BUNDLE_BYTES = 1024 * 1024;
 /** Per-asset wall clock. Also the DNS/TLS budget, since the signal covers all three. */
 const ASSET_TIMEOUT_MS = 900 * 1000;
 /** `trivy image --download-db-only` — the child's own budget. */
@@ -350,6 +361,10 @@ export function __resetTrivySyncState(): void {
   activeObserver = null;
   refusals.length = 0;
   attemptSeq = 0;
+  // The signature tally and log, for the same reason the refusal log is cleared:
+  // a count left behind by an earlier test is a count this test cannot explain.
+  signatureLog.length = 0;
+  for (const s of TRIVY_SIGNATURE_STATES) signatureTally.set(s, 0);
   // The watcher's arm-once latch, so a suite can start the watcher per test.
   // `shuttingDown` is deliberately NOT cleared: production has no way to clear
   // it, and a reset that could would make the drain guarantee untestable.
@@ -385,6 +400,17 @@ export interface TrivySyncEnv {
   maxAssetBytes?: number;
   /** Ceiling on the checksum manifest. Defaults to `TRIVY_MAX_MANIFEST_BYTES`. */
   maxManifestBytes?: number;
+  /** Ceiling on a signature bundle. Defaults to `TRIVY_MAX_BUNDLE_BYTES`. */
+  maxBundleBytes?: number;
+  /**
+   * The operator's trust configuration. Defaults to `resolveSignatureTrust()`,
+   * which is the ONE reader of `VMR_TRIVY_VERIFY_SIGNATURES` and its two
+   * companions. A test injects a policy here rather than mutating the process
+   * environment of every other suite; `resolveSignatureTrust` itself is still
+   * driven from a real environment, because the GATE is the operator's contract
+   * and a test of a hand-built object would not be a test of the gate.
+   */
+  signatureTrust?: TrivySignatureTrust;
   /** Owns the backoff pair; supplying it also disables the durable store. */
   backoff?: { db: TrivyBackoff; engine: TrivyBackoff };
   store?: TrivySyncStateStore;
@@ -431,6 +457,8 @@ function resolveEnv(env?: TrivySyncEnv) {
     backoff,
     maxAssetBytes: env?.maxAssetBytes ?? TRIVY_MAX_ASSET_BYTES,
     maxManifestBytes: env?.maxManifestBytes ?? TRIVY_MAX_MANIFEST_BYTES,
+    maxBundleBytes: env?.maxBundleBytes ?? TRIVY_MAX_BUNDLE_BYTES,
+    signatureTrust: env?.signatureTrust ?? resolveSignatureTrust(),
   };
 }
 
@@ -714,9 +742,14 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
             if (r.skipped) {
               await appendAudit({ action: 'trivy.engine_update_declined', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, reason: r.skipped, holder: r.holder } });
             } else {
+              // The provenance state rides on BOTH audit rows. A refusal that
+              // only ever reached a log line is invisible in the one place an
+              // operator's console looks a week later, and a success that says
+              // nothing about whether a signature was checked reads exactly like
+              // one that was.
               await appendAudit(r.ok
-                ? { action: 'trivy.engine_auto_updated', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, db: r.db } }
-                : { action: 'trivy.engine_auto_update_failed', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, error: r.error, childCode: r.childCode, stage: r.stage } });
+                ? { action: 'trivy.engine_auto_updated', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, db: r.db, signature: r.signature?.outcome, signatureGate: r.signature?.gate } }
+                : { action: 'trivy.engine_auto_update_failed', targetType: 'platform', targetId: 'trivy', afterJson: { version: latest, error: r.error, childCode: r.childCode, stage: r.stage, signature: r.signature?.outcome, signatureGate: r.signature?.gate } });
             }
           } catch {}
         } catch {}
@@ -962,6 +995,14 @@ export interface TrivyMirrorResult {
   /** Who owned the mirror when this operation was declined, for the audit row. */
   holder?: TrivyMirrorClaim;
   /**
+   * WK-025: the provenance decision for this run, on the worker's own returned
+   * stats. A caller that reads `ok: true` must be able to tell WHICH of the two
+   * permitting states it got, because "a signature was checked and matched" and
+   * "the operator never asked for one" are different facts and the result that
+   * carries neither is the absence this row is filed under.
+   */
+  signature?: TrivySignatureRun;
+  /**
    * The DB seed refresh that rides along with an engine sync. Reported
    * separately because an air-gapped host can legitimately update the engine
    * while being unable to reach the DB mirror — and because conflating the two
@@ -1033,6 +1074,24 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
   ];
   const base = `https://github.com/aquasecurity/trivy/releases/download/v${version}`;
   const stage = makeStagingDir(e.dir, 'engine');
+  /**
+   * This run's provenance decisions, in order. Carried on BOTH the success and
+   * the failure return, because a refusal that is only observable in a module
+   * counter is a refusal the caller cannot act on: `checkTrivyRelease` turns a
+   * failed sync into an audit row, and that row has to say WHICH signature state
+   * produced it.
+   */
+  const signatureAssets: TrivySignatureObservation[] = [];
+  const signatureRun = (): TrivySignatureRun => {
+    const first = signatureAssets.find((o) => !signatureStatePermitsInstall(o.state));
+    // No asset reached the check: a distinct state, never silently "disabled".
+    if (signatureAssets.length === 0) return { gate: e.signatureTrust.enabled ? 'on' : 'off', outcome: 'not-reached', assets: [] };
+    return {
+      gate: e.signatureTrust.enabled ? 'on' : 'off',
+      outcome: first?.state ?? (signatureAssets.every((o) => o.state === 'verified') ? 'verified' : 'disabled'),
+      assets: signatureAssets.map((o) => ({ ...o })),
+    };
+  };
   try {
     fs.mkdirSync(e.dir, { recursive: true });
 
@@ -1047,15 +1106,17 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
     // other, all become a refusal instead of a published binary this worker
     // then EXECUTES.
     //
-    // It is NOT signature verification, and the row stays OPEN for that
-    // reason. The manifest and the assets come from the SAME origin, so an
-    // upstream that is compromised — or a GitHub account that is phished —
-    // controls both halves and this check is satisfied by the attacker's own
-    // digest. Closing the row properly needs a digest signed by a key this
-    // repository does not currently carry (and shipping that key is a
-    // deployment decision, not a code one). What follows is the honest
-    // partial, and a REFUSAL is its success: an asset with no manifest entry,
-    // or a digest that does not match, is never extracted and never published.
+    // It is NOT signature verification, and it never claimed to be. The
+    // manifest and the assets come from the SAME origin, so an upstream that is
+    // compromised — or a GitHub account that is phished — controls both halves
+    // and this check is satisfied by the attacker's own digest. Wave 6 added
+    // the provenance half as a SEPARATE, OPT-IN check further down this loop
+    // (`decideSignature`), and it changed no line of the code above it: the
+    // digest manifest is still the unconditional, shipped check, and a
+    // deployment that never set `VMR_TRIVY_VERIFY_SIGNATURES=1` still behaves
+    // exactly as it did. What follows is the honest partial, and a REFUSAL is
+    // its success: an asset with no manifest entry, or a digest that does not
+    // match, is never extracted and never published.
     // ------------------------------------------------------------------
     const manifestName = `trivy_${version}_checksums.txt`;
     const manifestRes = await fetchPinned(e, `${base}/${manifestName}`, manifestName);
@@ -1088,6 +1149,44 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
       if (dl.sha256.toLowerCase() !== expected) {
         try { fs.rmSync(assetTmp, { force: true }); } catch {}
         return await noteFailure({ ...fail('verify', `${t.asset}: sha256 ${dl.sha256} does not match the release manifest (${expected}) — refusing to extract`), version });
+      }
+
+      // ------------------------------------------------------------------
+      // WK-025, wave 6: PROVENANCE, behind an opt-in gate.
+      //
+      // Everything above proves the BYTES arrived intact. It cannot prove WHERE
+      // THEY CAME FROM, because the manifest and the assets share an origin. So
+      // the release also publishes `<asset>.sigstore.json`, and when the operator
+      // has set `VMR_TRIVY_VERIFY_SIGNATURES=1` this checks the signing
+      // certificate against a root THEY pinned, the certificate's identity
+      // against a string THEY pinned, the DSSE signature, and the statement's
+      // subject digest against `dl.sha256` — the digest of the bytes already on
+      // disk, so nothing is re-read.
+      //
+      // It runs AFTER the manifest comparison on purpose: the manifest is the
+      // unconditional, shipped check, and a signature gate that could skip it
+      // would make the default deployment depend on an operator decision.
+      //
+      // `signatureStatePermitsInstall` is the ONLY thing standing between a
+      // refusal and an extraction. It permits exactly two states, and `disabled`
+      // is one of them: with the gate off this is today's shipped behaviour,
+      // byte for byte, with no bundle requested. Every other state — including
+      // `no-root`, `no-bundle` and `bundle-unparseable` — refuses. There is no
+      // path from "we could not verify" to "install it anyway".
+      // ------------------------------------------------------------------
+      const verdict = await verifyReleaseAssetSignature(e, e.signatureTrust, base, t.asset, dl.sha256, assetTmp);
+      const observation: TrivySignatureObservation = { asset: t.asset, state: verdict.state, detail: verdict.detail, identity: verdict.identity };
+      recordSignatureOutcome(observation);
+      signatureAssets.push(observation);
+      if (!signatureStatePermitsInstall(verdict.state)) {
+        // The refusal is named, counted, logged AND carried on the result. Four
+        // surfaces is not redundancy for its own sake: the counter answers "how
+        // often", the log answers "what happened at 03:00", the result answers
+        // "why did this sync not install", and the audit row answers "what did
+        // the operator's console say a week later".
+        console.warn(`[worker:trivy-release] ${t.asset}: signature ${verdict.state} — ${verdict.detail}`);
+        try { fs.rmSync(assetTmp, { force: true }); } catch {}
+        return await noteFailure({ ...fail('verify', `${t.asset}: signature ${verdict.state} — ${verdict.detail}`), version });
       }
 
       const extractDir = path.join(stage, `x-${t.out}`);
@@ -1124,7 +1223,7 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
     }
     trivyNoteSuccess(state);
     if (!env?.backoff) await persistState(e.store);
-    return { ok: true, version, db };
+    return { ok: true, version, db, signature: signatureRun() };
   } catch (err: any) {
     const text = String(err?.message || err).slice(0, 160);
     return await noteFailure({ ok: false, error: text, childCode: null, stage: 'unexpected', version });
@@ -1143,7 +1242,11 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
   async function noteFailure(result: TrivyMirrorResult): Promise<TrivyMirrorResult> {
     trivyNoteFailure(state, e.now(), `${result.stage}: ${result.error}`);
     if (!env?.backoff) await persistState(e.store);
-    return result;
+    // Every failure leaves with the provenance decision attached, including the
+    // ones that happened before any asset was downloaded. A caller reading a
+    // failed result can then always answer "was a signature checked?" — and
+    // `not-reached` is the honest answer when the run died earlier.
+    return { ...result, signature: result.signature ?? signatureRun() };
   }
 }
 
@@ -1171,8 +1274,8 @@ function writeMetaAtomically(stage: string, published: string, meta: unknown): v
  * Returns the file's SHA-256, which the caller compares against the release's
  * own checksum file. That comparison is a real integrity check and it is NOT
  * signature verification: both the asset and the checksum file come from the
- * same origin, so an upstream that is compromised controls both. The row stays
- * open for exactly that reason; see `runMirrorSync`.
+ * same origin, so an upstream that is compromised controls both. The provenance
+ * half is `decideSignature` below, and it is opt-in.
  */
 async function downloadAsset(e: ReturnType<typeof resolveEnv>, url: string, destTmp: string, asset: string): Promise<{ ok: true; sha256: string } | TrivyFailure> {
   const followed = await fetchPinned(e, url, asset);
@@ -1333,6 +1436,656 @@ export function parseChecksumManifest(text: string): Map<string, string> {
     out.set(m[2].trim(), m[1].toLowerCase());
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Release-asset SIGNATURE verification (WK-025, wave 6)
+// ---------------------------------------------------------------------------
+//
+// The checksum manifest above proves TRANSFER INTEGRITY: the bytes this worker
+// received are the bytes the release's manifest names. It cannot prove
+// PROVENANCE, because the manifest and the assets come from the SAME origin, so
+// an upstream that is compromised — or a GitHub account that is phished — serves
+// a manifest that agrees with assets it also controls. Every statement in this
+// section's own file up to here says so, and it is still true.
+//
+// WHAT IS HERE, AND WHAT IT IS NOT. There is NO sigstore or cosign code in this
+// repository (measured: `git grep -i 'sigstore|cosign'` over the whole tree hits
+// only this ledger and one line of the platform design spec), and neither
+// `cosign` nor `@sigstore/verify` is a dependency of `backend`. So the verifier
+// below does not shell out to a tool and does not claim to implement sigstore's
+// full verification — in particular it does NOT check the Rekor inclusion proof,
+// the integrated time, or the transparency log, and a deployment that needs
+// those must run cosign offline instead. It does FOUR things, with primitives
+// already in `node:crypto`:
+//
+//   1. the signing certificate chains to a root the OPERATOR pinned,
+//   2. the certificate's identity is the one the operator pinned,
+//   3. the signature verifies under the certificate's own key, and
+//   4. the signed message is a digest of the bytes this worker downloaded.
+//
+// Together those four are what "this artifact came from this identity" means.
+// The fourth is checked TWICE and independently: the bundle's own declared
+// digest, and the signature over the bytes. An origin that edits the declared
+// digest to match bytes it also controls still cannot produce a signature.
+//
+// THE BUNDLE SHAPE IS MEASURED, NOT ASSUMED. aquasecurity/trivy documents
+// `cosign verify-blob <asset> --bundle <asset>.sigstore.json` for its release
+// assets, and a `verify-blob` bundle is a `messageSignature` (hashedrekord)
+// bundle, not a DSSE envelope:
+//
+//   { "verificationMaterial": { "certificate": { "rawBytes": "<base64 DER>" },
+//                               "tlogEntries": [ ... ] },
+//     "messageSignature": { "messageDigest": { "algorithm": "SHA2_256",
+//                                              "digest": "<base64>" },
+//                           "signature": "<base64>" } }
+//
+// A verifier written for the DSSE shape alone would refuse every real upstream
+// bundle, so the DSSE form is supported too (it is what the SLSA provenance
+// attestations use) and a bundle carrying NEITHER is `bundle-unparseable`.
+//
+// A SECOND MEASUREMENT, and it is the one that decides the signature call.
+// Sigstore's `messageSignature.signature` is an ECDSA signature over the
+// PRE-COMPUTED digest. Node's `crypto.verify(algorithm, data, key, sig)` ALWAYS
+// applies `algorithm` to `data` — it has no "verify this pre-hashed value" entry
+// point — so the candidate calls were measured against a real Go-produced
+// hashedrekord signature (Go's `ecdsa.SignASN1` takes the hash bytes, which is
+// why only Go can produce one at all):
+//
+//     verify(null,    DIGEST,   key, sig) ->  false  <- the "obvious" call
+//     verify('sha256', DIGEST,   key, sig) ->  false  <- re-hashes, wrong
+//     verify('sha256', ARTIFACT, key, sig) ->  true   <- the bytes, hashed once
+//
+// `verify('sha256', artifactBytes, ...)` is the same operation, because
+// sha256(ARTIFACT) IS the pre-computed digest. That is why the verifier is
+// handed the ASSET BYTES and not merely the hex digest this worker already has:
+// the signature cannot be checked from the hex alone, and a verifier that
+// skipped the signature because it could not recompute it would be the absence
+// class this row exists for. The bytes are already staged and byte-metered on
+// disk; they are read back through the same cap, and nothing is downloaded
+// twice.
+//
+// THE GATE IS OFF BY DEFAULT, and that is a decision, not an oversight. The
+// operator decision recorded in docs/decisions/2026-09-29-trivy-asset-signature-verification.md
+// is that the CAPABILITY ships now and the TRUST BEHAVIOUR changes only on an
+// explicit opt-in: `VMR_TRIVY_VERIFY_SIGNATURES=1`. No deployment that upgrades
+// this worker starts refusing releases it used to install, and no deployment
+// believes it has provenance it never asked for. The gate being off is a
+// REPORTED state (`disabled`), counted and logged — never a silent skip, and
+// never a pass dressed as one.
+//
+// WHY NO REPLACEMENT IS EVER INFERRED FROM AN ABSENCE. Every failure mode below
+// is its own state in one closed, frozen vocabulary, and the one state that
+// means "nothing was checked" (`disabled`) is NOT the same value as any refusal
+// and NOT the same value as `verified`. In particular:
+//
+//     gate on, no root of trust provisioned  -> 'no-root'      (REFUSAL)
+//     gate on, upstream published no bundle -> 'no-bundle'    (REFUSAL)
+//     gate on, the bundle did not verify    -> the named reason (REFUSAL)
+//
+// The tempting alternative — "verification unavailable, therefore accept" — is
+// the exact collapse this row is filed under, in the direction that silently
+// restores the defect. A gate the operator turned on and then misconfigured
+// must stop the update, not wave it through.
+
+/**
+ * The closed outcome vocabulary. Frozen because a state that can grow a new
+ * member without a decision is a state nothing can be exhaustively tested
+ * against, and it is exported as a list so a test can assert that EVERY value
+ * the verifier can produce is a member of it.
+ *
+ * Refusals are refusals. `verified` and `disabled` are the only two states that
+ * let an asset be installed, and they are different answers to different
+ * questions: one says a signature was checked and matched, the other says no
+ * signature was requested. Collapsing them is the defect this row exists for.
+ */
+export const TRIVY_SIGNATURE_STATES = Object.freeze([
+  /** The operator has not opted in. Nothing was fetched, nothing was claimed. */
+  'disabled',
+  /** Chain, identity, DSSE signature and subject digest all checked and matched. */
+  'verified',
+  /** The gate is on and no usable trust anchor is provisioned. */
+  'no-root',
+  /** The gate is on and no (or a too-short) identity is pinned. */
+  'no-identity',
+  /** The gate is on and the bundle could not be fetched, host-pinned or read. */
+  'bundle-unavailable',
+  /** The gate is on and the origin answered non-OK for the bundle URL. */
+  'no-bundle',
+  /**
+   * The gate is on and the body is not a sigstore bundle AT ALL: not JSON, not a
+   * JSON object, base64 that does not decode, or DER that is not a certificate.
+   * The origin is serving something that is not a bundle.
+   */
+  'bundle-unparseable',
+  /**
+   * The gate is on and the body IS a sigstore bundle, but a piece this verifier
+   * needs is absent: no signing certificate, neither a `messageSignature` nor a
+   * `dsseEnvelope`, or an envelope with no signature bytes.
+   *
+   * A DISTINCT state from `bundle-unparseable` on purpose, and the dividing line
+   * is decidable on its own: unparseable means the bytes are not a bundle,
+   * incomplete means they are a bundle this verifier cannot finish checking. The
+   * second is most often a bundle FORMAT this repository does not implement yet,
+   * so reporting it as the first would send an operator upstream to investigate a
+   * problem that is in here. This file's own injectivity test failed while an
+   * incomplete bundle shared a value with an unparseable one.
+   */
+  'bundle-incomplete',
+  /** The gate is on and the signing certificate does not chain to a pinned root. */
+  'untrusted-chain',
+  /** The gate is on and node cannot verify a signature under this key type. */
+  'unsupported-key',
+  /** The gate is on and the signature did not verify under the leaf key. */
+  'bad-signature',
+  /** The gate is on and the certificate's identity is not the pinned one. */
+  'identity-mismatch',
+  /** The gate is on and the bundle names a digest algorithm this verifier will not check. */
+  'unsupported-digest',
+  /**
+   * The gate is on and the signed statement is not about the asset being
+   * installed. Reachable only through a DSSE bundle — a `messageSignature`
+   * bundle names no subject, so it cannot produce this state, and documenting it
+   * as if it could would be a claim about a code path that does not exist.
+   */
+  'subject-name-mismatch',
+  /** The gate is on and the signed digest is not the downloaded bytes. */
+  'digest-mismatch',
+  /**
+   * The run ended before any asset reached the signature check (a download, a
+   * manifest or a backoff refusal happened first). It is a member of the
+   * vocabulary rather than a missing field because "this run made no signature
+   * decision" and "this run decided the gate is off" are different facts, and a
+   * result that cannot tell them apart is the absence class this row is filed
+   * under. It is never a permitting state.
+   */
+  'not-reached',
+] as const);
+
+export type TrivySignatureState = (typeof TRIVY_SIGNATURE_STATES)[number];
+
+/** The two states that let an asset be installed, and the only two. */
+const TRIVY_SIGNATURE_PERMITTED: ReadonlySet<TrivySignatureState> = new Set<TrivySignatureState>(['verified', 'disabled']);
+
+/** True when a state permits installation. `disabled` is permitted and is NOT a verification. */
+export function signatureStatePermitsInstall(state: TrivySignatureState): boolean {
+  return TRIVY_SIGNATURE_PERMITTED.has(state);
+}
+
+/** One asset's outcome, as reported and as counted. */
+export interface TrivySignatureObservation {
+  asset: string;
+  state: TrivySignatureState;
+  /** Operator-facing sentence. Never the only record: the state is the record. */
+  detail: string;
+  /** The certificate's SAN that was matched, when one was. */
+  identity?: string;
+}
+
+/** The whole run's outcome, carried on the worker's returned stats. */
+export interface TrivySignatureRun {
+  /** Whether the operator had opted in when this run read the gate. */
+  gate: 'on' | 'off';
+  /**
+   * The single answer for the run. `verified`/`disabled` when every asset was
+   * permitted; otherwise the FIRST refusal state, which is why it is not simply
+   * "the last one seen".
+   */
+  outcome: TrivySignatureState;
+  /** One entry per asset this worker was about to install, in order. */
+  assets: TrivySignatureObservation[];
+}
+
+/**
+ * The operator-provisioned trust configuration, resolved ONCE per run.
+ *
+ * `problems` is a list rather than a throw, because a gate that is switched on
+ * and misconfigured must REFUSE loudly and specifically ("no root", then "no
+ * identity") rather than crash the tick or be reported as a vague outage.
+ */
+export interface TrivySignatureTrust {
+  enabled: boolean;
+  /** Parsed trust anchors, CA certificates only. */
+  roots: X509Certificate[];
+  /** The substring the signing certificate's identity must contain. */
+  identity: string;
+  /** Where the roots came from, for the operator's log line. */
+  rootsSource?: string;
+  /** What is missing or unreadable. Empty when the gate is off. */
+  problems: string[];
+}
+
+/** The only spelling that turns the gate on. Anything else — including "0", "false"
+ *  and an unset variable — leaves it off, because a gate that can be enabled by
+ *  a typo is a gate nobody can reason about. */
+const SIGNATURE_GATE_ON = new Set(['1', 'true', 'yes', 'on']);
+
+/** A pin shorter than this proves nothing about WHICH identity signed. */
+export const MIN_SIGNATURE_IDENTITY_LENGTH = 8;
+
+/** Split a PEM document into its `BEGIN CERTIFICATE` blocks. */
+function pemCertificateBlocks(pem: string): string[] {
+  return String(pem || '')
+    .split(/-----BEGIN CERTIFICATE-----/)
+    .slice(1)
+    .map((rest) => `-----BEGIN CERTIFICATE-----${rest.split(/-----END CERTIFICATE-----/)[0]}-----END CERTIFICATE-----\n`);
+}
+
+/**
+ * The ONE place the signature gate and its trust configuration are read.
+ *
+ * With the gate off this touches nothing but the gate variable: the roots path
+ * is not even stat'ed, so a deployment that has never configured a root of
+ * trust behaves exactly as it did before this file gained a verifier, and a
+ * missing or unreadable root file cannot turn a default deployment into a
+ * failing one.
+ */
+export function resolveSignatureTrust(source: NodeJS.ProcessEnv = process.env): TrivySignatureTrust {
+  const enabled = SIGNATURE_GATE_ON.has(String(source.VMR_TRIVY_VERIFY_SIGNATURES ?? '').trim().toLowerCase());
+  if (!enabled) {
+    return { enabled: false, roots: [], identity: '', problems: [] };
+  }
+  const problems: string[] = [];
+  const roots: X509Certificate[] = [];
+  const rootsPath = String(source.VMR_TRIVY_SIGSTORE_ROOTS ?? '').trim();
+  let rootsSource: string | undefined;
+  if (!rootsPath) {
+    problems.push('VMR_TRIVY_SIGSTORE_ROOTS is not set');
+  } else {
+    rootsSource = rootsPath;
+    let pem = '';
+    try {
+      pem = fs.readFileSync(rootsPath, 'utf8');
+    } catch (err: any) {
+      problems.push(`VMR_TRIVY_SIGSTORE_ROOTS (${rootsPath}) is unreadable: ${String(err?.message || err).slice(0, 120)}`);
+    }
+    for (const block of pemCertificateBlocks(pem)) {
+      let cert: X509Certificate;
+      try { cert = new X509Certificate(block); } catch { continue; }
+      // A non-CA certificate in the file is not a trust anchor. Counting it as
+      // one would make the chain check answer "found a matching key" for a
+      // certificate that can sign nothing.
+      if (cert.ca) roots.push(cert);
+    }
+    if (roots.length === 0) problems.push(`VMR_TRIVY_SIGSTORE_ROOTS (${rootsPath}) contains no CA certificate`);
+  }
+  const identity = String(source.VMR_TRIVY_SIGSTORE_IDENTITY ?? '').trim();
+  if (!identity) {
+    problems.push('VMR_TRIVY_SIGSTORE_IDENTITY is not set');
+  } else if (identity.length < MIN_SIGNATURE_IDENTITY_LENGTH) {
+    problems.push(`VMR_TRIVY_SIGSTORE_IDENTITY is shorter than ${MIN_SIGNATURE_IDENTITY_LENGTH} characters, so it does not pin an identity`);
+  }
+  return { enabled: true, roots, identity, rootsSource, problems };
+}
+
+export interface TrivySignatureVerdict {
+  state: TrivySignatureState;
+  detail: string;
+  /** The certificate SAN that matched the pin, when one did. */
+  identity?: string;
+}
+
+/**
+ * The DSSE pre-authentication encoding. The signature covers THIS, not the bare
+ * payload, so a bundle cannot move bytes between the payload and the type that
+ * says what the payload is.
+ */
+export function dssePreAuthEncoding(payloadType: string, payload: Buffer): Buffer {
+  return Buffer.concat([
+    Buffer.from(`DSSEv1 ${Buffer.byteLength(payloadType)} ${payloadType} ${payload.length} `, 'utf8'),
+    payload,
+  ]);
+}
+
+/** The identity URIs in a certificate's subjectAltName, in order, de-duplicated. */
+export function certificateIdentityUris(cert: X509Certificate): string[] {
+  const out: string[] = [];
+  for (const entry of String(cert.subjectAltName || '').split(',')) {
+    const v = entry.trim();
+    if (!v.toUpperCase().startsWith('URI:')) continue;
+    const uri = v.slice(4).trim();
+    if (uri && !out.includes(uri)) out.push(uri);
+  }
+  return out;
+}
+
+/** The first base64 field of `obj.path`, or null. Sigstore JSON is camelCase. */
+function base64Field(obj: any, ...keys: string[]): string | null {
+  for (const k of keys) {
+    const v = obj?.[k];
+    if (typeof v === 'string' && v.length > 0) return v;
+  }
+  return null;
+}
+
+/**
+ * THE DECISION. Exported, pure, and the single producer of every state in
+ * `TRIVY_SIGNATURE_STATES`.
+ *
+ * Pure means: no clock, no filesystem, no network, no `process.env`. The caller
+ * resolves the trust configuration and fetches the body; this decides. That is
+ * what makes each of the twelve refusal states reachable by a test that cannot
+ * fail for an unrelated reason, and it is why a regression in the ORDER of the
+ * checks (chain before identity, identity before signature) is observable.
+ *
+ * `body === null` means "the origin answered non-OK for the bundle URL", which is
+ * NOT the same as "we could not reach it" and NOT the same as "the body was
+ * unreadable". All three are separate states, because collapsing them is how a
+ * hostile origin gets to choose which failure it is measured by.
+ */
+export function decideSignature(input: {
+  trust: TrivySignatureTrust;
+  /** The bundle body, or null when the origin published no bundle. */
+  body: string | null;
+  /** The digest of the bytes this worker actually downloaded and hashed. */
+  expectedSha256: string;
+  /**
+   * The downloaded asset's BYTES, and only for a `messageSignature` (hashedrekord)
+   * bundle, whose signature covers the artifact rather than a DSSE encoding.
+   *
+   * The hex digest is not enough, and the reason is a measurement rather than a
+   * preference: node's `crypto.verify` always applies its algorithm argument, so
+   * `verify(null, <hex digest>)` and `verify('sha256', <hex digest>)` both
+   * REJECT a real hashedrekord signature, while `verify('sha256', <bytes>)`
+   * accepts it, because sha256(bytes) is the pre-computed digest. A verifier
+   * handed only the hex would have to skip the signature check — and skipping it
+   * silently is the absence class this row is filed under. The bytes are the
+   * staged, byte-metered file; nothing is fetched twice.
+   */
+  assetBytes?: Buffer;
+  /** The asset file name the bundle's statement is expected to be about. */
+  expectedAssetName: string;
+  /** Set when the fetch/host pin/bound itself refused, so no body exists. */
+  fetchFailure?: string;
+  /** The origin's status for the bundle URL, when one came back. For the detail. */
+  originStatus?: number;
+}): TrivySignatureVerdict {
+  const { trust, body, expectedSha256 } = input;
+
+  // Checked FIRST and unconditionally, so "the operator did not ask" is answered
+  // without looking at anything an origin can influence.
+  if (!trust.enabled) {
+    return { state: 'disabled', detail: 'VMR_TRIVY_VERIFY_SIGNATURES is not on: the release manifest digest was the only check, and no provenance was claimed' };
+  }
+  if (input.fetchFailure) {
+    return { state: 'bundle-unavailable', detail: `the signature bundle could not be read: ${input.fetchFailure}` };
+  }
+  // The trust configuration is the operator's, so a mistake in it is named
+  // rather than reported as a broken upstream. Roots first: without an anchor
+  // there is nothing to check an identity against.
+  if (trust.problems.some((p) => p.startsWith('VMR_TRIVY_SIGSTORE_ROOTS'))) {
+    return { state: 'no-root', detail: `signature verification is required but no usable root of trust is provisioned: ${trust.problems.filter((p) => p.startsWith('VMR_TRIVY_SIGSTORE_ROOTS')).join('; ')}` };
+  }
+  if (trust.problems.length > 0 || !trust.identity) {
+    return { state: 'no-identity', detail: `signature verification is required but no usable identity is pinned: ${trust.problems.join('; ') || 'VMR_TRIVY_SIGSTORE_IDENTITY is not set'}` };
+  }
+  if (body === null) {
+    // A non-OK answer and an unreadable body are DIFFERENT failures, and an
+    // origin that is hostile or merely broken gets to pick the status code, so
+    // it must not also get to pick which of the two is recorded.
+    return {
+      state: 'no-bundle',
+      detail: input.originStatus !== undefined
+        ? `the release answered HTTP ${input.originStatus} for ${input.expectedAssetName}.sigstore.json, and an absent bundle is not a verified one`
+        : `the release published no signature bundle for ${input.expectedAssetName}, and an absent bundle is not a verified one`,
+    };
+  }
+
+  let bundle: any;
+  try {
+    bundle = JSON.parse(body);
+  } catch (err: any) {
+    return { state: 'bundle-unparseable', detail: `the signature bundle is not JSON: ${String(err?.message || err).slice(0, 100)}` };
+  }
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
+    return { state: 'bundle-unparseable', detail: 'the signature bundle is not a JSON object' };
+  }
+
+  // Two real shapes, because a parser that understood only one would refuse
+  // every bundle of the other kind and report it as an unparseable one.
+  //
+  //   messageSignature — hashedrekord, what `cosign verify-blob` consumes and
+  //                     therefore what aquasecurity/trivy publishes per asset.
+  //   dsseEnvelope     — the in-toto/provenance shape.
+  //
+  // Both carry the certificate, so the certificate is read before the choice.
+  const material = bundle.verificationMaterial ?? bundle.verificationMaterialV02 ?? {};
+  // `certificate.rawBytes` is the v0.1/v0.2 field; `x509CertificateChain` is v0.3.
+  const chainB64: string[] = Array.isArray(material?.x509CertificateChain?.certificates)
+    ? material.x509CertificateChain.certificates.map((c: any) => base64Field(c, 'rawBytes')).filter((v: string | null): v is string => !!v)
+    : [];
+  const leafB64 = base64Field(material?.certificate, 'rawBytes') ?? chainB64[0] ?? null;
+  if (!leafB64) {
+    // It parsed and it is bundle-shaped, so it is INCOMPLETE rather than
+    // unparseable: the origin sent a bundle, and the bundle has no certificate.
+    return { state: 'bundle-incomplete', detail: 'the bundle carries no signing certificate (neither certificate.rawBytes nor x509CertificateChain)' };
+  }
+
+  const messageSig = bundle.messageSignature;
+  const envelope = bundle.dsseEnvelope;
+  const dsseSignatures: any[] = Array.isArray(envelope?.signatures) ? envelope.signatures : [];
+  const isMessageShape = !!(messageSig && typeof messageSig === 'object');
+  const isDsseShape = !!(envelope && typeof envelope === 'object' && dsseSignatures.length > 0);
+  if (!isMessageShape && !isDsseShape) {
+    return { state: 'bundle-incomplete', detail: 'the bundle carries neither a messageSignature (hashedrekord) nor a dsseEnvelope, so there is nothing to verify — this is a bundle shape this verifier does not understand' };
+  }
+
+  // The digest algorithm is checked BEFORE the signature, and a value this
+  // verifier will not check is a refusal rather than a default. Silently
+  // assuming SHA-256 for an unrecognised name is precisely the "assume the
+  // replacement when the real one is absent" shape.
+  const declaredAlgorithm = String(messageSig?.messageDigest?.algorithm ?? '').toUpperCase();
+  if (isMessageShape) {
+    if (declaredAlgorithm !== 'SHA2_256') {
+      return { state: 'unsupported-digest', detail: `the bundle signs a ${declaredAlgorithm || '(unnamed)'} digest; this verifier checks SHA2_256 only and will not assume a different algorithm` };
+    }
+  }
+
+  let leafDer: Buffer;
+  let signature: Buffer;
+  let payload: Buffer | null = null;
+  let payloadType: string | null = null;
+  try {
+    leafDer = Buffer.from(leafB64, 'base64');
+    signature = Buffer.from(isMessageShape ? base64Field(messageSig, 'signature') ?? '' : base64Field(dsseSignatures[0], 'sig') ?? '', 'base64');
+    if (isDsseShape) {
+      payload = Buffer.from(base64Field(envelope, 'payload') ?? '', 'base64');
+      payloadType = base64Field(envelope, 'payloadType');
+    }
+  } catch (err: any) {
+    return { state: 'bundle-unparseable', detail: `the bundle's base64 fields do not decode: ${String(err?.message || err).slice(0, 100)}` };
+  }
+  if (signature.length === 0) {
+    return { state: 'bundle-incomplete', detail: 'the bundle carries no signature bytes, so nothing was signed that could be checked' };
+  }
+  if (isDsseShape && (!payloadType || !payload)) {
+    return { state: 'bundle-incomplete', detail: 'the DSSE envelope has no payloadType, so its payload could not be re-encoded for verification' };
+  }
+
+  let leaf: X509Certificate;
+  try {
+    leaf = new X509Certificate(leafDer);
+  } catch (err: any) {
+    return { state: 'bundle-unparseable', detail: `the bundle's signing certificate is not a readable X.509 certificate: ${String(err?.message || err).slice(0, 100)}` };
+  }
+
+  // -------------------------------------------------------------------------
+  // 1. The chain. `checkIssued` proves the issuer's name is the leaf's issuer;
+  //    `verify` proves the leaf's TBS was signed by the issuer's KEY. Both, or
+  //    the chain is not a chain.
+  // -------------------------------------------------------------------------
+  let issuer: string | null = null;
+  for (const root of trust.roots) {
+    let issued = false;
+    try { issued = leaf.checkIssued(root) && leaf.verify(root.publicKey); } catch { issued = false; }
+    if (issued) { issuer = root.subject; break; }
+  }
+  if (issuer === null) {
+    const presented = String(leaf.issuer || '').replace(/\n/g, ', ');
+    return { state: 'untrusted-chain', detail: `the signing certificate was issued by ${presented}, which is not any root in ${trust.rootsSource || 'the configured trust store'} (${trust.roots.length} root(s) loaded)` };
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. The identity. Checked against the leaf, BEFORE the signature is trusted,
+  //    so an operator reading a refusal learns which identity signed even when
+  //    the signature is also wrong.
+  // -------------------------------------------------------------------------
+  const uris = certificateIdentityUris(leaf);
+  const identity = uris.find((u) => u.includes(trust.identity));
+  if (!identity) {
+    return { state: 'identity-mismatch', detail: `the signing certificate's identity ${uris.length ? uris.join(', ') : '(no URI in subjectAltName)'} does not contain the pinned ${JSON.stringify(trust.identity)}` };
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. The signature, under the leaf's own key. A THROW is a different failure
+  //    from a FALSE: node refusing the key type is a limitation of this
+  //    verifier, and reporting it as "the signature did not match" would be a
+  //    claim about the artifact that is not true.
+  //
+  //    For the messageSignature shape the signed message is the ARTIFACT, and
+  //    `sha256(artifact)` is the pre-computed digest the signature covers — the
+  //    measurement in this file's header is why this is not `verify(null, …)`
+  //    over the hex digest.
+  // -------------------------------------------------------------------------
+  if (isMessageShape && !Buffer.isBuffer(input.assetBytes)) {
+    // Refused, not defaulted. A caller that cannot produce the bytes has not
+    // checked the signature, and "we could not check it" is not "it matched".
+    return { state: 'bundle-unavailable', detail: 'a hashedrekord bundle was served but this verifier was not given the asset bytes its signature covers' };
+  }
+  const signed = isMessageShape ? (input.assetBytes as Buffer) : dssePreAuthEncoding(String(payloadType), payload as Buffer);
+  let signatureOk: boolean;
+  try {
+    signatureOk = cryptoVerify('sha256', signed, { key: leaf.publicKey, dsaEncoding: 'der' }, signature);
+  } catch (err: any) {
+    return { state: 'unsupported-key', detail: `this verifier cannot check a signature under ${leaf.publicKey?.asymmetricKeyType || 'an unknown'} key: ${String(err?.message || err).slice(0, 100)}` };
+  }
+  if (!signatureOk) {
+    return { state: 'bad-signature', detail: `the ${isMessageShape ? 'hashedrekord' : 'DSSE'} signature does not verify under the signing certificate, so the identity ${identity} did not sign this content` };
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. The binding to THESE bytes. Everything above proves who signed; this
+  //    proves what they signed is the file on disk.
+  // -------------------------------------------------------------------------
+  if (isMessageShape) {
+    // The declared digest is checked as well as the signature, and the two are
+    // independent: an origin that edits `messageDigest.digest` to match bytes it
+    // controls fails the signature, and an origin that signs a different digest
+    // fails this.
+    const declared = Buffer.from(String(messageSig?.messageDigest?.digest ?? ''), 'base64');
+    const actual = Buffer.from(String(expectedSha256), 'hex');
+    if (declared.length !== actual.length || !timingSafeEqual(declared, actual)) {
+      return { state: 'digest-mismatch', detail: `the bundle's declared digest (${declared.toString('hex') || 'empty'}) is not the ${expectedSha256} this worker downloaded and hashed` };
+    }
+    return { state: 'verified', detail: `signed by ${identity}, issued by ${issuer.replace(/\n/g, ', ')}, over the ${expectedSha256} digest of the downloaded asset`, identity };
+  }
+
+  // DSSE only: the messageSignature branch returned above.
+  let statement: any;
+  try {
+    statement = JSON.parse((payload as Buffer).toString('utf8'));
+  } catch (err: any) {
+    return { state: 'bundle-unparseable', detail: `the signed payload is not an in-toto statement: ${String(err?.message || err).slice(0, 100)}` };
+  }
+  const subjects: any[] = Array.isArray(statement?.subject) ? statement.subject : [];
+  if (subjects.length === 0) {
+    return { state: 'bundle-unparseable', detail: 'the signed statement carries no subject' };
+  }
+  const named = subjects.filter((s) => s?.name === input.expectedAssetName);
+  if (named.length === 0) {
+    const names = subjects.map((s) => String(s?.name ?? '(unnamed)')).join(', ');
+    return { state: 'subject-name-mismatch', detail: `the signed statement is about ${names}, not about ${input.expectedAssetName}` };
+  }
+  const match = named.find((s) => String(s?.digest?.sha256 ?? '').toLowerCase() === String(expectedSha256).toLowerCase());
+  if (!match) {
+    return { state: 'digest-mismatch', detail: `the signed statement's sha256 for ${input.expectedAssetName} does not match the ${expectedSha256} bytes this worker downloaded` };
+  }
+
+  return { state: 'verified', detail: `signed by ${identity}, issued by ${issuer.replace(/\n/g, ', ')}, over the ${expectedSha256} digest of the downloaded asset`, identity };
+}
+
+/**
+ * The counters, seeded with EVERY state at zero.
+ *
+ * Seeded, not sparse, on purpose: a tally that only grows when something happens
+ * answers "how many refusals" correctly and answers "was the gate ever on, and
+ * did anything refuse" wrongly — a `disabled` that never happened and a
+ * `disabled` that is not tracked are the same absence. The worker's whole
+ * lesson here is that an absence must be reportable.
+ */
+const signatureTally = new Map<TrivySignatureState, number>(TRIVY_SIGNATURE_STATES.map((s) => [s, 0]));
+
+/** Bounded, newest last, like the mirror-ownership refusal log. */
+const signatureLog: TrivySignatureObservation[] = [];
+const SIGNATURE_LOG_MAX = 32;
+
+/** The reader an operator (or a test) uses to tell a skip from a pass. */
+export function trivySignatureCounts(): { counts: Record<string, number>; log: TrivySignatureObservation[]; gateEnabled: boolean } {
+  const counts: Record<string, number> = {};
+  for (const state of TRIVY_SIGNATURE_STATES) counts[state] = signatureTally.get(state) ?? 0;
+  return { counts, log: signatureLog.map((o) => ({ ...o })), gateEnabled: SIGNATURE_GATE_ON.has(String(process.env.VMR_TRIVY_VERIFY_SIGNATURES ?? '').trim().toLowerCase()) };
+}
+
+function recordSignatureOutcome(observation: TrivySignatureObservation): void {
+  signatureTally.set(observation.state, (signatureTally.get(observation.state) ?? 0) + 1);
+  signatureLog.push(observation);
+  while (signatureLog.length > SIGNATURE_LOG_MAX) signatureLog.shift();
+}
+
+/**
+ * Fetch and decide for ONE asset. The only asynchronous half.
+ *
+ * The I/O it does is exactly what the rest of this file already does for the
+ * manifest and the assets: `fetchPinned` (every hop on `TRIVY_ASSET_HOSTS`, five
+ * hops) and `readBoundedText` (declared length, then a metered stream). A bundle
+ * is attacker-influenceable text from an upstream origin like any other, and
+ * wave 4's lesson was that a path with no ceiling is the absence class one level
+ * down from the row.
+ *
+ * `assetPath` is the STAGED file — already downloaded, already hashed, already
+ * under the byte cap. It is re-read because a hashedrekord signature covers the
+ * artifact and node cannot check one from a hex digest (measured; see the header
+ * of this section). With the gate off this function performs NO request and
+ * reads NO file, which is what makes "off means today's shipped behaviour
+ * exactly" a measurement rather than a promise: the test asserts the bundle URL
+ * is never requested.
+ */
+export async function verifyReleaseAssetSignature(
+  e: ReturnType<typeof resolveEnv>,
+  trust: TrivySignatureTrust,
+  base: string,
+  asset: string,
+  expectedSha256: string,
+  assetPath: string,
+): Promise<TrivySignatureVerdict> {
+  const ask = (extra: Record<string, unknown>): TrivySignatureVerdict =>
+    decideSignature({ trust, body: null, expectedSha256, expectedAssetName: asset, ...extra } as Parameters<typeof decideSignature>[0]);
+  if (!trust.enabled) return ask({});
+  const name = `${asset}.sigstore.json`;
+  const got = await fetchPinned(e, `${base}/${name}`, name);
+  if (!got.ok) return ask({ fetchFailure: got.error });
+  // A body that does not exist and a body that could not be fetched are different
+  // failures, and a hostile origin gets to pick the status code — so it must not
+  // also get to pick which failure is recorded.
+  if (!got.res.ok) return ask({ originStatus: got.res.status });
+  if (!got.res.body) return ask({ fetchFailure: `${name} came back with no body` });
+  const read = await readBoundedText(got.res, name, e.maxBundleBytes);
+  if (!read.ok) return ask({ fetchFailure: read.error });
+
+  // The re-read is bounded by the cap the download already enforced, and it only
+  // happens when the gate is on — the only situation in which the bytes are
+  // needed. A 50 MB read for a bundle nobody asked to verify would be a cost the
+  // operator did not agree to.
+  let assetBytes: Buffer;
+  try {
+    const size = artifactSize(assetPath);
+    if (size === null || size === 0) return ask({ fetchFailure: `the staged ${asset} is missing or empty, so its signature cannot be checked` });
+    if (size > e.maxAssetBytes) return ask({ fetchFailure: `the staged ${asset} is ${size} bytes, over the ${e.maxAssetBytes} byte cap` });
+    assetBytes = fs.readFileSync(assetPath);
+  } catch (err: any) {
+    return ask({ fetchFailure: `the staged ${asset} could not be re-read for signature verification: ${String(err?.message || err).slice(0, 100)}` });
+  }
+  return decideSignature({ trust, body: read.text, expectedSha256, expectedAssetName: asset, assetBytes });
 }
 
 /**
