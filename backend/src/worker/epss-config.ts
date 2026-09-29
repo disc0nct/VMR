@@ -66,6 +66,47 @@ export const EPSS_LIMITS = {
   maxCacheEntries: 1_000_000,
 } as const;
 
+/**
+ * ONE enumeration of the bounded dials, in ONE place, which the parser and the
+ * environment reader BOTH iterate.
+ *
+ * WHY THIS TABLE EXISTS RATHER THAN EIGHT CALL SITES. Every dial below refuses
+ * an out-of-range value with an error that names the variable, so an operator
+ * who sets one has to guess its bound or read this file. That is only tolerable
+ * if the bounds are DISCOVERABLE from the file an operator configures, which
+ * makes `.env.example` a standing claim about this module. A claim that can go
+ * stale is worse than no claim, and the last version of that guard took a
+ * per-line reading of the example and could only catch the drift it was written
+ * against.
+ *
+ * So the guard is derived from the READER: it imports this table and demands a
+ * documented line per row. The table is not documentation of the reader, it is
+ * a projection of it - `parseEpssConfig` below builds its result by iterating
+ * these rows, and `epssConfigFromEnv` reads each row's `variable` off the
+ * environment. A dial added to the parser is a row here, and a row here is a
+ * line the example must carry.
+ *
+ * `min`/`max` are the `EPSS_LIMITS` values themselves rather than copies, so
+ * widening a bound cannot be done in one place and forgotten in the other.
+ */
+export const EPSS_DIALS = [
+  { variable: 'EPSS_REFRESH_INTERVAL_MS', field: 'intervalMs', min: EPSS_LIMITS.minIntervalMs, max: EPSS_LIMITS.maxIntervalMs },
+  { variable: 'EPSS_REFRESH_BATCH', field: 'batch', min: EPSS_LIMITS.minBatch, max: EPSS_LIMITS.maxBatch },
+  { variable: 'EPSS_FETCH_TIMEOUT_MS', field: 'fetchTimeoutMs', min: EPSS_LIMITS.minFetchTimeoutMs, max: EPSS_LIMITS.maxFetchTimeoutMs },
+  { variable: 'EPSS_BACKOFF_BASE_MS', field: 'backoffBaseMs', min: EPSS_LIMITS.minBackoffBaseMs, max: EPSS_LIMITS.maxBackoffBaseMs },
+  // `atLeast` is a bound on a PAIR, and a per-dial check cannot see it: both
+  // values can be individually in range and still be refused together. It is
+  // declared here rather than restated by whatever checks it, for the same
+  // reason the bounds are: the reader is the only place that knows.
+  { variable: 'EPSS_BACKOFF_MAX_MS', field: 'backoffMaxMs', min: EPSS_LIMITS.minBackoffMaxMs, max: EPSS_LIMITS.maxBackoffMaxMs, atLeast: 'EPSS_BACKOFF_BASE_MS' },
+  { variable: 'EPSS_UPSTREAM_COOLDOWN_MS', field: 'upstreamCooldownMs', min: EPSS_LIMITS.minCooldownMs, max: EPSS_LIMITS.maxCooldownMs },
+  { variable: 'EPSS_UPSTREAM_FAILURE_THRESHOLD', field: 'upstreamFailureThreshold', min: EPSS_LIMITS.minUpstreamFailureThreshold, max: EPSS_LIMITS.maxUpstreamFailureThreshold },
+  { variable: 'EPSS_CACHE_MAX_ENTRIES', field: 'maxCacheEntries', min: EPSS_LIMITS.minCacheEntries, max: EPSS_LIMITS.maxCacheEntries },
+] as const;
+
+export type EpssDialVariable = (typeof EPSS_DIALS)[number]['variable'];
+export type EpssDialField = (typeof EPSS_DIALS)[number]['field'];
+
 export interface EpssConfigInput {
   enabled?: unknown;
   intervalMs?: unknown;
@@ -153,18 +194,20 @@ export function parseEpssConfig(input: EpssConfigInput = {}, defaults: Omit<Epss
     // setting that a disabled worker never reads.
     return { ...defaults, enabled: false, cachePath: resolveEpssCachePath(input.cachePath) };
   }
-  const config: EpssConfig = {
-    enabled: true,
-    intervalMs: parseBoundedInt('EPSS_REFRESH_INTERVAL_MS', input.intervalMs, EPSS_LIMITS.minIntervalMs, EPSS_LIMITS.maxIntervalMs, defaults.intervalMs),
-    batch: parseBoundedInt('EPSS_REFRESH_BATCH', input.batch, EPSS_LIMITS.minBatch, EPSS_LIMITS.maxBatch, defaults.batch),
-    fetchTimeoutMs: parseBoundedInt('EPSS_FETCH_TIMEOUT_MS', input.fetchTimeoutMs, EPSS_LIMITS.minFetchTimeoutMs, EPSS_LIMITS.maxFetchTimeoutMs, defaults.fetchTimeoutMs),
-    backoffBaseMs: parseBoundedInt('EPSS_BACKOFF_BASE_MS', input.backoffBaseMs, EPSS_LIMITS.minBackoffBaseMs, EPSS_LIMITS.maxBackoffBaseMs, defaults.backoffBaseMs),
-    backoffMaxMs: parseBoundedInt('EPSS_BACKOFF_MAX_MS', input.backoffMaxMs, EPSS_LIMITS.minBackoffMaxMs, EPSS_LIMITS.maxBackoffMaxMs, defaults.backoffMaxMs),
-    upstreamCooldownMs: parseBoundedInt('EPSS_UPSTREAM_COOLDOWN_MS', input.upstreamCooldownMs, EPSS_LIMITS.minCooldownMs, EPSS_LIMITS.maxCooldownMs, defaults.upstreamCooldownMs),
-    upstreamFailureThreshold: parseBoundedInt('EPSS_UPSTREAM_FAILURE_THRESHOLD', input.upstreamFailureThreshold, EPSS_LIMITS.minUpstreamFailureThreshold, EPSS_LIMITS.maxUpstreamFailureThreshold, defaults.upstreamFailureThreshold),
-    maxCacheEntries: parseBoundedInt('EPSS_CACHE_MAX_ENTRIES', input.maxCacheEntries, EPSS_LIMITS.minCacheEntries, EPSS_LIMITS.maxCacheEntries, defaults.maxCacheEntries),
-    cachePath: '',
-  };
+  // Iterated, not restated: see EPSS_DIALS. A dial is a row, so it is parsed,
+  // defaulted, exported to the environment reader and documented from the same
+  // object, and there is no fourth place to forget.
+  const config = { enabled: true, cachePath: '' } as EpssConfig;
+  for (const dial of EPSS_DIALS) {
+    const value = parseBoundedInt(
+      dial.variable,
+      input[dial.field],
+      dial.min,
+      dial.max,
+      defaults[dial.field],
+    );
+    config[dial.field] = value;
+  }
   if (config.backoffMaxMs < config.backoffBaseMs) {
     throw new EpssConfigError('EPSS_BACKOFF_MAX_MS', `must be greater than or equal to EPSS_BACKOFF_BASE_MS (${config.backoffBaseMs}); got ${config.backoffMaxMs}`);
   }
@@ -179,21 +222,15 @@ export function parseEpssConfig(input: EpssConfigInput = {}, defaults: Omit<Epss
  * parse a specific environment without mutating the process one.
  */
 export function epssConfigFromEnv(env: NodeJS.ProcessEnv = process.env, defaults: Omit<EpssConfig, 'cachePath'> = EPSS_DEFAULTS): EpssConfig {
-  return parseEpssConfig(
-    {
-      enabled: env.EPSS_REFRESH,
-      intervalMs: env.EPSS_REFRESH_INTERVAL_MS,
-      batch: env.EPSS_REFRESH_BATCH,
-      fetchTimeoutMs: env.EPSS_FETCH_TIMEOUT_MS,
-      backoffBaseMs: env.EPSS_BACKOFF_BASE_MS,
-      backoffMaxMs: env.EPSS_BACKOFF_MAX_MS,
-      upstreamCooldownMs: env.EPSS_UPSTREAM_COOLDOWN_MS,
-      upstreamFailureThreshold: env.EPSS_UPSTREAM_FAILURE_THRESHOLD,
-      maxCacheEntries: env.EPSS_CACHE_MAX_ENTRIES,
-      cachePath: env.EPSS_CACHE_PATH,
-    },
-    defaults,
-  );
+  // The dial rows supply the variable names, so a new row is picked up from the
+  // environment the moment it exists. The two non-bounded settings stay named
+  // here: `EPSS_REFRESH` is a word not a number, and `EPSS_CACHE_PATH` is a
+  // path, and neither has a range to refuse.
+  const input: EpssConfigInput = { enabled: env.EPSS_REFRESH, cachePath: env.EPSS_CACHE_PATH };
+  for (const dial of EPSS_DIALS) {
+    input[dial.field] = env[dial.variable as keyof NodeJS.ProcessEnv];
+  }
+  return parseEpssConfig(input, defaults);
 }
 
 /**
