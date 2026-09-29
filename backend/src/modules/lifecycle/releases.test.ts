@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
@@ -31,9 +32,16 @@ describe('GET /api/v1/lifecycle/releases', () => {
     expect(res.status).toBe(403);
   });
 
+  // BE-036. The guard here was the SPLIT spelling - `const dbOk =
+  // await isDbAvailable();` on one line and `if (!dbOk) return;` on the next -
+  // so the ratchet's single-line pattern never counted it, which is exactly why
+  // the number in tests/silent-skip.test.ts is a floor and not the debt. It was
+  // the worse half anyway: this is the only case in the file that WRITES a
+  // fixture, so a false probe left `product=testos` absent and the two length
+  // and filter assertions below silently never ran. `requireDb()` throws
+  // instead, and the early return is DELETED rather than left as a dead skip.
   it('filters by product and returns all releases unfiltered', async () => {
-    const dbOk = await isDbAvailable();
-    if (!dbOk) return;
+    await requireDb('lifecycle/releases (product filter fixture)');
     await prisma.lifecycleRelease.upsert({
       where: { product_cycle: { product: 'testos', cycle: '1.0' } },
       update: {},
