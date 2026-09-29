@@ -57,7 +57,27 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import * as gcModule from '../src/worker/offline-bundle-gc.js';
 import { sweepOfflineBundles } from '../src/worker/offline-bundle-gc.js';
+
+/**
+ * `sweepOutcomeLine`, reached through the module NAMESPACE and read as `any`.
+ *
+ * A named import is a `tsc` error on a tree where the export does not exist, so
+ * the suite would not compile against the reverted source and the revert would
+ * prove nothing - a build failure is not a proof. A namespace import is always
+ * valid, and the widened read keeps this file COMPILING on both trees so a revert
+ * produces real assertion failures.
+ *
+ * This is a NAMESPACE import on purpose, and it is the one place the instrument
+ * reaches the ESM boundary at all. Patching the `node:fs` CJS exports object does
+ * not reach the ESM namespace (hit twice in this campaign), and `vi.spyOn` does
+ * not reach a static ESM import - but this is not either of those: it is a real
+ * import of the real module, and nothing is being patched.
+ */
+const sweepOutcomeLine: (out: unknown) => string | null =
+  (gcModule as unknown as { sweepOutcomeLine?: (out: unknown) => string | null }).sweepOutcomeLine
+  ?? (() => { throw new Error('sweepOutcomeLine is not exported - the sweep reports nothing, which is the defect this case pins'); });
 
 const DAY = 24 * 60 * 60 * 1000;
 const shaFor = (tag: string) => crypto.createHash('sha256').update(`wk012-reread-${tag}`).digest('hex');
@@ -82,6 +102,8 @@ type ReReadCounters = {
   kept?: number;
   scanned?: number;
   tombstoned?: number;
+  tombstonesPending?: number;
+  tombstonesReaped?: number;
 };
 
 /**
@@ -240,5 +262,91 @@ describe('WK-012 wave 7: the reference set is re-read before the first removal',
     expect(out.skippedReferenced, 'the pre-existing keep was not counted').toBe(1);
     expect(out.rereadsKept, 'a keep the FIRST read produced was attributed to the re-read').toBe(0);
     expect(out.rereads, 'the re-read ran even though the only candidate was already known to be referenced').toBe(0);
+  });
+
+  it('counts EVERY bundle the re-read saved, not only the one it was performed for', async () => {
+    // The re-read runs ONCE but can add many shas, and every later candidate in
+    // the same walk is judged against the merged set. A counter that only saw the
+    // bundle the re-read was performed FOR would report 1 for a pass that saved
+    // three - a number that under-reports the exact thing it exists to report,
+    // which is this campaign's recurring defect one level down. Caught by review
+    // of the first version of this file, not by any of the cases above: each of
+    // them had a single candidate, so none of them could see it.
+    const a = shaFor(`multi-a-${Date.now()}`);
+    const b = shaFor(`multi-b-${Date.now()}`);
+    const c = shaFor(`multi-c-${Date.now()}`);
+    const free = shaFor(`multi-free-${Date.now()}`);
+    for (const s of [a, b, c, free]) mkBundleDir(base, s, now() - 8 * DAY);
+
+    const out = await sweep(base, async () => new Set([a, b, c]));
+
+    expect(out.rereadsKept, 'the re-read saved three bundles and the counter did not say so').toBe(3);
+    expect(out.skippedReferenced, 'the three re-read keeps were not counted as keeps at all').toBe(3);
+    expect(out.deleted, 'the only unreferenced bundle was not removed').toBe(1);
+    for (const s of [a, b, c]) {
+      expect(fs.existsSync(path.join(base, s)), `the re-read did not save ${s.slice(0, 12)}`).toBe(true);
+    }
+    expect(fs.existsSync(path.join(base, free)), 'the unreferenced bundle survived - the sweep is inert and the keeps prove nothing').toBe(false);
+  });
+
+  it('the fail-closed pass REPORTS what it had already scanned instead of resetting to zero', async () => {
+    // A pass that examined a thousand bundles and then refused to delete any of
+    // them is not a pass that examined nothing. Returning a zeroed outcome would
+    // make the two identical, and the refusal is precisely the event an operator
+    // needs to see.
+    const a = shaFor(`fc-a-${Date.now()}`);
+    const b = shaFor(`fc-b-${Date.now()}`);
+    for (const s of [a, b]) mkBundleDir(base, s, now() - 8 * DAY);
+
+    const out = await sweep(base, async () => null);
+
+    expect(out.rereadFailed, 'the pass did not report that it failed closed').toBe(true);
+    expect(out.scanned, 'the fail-closed pass reported having scanned nothing, though it scanned candidates').toBeGreaterThan(0);
+    expect(out.deleted, 'a fail-closed pass reported deletions').toBe(0);
+    for (const s of [a, b]) {
+      expect(fs.existsSync(path.join(base, s)), `a bundle was deleted after the re-read failed: ${s.slice(0, 12)}`).toBe(true);
+    }
+  });
+});
+
+describe('WK-012 wave 7: the sweep says what it did, because a counter nothing prints is not a report', () => {
+  // The scheduled `run` used to discard the outcome object entirely, so EVERY
+  // counter on it - including the three this pass added - was read only by tests.
+  // These cases pin the one line the worker now emits. The positive control is the
+  // first case: without it, "a deleting pass produces a line" is satisfied by a
+  // formatter that returns a string unconditionally.
+  const outcome = (o: Partial<ReReadCounters>) => ({
+    scanned: 0, deleted: 0, kept: 0, skippedReferenced: 0,
+    tombstoned: 0, tombstonesPending: 0, tombstonesReaped: 0,
+    rereads: 0, rereadsKept: 0, rereadFailed: false,
+    ...o,
+  }) as never;
+
+  it('says so when the pass deleted, and names the numbers', () => {
+    const line = sweepOutcomeLine(outcome({ scanned: 5, deleted: 2, kept: 1, skippedReferenced: 1, tombstonesPending: 1, rereads: 1 }));
+    expect(line, 'a pass that deleted two bundles and left a tombstone pending said nothing').toBeTruthy();
+    expect(String(line), 'the line does not report the pending tombstone - that is the disk leak an operator must see').toContain('tombstonesPending=1');
+    expect(String(line), 'the line does not report the deletion').toContain('deleted=2');
+  });
+
+  it('says so when the re-read SAVED a bundle the pass would otherwise have deleted', () => {
+    const line = sweepOutcomeLine(outcome({ scanned: 4, rereads: 1, rereadsKept: 3 }));
+    expect(line, 'a pass whose re-read saved three bundles said nothing - the closest call this fix ever had to a lost install').toBeTruthy();
+    expect(String(line), 'the line does not say how many bundles the re-read saved').toContain('rereadsKept=3');
+  });
+
+  it('says so, LOUDLY, when the pass refused to act at all', () => {
+    const line = sweepOutcomeLine(outcome({ scanned: 1200, kept: 1200, rereads: 1, rereadFailed: true }));
+    expect(line, 'a pass that refused to delete anything because the database went away said nothing - it is indistinguishable from a quiet tick').toBeTruthy();
+    expect(String(line), 'the refusal line does not say the pass refused').toContain('REFUSED');
+    // The context that says how much work the refusal stopped.
+    expect(String(line), 'the refusal line does not report how much was scanned').toContain('scanned=1200');
+  });
+
+  it('is QUIET on a pass that found nothing to do', () => {
+    // Deliberate, and pinned so a later lane does not "helpfully" make it log
+    // every tick: a daily worker that logs when it correctly does nothing trains
+    // an operator to ignore the line that matters.
+    expect(sweepOutcomeLine(outcome({ scanned: 40, kept: 40 })), 'a no-op pass logged, which is how the real line gets ignored').toBeNull();
   });
 });

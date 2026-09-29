@@ -29,7 +29,8 @@ separately below.
     "whyItIsSeparateFromTheFiledWindow": "the filed window is bounded by OPERATOR THINK-TIME. This one is bounded by ONE DIRECTORY WALK. They are different windows with different widths and only one of them was open.",
     "whyItIsNotCoveredByTheCreateSide409": "at the moment POST /remediations runs, the bytes ARE on disk, so mirroredBundleOnDisk reports present and the create answers 201. The same sweep then removes the bundle that task points at. That is the row's own filed blast radius - 'agent fetch failure or a partial install attempt' - reached by a path no previous cell named.",
     "isItAClosure": false,
-    "whyNot": "at re-read time a task the operator has not yet created still does not exist, so the think-time window is untouched. This BOUNDS the sweep window; it does not close the row."
+    "whyNot": "at re-read time a task the operator has not yet created still does not exist, so the think-time window is untouched. This BOUNDS the sweep window; it does not close the row.",
+    "andTheCountersAreNowActuallyReported": "the scheduled run discarded the returned SweepOfflineOutcome on the floor, so every counter on it - the three tombstone ones shipped in wave 5 and the three added here - was read only by tests. sweepOutcomeLine() now emits the one line a pass produces, and is deliberately QUIET on a no-op pass so the line that matters is not trained away."
   },
   "rejected": [
     { "option": "a grace period / seen-before marker", "why": "unchanged from the earlier record: a duration over the same unbounded quantity" },
@@ -141,9 +142,12 @@ these answer YES against the text above:
    path. A claim with no releaser is a leak that replaces the race.
 3. **Does the change preserve "a sha-named directory in the live namespace is a bundle"?** The
    only test for a bundle remains the sha-shaped name, and `.tombstones/` stays a SIBLING.
-4. **Is every reaper and re-read step counted on `SweepOfflineOutcome`?** A rename whose unlink
-   failed, a tombstone reaped from an earlier pass, and a bundle saved by the re-read are three
-   different facts. Folding them into one number REJECTs.
+4. **Is every reaper and re-read step counted on `SweepOfflineOutcome`, AND does anything print
+   the outcome?** A rename whose unlink failed, a tombstone reaped from an earlier pass, and a
+   bundle saved by the re-read are three different facts; folding them into one number REJECTs.
+   And a counter that is computed and then discarded by the caller is not a count — it is a
+   variable. `sweepOutcomeLine` is the only thing that makes these numbers observable, so a
+   change that adds a counter without routing it through that line REJECTs.
 5. **Does a re-read failure stop the pass, and is that stop reported?** Falling back to the stale
    set REJECTs outright.
 6. **Does any comment, commit message or ledger cell claim the row is closed?** The re-read
@@ -154,10 +158,11 @@ these answer YES against the text above:
 
 Implemented by: `backend/src/worker/offline-bundle-gc.ts` (the re-read block immediately above the
 tombstoneBundle() call, the referencedLoader option on sweepOfflineBundles — a test seam that
-defaults to referencedBundleShas, and which a caller that injected a set owns outright — and the
-rereads / rereadsKept / rereadFailed counters on SweepOfflineOutcome).
+defaults to referencedBundleShas, and which a caller that injected a set owns outright — the
+rereads / rereadsKept / rereadFailed counters on SweepOfflineOutcome, and sweepOutcomeLine, which
+is what finally makes any of those counters observable).
 
-Pinned by: `backend/tests/wk-012-reference-reread.test.ts` (5 cases).
+Pinned by: `backend/tests/wk-012-reference-reread.test.ts` (11 cases).
 
 **The instrument is the same shape as the tombstone suite's, and for the same reason.** A
 concurrent writer scheduled on a timer proves nothing — the sweep is synchronous filesystem work
@@ -170,12 +175,37 @@ disk as its evidence, and when the control shared the directory it deleted that 
 its `deleted` count came back 2 and it was measuring a number unrelated to the bundle it claimed
 to exercise.
 
-Revert proof, with `tsc -p tsconfig.check.json --noEmit` **0 on the reverted tree**: all 5 cases
-fail, and the decidable one is the consequence — `the sweep deleted a bundle a task had started
-referencing - the re-read did not happen, or happened after the decision: expected false to be
-true`. The counters are read through a widened local type and the options are passed through a
-cast for the same reason the tombstone suite does it: a direct `out.rereads` is a `tsc` error on
-the reverted tree, and a build failure shows that a type changed, not that the behaviour did.
+Revert proof, with `tsc -p tsconfig.check.json --noEmit` **0 on the reverted tree**: 5 of the 11
+cases fail, and the decidable one is the consequence — `the sweep deleted a bundle a task had
+started referencing - the re-read did not happen, or happened after the decision: expected false
+to be true`. The 6 that pass on the reverted tree are the pre-existing guarantees that must
+survive the change (one re-read per pass, no re-read on a no-op pass, and the first-read keep).
+
+The counters are read through a widened local type and the options are passed through a cast,
+and `sweepOutcomeLine` is reached through a **module namespace import** read as `any`. All three
+are for one reason: a direct `out.rereads` or a named import of `sweepOutcomeLine` is a `tsc` error
+on the reverted tree, so the suite would not compile and the revert would prove nothing. The
+namespace read degrades to a **throwing** fallback rather than a stub, so a tree without the
+export fails with `sweepOutcomeLine is not exported - the sweep reports nothing, which is the
+defect this case pins` instead of quietly passing.
+
+### Three defects this pass's own review found in its own change
+
+Recorded because each is the campaign's dominant class and each was invisible to the tests that
+were already green:
+
+1. **`rereadsKept` under-counted.** The counter only fired on the bundle the re-read was
+   performed *for*, so a pass that saved three bundles reported 1. Caught by the `counts EVERY
+   bundle the re-read saved` case, which exists only because a reviewer asked what happens with
+   more than one candidate. Every earlier case had a single candidate, so none of them could see
+   it — a suite that is green because its fixtures are too small.
+2. **The fail-closed pass reported nothing about the work it stopped.** It returned the outcome
+   as it stood, which is right, but nothing in the tree read it.
+3. **The whole outcome was discarded by the scheduled `run`.** Every counter on
+   `SweepOfflineOutcome` — including the three wave 5 shipped for exactly this reason — was read
+   only by tests. A pending tombstone is a disk leak nobody could see; a `rereadFailed` pass that
+   deleted nothing because the database went away was indistinguishable from a quiet tick. This
+   is the same absence the row is about, one level down, sitting inside the fix for it.
 
 ## Known automation gap
 

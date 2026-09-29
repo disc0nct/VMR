@@ -87,6 +87,15 @@ export type SweepOfflineOutcome = {
   // `rereadKept` is the number of bundles the RE-READ is what saved - the task
   // naming that sha did not exist when the pass started. A sweep that deleted ten
   // bundles and re-read to save one is not the same run as one that deleted ten.
+  //
+  // IT COUNTS EVERY BUNDLE THE RE-READ SAVED, NOT ONLY THE FIRST. The re-read runs
+  // once, but it can add many shas, and every later candidate in the same walk is
+  // judged against the merged set. A counter that only saw the bundle the re-read
+  // was performed FOR would report 1 for a pass that saved ten, which is the same
+  // defect one level down: a number that under-reports the thing it exists to
+  // report. `rereadDone` is therefore what distinguishes the two keeps - the
+  // pre-existing `referenced.has(lower)` gate at the top of the loop is the keep
+  // the FIRST read produced, and it must not be counted here.
   rereads: number;
   rereadsKept: number;
   // A re-read that could not load the reference set. The pass then deleted
@@ -360,6 +369,12 @@ export async function sweepOfflineBundles(
       }
       if (referenced.has(lower)) {
         out.skippedReferenced++;
+        // A keep AFTER the re-read is a keep the re-read produced - the merged set
+        // is a superset of the first read's, so anything the top-of-loop gate now
+        // finds was added by the re-read. Without this the counter would only ever
+        // see the single bundle the re-read was performed for, and a pass that
+        // saved ten bundles would report 1.
+        if (rereadDone) out.rereadsKept++;
         continue;
       }
       // WK-012, wave 7: RE-READ the reference set immediately before the first
@@ -412,6 +427,13 @@ export async function sweepOfflineBundles(
         }
         if (fresh == null) {
           out.rereadFailed = true;
+          // Stop, but REPORT what the pass had already established. Returning the
+          // outcome as it stands is honest - `scanned` counts what was examined
+          // and `kept` what survived it - and the alternative, quietly resetting
+          // the counters, would make a pass that examined a thousand bundles and
+          // then refused to delete any of them indistinguishable from one that
+          // never looked. `rereadFailed` is the flag; the counts beside it are the
+          // context that says how much work the refusal actually stopped.
           return out;
         }
         // Merge rather than replace: the injected/loaded set is authoritative for
@@ -456,8 +478,44 @@ let shuttingDown = false;
 /** Test-only reader; production has no way to clear the latch. */
 export function offlineBundleGcShuttingDown(): boolean { return shuttingDown; }
 
+/**
+ * The one line this worker emits per pass, and the only way anyone learns what a
+ * sweep did.
+ *
+ * WHY IT EXISTS. Every counter on `SweepOfflineOutcome` was, until this pass, read
+ * only by tests: the scheduled `run` discarded the returned object on the floor.
+ * A counter nothing prints is not a report, and this worker's most important
+ * facts are exactly the ones an operator cannot currently see - a `pending`
+ * tombstone is a disk leak, a `rereadsKept` bundle is a task that nearly lost its
+ * bytes, and a `rereadFailed` pass deleted nothing because the database went away.
+ * Those three are all invisible today. That is the campaign's dominant defect
+ * class, an absence, sitting inside the fix this pass made.
+ *
+ * QUIET ON SUCCESS IS DELIBERATE. A pass that scanned, found nothing to do and
+ * touched nothing is the expected outcome of a daily tick, and logging it would
+ * train an operator to ignore the line. Anything that removed a byte, saved a
+ * byte it would have removed, or refused to act is worth a line.
+ */
+export function sweepOutcomeLine(out: SweepOfflineOutcome): string | null {
+  if (out.rereadFailed) {
+    return `[offline-bundle-gc] pass REFUSED to act: the reference set could not be re-read, so nothing was deleted (scanned=${out.scanned} kept=${out.kept} rereads=${out.rereads})`;
+  }
+  if (out.deleted || out.tombstoned || out.tombstonesPending || out.rereadsKept) {
+    return `[offline-bundle-gc] scanned=${out.scanned} deleted=${out.deleted} kept=${out.kept} ` +
+      `skippedReferenced=${out.skippedReferenced} tombstoned=${out.tombstoned} ` +
+      `tombstonesPending=${out.tombstonesPending} tombstonesReaped=${out.tombstonesReaped} ` +
+      `rereads=${out.rereads} rereadsKept=${out.rereadsKept}`;
+  }
+  return null;
+}
+
 if (process.env.NODE_ENV !== 'test') {
-  const run = () => sweepOfflineBundles().catch((e) => console.warn('[offline-bundle-gc] sweep failed', String(e).slice(0, 200)));
+  const run = () => sweepOfflineBundles()
+    .then((out) => {
+      const line = sweepOutcomeLine(out);
+      if (line) console.warn(line);
+    })
+    .catch((e) => console.warn('[offline-bundle-gc] sweep failed', String(e).slice(0, 200)));
   registerWorker({
     name: 'offline-bundle-gc',
     stop: () => { shuttingDown = true; },
