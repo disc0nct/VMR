@@ -32,7 +32,7 @@ query is now composed at `agent/supervisor/collectors.go` in `rpmAllQueryFormat`
     { "option": "run the audit now, against dev.db, and act on its output", "why": "the operator declined; and the audit is a decision input, not a repair - acting on it would mean re-inventorying a fleet, which is a production change this record does not authorise" },
     { "option": "close the row on the strength of the collector change", "why": "the row's own claim is about stored data; the collector change is correct going forward and wrong in the present, which is the same shape as BE-053" }
   ],
-  "knownInstrumentGap": "backend/scripts/backfill-rpm-evr.mjs cannot distinguish 'no prefixed rows' from 'no database'. A per-model read failure is swallowed and the script prints 'Nothing to repair' and exits 0. A fresh worktree has no dev.db at all, so that all-clear is the DEFAULT outcome of running the audit there, and it is the first step of any future closure.",
+  "knownInstrumentGap": "backend/scripts/backfill-rpm-evr.mjs DOES NOT RUN AT ALL on Windows. Its entrypoint guard compares import.meta.url against 'file://' + argv[1], and import.meta.url is a WHATWG file: URL - always three slashes and always absolute - so the comparison is false for every invocation on Windows, including the two forms its own docstring documents. The script prints NOTHING and exits 0. Measured: `node scripts/backfill-rpm-evr.mjs` and `node <abs>\\scripts\\backfill-rpm-evr.mjs --i-know-this-is-dev` both produced zero bytes of output and exit code 0. The guard fires only for a POSIX ABSOLUTE path. This is the FIRST step of any future closure, on the platform this repository's own AGENTS.md calls primary.",
   "cost": "RHEL hosts already in the database keep failing their postcheck - the row measured 9 of 10 real package/advisory pairs answering FAIL including every genuine success - until each one re-inventories. The remediation feature stays visibly broken on RHEL by choice, and the P1 open list carries a row whose code half is complete, which is the most expensive kind of open row to read."
 }
 ```
@@ -74,13 +74,52 @@ of the rows that need a fresh inventory. It does not have a rewriting mode and m
 one. The one sanctioned writer of an rpm version is a fresh agent inventory through
 `parseRpmQueryOutput`.
 
-## The defect this record found while writing it
+## The defect this record found while writing it, and the one that corrected it
 
 The first step of any future closure is "run the audit to get the authoritative list". **That step
-is currently a trap, and it is a textbook instance of this campaign's own dominant defect class: a
-verdict derived from something that did not happen.**
+does not work, and it fails SILENTLY on the platform this repository's own `AGENTS.md` calls
+primary.**
 
-In `backend/scripts/backfill-rpm-evr.mjs`:
+**The entrypoint guard never fires on Windows.** `backend/scripts/backfill-rpm-evr.mjs` ends with:
+
+```js
+if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/')}`) {
+```
+
+`import.meta.url` is a WHATWG `file:` URL: it is **always** exactly three slashes followed by an
+**absolute** path, whatever the operator typed. The guard builds `'file://' + argv[1]`, which is
+two slashes and whatever `argv[1]` happened to be. Measured on this box:
+
+| platform | `argv[1]` | guard fires? |
+|---|---|---|
+| Windows | `scripts\backfill-rpm-evr.mjs` (**as documented**) | **no** — builds `file://scripts/...` |
+| Windows | `C:\...\backend\scripts\backfill-rpm-evr.mjs` | **no** — builds `file://C:/...`, real is `file:///C:/...` |
+| POSIX | `scripts/backfill-rpm-evr.mjs` (as documented) | **no** — builds a relative `file://scripts/...` |
+| POSIX | `/home/.../scripts/backfill-rpm-evr.mjs` | yes |
+
+Observed, verbatim, for both of the tool's own documented Windows invocations:
+
+```
+> node scripts\backfill-rpm-evr.mjs
+exit=0
+> node "<abs>\scripts\backfill-rpm-evr.mjs" --i-know-this-is-dev
+exit=0
+```
+
+**Zero bytes of output, exit code 0, in both cases.** The script does not audit, does not refuse,
+does not print `Nothing to repair` — it does not start. `main()` is never called, so the
+`--i-know-this-is-dev` refusal never runs either, which means the guard that looks like a safety
+interlock is in fact an unconditional no-op. This is the campaign's dominant defect class at its
+worst: **a verdict derived from something that did not happen, where the "nothing found" is not
+even a message — it is silence.**
+
+`backend/tests/ag035-rpm-evr-audit.test.ts` is green throughout and cannot catch this, because it
+`import`s the two exported helpers and calls them directly. Testing an exported function is not
+testing that the program starts. A positive control — invoke the script as a child process and
+require output — is what was missing, and this record is the evidence that it is missing.
+
+**A second, independent defect sits behind the first, and it is what my own first draft of this
+record described.** Inside `main()`:
 
 - `refuseLiveDatabase` returns the honest note `<path> does not exist; nothing to audit` (line 64).
 - `main` prints that note and then **does not consult it** (lines 82-85).
@@ -89,16 +128,9 @@ In `backend/scripts/backfill-rpm-evr.mjs`:
 - `total === 0` therefore prints `Nothing to repair: no rpm row stores a bare version.` and returns
   success (lines 115-119).
 
-So the audit run against a path that cannot be opened reports a confident all-clear. And this
-worktree has no `backend/prisma/dev.db` at all — it is gitignored and never provisioned here — so
-**that all-clear is the default outcome of running the tool from a fresh worktree.** The
-`backend/tests/ag035-rpm-evr-audit.test.ts` suite is green throughout, because it pins
-`refuseLiveDatabase`'s *return value* for a missing file while the defect is that the *caller*
-ignores the helper's verdict. Pinning the predicate does not catch an inactive caller.
-
-This record does not fix it, because a documents lane does not own that script. It is recorded
-here because it is load-bearing: the audit is the instrument any future lane must trust, and today
-it can report "nothing to repair" about a database it never read.
+So even once the entrypoint is fixed, a closure step that trusts the tool's "all clear" is trusting
+an instrument that cannot tell a clean database from one it never opened. Both defects are recorded;
+both are for whichever lane owns that script, because a documents lane owns no source file.
 
 ## Check a change against this
 
@@ -111,9 +143,13 @@ A proposed change to the rpm EVR story passes if and only if every one of these 
 2. **Does the change add a rewriting mode to `backfill-rpm-evr.mjs`?** REJECT. `--apply` emits a
    manifest and writes **no database row**; that is not a limitation to be fixed, it is the reason
    the tool is honest.
-3. **Does anything treat the audit's `Nothing to repair` line as evidence that no row needs
-   repair?** REJECT until the caller distinguishes an absent or unopenable database from a clean
-   one. As shipped, a failed read and a clean database print the same words and exit 0.
+3. **Does anything treat the audit's silence, or its `Nothing to repair` line, as evidence that no
+   row needs repair?** REJECT, and note that today the tool produces **no output at all** on
+   Windows because its entrypoint guard never fires. An audit that cannot be made to start is not an
+   audit, and an all-clear from a program that did not run is not a measurement. Before any
+   closure step trusts this tool, the tool must be demonstrated to print its `AG-035 rpm EVR audit`
+   banner on this platform, and the caller must distinguish an absent or unopenable database from a
+   clean one.
 4. **Does the change propose to close `AG-035` on the strength of the collector change?** REJECT.
    The row's claim is about stored data, and the collector only reaches the database when an agent
    next reports in.
@@ -123,10 +159,13 @@ A proposed change to the rpm EVR story passes if and only if every one of these 
 
 ## What would let a future lane close the row safely, in order
 
-1. **Fix the all-clear first** (the instrument gap above), or, without fixing it, read the printed
-   target note and confirm the file existed and was non-zero before believing any count. A closure
-   built on an instrument that can report a clean database it never opened is a fabricated
-   closure.
+1. **Make the tool start, and prove it starts, before reading a single line of its output.** As
+   shipped it produces nothing on Windows (the entrypoint guard above). Require the `AG-035 rpm EVR
+   audit` banner on stdout as the evidence that `main()` ran at all — silence is not a result.
+   Then fix the all-clear (`Nothing to repair` is printed for a database that was never read), or,
+   without fixing it, read the printed target note and confirm the file existed and was non-zero
+   before believing any count. A closure built on an instrument that cannot report a clean database
+   it never opened is a fabricated closure.
 2. Run the audit against a **restore or a copy**, never `dev.db` in place, and take the manifest as
    the worklist. `--database file:./somewhere-else/dev.db` is also refused: the refusal is a NAME
    rule, so a copy under another name is the only way in, which is the intended behaviour.
@@ -153,9 +192,20 @@ predicate — and, as noted above, does not pin the caller's use of them.
 
 ## Known automation gaps
 
-Nothing enforces checks 1-5 automatically. In particular there is **no** test asserting that the
-audit refuses to report a clean database it could not open, and no test asserting that no code path
-writes a release into an rpm version row. The row staying open in the ledger, and this record, are
-the only things recording either fact. The audit tool also reaches into `db._runtimeDataModel` to
-discover the package model rather than assuming a name — correct, and deliberate, but it is an
-internal Prisma API, and it has been executed on exactly one kind of client, a generated one.
+Nothing enforces checks 1-5 automatically, and the two defects above are the proof of that rather
+than a caveat:
+
+- There is **no test that invokes the tool as a program.** `backend/tests/ag035-rpm-evr-audit.test.ts`
+  imports the two exported helpers and calls them, so the entrypoint guard — the one thing that
+  makes the tool a no-op on Windows — is never executed by anything. A test that only ever calls an
+  exported function is a test of the predicate with the CALLER unverified, which is the failure mode
+  this repository has already shipped more than once.
+- There is **no test** asserting that the audit refuses to report a clean database it could not
+  open.
+- There is **no test** asserting that no code path writes a release into an rpm version row.
+
+The row staying open in the ledger, and this record, are the only things recording any of it. The
+audit tool also reaches into `db._runtimeDataModel` to discover the package model rather than
+assuming a name — correct, and deliberate, but it is an internal Prisma API, and it has been
+executed on exactly one kind of client, a generated one. After the entrypoint fix it will be
+executed on zero.
