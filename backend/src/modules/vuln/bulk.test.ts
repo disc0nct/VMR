@@ -69,10 +69,49 @@ describe("POST /api/v1/findings/bulk (optimized batch triage)", () => {
       const au = await request(app).get("/api/v1/audit?action=finding.triage").set("Authorization", admin());
       const mine = (au.body.events || []).filter((e: any) => ids.includes(e.targetId));
       expect(mine.length).toBe(3);
-      // chain validity is only meaningful on the UNFILTERED chain (each event
-      // seals the previous global event, not the previous filtered one)
+      // The chain claim belongs on the endpoint that can DECIDE it.
+      //
+      // WK-041. This used to read `chainValid` off the LIST endpoint and expect
+      // `true`, which is only true when exactly one tenant named `default`
+      // exists. `auditScope` resolves that tenant with an UNORDERED
+      // `findFirst({ name: 'default' })` and reports `tenantFiltered` when any
+      // audit event falls outside the scope it picked - and 88 test files create
+      // a tenant named `default`, so the list endpoint correctly answered
+      // `chainValid: null, chainScope: 'tenant-filtered'` in a full run and
+      // `true` in isolation. The route was RIGHT and the assertion was asking a
+      // question of it that it had no way to answer.
+      //
+      // `/audit/verify` reads the WHOLE table with no `where`, so its verdict is
+      // scope-independent by construction and cannot be flipped by a sibling
+      // file. That is the endpoint this claim belongs on.
+      const verified = await request(app).get("/api/v1/audit/verify").set("Authorization", admin());
+      expect(verified.status).toBe(200);
+      expect(
+        verified.body.chainValid,
+        "the audit hash chain is not valid after a bulk triage - a bulk write must not fork it",
+      ).toBe(true);
+      // And the LIST endpoint keeps an honest assertion about what it can
+      // answer: either a verdict, or a named reason for having none. A `true`
+      // here would be a claim this response cannot make, and a bare `null` would
+      // be a claim the test cannot verify - so it asserts the PAIR, which is the
+      // contract the route actually documents.
       const full = await request(app).get("/api/v1/audit?limit=50").set("Authorization", admin());
-      expect(full.body.chainValid).toBe(true);
+      const scope = full.body.chainScope;
+      expect(
+        ["window", "tenant-filtered", "filtered", "fallback-truncated", "empty-window"],
+        `the list endpoint reported an unknown chainScope ${JSON.stringify(scope)}`,
+      ).toContain(scope);
+      if (scope === "window") {
+        // A contiguous window over the whole default tenant: the verdict is
+        // meaningful, so it must be a real boolean rather than absent.
+        expect(full.body.chainValidOf).toBe("page");
+        expect(typeof full.body.chainValid).toBe("boolean");
+      } else {
+        // Otherwise the route owes the reader a REASON, which is the property
+        // that makes `chainValid: null` honest rather than a silent gap.
+        expect(full.body.chainValidOf).toBe("none");
+        expect(full.body.chainValid).toBeNull();
+      }
     } finally {
       for (const m of made) await cleanup(m.dev.id, [m.vuln.id]);
     }
