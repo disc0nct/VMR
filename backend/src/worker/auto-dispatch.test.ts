@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect } from "vitest";
 import jwt from "jsonwebtoken";
 import request from "supertest";
-import { prisma, isDbAvailable } from "../lib/prisma.js";
+import { prisma } from "../lib/prisma.js";
 import { requireDb } from "../../tests/require-db.js";
 import { app } from "../main.js";
 import { autoDispatchScheduled, sweepBacklogAutoRem } from "./auto-dispatch.js";
@@ -63,7 +63,7 @@ async function cleanup(devId: string) {
 
 describe('auto-dispatch worker', () => {
   it('dispatches a queued scheduled task (the missing final leg of auto-remediation)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('auto-dispatch: dispatches a queued scheduled task');
     const dev = await fixture();
     try {
       const id = await makeScheduledTask(dev, 'autopkga');
@@ -75,7 +75,7 @@ describe('auto-dispatch worker', () => {
   }, 25000);
 
   it('blackout day: waits without dispatching, audits the wait ONCE, dispatches when lifted', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('auto-dispatch: blackout day waits then dispatches');
     const dev = await fixture();
     const today = new Date().toISOString().slice(0, 10);
     // Test isolation (same as tenant-window-enforcement.test.ts): test.db
@@ -118,7 +118,7 @@ describe('auto-dispatch worker', () => {
   }, 25000);
 
   it('doomed dispatch (host reported no package managers) FAILS the task honestly instead of retrying forever', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('auto-dispatch: doomed dispatch fails honestly');
     const dev = await fixture('Windows');
     try {
       const diskJson = JSON.stringify({ freeMb: 5000, at: new Date().toISOString() });
@@ -137,7 +137,7 @@ describe('auto-dispatch worker', () => {
   }, 25000);
 
   it('package-mutex busy host: task waits (stays scheduled), no false failure', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('auto-dispatch: package-mutex busy host waits');
     const dev = await fixture();
     try {
       // occupy the host with an in-flight dispatched package op
