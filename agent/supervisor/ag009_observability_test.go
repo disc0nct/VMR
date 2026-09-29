@@ -274,6 +274,13 @@ func TestAG009TheProvisioningSitesActuallyAccount(t *testing.T) {
 	}
 	env := aptToolEnv{Run: run, TempBase: base}
 
+	// AG-009 wave 6: "the fallback is permitted" is no longer the absence of a
+	// setting - it is a key plus a signed pin for THIS url and THESE bytes. The
+	// claim of this test is unchanged (the site fetches, accounts, and honours
+	// the switch); the precondition it runs under now says so explicitly rather
+	// than relying on the absence of trust material.
+	ag009PinForPayload(t, "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz", []byte("fake tarball bytes"))
+
 	// POSITIVE CONTROL, FIRST: with the fallback permitted, the site fetches
 	// AND accounts. Without this, the refusal assertions below would be
 	// satisfied by a site that never fetches at all.

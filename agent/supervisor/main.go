@@ -9327,10 +9327,12 @@ func installTrivyFromReleaseWith(env aptToolEnv, dlURL string) bool {
 		log.Printf("ensureTools: trivy staging refused: %v", serr)
 		return false
 	}
-	// AG-009: the switch is read BEFORE the fetch, not after, so a refused
-	// fallback never reaches the internet at all.
-	if perr := publicFallbackPolicy(); perr != nil {
-		publicFallbackRefuse("trivy", perr)
+	// AG-009: the switch AND the operator's signed pin list are read BEFORE the
+	// fetch, not after, so a refused fallback never reaches the internet at all.
+	// publicFallbackPermit still answers the wave-3 switch refusal itself and
+	// unchanged; what it adds on top is that an enabled fallback with no signed
+	// manifest is refused too, so enabling it is no longer one boolean.
+	if perr := publicFallbackPermit("trivy", dlURL); perr != nil {
 		return false
 	}
 	// AND THE ANNOUNCEMENT IS BELOW THE GATE. It used to sit above this check,
@@ -9348,7 +9350,7 @@ func installTrivyFromReleaseWith(env aptToolEnv, dlURL string) bool {
 		log.Printf("ensureTools: trivy fetch failed: %v", err)
 		return false
 	}
-	if aerr := publicFallbackFetched("trivy", dlURL, mustStagePath(dir, trivyStagedFileName)); aerr != nil {
+	if aerr := publicFallbackAcceptVerified("trivy", dlURL, mustStagePath(dir, trivyStagedFileName)); aerr != nil {
 		return false
 	}
 	return runDebToolSteps(env.Run, steps[1:]) == nil
@@ -9374,19 +9376,387 @@ func installOsqueryFromDirectDebWith(env aptToolEnv, dlURL string) bool {
 		log.Printf("ensureTools: osquery staging refused: %v", serr)
 		return false
 	}
-	// AG-009: same switch, same ordering, same reason as the trivy site above.
-	if perr := publicFallbackPolicy(); perr != nil {
-		publicFallbackRefuse("osquery", perr)
+	// AG-009: same switch, same signed-manifest requirement, same ordering and
+	// same reason as the trivy site above.
+	if perr := publicFallbackPermit("osquery", dlURL); perr != nil {
 		return false
 	}
 	if err := runDebToolSteps(env.Run, steps[:1]); err != nil {
 		log.Printf("ensureTools: osquery fetch failed: %v", err)
 		return false
 	}
-	if aerr := publicFallbackFetched("osquery", dlURL, mustStagePath(dir, osqueryStagedFileName)); aerr != nil {
+	if aerr := publicFallbackAcceptVerified("osquery", dlURL, mustStagePath(dir, osqueryStagedFileName)); aerr != nil {
 		return false
 	}
 	return runDebToolSteps(env.Run, steps[1:]) == nil
+}
+
+// --- AG-009: the operator-signed public-tool manifest ---------------------
+//
+// WHAT THIS IS. An operator-supplied, Ed25519-signed PIN LIST: the exact URLs
+// this host may fetch a public artifact from, and the exact sha256 each is
+// allowed to be. Every public download-and-execute site consults it BEFORE the
+// fetch and re-checks the bytes against it AFTER the fetch.
+//
+// WHY IT IS THE SMALLEST HONEST VERSION OF THE ROW. `VMR_AGENT_PUBLIC_FALLBACK`
+// on its own is a single boolean that turns an endpoint into an executor of
+// whatever an unauthenticated network hands back - and the trivy VERSION is
+// scraped from api.github.com, so the attacker chooses which build is fetched,
+// not merely its bytes. Pinning the URL closes that half too: an attacker who
+// answers the release probe may steer the version, but the URL they steer to
+// has to be a line the operator signed, and the bytes that come back have to
+// hash to the digest on that line. What they keep is the ability to make the
+// host re-download an approved build; what they lose is the ability to decide
+// what that build contains.
+//
+// WHICH HALF OF THE KEY THE AGENT HOLDS, and why it is the public half.
+// `VMR_AGENT_PUBLIC_FALLBACK_KEY` names the operator's ARTIFACT-SIGNING key -
+// the same key whose private half produced the manifest signature - and the
+// agent keeps only its public half. Shipping the private half to every
+// enrolled host would mean one compromised host can sign a manifest the whole
+// fleet then trusts, which is a worse version of the defect this row is
+// closing rather than a fix for it.
+//
+// EVERY MISSING THING IS A REFUSAL, NEVER A FALLBACK. No key, no manifest, an
+// unreadable key, a signature that does not verify, an entry for a different
+// URL, a digest that does not match: each is a refusal with its own reason,
+// counted, and named in the log. There is no branch in this section that
+// returns "allowed" without a signature that verified over a digest list that
+// named this exact URL. A verifier that returns true when it found nothing to
+// verify is the most dangerous shape this codebase can ship, because it looks
+// like verification in a log line.
+
+const (
+	// publicFallbackKeyEnvVar names the operator's artifact-signing PUBLIC key.
+	// It is REQUIRED by the enabled path: without it there is nothing to verify
+	// a downloaded artifact against, and "nothing to verify against" is a
+	// refusal, not a licence.
+	publicFallbackKeyEnvVar = "VMR_AGENT_PUBLIC_FALLBACK_KEY"
+	// publicFallbackManifestEnvVar names the signed pin list itself.
+	publicFallbackManifestEnvVar = "VMR_AGENT_PUBLIC_FALLBACK_MANIFEST"
+
+	// publicToolManifestMagic is the first line of a manifest, and it is CHECKED
+	// rather than skipped, so a file that merely happens to be pointed at - a
+	// shell profile, a package list - is refused instead of being scanned for
+	// lines that look like pins.
+	publicToolManifestMagic = "vmr-agent-public-tool-manifest v1"
+	// publicToolManifestSigPrefix marks the single trailing signature line.
+	publicToolManifestSigPrefix = "ed25519-signature"
+
+	// publicToolManifestMaxBytes bounds what the agent will read into memory.
+	// A pin list for five tools is a few hundred bytes; a multi-megabyte one is
+	// a mistake or an attack, and a hostile local file should not be able to
+	// make provisioning expensive.
+	publicToolManifestMaxBytes = 1 << 20
+)
+
+// publicToolManifest is a SIGNATURE-VERIFIED pin list: the URLs this host may
+// fetch a public artifact from, and the exact sha256 each is allowed to be.
+//
+// There is deliberately no way to construct one of these without a signature
+// that verified, so a caller cannot assemble an approving manifest in memory
+// and hand it to the gate. The zero value does not "approve nothing and
+// therefore allow": an unparsed manifest is an error, never an entry.
+type publicToolManifest struct {
+	entries map[string][]string
+	keyFP   string
+}
+
+// approvedDigests is the set of sha256 hex digests this manifest pins for one
+// URL. It is a set on purpose: a URL may be approved for more than one build
+// (an operator re-pinning), and the refusal message needs to name what was
+// expected.
+func (m *publicToolManifest) approvedDigests(rawURL string) []string {
+	if m == nil {
+		return nil
+	}
+	return m.entries[rawURL]
+}
+
+// approves is the whole trust decision, in one place: an exact URL match AND
+// an exact digest match. There is no prefix, wildcard or "closest match"
+// branch, because every one of those is a way for a signed document about
+// artifact A to authorise artifact B.
+func (m *publicToolManifest) approves(rawURL, digest string) bool {
+	for _, want := range m.approvedDigests(rawURL) {
+		if want == digest {
+			return true
+		}
+	}
+	return false
+}
+
+// publicFallbackPermit is the PRE-FETCH half of the gate, and it is the half
+// that keeps a refused host off the network entirely: it answers before the
+// first byte moves, so an unpinned URL is never even requested.
+//
+// The env switch is still read first and still owns its own refusal, so the
+// wave-3 operator switch keeps the exact sentence and counter it had.
+func publicFallbackPermit(tool, rawURL string) error {
+	if perr := publicFallbackPolicy(); perr != nil {
+		publicFallbackRefuse(tool, perr)
+		return perr
+	}
+	m, err := loadPublicToolManifest()
+	if err != nil {
+		return publicFallbackRefuse(tool, err)
+	}
+	if len(m.approvedDigests(rawURL)) == 0 {
+		return publicFallbackRefuse(tool, fmt.Errorf(
+			"the operator's signed manifest approves NO artifact for %s, so nothing this URL returns "+
+				"can be verified. This is a REFUSAL, not a fallback: an unpinned URL is exactly the "+
+				"unauthenticated download this gate exists to stop", rawURL))
+	}
+	return nil
+}
+
+// publicFallbackAcceptVerified is the POST-FETCH half. It re-reads the
+// manifest rather than carrying the pre-fetch one forward, because the file is
+// operator-supplied local state and re-reading costs nothing; the threat this
+// row is about is the network, not a race on a file the operator placed.
+//
+// The digest is measured from the STAGED FILE - the exact path the privileged
+// consumer is about to read - and never from anything the downloader claimed
+// about it, for the same reason publicfallback.go hashes the file.
+func publicFallbackAcceptVerified(tool, rawURL, path string) error {
+	m, err := loadPublicToolManifest()
+	if err != nil {
+		return publicFallbackRefusedStaged(tool, err)
+	}
+	sum, err := hashFileSHA256(path)
+	if err != nil {
+		return publicFallbackRefusedStaged(tool, fmt.Errorf(
+			"the staged artifact could not be hashed, so nothing about it can be accounted for: %w", err))
+	}
+	if n := fileSizeOrZero(path); n > publicToolMaxDownloadBytes {
+		return publicFallbackRefusedStaged(tool, fmt.Errorf(
+			"the staged artifact is %d bytes, over the %d-byte public-tool cap; refusing before the "+
+				"privileged consumer reads it", n, publicToolMaxDownloadBytes))
+	}
+	if !m.approves(rawURL, sum) {
+		return publicFallbackRefusedStaged(tool, fmt.Errorf(
+			"the bytes staged for %s hash to sha256:%s, which the operator's signed manifest does NOT "+
+				"approve for that URL (pinned: %s)", rawURL, sum, strings.Join(m.approvedDigests(rawURL), ", ")))
+	}
+	// The accounting lives HERE rather than in a call to publicFallbackFetched,
+	// and the reason is that publicFallbackFetched's episode ends with the
+	// sentence "The bytes are UNVERIFIED against any signature". That sentence
+	// was true when it was written and is FALSE here. Logging a verified fetch
+	// through a helper that says it is unverified would put a contradiction in
+	// the operator's only record of which bytes their host executed, so the
+	// count, the per-tool tally and the log line are produced together and say
+	// what is actually true.
+	atomic.AddInt64(&publicFallbackTaken, 1)
+	publicFallbackCountsMu.Lock()
+	publicFallbackCounts[tool]++
+	total := publicFallbackCounts[tool]
+	publicFallbackCountsMu.Unlock()
+	log.Printf("AG-009: public fallback TAKEN for %s - url=%s sha256:%s bytes=%d VERIFIED against the "+
+		"operator's signed manifest (key %s; %d digest(s) pinned for this URL). The bytes are "+
+		"signature-verified and were executed exactly as pinned. (this tool %d time(s) on this host, "+
+		"%d fallback fetch(es) total)", tool, rawURL, sum, fileSizeOrZero(path), m.keyFP,
+		len(m.approvedDigests(rawURL)), total, atomic.LoadInt64(&publicFallbackTaken))
+	return nil
+}
+
+// publicFallbackRefusedStaged is the POST-FETCH refusal, and it is a separate
+// function from publicFallbackRefuse for one reason: that helper's sentence is
+// "No bytes were fetched and nothing was executed", which is FALSE here. The
+// bytes WERE fetched; they were not executed. The honest report says so,
+// because the only difference between the two cases is whether this host
+// reached the internet at all, which is exactly what an operator reading the
+// log needs to know.
+//
+// It shares the counter and the greppable prefix with the pre-fetch refusal so
+// one search finds both, and it keeps the two sentences distinguishable.
+func publicFallbackRefusedStaged(tool string, cause error) error {
+	atomic.AddInt64(&publicFallbackRefusals, 1)
+	log.Printf("AG-009: public fallback REFUSED for %s - %v. The bytes WERE fetched and are being "+
+		"discarded; nothing was executed. (refusals on this host so far: %d)", tool, cause,
+		atomic.LoadInt64(&publicFallbackRefusals))
+	return cause
+}
+
+// loadPublicToolManifest reads, signature-verifies and parses the operator's
+// pin list. It returns a manifest only when ed25519.Verify has returned true
+// over the exact bytes on disk; every other outcome is an error that names
+// which of those steps failed.
+func loadPublicToolManifest() (*publicToolManifest, error) {
+	keyPath := strings.TrimSpace(os.Getenv(publicFallbackKeyEnvVar))
+	if keyPath == "" {
+		return nil, fmt.Errorf(
+			"%s is not set, so there is no key to verify a public artifact against and nothing "+
+				"downloaded from the internet can be trusted. This is a REFUSAL, not a fallback: "+
+				"provision the tool from the VMR server mirror, or set %s to the operator's "+
+				"artifact-signing PUBLIC key and %s to the manifest it signs",
+			publicFallbackKeyEnvVar, publicFallbackKeyEnvVar, publicFallbackManifestEnvVar)
+	}
+	key, err := readPublicToolManifestKey(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	manifestPath := strings.TrimSpace(os.Getenv(publicFallbackManifestEnvVar))
+	if manifestPath == "" {
+		return nil, fmt.Errorf(
+			"%s is not set, so no signed pin list names the artifacts this host may execute. This "+
+				"is a REFUSAL, not a fallback: with no list there is nothing to verify the fetched "+
+				"bytes against, and a host with no key material must not download executables",
+			publicFallbackManifestEnvVar)
+	}
+	body, sig, err := splitPublicToolManifest(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	if !ed25519.Verify(key, body, sig) {
+		return nil, fmt.Errorf(
+			"the manifest at %s is NOT signed by the key at %s (the signature does not verify over "+
+				"its own body). Refusing rather than falling back to an unsigned download",
+			manifestPath, keyPath)
+	}
+	m, err := parsePublicToolManifest(body, publicToolManifestKeyFingerprint(key))
+	if err != nil {
+		return nil, fmt.Errorf("the manifest at %s is signed but unusable: %w", manifestPath, err)
+	}
+	return m, nil
+}
+
+// readPublicToolManifestKey loads the operator's public key. An unreadable or
+// malformed key is a REFUSAL, never "verify nothing and continue": the shape of
+// that failure is a verifier returning true about an absence.
+func readPublicToolManifestKey(path string) (ed25519.PublicKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("the artifact-signing key at %s could not be read (%v); refusing "+
+			"rather than skipping verification", path, err)
+	}
+	key, err := decodePublicToolManifestKey(raw)
+	if err != nil {
+		return nil, fmt.Errorf("the artifact-signing key at %s is %v; refusing rather than "+
+			"skipping verification", path, err)
+	}
+	return key, nil
+}
+
+// decodePublicToolManifestKey accepts the raw 32 bytes, or the same bytes hex
+// or base64 encoded - the three shapes an operator actually has on disk. It
+// returns an error for anything else, and the caller turns that error into a
+// refusal.
+func decodePublicToolManifestKey(raw []byte) (ed25519.PublicKey, error) {
+	if len(raw) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(raw), nil
+	}
+	text := strings.TrimSpace(string(raw))
+	if len(text) == ed25519.PublicKeySize*2 {
+		if b, err := hex.DecodeString(text); err == nil {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.StdEncoding, base64.RawStdEncoding} {
+		if b, err := enc.DecodeString(text); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	return nil, fmt.Errorf("not a %d-byte Ed25519 public key in raw, hex or base64 form (got %d bytes)",
+		ed25519.PublicKeySize, len(raw))
+}
+
+// publicToolManifestKeyFingerprint is what the log names instead of the key, so
+// an operator can tell WHICH signing key a fetch was verified against without
+// the agent printing key material into its log.
+func publicToolManifestKeyFingerprint(key ed25519.PublicKey) string {
+	sum := sha256.Sum256(key)
+	return "ed25519:" + hex.EncodeToString(sum[:6])
+}
+
+// splitPublicToolManifest separates the signed body from the single trailing
+// signature line.
+//
+// The body is every byte on disk BEFORE the signature line - not a
+// re-serialisation of the parsed document. A verifier that hashes a canonical
+// form it built itself is verifying its own parser, so the bytes the operator
+// signed are the bytes that must be checked.
+func splitPublicToolManifest(path string) (body, sig []byte, err error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the signed manifest at %s could not be read (%v); refusing "+
+			"rather than skipping verification", path, err)
+	}
+	if len(raw) > publicToolManifestMaxBytes {
+		return nil, nil, fmt.Errorf("the manifest at %s is %d bytes, over the %d-byte bound a pin "+
+			"list needs; refusing rather than reading it", path, len(raw), publicToolManifestMaxBytes)
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	last := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if len(bytes.TrimSpace(lines[i])) > 0 {
+			last = i
+			break
+		}
+	}
+	if last < 0 {
+		return nil, nil, fmt.Errorf("the manifest at %s is EMPTY: there is no signed body and no "+
+			"signature, so there is nothing to verify", path)
+	}
+	sigLine := string(bytes.TrimSpace(lines[last]))
+	if !strings.HasPrefix(sigLine, publicToolManifestSigPrefix) {
+		return nil, nil, fmt.Errorf("the manifest at %s has no %q line; an unsigned pin list is not "+
+			"a pin list, and treating one as approved would be a verifier returning true about an "+
+			"absence", path, publicToolManifestSigPrefix+" <base64url>")
+	}
+	offset := 0
+	for i := 0; i < last; i++ {
+		offset += len(lines[i]) + 1
+	}
+	encoded := strings.TrimSpace(strings.TrimPrefix(sigLine, publicToolManifestSigPrefix))
+	sig, err = base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return nil, nil, fmt.Errorf("the signature on the manifest at %s is not a %d-byte Ed25519 "+
+			"signature in base64url form", path, ed25519.SignatureSize)
+	}
+	return raw[:offset], sig, nil
+}
+
+// parsePublicToolManifest turns a verified body into pins. Every malformed
+// line refuses the WHOLE manifest rather than being skipped: a skipped line is
+// a pin the operator believes is in force and is not, which is the same class
+// of defect as a missing one.
+func parsePublicToolManifest(body []byte, keyFP string) (*publicToolManifest, error) {
+	lines := strings.Split(string(body), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != publicToolManifestMagic {
+		return nil, fmt.Errorf("it does not begin with %q", publicToolManifestMagic)
+	}
+	m := &publicToolManifest{entries: map[string][]string{}, keyFP: keyFP}
+	pins := 0
+	for i, raw := range lines[1:] {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[0] != "sha256" {
+			return nil, fmt.Errorf("line %d is not `sha256 <64-hex> <url>`: %q", i+2, line)
+		}
+		if len(fields[1]) != sha256.Size*2 {
+			return nil, fmt.Errorf("line %d has a %d-character digest, want %d", i+2, len(fields[1]), sha256.Size*2)
+		}
+		if _, err := hex.DecodeString(fields[1]); err != nil {
+			return nil, fmt.Errorf("line %d has a digest that is not hex: %q", i+2, fields[1])
+		}
+		u, err := url.Parse(fields[2])
+		if err != nil {
+			return nil, fmt.Errorf("line %d has an unparseable URL %q: %v", i+2, fields[2], err)
+		}
+		if err := requirePublicToolURL(u); err != nil {
+			return nil, fmt.Errorf("line %d pins a URL the public-tool policy would refuse anyway: %v", i+2, err)
+		}
+		m.entries[fields[2]] = append(m.entries[fields[2]], strings.ToLower(fields[1]))
+		pins++
+	}
+	if pins == 0 {
+		return nil, fmt.Errorf("it pins no artifact at all, so every lookup would miss and a miss "+
+			"must not be read as approval")
+	}
+	return m, nil
 }
 
 // --- Red Hat (dnf/yum) scanner provisioning ------------------------------
@@ -10036,9 +10406,11 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) { // winget is the primar
 			}
 			trivyVer := "0.74.0"
 			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Windows-%s.zip", trivyVer, trivyVer, archStr)
-			// AG-009: the switch, and the accounting, on the Windows site too.
-			if perr := publicFallbackPolicy(); perr != nil {
-				publicFallbackRefuse("trivy", perr)
+			// AG-009: the switch, the signed manifest, and the accounting, on the
+			// Windows site too. A refused site downloads nothing; a downloaded
+			// site whose bytes are not the pinned bytes is removed and not
+			// unpacked.
+			if perr := publicFallbackPermit("trivy", dlURL); perr != nil {
 			} else {
 				log.Printf("Downloading trivy from the public source (server mirror had none)...")
 				// Pure-Go download + unzip: pre-1803 Windows builds (e.g. 10240)
@@ -10046,7 +10418,7 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) { // winget is the primar
 				zipPath := dataDir + "\\trivy.zip"
 				if derr := httpDownloadFile(zipPath, dlURL, 300*time.Second); derr != nil {
 					log.Printf("Trivy download failed: %s", truncate(derr.Error(), 200))
-				} else if aerr := publicFallbackFetched("trivy", dlURL, zipPath); aerr != nil {
+				} else if aerr := publicFallbackAcceptVerified("trivy", dlURL, zipPath); aerr != nil {
 					os.Remove(zipPath)
 				} else if _, uerr := unzipFile(zipPath, dataDir); uerr != nil {
 					log.Printf("Trivy package could not be unpacked: %s", truncate(uerr.Error(), 200))
@@ -10063,15 +10435,14 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) { // winget is the primar
 		}
 		if !osqueryFound {
 			dlURL := "https://pkg.osquery.io/windows/osquery-5.12.1.msi"
-			// AG-009: same switch, same accounting, same reason.
-			if perr := publicFallbackPolicy(); perr != nil {
-				publicFallbackRefuse("osquery", perr)
+			// AG-009: same switch, same signed manifest, same accounting, same reason.
+			if perr := publicFallbackPermit("osquery", dlURL); perr != nil {
 			} else {
 				log.Printf("Downloading osquery (device inventory tool)...")
 				msiPath := dataDir + "\\osquery.msi"
 				if derr := httpDownloadFile(msiPath, dlURL, 300*time.Second); derr != nil {
 					log.Printf("ensureTools: osquery download failed: %s", truncate(derr.Error(), 200))
-				} else if aerr := publicFallbackFetched("osquery", dlURL, msiPath); aerr != nil {
+				} else if aerr := publicFallbackAcceptVerified("osquery", dlURL, msiPath); aerr != nil {
 					os.Remove(msiPath)
 				} else {
 					_, c2 := runCmd(300*time.Second, "msiexec", "/i", msiPath, "/quiet", "/norestart")

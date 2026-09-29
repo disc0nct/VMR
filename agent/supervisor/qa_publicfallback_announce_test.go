@@ -59,6 +59,13 @@ func TestQAARefusedPublicFallbackNeverAnnouncesADownload(t *testing.T) {
 	env := aptToolEnv{Run: run, TempBase: base}
 	const dlURL = "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz"
 
+	// AG-009 wave 6: "with the fallback permitted" now means a signed pin for
+	// this URL and these bytes, not merely the absence of a refusal. The claim
+	// this file reviews - a refused site never announces a download - is
+	// unchanged; the POSITIVE CONTROL below needs a host that is actually
+	// configured to fetch, or it would be measuring a site that does nothing.
+	ag009PinForPayload(t, dlURL, []byte("fake tarball bytes"))
+
 	// --- POSITIVE CONTROL, FIRST AND IN THE SAME TEST -----------------------
 	// With the fallback permitted the site MUST say it is downloading. Without
 	// this, "the refused site did not say it was downloading" would be
