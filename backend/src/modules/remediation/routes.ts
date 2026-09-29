@@ -2305,7 +2305,7 @@ export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: 
 
 // Pre-dispatch package-manager capability gate: the pkg_update/-remove
 // mirror of the KB gate. The action needs an installer on the host
-// (Windows: any of winget/choco/dism for system packages; pip/npm actions
+// (Windows: any of winget/choco for system packages; pip/npm actions
 // need their own interpreters, reported the same way). Facts come from the
 // agent's collectors.managers, persisted per-Agent by inventory ingest.
 // Unknown (host never reported) means deployable — only a POSITIVE "all
@@ -2318,26 +2318,129 @@ export interface ManagerGateResult {
   message?: string;
   fixPath?: string;
 }
+
+/**
+ * AG-027: the ONE server-side manager-capability vocabulary.
+ *
+ * The row's root cause is that the vocabulary was RESTATED rather than
+ * generated, and this table is the generation. Before it, the required set was
+ * a literal ternary chain and the operator guidance was a SECOND, hand-written
+ * list of the same names in prose - and the two had already drifted, in two
+ * measured ways that were live on the platform the moment this was written:
+ *
+ *   1. The Linux system set is `apt, dpkg, yum, dnf, rpm, zypper, pacman, apk`
+ *      and the guidance prose listed seven of the eight. `rpm` was missing: a
+ *      host whose only manager is `rpm` was refused and then told to install
+ *      something else, by text the gate itself never consulted.
+ *   2. The guidance branched on the OS ALONE, so a `pip_update` refused for
+ *      having no pip told the operator to "ensure a system package manager
+ *      (apt/dpkg, ...)" - a key the gate does not even want - and a
+ *      `npm_update` on Windows told them to install winget. Following the
+ *      advice changes nothing and the refusal repeats forever.
+ *
+ * Every operator-visible string below is now BUILT from these rows, so the
+ * guidance cannot name a manager the verdict does not accept, and the
+ * exclusions carry their reason AS DATA rather than as a comment beside the
+ * list that can drift away from it.
+ *
+ * `platforms` is the set whose agent publishes the key, and it is what the
+ * cross-language contract guard checks: every key this gate can REQUIRE must be
+ * a key `managerCapabilities()` in `agent/supervisor/collectors.go` actually
+ * publishes on that platform. A gate that requires a key the agent never
+ * reports refuses every dispatch of the action, fleet-wide, for every host that
+ * reports at all - and that is the direction that stranded pip_update before.
+ *
+ * ONE LINE PER ROW, deliberately: `agent/supervisor/ag-027_test.go` reads this
+ * table out of the TypeScript source (a vitest process cannot execute Go, and
+ * this is a comparison of two DECLARATIONS, so the Go side reads the server's
+ * and the server side reads the agent's). The guard fails LOUDLY if the shape
+ * changes, so a reformat is a two-line fix rather than a silent zero-match.
+ */
+export type ManagerEcosystem = 'system' | 'pip' | 'npm';
+export type ManagerPlatform = 'windows' | 'posix';
+
+export interface ManagerCapability {
+  /** The key the agent publishes in `Agent.managersJson` (collectors.go). */
+  key: string;
+  /** Which action ecosystem this key can satisfy. */
+  ecosystem: ManagerEcosystem;
+  /** Platforms whose agent publishes this key. */
+  platforms: readonly ManagerPlatform[];
+  /** Operator-facing name, used to BUILD the refusal guidance. */
+  label: string;
+  /**
+   * Present when the agent publishes the key but the gate DELIBERATELY refuses
+   * to count it. The value is the reason, as data: a comment beside a list is
+   * a second thing that can disagree with the list, and this one already had.
+   */
+  gateExcluded?: string;
+}
+
+export const MANAGER_CAPABILITY_VOCABULARY: readonly ManagerCapability[] = [
+  { key: 'winget', ecosystem: 'system', platforms: ['windows'], label: 'winget (App Installer from the Microsoft Store)' },
+  { key: 'choco', ecosystem: 'system', platforms: ['windows'], label: 'Chocolatey' },
+  { key: 'dism', ecosystem: 'system', platforms: ['windows'], label: 'DISM', gateExcluded: 'services MSU packages only; the agent drives package actions exclusively through winget, and counting dism re-admits the exact Win10-1507 false-success class' },
+  { key: 'powershell', ecosystem: 'system', platforms: ['windows'], label: 'Windows PowerShell', gateExcluded: 'a shell, not a package manager: the agent never drives a pkg action through it' },
+  { key: 'apt', ecosystem: 'system', platforms: ['posix'], label: 'apt' },
+  { key: 'dpkg', ecosystem: 'system', platforms: ['posix'], label: 'dpkg' },
+  { key: 'yum', ecosystem: 'system', platforms: ['posix'], label: 'yum' },
+  { key: 'dnf', ecosystem: 'system', platforms: ['posix'], label: 'dnf' },
+  { key: 'rpm', ecosystem: 'system', platforms: ['posix'], label: 'rpm' },
+  { key: 'zypper', ecosystem: 'system', platforms: ['posix'], label: 'zypper' },
+  { key: 'pacman', ecosystem: 'system', platforms: ['posix'], label: 'pacman' },
+  { key: 'apk', ecosystem: 'system', platforms: ['posix'], label: 'apk' },
+  { key: 'pip', ecosystem: 'pip', platforms: ['windows', 'posix'], label: 'pip - a standalone pip, or any python that answers `python -m pip`' },
+  { key: 'python', ecosystem: 'pip', platforms: ['windows', 'posix'], label: 'python', gateExcluded: 'an interpreter is not a pip: the agent reports the pip fact from a real `<candidate> -m pip --version` probe, because PATH proves a binary exists and not that the interpreter carries a pip module' },
+  { key: 'npm', ecosystem: 'npm', platforms: ['windows', 'posix'], label: 'npm' },
+  { key: 'node', ecosystem: 'npm', platforms: ['windows', 'posix'], label: 'Node.js', gateExcluded: 'a JavaScript runtime is not the npm CLI, and the agent drives npm_update through the npm binary' },
+];
+
+/** The ecosystem an action belongs to. Everything that is not an ecosystem action drives a system package manager. */
+export function managerEcosystemForAction(action: string): ManagerEcosystem {
+  if (action === 'pip_update') return 'pip';
+  if (action === 'npm_update') return 'npm';
+  return 'system';
+}
+
+/** The gate-accepted capabilities for an action on a host, in table order. Pure. */
+export function managerGateKeys(os: string, action: string): ManagerCapability[] {
+  const platform: ManagerPlatform = String(os || '').toLowerCase().includes('win') ? 'windows' : 'posix';
+  const ecosystem = managerEcosystemForAction(action);
+  return MANAGER_CAPABILITY_VOCABULARY.filter((c) => c.ecosystem === ecosystem && c.platforms.includes(platform) && !c.gateExcluded);
+}
+
+/** Why the gate refuses a key the agent DID report, or '' when the key is accepted. */
+export function managerGateExclusion(key: string): string {
+  return String(MANAGER_CAPABILITY_VOCABULARY.find((c) => c.key === key)?.gateExcluded || '');
+}
+
 export function managerGateVerdict(os: string, action: string, have: Record<string, boolean> | null | undefined, reported: boolean): ManagerGateResult {
-  const windows = String(os || '').toLowerCase().includes('win');
-  // NOTE: dism is deliberately NOT sufficient for pkg_update/software_remove —
-  // the agent drives those exclusively through winget today (main.go), and
-  // dism only services MSU packages (the patch_install/DISM fallback path).
-  // Counting dism would re-admit the exact Win10-1507 false-success class.
-  const needed = action === 'pip_update' ? ['pip'] : action === 'npm_update' ? ['npm'] : windows ? ['winget', 'choco'] : ['apt', 'dpkg', 'yum', 'dnf', 'rpm', 'zypper', 'pacman', 'apk'];
+  // The required set and the guidance are now the SAME rows, so the two cannot
+  // disagree. See MANAGER_CAPABILITY_VOCABULARY for the two drifts this closed.
+  const keys = managerGateKeys(os, action);
+  const needed = keys.map((c) => c.key);
   if (!reported) return { ok: true, needed, have: {}, os };
   const present = needed.filter((m) => have?.[m] === true);
   if (present.length) return { ok: true, needed, have: have || {}, os };
   const haveList = Object.entries(have || {}).filter(([, v]) => v === true).map(([k]) => k);
+  // A key the agent REPORTED PRESENT and the gate still refused is the case an
+  // operator cannot otherwise explain, so the refusal names it and its reason.
+  // The reason is the same `gateExcluded` data the verdict is built from.
+  const refused = haveList.map((k) => ({ k, why: managerGateExclusion(k) })).filter((e) => e.why);
   return {
     ok: false,
     needed,
     have: have || {},
     os,
-    message: `${action} needs one of [${needed.join(', ')}] on this host, but the agent reported none of them${haveList.length ? ` (reported present: ${haveList.join(', ')})` : ' (nothing reported present)'}. Refusing a dispatch that would fail with command-not-found.`,
-    fixPath: windows
-      ? 'Install winget (App Installer from the Microsoft Store) or Chocolatey on the host so package actions have an installer — then re-dispatch. (If the agent just provisioned a manager from the server mirror, its facts refresh on the next result/inventory — retry dispatch then.)'
-      : 'Ensure a system package manager (apt/dpkg, yum/dnf, zypper, pacman or apk) is installed and reported by the agent — then re-dispatch.',
+    message: `${action} needs one of [${needed.join(', ')}] on this host, but the agent reported none of them${haveList.length ? ` (reported present: ${haveList.join(', ')})` : ' (nothing reported present)'}. Refusing a dispatch that would fail with command-not-found.${refused.length ? ` Reported but deliberately NOT accepted: ${refused.map((e) => `${e.k} (${e.why})`).join('; ')}.` : ''} Install one of them, and let the agent report it - its facts refresh on the next inventory or task result, so retry the dispatch after that.`,
+    // WHY fixPath IS THE SHORT ONE AND message IS THE LONG ONE. The console
+    // truncates `fixPath` at 160 characters (frontend/app/remediations/page.tsx,
+    // the MANAGER_MISSING / KB_NOT_CATALOGUED branch), so the sentence that must
+    // survive intact - the list of managers this gate will accept - goes here
+    // and everything else goes in the message, which is not truncated. Putting
+    // the retry guidance here instead would have made the console cut the list
+    // off mid-way on exactly the Linux host that has eight of them.
+    fixPath: `Install one of [${keys.map((c) => c.label).join(' | ')}] and re-dispatch.`,
   };
 }
 
@@ -3256,6 +3359,73 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
 // auto-dispatch worker; production readiness 2026-09-15 GAP1).
 remediationRouter.post('/:id/schedule', asyncHandler(async (req, res) => dispatchTaskCore(req, res)));
 
+/**
+ * AG-023: the rollout state AT THE MOMENT a self_update result is posted.
+ *
+ * A self_update result is a STAGING receipt and can never be a rollout receipt.
+ * `agent/supervisor/main.go` calls `reportCommandResult` BEFORE
+ * `performStagedSwap` and the result body carries no binary digest at all, so
+ * this route holds no evidence about which bytes the host is running. The only
+ * evidence that exists anywhere on the platform is the per-heartbeat
+ * `agentSha256`, and the ONE place that compares it is
+ * `maybeSelfUpdateCommand` (modules/inventory/routes.ts).
+ *
+ * The state below is therefore derived by the SAME exported `selfUpdateState`
+ * the heartbeat and the device read use - one derivation, three surfaces, never
+ * a second answer - with two inputs taken from facts this route actually has:
+ *
+ *   pushedAtMs       the command id is `selfupdate-<deviceId>-<ms>`, and that ms
+ *                    is the instant the heartbeat ISSUED the push. It is a fact
+ *                    read off the request, not a guess.
+ *   lastHeartbeatMs  `nowMs`. The device is TALKING to us right now - this very
+ *                    POST is the liveness proof - and `maybeSelfUpdateCommand`
+ *                    gives the same reason for not trusting the stored
+ *                    `Agent.lastHeartbeat` (which the beat that issued the push
+ *                    wrote a fraction of a millisecond earlier, so every push
+ *                    would be born looking like a restart).
+ *
+ * `reportedSha256` is null and is NOT a gap in the wiring: the platform does
+ * not persist the agent's reported binary hash, so no surface other than the
+ * heartbeat can speak about the running binary. With no hash and no silence the
+ * honest answer is `unknown` - and that IS the answer that matters, because a
+ * host which has just reported "success" is precisely the host whose rollout is
+ * still unproven.
+ *
+ * Never throws and never claims: a result post must be acknowledged even when
+ * the derivation cannot run, and a failed derivation must not degrade into a
+ * terminal answer.
+ */
+async function selfUpdateRolloutAt(deviceId: string, pushedAtMs: number): Promise<{ state: string; observed: boolean; expectedSha256: string | null; binaryFile: string | null; note: string }> {
+  const unclaimed = {
+    state: 'unknown',
+    observed: false,
+    expectedSha256: null as string | null,
+    binaryFile: null as string | null,
+    note: 'the rollout state could not be derived on the result path, so nothing is claimed in either direction',
+  };
+  try {
+    if (!(await isDbAvailable())) return unclaimed;
+    // Dynamic import, not a static one: modules/inventory/routes.ts imports
+    // THIS module, and `remediationRouter` already reaches inventory the same
+    // way a few hundred lines below.
+    const inv: any = await import('../inventory/routes.js');
+    if (typeof inv?.selfUpdateState !== 'function' || typeof inv?.selfUpdateExpectedSha !== 'function') return unclaimed;
+    const device: any = await prisma.device.findUnique({ where: { id: deviceId } });
+    if (!device) return unclaimed;
+    const nowMs = Date.now();
+    return inv.selfUpdateState({
+      reportedSha256: null,
+      expectedSha256: inv.selfUpdateExpectedSha(device),
+      binaryFile: typeof inv.agentBinaryFile === 'function' ? inv.agentBinaryFile(device) : null,
+      pushedAtMs: Number.isFinite(pushedAtMs) && pushedAtMs > 0 ? pushedAtMs : 0,
+      lastHeartbeatMs: nowMs,
+      nowMs,
+    });
+  } catch {
+    return unclaimed;
+  }
+}
+
 remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig', 'nonce', 'kernelState'], objects: ['managers', 'resultProof'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
@@ -3274,10 +3444,57 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   // the audit chain and acknowledge, without touching remediation tables.
   const selfUpdate = /^selfupdate-(.+)-(\d+)$/.exec(req.params.id);
   if (selfUpdate) {
-    markAlive(selfUpdate[1]); // command result = liveness proof for the device
-    const ok = req.body.exitCode === 0;
-    audit(ok ? 'agent.self_update_succeeded' : 'agent.self_update_failed', req.params.id, { deviceId: selfUpdate[1], exitCode: req.body.exitCode, stdout: String(req.body.stdout || '').slice(0, 200) });
-    return res.json({ ok: true, kind: 'self_update' });
+    const deviceId = selfUpdate[1];
+    markAlive(deviceId); // command result = liveness proof for the device
+    // AG-023: an exit code is a STAGING receipt, not a rollout receipt, and
+    // this route must not turn one into the other.
+    //
+    // The agent reports the self_update result BEFORE `performStagedSwap` and
+    // the payload carries no binary digest, so `exitCode === 0` says the
+    // artifact was downloaded, hash-checked and staged - nothing about whether
+    // the swapped process is running. The event it used to write
+    // (`agent.self_update_succeeded`) was therefore a green an operator could
+    // read for a host that never swapped, and the row's rule is explicit:
+    // `verified` is the ONLY terminal state and the ONLY one that emits a
+    // success event, and that receipt belongs to the heartbeat that OBSERVES
+    // the expected `agentSha256`. This route now writes the staging receipt it
+    // can actually attest, and the response names the receipt that is still
+    // outstanding, so the absence of a green is a stated fact rather than a
+    // silence.
+    const staged = req.body.exitCode === 0;
+    const rollout = await selfUpdateRolloutAt(deviceId, Number(selfUpdate[2]));
+    audit(
+      staged ? 'agent.self_update_staged' : 'agent.self_update_failed',
+      req.params.id,
+      {
+        deviceId,
+        exitCode: req.body.exitCode,
+        // What the exit code actually attests, stated as data so a reader of
+        // the chain does not have to know the agent's report ordering.
+        staged,
+        // ...and what it does not attest, in the same record.
+        rolloutComplete: false,
+        rolloutState: rollout.state,
+        rolloutObserved: rollout.observed,
+        awaited: 'a heartbeat carrying agentSha256 equal to the expected digest, which is recorded as agent.self_update_verified',
+        expectedSha256: rollout.expectedSha256,
+        stdout: String(req.body.stdout || '').slice(0, 200),
+      },
+    );
+    // `ok: true` is the PROTOCOL acknowledgement - the result was accepted -
+    // and is deliberately kept: the agent treats a non-2xx as "post failed" and
+    // retries. The rollout verdict travels beside it, not inside it.
+    return res.json({
+      ok: true,
+      kind: 'self_update',
+      staged,
+      rolloutComplete: false,
+      rolloutState: rollout.state,
+      rolloutObserved: rollout.observed,
+      expectedSha256: rollout.expectedSha256,
+      awaited: 'agent.self_update_verified',
+      note: rollout.note,
+    });
   }
   const found = await loadTask(req.params.id);
   if (!found) {
