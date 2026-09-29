@@ -1,28 +1,78 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
-import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { prisma } from "../../lib/prisma.js";
 import { requireDb } from '../../../tests/require-db.js';
 
+// Declared before the first describe, which needs it, and re-used verbatim by
+// the second describe's `tok()` below - one secret, one claim shape, so the two
+// halves of this file cannot drift into minting tokens the gate rejects.
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+
 // Posture audit ingestion (Lynis/Apotrope): validation, replace-dedupe,
-// gate behavior, GET latest. Uses the real HTTP app; when the DB is
-// available rows are created (and cleaned), otherwise the memory fallback
-// path is exercised — both must satisfy the same contract.
+// gate behavior, GET latest. Uses the real HTTP app against a device this
+// describe OWNS, created in `beforeAll` and swept in `afterAll`.
+//
+// BE-036, AND IT IS THE FIXTURE-BUILDER SHAPE RATHER THAN THE COUNTED ONE, so
+// the ratchet could never have found it. The old `beforeAll` borrowed a device
+// by listing `/api/v1/devices` with NO authorization and stored
+// `list[0]?.id || null`, and two test bodies opened `if (!deviceId) return;`.
+// That list answers 401 here, so `list` was `[]`, `deviceId` was `null`, and BOTH
+// cases returned on their first statement - the suite reported 9/9 green having
+// asserted nothing on this half of it, which is why those two cases ran in 1ms
+// and 0ms in the verbose report while every real case took 32-59ms.
+//
+// The skip signal was a `null` handed back by a builder rather than a `false`
+// read off `isDbAvailable()`, so no line the ratchet matches was involved. The
+// builder now REQUIRES the database and THROWS when it cannot create its own
+// device, leaving no value a caller could skip on, and both early returns are
+// DELETED rather than left in place as dead skips.
+//
+// The requests now carry a WRITE-ROLE JWT because `/agents/:id/posture` is
+// device-identity gated exactly like inventory (main.ts: `deviceIdentityCheck`
+// answers 401 without a fingerprint or a write-role token). That is not a
+// loosening of what is asserted - it is what lets the assertions run at all.
 describe("POST /api/v1/agents/:id/posture (Lynis/Apotrope ingestion)", () => {
-  let deviceId: string | null = null;
+  let deviceId = "";
+  let agentTok = "";
 
   beforeAll(async () => {
-    // Find any existing device (the suite's fixture device works); posture
-    // rows are keyed to it and cleaned up at the end.
-    const r = await request(app).get("/api/v1/devices");
-    const list = r.body?.devices || [];
-    deviceId = list[0]?.id || null;
+    await requireDb("inventory/posture (agents/:id ingestion)");
+    const uid = () => Math.random().toString(36).slice(2, 8);
+    const tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+    if (!tenant) {
+      throw new Error(
+        "posture fixture needs the seeded `default` tenant and there is none, so every case " +
+          "in this describe would assert nothing. Failing here is the point: a fixture that " +
+          "cannot be built must not hand its callers a way to pass.",
+      );
+    }
+    const d = await prisma.device.create({
+      data: {
+        id: "dev_posture_ag_" + uid(),
+        tenantId: tenant.id,
+        hostname: "posture-ag-" + uid(),
+        os: "Linux", osVersion: "22.04", arch: "x64", criticality: 2, group: "posture-group",
+      } as any,
+    });
+    deviceId = d.id;
+    agentTok = `Bearer ${jwt.sign(
+      { sub: "test-superadmin", email: "sa@test.local", role: "SuperAdmin", tenantId: tenant.id, ver: 1 },
+      JWT_SECRET, { expiresIn: "1h" })}`;
+  });
+
+  afterAll(async () => {
+    if (!deviceId) return; // the fixture never built; beforeAll has already failed loudly
+    try { await prisma.postureFinding.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.postureAudit.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.postureAuditRequest.deleteMany({ where: { deviceId } }); } catch {}
+    try { await prisma.postureRemediation.deleteMany({ where: { deviceId } }); } catch {}
+    await prisma.device.delete({ where: { id: deviceId } }).catch(() => {});
   });
 
   it("rejects a malformed payload with field-level errors", async () => {
-    if (!deviceId) return;
-    const r = await request(app).post(`/api/v1/agents/${deviceId}/posture`).send({
+    const r = await request(app).post(`/api/v1/agents/${deviceId}/posture`).set("Authorization", agentTok).send({
       tool: "notatool",
       score: 500,
       findings: [{ checkId: "" }],
@@ -39,7 +89,6 @@ describe("POST /api/v1/agents/:id/posture (Lynis/Apotrope ingestion)", () => {
   });
 
   it("ingests a live-shaped lynis report and stores findings", async () => {
-    if (!deviceId) return;
     const payload = {
       tool: "lynis",
       toolVersion: "3.1.7",
@@ -56,13 +105,15 @@ describe("POST /api/v1/agents/:id/posture (Lynis/Apotrope ingestion)", () => {
         { checkId: "BOOT-5264", title: "Consider hardening system services", severity: "medium", status: "warn", suggestion: "Run systemd-analyze security SERVICE" },
       ],
     };
-    const r = await request(app).post(`/api/v1/agents/${deviceId}/posture`).send(payload);
+    const r = await request(app).post(`/api/v1/agents/${deviceId}/posture`).set("Authorization", agentTok).send(payload);
     expect([200, 409]).toContain(r.status); // 409 = platform gate disabled (valid config state)
     if (r.status !== 200) return;
     expect(r.body.ok).toBe(true);
     expect(r.body.stored).toBe(3);
-    // GET latest must return the audit with its findings.
-    const g = await request(app).get(`/api/v1/devices/${deviceId}/posture`);
+    // GET latest must return the audit with its findings. Console READS of
+    // posture are on the user-JWT path, not the device-fingerprint one, so this
+    // carries the same token for the same reason the POST does.
+    const g = await request(app).get(`/api/v1/devices/${deviceId}/posture`).set("Authorization", agentTok);
     expect(g.status).toBe(200);
     expect(g.body.tool).toBe("lynis");
     expect(g.body.score).toBe(63);
@@ -82,8 +133,9 @@ describe("POST /api/v1/agents/:id/posture (Lynis/Apotrope ingestion)", () => {
 // Server-side grade derivation, auditedAt freshness gate, and tenant scoping
 // on the ingestion POST. DB-backed fixtures (isolated test.db copy, unique
 // hostnames, created + cleaned per test) follow the
-// tenant-window-enforcement.test.ts fixture pattern.
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
+// tenant-window-enforcement.test.ts fixture pattern. JWT_SECRET is declared at
+// the top of this file so the first describe's gate token and this one are
+// minted from the same secret.
 const tok = (tenantId: string) => `Bearer ${jwt.sign({ sub: 'test-superadmin', email: 'sa@test.local', role: 'SuperAdmin', tenantId , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 

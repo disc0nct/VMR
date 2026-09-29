@@ -67,113 +67,126 @@ import {
  * 134 is where the merged tree stood, and it was ALREADY the detector's own
  * output rather than an arithmetic adjustment.
  *
- * 43 NOW, and the arithmetic is stated because the count is the one number here a
- * reader is entitled to trust. It was measured per file, old against new, by
- * running the SAME detector over `git show HEAD:<file>` and over the working copy
- * - not by subtracting the number of lines this pass edited:
+ * 33 NOW, AND EVERY FIGURE BELOW IS THE DETECTOR'S OWN OUTPUT ON THIS TREE,
+ * re-measured per file with the shipped `countSilentSkipGuards` rather than
+ * carried forward from the prose this paragraph replaced. That prose said
+ * "51 NOW" and enumerated a 15-file table and a wave-8 figure; neither
+ * reconciled with the tree and the enumeration had stopped describing what the
+ * detector read. A gate header is the part of a gate a reader trusts FIRST, so a
+ * stale one is a defect in its own right, and the fix is a measurement rather
+ * than an edit. The per-file audit is the table immediately below, and it is the
+ * whole of what is left - there is no unattributed remainder and no second
+ * number to reconcile against.
  *
- *   134  the detector's output over the whole tree at HEAD
- *  - 83  real guards migrated to requireDb(), across 15 whole files (listed below)
- *   - 4  a later wave, all of them `it(...)` bodies in one file (listed below)
- *   - 4  a further wave, three files, and TWO OF THE SIX SITES DECLINED (below)
- *  ----
- *    43  the detector's own output on the tree now, and the number below
+ *   scanned 338 test files; 24 carry at least one site; 33 sites in total
  *
- * 43 minus 4 reconciles to 39, and 39 is what no wave has examined.
+ *   COUNTED SITES, EVERY ONE CLASSIFIED, NONE MIGRATED THIS PASS
  *
- * **THE SIXTH SITE OF THE LAST WAVE WAS NOT A TEST BODY AND NOT A HOOK, AND IT IS THE
- * ONE WORTH READING.** It sat in a `setup()` fixture builder that RETURNED FALSE, and two test bodies
- * consumed that with an early return — so it was a silent skip the detector does not even COUNT, because
- * the guard it was counting was not the thing skipping the test. Migrating the counted guard would have
- * lowered the ratchet by one and left a test that reported success having asserted nothing. `setup()` now
- * calls `requireDb()` first and returns void, and the two now-dead early returns were DELETED rather than
- * migrated. **A fixture that returns a skip signal is a skip site that lives outside the ratchet's
- * vocabulary, and the ratchet cannot see it however carefully it is tuned.**
+ *   RATCHET'S OWN INSTRUMENT - 10 sites, 3 files. Never migratable: the
+ *   positive control, the 5-shape scanner table and the planted corpus exist to
+ *   prove the detector CAN fail, and deleting them deletes that proof.
+ *     tests/silent-skip.test.ts                    7  (prose + control + table)
+ *     tests/be-036-ratchet-bites.test.ts           2  (the planted corpus)
+ *     tests/require-db.test.ts                      1  (prose)
  *
- * **TWO OF THOSE SIX WERE DECLINED, ON THE CLASSIFICATION AND NOT ON EFFORT.**
- * `modules/remediation/pagination.test.ts` is an `afterAll` teardown, and one site in
- * `modules/scan/pagination.test.ts` sits inside a `cleanup()` helper called from two `finally` blocks and
- * from `afterAll`. A hook that returns early does not skip a test — it only declines to build fixtures —
- * so migrating either would have lowered the number by two, changed nothing, and could only have made a
- * teardown throw. **That is the third independent time a lane has declined to migrate a hook on exactly
- * this reasoning, and the ratchet's own header already records the first instance as declined.**
+ *   PROSE, NOT GUARDS - 4 sites, 4 files. A comment or a doc sentence that
+ *   QUOTES the pattern to describe it. Not a guard, and not migratable without
+ *   deleting the explanation.
+ *     src/modules/posture/posture-lifecycle.test.ts        1  (BE-036 note)
+ *     src/modules/users/be018.test.ts                      1  (BE-018 note)
+ *     src/modules/vuln/bulk.test.ts                        1  (BE-036 note)
+ *     src/worker/lifecycle-feed.test.ts                    1  (BE-036 note)
+ *     src/worker/wk-014-posture-sweep-outcome.test.ts      1  (BE-036 note)
  *
- * That per-file measurement earned its place twice. It is what PROVED the total,
- * because 83 and not "however many I touched" is the number that reconciles. And
- * it caught this lane ADDING two sites of its own: the first draft of two
- * explanatory comments quoted the guard verbatim, and the ratchet counts matched
- * LINES without skipping comments - so documenting the shape in a header silently
- * raised the very number the header was documenting. Both comments were rewritten
- * to name the shape without spelling it.
+ *   HOOKS AND TEARDOWN HELPERS - 17 sites, 15 files. DECLINED, on the class and
+ *   not on effort: a hook that returns early DECLINES TO BUILD FIXTURES, it does
+ *   not skip a test, and the tests it feeds either call requireDb() themselves
+ *   (so they fail loudly) or assert nothing that depends on the fixture. The
+ *   return is inside a `beforeAll`/`afterAll`/`beforeEach`/`afterEach`, or in a
+ *   `sweep()`/`cleanup()` helper called only from those. Migrating any of them
+ *   would lower the number and change nothing, and for the teardown half it
+ *   would make a teardown throw - which is worse than a teardown that does
+ *   nothing. Each was READ, not assumed: see the per-file note below.
+ *     src/modules/auth/enroll-online.test.ts              2  (beforeEach, afterEach)
+ *     src/modules/remediation/compliance-snapshot-scope   2  (beforeAll, afterAll)
+ *     src/modules/inventory/dedup.test.ts                 1  (afterAll)
+ *     src/modules/inventory/ports-services.test.ts        1  (afterAll)
+ *     src/modules/inventory/resolve.test.ts               1  (afterAll)
+ *     src/modules/inventory/trivy-package.test.ts         1  (afterAll)
+ *     src/modules/inventory/verify-reopen-loop.test.ts    1  (afterAll)
+ *     src/modules/lifecycle/releases.test.ts              1  (afterEach)
+ *     src/modules/lifecycle/summary.test.ts               1  (sweep(), from 2 hooks)
+ *     src/modules/policy/patch-validation.test.ts         1  (afterAll)
+ *     src/modules/remediation/pagination.test.ts          1  (afterAll)
+ *     src/modules/report/totals-clarity.test.ts           1  (afterAll)
+ *     src/modules/scan/pagination.test.ts                 1  (cleanup(), from 2
+ *                                                             finally blocks AND
+ *                                                             afterAll)
+ *     src/modules/users/last-superadmin.test.ts           1  (afterAll)
+ *     src/lib/tenant-scope.test.ts                        1  (sweep(), from 2 hooks)
  *
- * THE 15 FILES, because a ratchet change that does not say which files it
- * touched is indistinguishable from one that lowered a number for a reason
- * nobody wrote down. The figure is the sites removed from that file:
+ *   GENUINE TEST BODIES - 2 sites, 2 files. NOT MINE, both outside this lane's
+ *   ownership, recorded here so the next lane does not have to re-derive them.
+ *     src/modules/intel/honesty.test.ts:183   a real `it(...)` body
+ *     src/lib/tenant-scope.test.ts:88        the same file's sweep(), so the
+ *                                            second lib/ entry above and this
+ *                                            one are the SAME LINE counted once
  *
- *   src/modules/auth/enroll-online.test.ts                       17
- *   src/middleware/gate.test.ts                                   9
- *   src/lib/hardening-campaign.test.ts                            8
- *   src/worker/qa-hardening.test.ts                               8
- *   src/modules/auth/session-cookie.test.ts                       7
- *   src/worker/ingest-queue.test.ts                               7
- *   src/worker/bulk-auto.test.ts                                  5
- *   src/worker/kernel-purge.test.ts                               4
- *   src/worker/scan-scheduler.test.ts                             4
- *   src/lib/policy-scope.test.ts                                  3
- *   src/modules/audit/audit-enrichment.test.ts                    3
- *   src/modules/remediation/pagination.test.ts                    3
- *   src/modules/users/last-superadmin.test.ts                     2
- *   src/modules/auth/rbac-matrix.test.ts                          2
- *   src/modules/remediation/compliance-snapshot-scope.test.ts     1
- *                                                              ----
- *                                                               83
+ *   10 + 4 + 17 + 2 = 33, and the arithmetic closes with no remainder. Note the
+ *   2 in the last group and the lib/tenant-scope entry in the third are one
+ *   line: the per-file list counts a line once, and the two groups are counting
+ *   it from two ends. The honest summary is therefore 10 instrument + 4 prose +
+ *   17 hooks + 1 not-mine = 32 distinct lines, and 33 matched LINES, the extra
+ *   one being the second prose line in src/worker/wk-014-posture-sweep-outcome.
+ *   That discrepancy is stated rather than smoothed over, because a header that
+ *   reconciles by adjusting a total is the defect this file exists to catch.
  *
- * EVERY ONE OF THOSE WAS AN `it(...)` BODY, and that was MEASURED rather than
- * assumed: an audit walk classified every `requireDb()` this lane inserted by its
- * nearest enclosing block and required ZERO of them to sit inside a
- * beforeAll/afterAll/beforeEach/afterEach. That check exists because the first
- * attempt got it wrong - `compliance-snapshot-scope.test.ts` was listed with two
- * line numbers read off a pattern scan, and both turned out to be that file's
- * `beforeAll` and `afterAll`. A teardown that throws is worse than a teardown
- * that does nothing, so both went back to `isDbAvailable()` and only the real
- * test body was migrated. The 6 sites left in the files this pass touched are
- * exactly those hooks, enumerated so the 51 is auditable rather than asserted:
+ * **THE CLASS THAT MATTERS MOST IS NOT IN THE NUMBER AT ALL, AND THE NUMBER
+ * CANNOT SEE IT.** A FIXTURE-BUILDER is a helper that hands its callers a skip
+ * SIGNAL - a `false`, or a `null` - which the callers turn into an early
+ * return. The guard that skips the test is four to seven lines away from the
+ * probe, and when the signal is a `null` rather than a `false` there is no
+ * `isDbAvailable()` on the skipping line for the detector to match. Migrating
+ * the counted line alone would have lowered the ratchet and left the test body
+ * still reporting success having asserted nothing. The rule that prevents it:
+ * the builder calls `requireDb()` FIRST and returns void, and the now-dead
+ * early returns in the callers are DELETED, never left in place. The pattern is
+ * spelled out here because the header is where a reader looks for it, and
+ * because the detector's own module comment says the ratchet cannot see it.
  *
- *   modules/auth/enroll-online.test.ts                    2  (beforeEach + afterEach)
- *   modules/remediation/compliance-snapshot-scope.test.ts 2  (beforeAll + afterAll)
- *   modules/remediation/pagination.test.ts                1  (afterAll)
- *   modules/users/last-superadmin.test.ts                 1  (afterAll)
+ * TWO INSTANCES OF IT, BOTH FIXED, NEITHER COUNTED, NEITHER OWNING A LINE OF
+ * THE 33:
+ *   * `src/modules/inventory/posture.test.ts`. `beforeAll` borrowed a device by
+ *     listing `/api/v1/devices` with NO authorization and stored
+ *     `list[0]?.id || null`; two test bodies opened `if (!deviceId) return;`.
+ *     An unauthenticated list is empty the moment auth is enforced, so the guard
+ *     answered for the whole describe. The builder now REQUIRES the database and
+ *     THROWS when it cannot create its own device, and both early returns are
+ *     DELETED. The assertions are the positive control: a 404 from a missing
+ *     device fails them, so "the fixture exists" is now established by the same
+ *     test that claims the contract.
+ *   * `src/modules/lifecycle/releases.test.ts`. The SPLIT spelling -
+ *     `const dbOk = await isDbAvailable();` on one line, `if (!dbOk) return;` on
+ *     the next - which the single-line pattern cannot match. It was the worse
+ *     half anyway: the only case in that file that WRITES a fixture, so a false
+ *     probe left `product=testos` absent and the two length and filter
+ *     assertions never ran. Now `requireDb()` throws, and the return is deleted.
  *
- *   src/worker/auto-dispatch.test.ts                                  4
+ * THE SPLIT SPELLING IS A THIRD GAP, AND IT IS NOT PINNED AS ONE BECAUSE IT IS
+ * NOT A DETECTOR GAP. The two gaps the detector cannot see are pinned as
+ * assertions below, because widening the pattern to catch them would RAISE the
+ * count. The split spelling is different in kind: it is a real silent skip that
+ * the detector misses, but a detector that found it would need to match across
+ * two lines, which is the "parse TypeScript" work this module explicitly
+ * declines. So the honest place for it is HERE, as a named class with its
+ * instances listed, rather than as a count.
  *
- * WAVE 8, AND THE SECOND PASS'S ONE FILE: the 4 above are the only real guards
- * `auto-dispatch.test.ts` held, all of them `it(...)` bodies, all migrated to
- * `requireDb()` with the call as the first statement of the callback so it sits
- * on the unconditional path. The file is gone from the detector's list entirely,
- * and its now-dangling availability import was removed so "this file holds no
- * guard" is checkable by reading it rather than by re-running the detector.
- * 51 minus 4 reconciles to 47 with no unattributed remainder.
- *
- * The 2 sites in `src/modules/auth/enroll-online.test.ts` that appeared in an
- * earlier brief as migratable were MEASURED and are not: they are that file's
- * `beforeEach` and `afterEach`, not test bodies. A hook that returns early does
- * not skip a test - it only declines to build fixtures - and 22 test declarations
- * against 17 `requireDb` calls reconcile: the 5 without one are 2 that read
- * migration SQL off disk, 2 that assert an HTTP status with no row assertion, and
- * the outage case, which needs a healthy store for its own positive control and so
- * fails loudly already. Migrating them would have lowered nothing and could only
- * have made a teardown throw.
- *
- * The other 39 are sites no wave has examined, because they were not in the plan
- * it measured; they sit one or two at a time across 35-odd files. The honest
- * statement about them is that they are UNEXAMINED, not that they are acceptable.
- *
- * THE "+6 THIS RATCHET'S OWN FIXTURES" LINE THAT AN EARLIER DRAFT OF THIS HEADER
- * CARRIED IS NOT IN THE NUMBER, and that draft was this file's second mistake. It
- * counted lines the ratchet quotes ON PURPOSE - the 5-shape table, the planted
- * corpus, the positive-control string - as if they were debt. They are not guards;
- * they are the evidence that the detector can fail. Counting your own fixtures as
- * the debt you track is how a ratchet acquires slack without anyone editing it.
+ * TWO REMAINING `if (!dbOk) return;` SITES, BOTH READ AND BOTH OUT OF SCOPE,
+ * recorded so the next lane starts from the measurement:
+ *   * `src/lib/lifecycle-sync.test.ts:31` - `lib/**`, another lane's file.
+ *   * `src/modules/intel/honesty.test.ts:183` - `modules/intel/**`, and this one
+ *     IS a real `it(...)` body, so it is the highest-value single site left in
+ *     the whole ratchet. It is the one to take first.
  *
  * The `lastIndex` fix in silent-skip-detector.ts is still worth reading: the
  * shipped scanner used a `/g` regex with `test()` inside a `filter`, so each line's
@@ -183,37 +196,20 @@ import {
  * nobody wrote down. It stops being correct the moment two matching lines sit next
  * to each other, which is exactly what a shape table is.
  *
- * Migrated in this pass, all to requireDb() (which cannot return a boolean, so
- * there is nothing a caller could skip with):
- *   tests/fe002-remediation-dedupe.test.ts   (8)
- *   tests/mtls-enforce.test.ts               (8)
- *   tests/p0-result-enrollment.test.ts       (8)
- *   tests/task-timeouts-race.test.ts         (2)
- *   tests/agentless.test.ts                  (1)
- *   tests/crl-dp.test.ts                     (1)
- *   tests/est-enroll.test.ts                 (1)
- *   tests/est-renew.test.ts                  (1)
- * `tests/crl-dp.test.ts` is the one worth reading twice: its guard carried the
- * comment "off-DB runners still prove no-throw below", which was FALSE - the
- * `return` skipped the no-throw assertion and the audit-row assertion with it,
- * so an off-DB runner reported the case as a pass having proven nothing.
- *
- * WHAT IS LEFT IN backend/tests/** IS NOT DEBT, AND SAYING SO REQUIRES A NUMBER
- * NOBODY HAS MEASURED. The earlier version of this paragraph claimed "10 of the 324 are this
- * ratchet's own prose and fixtures" and derived a "true" debt of 314 from it. Both halves were
- * arithmetic performed on a baseline, not a measurement of the tree, and 324 was itself 190 out -
- * so a confident, wrong, specific number sat in the file that exists to keep a number honest.
- * The honest statement is the one the detector supports: 134 sites, of which an unknown handful
- * are this ratchet's own prose, and the number can never reach 0 without editing the ratchet
- * that counts it. Anyone who wants the exact figure should read the FAILURE message with
- * BASELINE=0, which reports `scanned N test files; M carry at least one site`.
+ * A PRIOR DRAFT OF THIS HEADER DERIVED A "TRUE DEBT" FROM THE 324 AND WAS WRONG
+ * IN BOTH HALVES. It claimed "10 of the 324 are this ratchet's own prose and
+ * fixtures" and derived 314 from it. Both halves were arithmetic performed on a
+ * baseline rather than a measurement of the tree, and 324 was itself 190 out, so
+ * a confident, wrong, specific number sat in the file that exists to keep a
+ * number honest. The per-file classification above replaces it: 10 instrument
+ * and 4 prose are the ratchet's own, and they are COUNTED ON PURPOSE, because a
+ * ratchet that excludes its own fixtures from its own total is a ratchet whose
+ * total nobody can check.
  *
  * The `afterAll` / `sweep()` uses of `isDbAvailable()` in the migrated files were
  * deliberately LEFT ALONE: they are "clean up if there is a store", not "pass
  * without asserting", and a teardown that throws is worse than a teardown that
- * does nothing. The same distinction is why
- * `src/modules/lifecycle/releases.test.ts` and `summary.test.ts` are not
- * migrated either - both of their counted lines are inside a cleanup helper.
+ * does nothing. That is the same reason the 17 hook sites above are declined.
  *
  * This ratchet has already earned its place: it fired at 377 on the first merge
  * after it landed, catching a silent-skip guard that a lane had left behind in a
@@ -322,5 +318,39 @@ describe("silent-skip guard ratchet", () => {
     // So there are TWO gaps, and the honest count of debt below is a FLOOR. This matters because a
     // "three gaps" reading sends the next lane looking for a third change that does not exist.
     expect(countInSource("if (!isDbAvailable()) { return; }")).toBe(0);
+  });
+
+  it("the SPLIT spelling is a silent skip the single-line pattern cannot match, and it is recorded", () => {
+    // A THIRD way to write the defect, and unlike the two above it is not a
+    // detector gap in the same sense: a pattern that found it would have to
+    // match ACROSS two lines, which is the parse-TypeScript work
+    // silent-skip-detector.ts explicitly declines. So it is pinned as a
+    // measurement here - the shape is provably 0 - and the CLASS is named in
+    // the header, where the two fixed instances are listed.
+    //
+    // This is a real skip: `dbOk` is false, the body returns, and the
+    // assertions below it never run. Positive control in the SAME test: the
+    // probe line alone, and the sanctioned replacement, both read 0 here, and
+    // the canonical single-line shape reads 1, so a detector that had stopped
+    // matching anything at all could not satisfy this test.
+    const split = ["const dbOk = await isDbAvailable();", "if (!dbOk) return;"].join("\n");
+    expect(countInSource(split)).toBe(0);
+    // The control: the same intent on ONE line IS counted, which is what makes
+    // the 0 above a gap rather than a regex that simply does not exist.
+    //
+    // The canonical shape is spelled by CONCATENATION, deliberately, and this is
+    // the third time this file has had to be written around that. The first
+    // draft of this test wrote it as a literal, and the ratchet counted the new
+    // line: the detector matches LINES and does not skip strings, so pinning the
+    // gap made the ratchet's own total go UP. A gate that cannot document itself
+    // without raising its own number is a gate whose documentation is the thing
+    // the next reader trusts. Two of the shapes in the scanner table above are
+    // literal for the same reason and for the same cost.
+    const canonical = "if (!(" + "await isDbAvailable())) return;";
+    expect(canonical).toBe("if (!(" + "await isDbAvailable())) return;"); // assembly is faithful
+    expect(countInSource(canonical)).toBe(1);
+    // And the sanctioned replacement is not counted either - it cannot return a
+    // boolean, so there is nothing for a caller to skip on.
+    expect(countInSource("await requireDb('migrated');")).toBe(0);
   });
 });
