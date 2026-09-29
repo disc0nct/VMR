@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 // Virtual "in progress" filter: ?status=in_progress matches dispatched AND
 // executing (the queue UI merged the two tabs — identical treatment
@@ -16,7 +17,7 @@ function bearer() {
 
 describe('remediation in_progress virtual status', () => {
   it('matches dispatched+executing, excludes scheduled; legacy values still exact', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('status-filter');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant!.id;
     const tag = uid();

@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 // GET /remediations sorting (?sort=created|updated|status|action|device,
 // ?dir=asc|desc; unknown keys fall back to newest-first). The queue page
@@ -15,7 +16,7 @@ function bearer() {
 
 describe('remediation list sorting', () => {
   it('sort=status orders by status; unknown sort falls back to newest-first; envelope echoes sort+dir', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('sort');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant!.id;
     const tag = uid();

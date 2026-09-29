@@ -3,6 +3,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Integration proof for the Linux pending-reboot + hotfix-coverage payload
@@ -31,7 +32,7 @@ afterAll(async () => {
 
 describe("inventory pendingReboot collector -> device payloads", () => {
   it("persists the collector signal and surfaces it on list + detail", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('pending-reboot-ingest');
     const dev = await request(app).post("/api/v1/devices").set("Authorization", bearer()).send({ hostname: "prb-" + uid(), os: "Linux", osVersion: "22.04", arch: "x64" });
     expect([200, 201]).toContain(dev.status);
     const id = dev.body.device.id;
@@ -69,7 +70,7 @@ describe("inventory pendingReboot collector -> device payloads", () => {
 
 describe("hotfix coverage payload (windows host, thin KB inventory)", () => {
   it("flags a windows host with many OS findings but zero KB rows", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('pending-reboot-ingest');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const dev = await request(app).post("/api/v1/devices").set("Authorization", bearer()).send({ hostname: "hfx-" + uid(), os: "Windows", osVersion: "6.1.7601", arch: "x64" });
     const id = dev.body.device.id;

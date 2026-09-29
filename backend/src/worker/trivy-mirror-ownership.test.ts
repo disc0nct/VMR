@@ -38,6 +38,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { prisma } from '../lib/prisma.js';
+import { createHash } from 'node:crypto';
 import {
   registerWorker,
   registeredWorkers,
@@ -83,11 +84,20 @@ const ASSETS = [
   'trivy_9.9.9_Linux-ARM64.tar.gz',
 ];
 
+/**
+ * Serves every requested release asset AND the release's own sha256
+ * manifest (WK-025), whose digests are generated from the bytes served so
+ * this stub models a release whose digests are correct.
+ */
 function fakeFetch(bytes = 8): typeof fetch {
+  const body = Buffer.alloc(bytes, 0x41);
+  const digest = createHash('sha256').update(body).digest('hex');
   return (async (url: any) => {
     const name = String(url).split('/').pop()!;
+    if (/checksums\.txt$/.test(name)) {
+      return new Response(['# stub release manifest', ...ASSETS.map((a) => `${digest}  ${a}`), ''].join('\n'), { status: 200 });
+    }
     if (!ASSETS.includes(name)) return new Response('nope', { status: 404 });
-    const body = Buffer.alloc(bytes, 0x41);
     return new Response(body, { status: 200, headers: { 'content-length': String(body.length) } });
   }) as unknown as typeof fetch;
 }

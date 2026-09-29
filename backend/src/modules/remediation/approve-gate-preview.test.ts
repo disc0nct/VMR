@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * F1 pre-approval readiness preview: approving a task runs the schedule-time
@@ -44,7 +45,7 @@ async function cleanup(deviceId: string) {
 
 describe('approve gatePreview (advisory)', () => {
   it('pkg_update on unknown Linux host previews managers ok, kb null', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('approve-gate-preview');
     const dev = await setupDevice('Linux', null);
     try {
       const id = await mkPending(dev.id, 'pkg_update', { pkg: 'gprev-pkg', targetVersion: '1.0' });
@@ -59,7 +60,7 @@ describe('approve gatePreview (advisory)', () => {
   });
 
   it('pkg_update on manager-less Windows host previews managers blocked (approval still granted)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('approve-gate-preview');
     const dev = await setupDevice('Windows', { winget: false, choco: false });
     try {
       const id = await mkPending(dev.id, 'pkg_update', { pkg: 'gprev-pkg', targetVersion: '1.0' });
@@ -74,7 +75,7 @@ describe('approve gatePreview (advisory)', () => {
   });
 
   it('patch_install with uncatalogued KB previews kb blocked', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('approve-gate-preview');
     const dev = await setupDevice('Windows', null);
     try {
       const id = await mkPending(dev.id, 'patch_install', { kb: 'KB000000' });

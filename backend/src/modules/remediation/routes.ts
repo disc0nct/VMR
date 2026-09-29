@@ -291,6 +291,14 @@ export async function stampTaskSignature(taskId: string, envelope: CommandEnvelo
   } catch { /* the row keeps its previous stamp; the wire envelope is authoritative */ }
 }
 
+// --- Precheck disk floor (AG-021) ---------------------------------------------
+// The legacy "no disk telemetry" figure. It is a NAMED constant rather than a
+// literal at the use site because it is now load-bearing in a comparison: a
+// stored `params.freeDiskMb` is admitted only when it is BELOW this, so the
+// claim can lower the gate and never raise it. A literal would make that
+// comparison a second, unlabelled number.
+export const PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB = 2048;
+
 // --- Offline-bundle URL pinning (B5) ----------------------------------------
 // offline_pkg_install params must reference a bundle THIS server pinned
 // (POST fallback-resolve -> /api/v1/agent/offline-pkg/<64-hex>), never an
@@ -1273,7 +1281,12 @@ remediationRouter.post('/', asyncHandler(async (req, res) => {
   if (action === 'pkg_update' && params?.pkg) {
     try {
       const { resolveMirroredPackage } = await import('../agent/routes.js');
-      const hit = resolveMirroredPackage(String(params.pkg));
+      // Async since BE-026: the mirror digest is a STREAMED read of the staged
+      // installer, not a synchronous whole-file hash, so a create does not
+      // block the event loop behind a 50MB+ staged package. A create that
+      // cannot digest the mirror keeps the legacy manager path rather than
+      // stamping an unpinned msiSha256.
+      const hit = await resolveMirroredPackage(String(params.pkg));
       if (hit?.sha256) {
         params.msiUrl = `${artifactOrigin()}/api/v1/agent/packages/${hit.app}`;
         params.msiSha256 = hit.sha256;
@@ -2480,49 +2493,110 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   let devTenantId: string | null = null;
   try { const dt: any = await prisma.device.findUnique({ where: { id: task.deviceId }, select: { tenantId: true } }); devTenantId = dt?.tenantId || null; } catch {}
   // --- F05 precheck: disk/connectivity/version before dispatch ---
-  // freeDiskMb resolution: explicit body/task-param override (labelled
-  // 'injected') > agent-reported free disk within 30min ('agent-reported') >
-  // legacy 2048MB default ('unverified-default'). The default is HONEST but
-  // COMPATIBLE: every dispatch response carries precheck.source plus an
-  // explicit unverified:true flag, and a `precheck_unverified` audit entry is
-  // appended — so no caller can mistake it for a verified disk reading — but
-  // scheduling is NOT refused. Refusing (409 park) broke the dispatch
-  // contract across the e2e gate (T04/T05/T06/T10) and suites whose fixtures
-  // legitimately lack disk facts. Unknown disk proceeds flagged; KNOWN
-  // insufficient disk (<500MB) still fails closed via runPrecheck → 423 below.
+  // freeDiskMb resolution, and the ORDER is the security property:
+  //
+  //   1. `req.body.freeDiskMb` — a LIVE claim by the caller of THIS request.
+  //      Honoured in full, both directions. It is an explicit, present-tense
+  //      assertion and the e2e gate (T08) and the AWX suite depend on it.
+  //   2. the host's own `diskJson` reading, when it is <30min old.
+  //   3. `task.paramsJson.freeDiskMb` — a value FROZEN INTO THE TASK ROW at
+  //      create time (`params` is `z.record(z.any())`, so any create caller can
+  //      put one there) and never re-measured. This used to rank SECOND, ABOVE
+  //      the host's own reading, which meant one number typed once at creation
+  //      decided the disk gate for every dispatch of that task forever, and a
+  //      stored 999999 beat a host reporting 100MB free. It is now a FLOOR: it
+  //      can only ever make the gate MORE conservative (a stored pessimistic
+  //      claim is safe to honour), never satisfy it on its own.
+  //   4. the legacy 2048MB default.
+  //
+  // The default is HONEST but COMPATIBLE: every dispatch response carries
+  // precheck.source plus an explicit unverified:true flag, and a
+  // `precheck_unverified` audit entry is appended — so no caller can mistake any
+  // non-measured figure for a host reading — but scheduling is NOT refused.
+  // Refusing (409 park) broke the dispatch contract across the e2e gate
+  // (T04/T05/T06/T10) and suites whose fixtures legitimately lack disk facts.
+  // Unknown disk proceeds flagged; KNOWN insufficient disk (<500MB) still fails
+  // closed via runPrecheck → 423 below.
   const minDiskMb = 500;
-  let freeDiskMb = 0;
-  let precheckSource: 'injected' | 'agent-reported' | 'unverified-default' = 'unverified-default';
+  let freeDiskMb = 0;  let precheckSource: 'injected' | 'agent-reported' | 'stored-claim' | 'unverified-default' = 'unverified-default';
+  // The stored claim, when present, and whether it was used. Reported either
+  // way: a stored claim that was IGNORED is exactly the thing nobody could see
+  // before, and a silent ignore is the same absence one level down.
+  let storedClaimMb: number | null = null;
+  let storedClaimUsed = false;
   if (req.body.freeDiskMb !== undefined) { freeDiskMb = Number(req.body.freeDiskMb); precheckSource = 'injected'; }
-  else if (task.paramsJson?.freeDiskMb !== undefined) { freeDiskMb = Number(task.paramsJson.freeDiskMb); precheckSource = 'injected'; }
-  else if (where === 'db') {
-    try {
-      const agentRow: any = await prisma.agent.findUnique({ where: { deviceId: task.deviceId } });
-      const dj = parseJsonField((agentRow as any)?.diskJson);
-      const at = dj?.at ? new Date(dj.at).getTime() : 0;
-      if (dj && typeof dj.freeMb === 'number' && Number.isFinite(dj.freeMb) && at > Date.now() - 30 * 60 * 1000) {
-        freeDiskMb = dj.freeMb; precheckSource = 'agent-reported';
-      }
-    } catch { /* stays unverified-default — flagged below */ }
+  else {
+    // Step 1: the host's own reading, when it is <30min old. Read BEFORE the
+    // stored claim so the measured figure is the baseline the claim is compared
+    // against, not the other way round.
+    let hostReportedMb: number | null = null;
+    if (where === 'db') {
+      try {
+        const agentRow: any = await prisma.agent.findUnique({ where: { deviceId: task.deviceId } });
+        const dj = parseJsonField((agentRow as any)?.diskJson);
+        const at = dj?.at ? new Date(dj.at).getTime() : 0;
+        if (dj && typeof dj.freeMb === 'number' && Number.isFinite(dj.freeMb) && at > Date.now() - 30 * 60 * 1000) {
+          hostReportedMb = dj.freeMb;
+        }
+      } catch { /* no usable reading — the floor/default path below applies */ }
+    }
+    // Step 2: the stored claim as a FLOOR against the figure the gate would
+    // otherwise use. A host measurement always outranks it; absent one, the
+    // baseline is the legacy 2048MB default, and the stored claim may only LOWER
+    // that. It can never be the reason a gate passed.
+    const rawStored = (task.paramsJson as any)?.freeDiskMb;
+    let storedValue: number | null = null;
+    if (rawStored !== undefined && rawStored !== null && Number.isFinite(Number(rawStored))) {
+      storedValue = Number(rawStored);
+      storedClaimMb = storedValue;
+    }
+    if (hostReportedMb !== null) {
+      freeDiskMb = hostReportedMb;
+      precheckSource = 'agent-reported';
+    } else if (storedValue !== null && storedValue < PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB) {
+      freeDiskMb = storedValue;
+      precheckSource = 'stored-claim';
+      storedClaimUsed = true;
+    } else {
+      freeDiskMb = PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB;
+      precheckSource = 'unverified-default';
+    }
   }
   if (precheckSource === 'unverified-default') {
-    // No agent-reported reading: fall back to the legacy 2048MB default AND
-    // flag it — the dispatch responses below surface source + unverified:true.
-    freeDiskMb = 2048;
+    // No agent-reported reading and no stored floor below it: the legacy 2048MB
+    // default stands AND is flagged — the dispatch responses below surface
+    // source + unverified:true.
     try {
       const { appendAudit } = await import('../audit/routes.js');
       await appendAudit({ action: 'remediation.precheck_unverified', targetType: 'remediation', targetId: task.id, afterJson: { deviceId: task.deviceId, reason: 'no agent-reported freeDiskMb within 30min — proceeding on legacy 2048MB default, flagged unverified', minDiskMb, proceeded: true } });
     } catch {}
   }
+  // A stored claim that could not satisfy the gate is REPORTED, never dropped.
+  if (storedClaimMb !== null && !storedClaimUsed) {
+    const reason = precheckSource === 'agent-reported'
+      ? `stored params.freeDiskMb=${storedClaimMb} ignored: the host reported ${freeDiskMb}MB free, which is the measured figure`
+      : `stored params.freeDiskMb=${storedClaimMb} ignored: it is not a measurement and would only have satisfied the gate on a claim nobody took (proceeding on the flagged ${freeDiskMb}MB default)`;
+    console.warn(`[remediation] precheck ${task.id}: ${reason}`);
+    try {
+      const { appendAudit } = await import('../audit/routes.js');
+      await appendAudit({ action: 'remediation.precheck_stored_claim_ignored', targetType: 'remediation', targetId: task.id, afterJson: { deviceId: task.deviceId, storedFreeDiskMb: storedClaimMb, effectiveFreeDiskMb: freeDiskMb, source: precheckSource, minDiskMb, reason } });
+    } catch {}
+  }
   const connectivity = req.body.connectivity !== undefined ? !!req.body.connectivity : (task.paramsJson?.connectivity !== undefined ? !!task.paramsJson.connectivity : true);
   const version = task.paramsJson?.targetVersion || task.paramsJson?.version || '1.0';
+  // `unverified` means "no host measurement backed this figure", which is true
+  // of an injected claim, a stored claim and the default alike. It is NOT
+  // derived from the source being one specific string, so a new source cannot
+  // silently inherit "verified". ONE view, used at every response site below, so
+  // the answers cannot disagree about where the figure came from.
   const pre = await runPrecheck({ deviceId: task.deviceId, freeDiskMb, connectivity, version }, { minDiskMb });
+  const precheckView = { ...pre.checks, source: precheckSource, unverified: precheckSource !== 'agent-reported', storedClaimMb, storedClaimUsed };
   if (!pre.ok) {
-    const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: { ...pre.checks, source: precheckSource }, reason: 'precheck.failed', at: new Date().toISOString() } });
+    const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: precheckView, reason: 'precheck.failed', at: new Date().toISOString() } });
     await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
-    await audit('remediation.precheck_failed', task.id, { checks: pre.checks, source: precheckSource });
+    await audit('remediation.precheck_failed', task.id, { checks: pre.checks, source: precheckSource, storedClaimMb, storedClaimUsed });
     try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.precheck_failed', { task: failed, checks: pre.checks }); } catch {}
-    return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: { ...pre.checks, source: precheckSource }, task: failed });
+    return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: precheckView, task: failed });
   }
   // Load real policies from DB (window check)
   let policies: any[] = [];
@@ -2875,7 +2949,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
           task: withSim,
           exitCode: 0,
           orchestrator: 'awx',
-          extra: { playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awx: { ...awxRes, jobId: null } },
+          extra: { playbook, limit: limitHost, window: win, precheck: precheckView, awx: { ...awxRes, jobId: null } },
         }));
       }
       if (decision.outcome === 'refused') {
@@ -2904,7 +2978,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
       return res.json({
         task: withAwx, dispatched: true, simulated: false, orchestrator: 'awx', playbook, limit: limitHost,
-        window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' },
+        window: win, precheck: precheckView,
         awx: { ...awxRes, jobId: decision.jobId, jobIdText: decision.jobIdText },
         awxLaunch: { outcome: decision.outcome, reason: null, retryable: false, requestSent: true, awxStatus: decision.awxStatus, jobId: decision.jobId, templateId: decision.templateId || null, limit: decision.limit || null, extraVarsHash: decision.extraVarsHash, droppedVarKeys: decision.droppedKeys },
       });
@@ -2949,7 +3023,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
         const published = await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope!)]);
         fallbackDelivery = { delivered: published.delivered, outcome: published.outcome };
       } catch {}
-      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awxError: String(e).slice(0, 200), ...(fallbackDelivery ? { commandDelivery: fallbackDelivery } : {}) });
+      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: precheckView, awxError: String(e).slice(0, 200), ...(fallbackDelivery ? { commandDelivery: fallbackDelivery } : {}) });
     }
   }
 
@@ -2971,7 +3045,7 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     task: updated,
     signedDryRun,
     orchestrator: 'agent',
-    extra: { window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, ...(commandDelivery ? { commandDelivery } : {}) },
+    extra: { window: win, precheck: precheckView, ...(commandDelivery ? { commandDelivery } : {}) },
   }));
 }
 

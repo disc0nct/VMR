@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 // GET /remediations/counts: exact per-status totals (no 500-row cap) with the
 // same request-tenant scoping as the list route. Tab badges must stay exact
@@ -15,7 +16,7 @@ function bearer(role = 'Operator', tenantId = 't_default') {
 
 describe('remediation counts endpoint', () => {
   it('returns exact per-status counts + total, tenant-scoped', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('counts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant!.id;
     const tag = uid();
@@ -49,7 +50,7 @@ describe('remediation counts endpoint', () => {
   }, 30000);
 
   it('scopes counts by ?deviceId like the list route (was: fleet-global)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('counts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant!.id;
     const tag = uid();

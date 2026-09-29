@@ -59,7 +59,7 @@ function post(deviceId: string, action: string, params: Record<string, unknown> 
 
 describe("AG-038: an action the agent cannot execute is refused at creation", () => {
   beforeAll(async () => {
-    // requireDb, not `if (!(await isDbAvailable())) return;`. A silent skip here would report
+    // requireDb, not `    await requireDb('action-vocabulary-refusal');
     // success having asserted nothing - and the POSITIVE CONTROL below exists precisely so a
     // broken environment cannot masquerade as a correct refusal.
     await requireDb("AG-038 action-vocabulary refusal");

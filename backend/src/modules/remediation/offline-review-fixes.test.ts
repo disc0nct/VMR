@@ -9,6 +9,7 @@ import { hashPayloadShort } from '../../lib/hash.js';
 import { taskIndexFields } from '../../lib/finding-index.js';
 import { getPlaybookForTask, offlineBundleParamsError, offlineBundleUrlShapeError } from './routes.js';
 import { DOOMED_CODES } from '../../worker/auto-dispatch.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Review-fix lock tests (offline-package fallback hardening):
@@ -160,7 +161,7 @@ describe('offline bundle URL pin helpers (B5)', () => {
 
 describe('S8+B5: POST /remediations offline creation validation', () => {
   it("rejects targetVersion 'latest' and missing targetVersion", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { dev } = await mkDevice(uid());
     try {
       const sha = shaFor('f');
@@ -181,7 +182,7 @@ describe('S8+B5: POST /remediations offline creation validation', () => {
   });
 
   it('rejects non-bundle urls and unknown kinds; accepts apk/arch + pinned bundle', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { dev } = await mkDevice(uid());
     try {
       const sha = shaFor('0');
@@ -214,7 +215,7 @@ describe('S8+B5: POST /remediations offline creation validation', () => {
 
 describe('B5: dispatch refuses non-bundle urls, dispatches pinned bundles', () => {
   it('400 VALIDATION for a foreign url even with fallback opt-in', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const pol: any = await mkOptInPolicy(tenant.id);
     try {
@@ -235,7 +236,7 @@ describe('B5: dispatch refuses non-bundle urls, dispatches pinned bundles', () =
   });
 
   it('pinned bundle + opt-in dispatches through the normal flow', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const pol: any = await mkOptInPolicy(tenant.id);
     try {
@@ -252,7 +253,7 @@ describe('B5: dispatch refuses non-bundle urls, dispatches pinned bundles', () =
 
 describe('NIT: offline dpkg/rpm dep-breakage flags needsAttention', () => {
   it('success with dependency-problems stdout is flagged; clean stdout is not', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const pol: any = await mkOptInPolicy(tenant.id);
     try {
@@ -285,7 +286,7 @@ describe('NIT: offline dpkg/rpm dep-breakage flags needsAttention', () => {
 
 describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded', () => {
   it('302 answers 502 with no off-allowlist follow; both fetches use manual+timeout', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const seen: any[] = [];
     const g: any = globalThis as any;
@@ -336,7 +337,7 @@ describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded',
   });
 
   it('302 from every mirror answers 502 from the resolver (no follow)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const g: any = globalThis as any;
     if (!g.__offrfOrigFetch) g.__offrfOrigFetch = g.fetch;
@@ -364,7 +365,7 @@ describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded',
   });
 
   it('finding-less offline task verifies via agent attestation (not no-finding)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const sha = shaFor('a');
     const params = bundleParams(sha, { pkg: 'offver', targetVersion: '1.2.3' });
@@ -388,7 +389,7 @@ describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded',
   });
 
   it('finding-less offline task with older attested version stays failed', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const sha = shaFor('b');
     const params = bundleParams(sha, { pkg: 'offver', targetVersion: '1.2.3' });

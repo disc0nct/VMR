@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
@@ -11,7 +12,7 @@ const isSqlite = () => (process.env.DATABASE_URL || '').startsWith('file:');
 
 describe('findingId suggestion on pkg_update creation', () => {
   it('returns suggestedFindingIds for open findings with matching package evidence (limit 5, advisory)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('suggest-finding');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const dev: any = await prisma.device.create({
@@ -68,7 +69,7 @@ describe('findingId suggestion on pkg_update creation', () => {
   });
 
   it('is case-insensitive and empty when no evidence matches', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('suggest-finding');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const dev: any = await prisma.device.create({

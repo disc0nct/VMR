@@ -4,6 +4,7 @@ import request from 'supertest';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { ensureTestUser, testToken } from '../../../tests/jwt-test-helper.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * P1 Task 6 / BE-007 - one remediation task binds ONE host and ONE finding, and
@@ -154,14 +155,14 @@ async function approveAndDispatch(token: string, taskId: string): Promise<void> 
 }
 
 beforeEach(async () => {
-  if (!(await isDbAvailable())) return;
+    await requireDb('finding-binding');
   await seed();
 });
 afterEach(async () => { await drop(); });
 
 describe('task/finding identity is validated at create', () => {
   it('refuses a finding that belongs to another device of the SAME tenant', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const res = await createTask(opA, fx.devA1, { findingId: fx.findingA2, action: 'pkg_update', params: { pkg: pkg('a'), targetVersion: '2.0' } });
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('FINDING_DEVICE_MISMATCH');
@@ -170,7 +171,7 @@ describe('task/finding identity is validated at create', () => {
   });
 
   it('refuses a findingId that names no finding at all', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const ghost = `t6-ghost-${randomUUID()}`;
     const res = await createTask(opA, fx.devA1, { findingId: ghost, action: 'pkg_update', params: { pkg: pkg('a'), targetVersion: '2.0' } });
     expect(res.status).toBe(404);
@@ -179,7 +180,7 @@ describe('task/finding identity is validated at create', () => {
   });
 
   it('refuses a finding whose row disagrees with its own device about the tenant', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const res = await createTask(opA, fx.devA1, { findingId: fx.findingDrifted, action: 'pkg_update', params: { pkg: pkg('a'), targetVersion: '2.0' } });
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('FINDING_TENANT_MISMATCH');
@@ -187,7 +188,7 @@ describe('task/finding identity is validated at create', () => {
   });
 
   it('still creates the task for the device own finding, and carries the relation', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const res = await createTask(opA, fx.devA1, { findingId: fx.findingA1, action: 'pkg_update', params: { pkg: pkg('a'), targetVersion: '2.0' } });
     expect(res.status).toBe(201);
     createdTaskIds.push(String(res.body.task.id));
@@ -200,7 +201,7 @@ describe('task/finding identity is validated at create', () => {
   });
 
   it('a cross-tenant caller still gets 404 and creates nothing', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     // Control from the plan: the device guard answers first, so this must not
     // become a 400 that would disclose that the finding exists.
     const res = await createTask(opB, fx.devA1, { findingId: fx.findingA1, action: 'pkg_update', params: { pkg: pkg('a'), targetVersion: '2.0' } });
@@ -210,7 +211,7 @@ describe('task/finding identity is validated at create', () => {
   });
 
   it('treats a blank findingId as "no finding" rather than an empty reference', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const res = await createTask(opA, fx.devA1, { findingId: '   ', action: 'script_run_sandboxed', params: { script: 'echo t6' } });
     expect(res.status).toBe(201);
     createdTaskIds.push(String(res.body.task.id));
@@ -238,7 +239,7 @@ describe('a task rebound to a foreign finding cannot drive that finding', () => 
   }
 
   it('a failing result does not mark the foreign finding failed', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const id = await misboundTask();
     await approveAndDispatch(opA, id);
     expect(await status(fx.findingA2)).toBe('open');
@@ -248,7 +249,7 @@ describe('a task rebound to a foreign finding cannot drive that finding', () => 
   }, 30000);
 
   it('a verification cannot mark the foreign finding verified_fixed', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const id = await misboundTask();
     await approveAndDispatch(opA, id);
     // Host A really did get the upgrade: a version-compare verdict WOULD verify
@@ -267,7 +268,7 @@ describe('a task rebound to a foreign finding cannot drive that finding', () => 
   }, 30000);
 
   it('a rollback does not reopen the foreign finding', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const id = await misboundTask();
     // AG-018: a rollback inverts an OBSERVED pre-execution state, and the
     // server only ever observes one from the host's own software inventory. A
@@ -288,7 +289,7 @@ describe('a task rebound to a foreign finding cannot drive that finding', () => 
   }, 30000);
 
   it('a rejection does not reopen the foreign finding', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const id = await misboundTask();
     await request(app).post(`/api/v1/remediations/${id}/approve`).set('Authorization', opA).send({});
     await prisma.finding.update({ where: { id: fx.findingA2 }, data: { status: 'remediation_approved' } });
@@ -298,7 +299,7 @@ describe('a task rebound to a foreign finding cannot drive that finding', () => 
   }, 30000);
 
   it('a cancel does not reopen the foreign finding', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const id = await misboundTask();
     await request(app).post(`/api/v1/remediations/${id}/approve`).set('Authorization', opA).send({});
     await prisma.finding.update({ where: { id: fx.findingA2 }, data: { status: 'in_progress' } });
@@ -310,7 +311,7 @@ describe('a task rebound to a foreign finding cannot drive that finding', () => 
 
 describe('the finding relation is a real constraint, not a convention', () => {
   it('rejects a task row whose findingId names no finding', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const ghost = `t6-ghost-${randomUUID()}`;
     await expect(
       prisma.remediationTask.create({
@@ -323,7 +324,7 @@ describe('the finding relation is a real constraint, not a convention', () => {
   });
 
   it('deleting a finding detaches the task (SetNull) instead of deleting history', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const res = await createTask(opA, fx.devA1, { findingId: fx.findingA1, action: 'pkg_update', params: { pkg: pkg('a'), targetVersion: '2.0' } });
     expect(res.status).toBe(201);
     const id = String(res.body.task.id);
@@ -337,7 +338,7 @@ describe('the finding relation is a real constraint, not a convention', () => {
   });
 
   it('applied the finding/task relation migration AFTER the session-version and enrollment-claim history', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('finding-binding');
     const rows: any[] = await prisma.$queryRawUnsafe('SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL');
     const applied = rows.map((r) => String(r.migration_name)).sort();
     const mine = '20260925030000_finding_task_relation';

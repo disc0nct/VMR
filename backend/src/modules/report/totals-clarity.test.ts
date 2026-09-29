@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
@@ -33,7 +34,7 @@ describe('report summary totals clarity (totalCapped/totalUncapped)', () => {
   }
 
   it('limit=1: slice stays capped but flags itself and names the uncapped total', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('totals-clarity');
     await seed();
     const res = await request(app).get('/api/v1/reports/summary?limit=1').set('Authorization', bearer('Analyst'));
     expect(res.status).toBe(200);
@@ -53,7 +54,7 @@ describe('report summary totals clarity (totalCapped/totalUncapped)', () => {
   });
 
   it('default summary carries the clarity pair on findings, devices and remediation', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('totals-clarity');
     const res = await request(app).get('/api/v1/reports/summary').set('Authorization', bearer('Analyst'));
     expect(res.status).toBe(200);
     for (const section of [res.body.findings, res.body.devices, res.body.remediation]) {

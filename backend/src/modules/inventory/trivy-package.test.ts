@@ -8,6 +8,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { processInventoryJob } from './routes.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const uid = () => Math.random().toString(36).slice(2, 8);
 let deviceId = '';
@@ -34,7 +35,7 @@ async function findingFor(cve: string) {
 }
 
 beforeAll(async () => {
-  if (!(await isDbAvailable())) return;
+    await requireDb('trivy-package');
   let t = await prisma.tenant.findFirst({ where: { name: 'default' } });
   if (!t) t = await prisma.tenant.create({ data: { name: 'default' } as any });
   tenantId = t.id;
@@ -55,7 +56,7 @@ afterAll(async () => {
 
 describe('trivy ingest package identity', () => {
   it('create: blank pkg falls back to the scan target (never package-less)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('trivy-package');
     const cve = 'CVE-2099-TPK1' + uid().toUpperCase();
     createdCves.push(cve);
     await processInventoryJob(deviceId, body([{ cve, pkg: '', installed: '1.0', fixed: '2.0', cvss: 7.5, severity: 'HIGH', target: 'requirements.txt' }]));
@@ -66,7 +67,7 @@ describe('trivy ingest package identity', () => {
   });
 
   it('reopen with a real pkg updates it and keeps scanner provenance', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('trivy-package');
     const cve = 'CVE-2099-TPK2' + uid().toUpperCase();
     createdCves.push(cve);
     await processInventoryJob(deviceId, body([{ cve, pkg: 'firstpkg', installed: '1.0', fixed: '2.0', target: '/' }]));
@@ -80,7 +81,7 @@ describe('trivy ingest package identity', () => {
   });
 
   it('reopen with a BLANK pkg must NOT clobber the prior package identity', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('trivy-package');
     const cve = 'CVE-2099-TPK3' + uid().toUpperCase();
     const pkgName = 'tpk3pkg' + uid();
     createdCves.push(cve);
@@ -100,7 +101,7 @@ describe('trivy ingest package identity', () => {
   });
 
   it('same CVE hitting TWO packages keeps both names (unique row, no silent drop)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('trivy-package');
     const cve = 'CVE-2099-TPK4' + uid().toUpperCase();
     const pA = 'tpk4liba' + uid();
     const pB = 'tpk4libb' + uid();

@@ -7,6 +7,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const DEVICE_ID = 'dev_resolve_test';
@@ -28,7 +29,7 @@ async function postInventory(trivy: any[]) {
 
 describe('scanner-absence resolution', () => {
   beforeAll(async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('resolve');
     const tenant: any = await prisma.tenant.findFirst({ where: { name: 'default' } });
     await prisma.device.delete({ where: { id: DEVICE_ID } }).catch(() => {});
     await prisma.vulnerability.deleteMany({ where: { cveId: { in: [CVE_A, CVE_B] } } }).catch(() => {});
@@ -47,7 +48,7 @@ describe('scanner-absence resolution', () => {
   });
 
   it('scan1 discovers both; scan2 misses CVE_A → it resolves verified_fixed, CVE_B stays open; scan3 sees CVE_A again → reopens', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('resolve');
     // scan 1: both present
     let r = await postInventory([
       { cve: CVE_A, pkg: PKG, installed: '1.0', fixed: '2.0', cvss: 9.1, severity: 'CRITICAL', kev: false },
