@@ -97,38 +97,29 @@ describe('WK-010 - one inflight scan per host, CLAIMED rather than cleaned up', 
     ).toBe(1);
   }, 60_000);
 
-  it('PINNED, NOT FIXED: the run-store claim lets a CONCURRENT loser take over a COMPLETED run', async () => {
-    // THIS CASE ASSERTS A DEFECT, NOT A FIX, and the distinction is the whole point of writing it.
+  it('the claim refuses a CONCURRENT loser, and a LATER attempt still resumes', async () => {
+    // THIS CASE WAS A PIN AGAINST A DEFECT, AND IT WENT RED WHEN THE DEFECT WAS FIXED - which is
+    // the correct direction for a pin to fail, and the reason it was written as an assertion of the
+    // observed behaviour rather than as prose.
     //
-    // What I expected: `OperationRun.id` is the `@id` and `onConcurrentDuplicate: 'refuse'` is the
-    // declared policy, so two concurrent claims for one run id should produce one winner and one
-    // `OPERATION_RUN_BUSY`. Measured instead, with `Promise.allSettled` and the rows printed:
+    // WHAT IT MEASURED, before the fix, with `Promise.allSettled` and the rows printed:
     //
     //     attempt 0: FULFILLED  state=succeeded resumed=false attempt=1
     //     attempt 1: FULFILLED  state=succeeded resumed=true  attempt=2
     //     operationRun rows: 1     scan rows created: 2
     //
-    // So the loser TOOK OVER and ran its work anyway. `claimRun` is find-then-create: the loser
-    // loses the primary key, falls through, re-reads the row - and by then the winner has already
-    // committed `succeeded` with `leaseExpiresAt: null`. The busy rule is
-    // `state === 'running' && leaseLive`, so a COMPLETED row reads as "not busy" and is taken
-    // over. `onConcurrentDuplicate: 'refuse'` is honoured only on the `running`-with-live-lease
-    // path.
+    // `claimRun` is find-then-create, so the loser lost the primary key, fell through, and re-read
+    // the row - by which time the winner had committed `succeeded` with `leaseExpiresAt: null`. The
+    // busy rule is `state === 'running' && leaseLive`, so a COMPLETED row read as "not busy" and the
+    // loser took over and ran the work again.
     //
-    // WHY IT IS NOT FIXED HERE, and this is a real judgement rather than a shrug. The obvious fix -
-    // refuse on `succeeded` too - would BREAK a load-bearing caller:
-    // `lifecycleSyncRunId(deviceId, identity)` is stable for a device+OS pair, and every inventory
-    // POST calls it, so refusing a `succeeded` row would mean a device is lifecycle-synced exactly
-    // once and never again. The take-over-on-succeeded is load-bearing for that caller and only
-    // wrong for a caller that wants strict mutual exclusion. Making it a per-kind policy is a change
-    // to a primitive with four callers and three different retry semantics, and it belongs to
-    // whoever owns `lib/operation-run.ts` with the callers in view.
-    //
-    // SO WHAT ACTUALLY HOLDS THE SCAN INVARIANT, stated precisely: not the claim. The scan claim is
-    // the DURABLE, LEASED, AUDITED record of the decision; the mutual exclusion itself comes from
-    // the `stillInflight` count INSIDE the interactive transaction, which SQLite serialises. That
-    // is why the two-pass case above really does leave one row. The claim is the evidence and the
-    // lease and the report - not the lock, and this file does not pretend otherwise.
+    // THE FIX IS ABOUT PROVENANCE, NOT STATE, and that is what keeps it safe. Losing the primary key
+    // means the row was created by someone else in the same instant, so the loser is a CONCURRENT
+    // duplicate and must not run the work whatever the row says since. It does not touch the
+    // resume-after-crash case, which is the one `lifecycleSyncRunId` depends on: a crash leaves a row
+    // that existed BEFORE the retry, so the retry never reaches the create and takes the ordinary
+    // expired/failed/abandoned path. `operation-run.test.ts`, `be-032.test.ts`, `est-renew` and
+    // `est-enroll` are the regression surface for that half, and all of them are green.
     const { device } = await fixture('0 2 * * *');
     const { runInTransaction } = await import('../lib/operation-run.js');
     const runId = `scan_dispatch:${device}:takeover-probe`;
@@ -140,29 +131,32 @@ describe('WK-010 - one inflight scan per host, CLAIMED rather than cleaned up', 
     );
 
     const settled = await Promise.allSettled([attempt('owner-a'), attempt('owner-b')]);
-    const ran = settled.filter((s) => s.status === 'fulfilled') as PromiseFulfilledResult<any>[];
+    const ran = settled.filter((s) => s.status === 'fulfilled');
     const refused = settled.filter((s) => s.status === 'rejected') as PromiseRejectedResult[];
 
-    // The defect, pinned. If a future change makes the claim properly atomic this test goes red and
-    // the row can be revisited - which is the correct direction for a pin to fail.
+    // POSITIVE CONTROL on the harness first: if BOTH were refused the "one wins" assertion below
+    // would pass for the wrong reason, and the claim would be refusing everything.
+    expect(ran.length, `neither concurrent attempt ran the work: ${JSON.stringify(settled.map((s) => (s as any).reason?.message))}`).toBe(1);
     expect(
-      ran.length,
-      'the run-store claim now refuses a concurrent duplicate, so the take-over defect is FIXED. ' +
-        'Update this case and the WK-010 row: the mutual exclusion can then be attributed to the ' +
-        'claim rather than to the serialised inner re-check.',
-    ).toBe(2);
-    expect(refused.length, 'the concurrent loser was refused, so the take-over defect is fixed').toBe(0);
-    // WHICH attempt takes over is timing-dependent, so the assertion is on the SIGNATURE rather than
-    // on an index: `Promise.allSettled` preserves input order, but input order is not winner order.
-    // The first version of this case asserted `ran[1].resumed` and read `false` on a run where the
-    // take-over had plainly happened - it was pinning the loser's position, not its behaviour.
-    const tookOver = ran.map((s: any) => s.value).filter((v: any) => v?.resumed === true && v?.attempt === 2);
-    expect(
-      tookOver.length,
-      'neither attempt reported `resumed: true` with `attempt: 2`, so the path measured here is not ' +
-        'the take-over one and this pin is asserting about something else. ' +
-        `saw: ${JSON.stringify(ran.map((s: any) => ({ resumed: s.value?.resumed, attempt: s.value?.attempt })))}`,
+      refused.length,
+      'both concurrent attempts ran the work, which is the defect this case now guards: the run id ' +
+        'is the primary key, so a colliding loser must be refused rather than taken over',
     ).toBe(1);
+    expect(String(refused[0].reason?.code || ''), `the loser failed for the wrong reason: ${refused[0].reason?.message}`)
+      .toBe('OPERATION_RUN_BUSY');
+
+    // ONE side effect, which is the whole invariant.
+    const scans = await prisma.scan.count({ where: { deviceId: device, status: 'requested' } });
+    expect(scans, `two concurrent attempts created ${scans} scan rows`).toBe(1);
+
+    // The message must not claim the work is "in flight" when it has already finished - the caller
+    // is told one thing and the database holds another, which is the absence class this campaign
+    // keeps finding.
+    expect(
+      String(refused[0].reason?.message || ''),
+      'the concurrent refusal reused the in-flight message, so an operator cannot tell "someone is ' +
+        'doing this now" from "someone just finished this and I collided with it"',
+    ).toMatch(/same instant|not been duplicated/i);
   }, 60_000);
 
   it('a CONTENDED tick is AUDITED, because a claim nobody can observe is a claim nobody can trust', async () => {

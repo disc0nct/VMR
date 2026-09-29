@@ -454,7 +454,17 @@ async function executeRun<T>(
       // is skipped below so it cannot clobber the owner's terminal state.
       return await executeCoexisting(spec, work, opts, transactional, claimed.attempt);
     }
-    throw refusal('OPERATION_RUN_BUSY', `Operation run ${spec.runId} is already in flight on another owner`);
+    // Two refusals, one code, TWO MESSAGES - because they are different facts and an operator
+    // reading a 409 should be able to tell "someone is doing this right now" from "someone just
+    // finished this, and I collided with it". The concurrent one used to be reported as the
+    // in-flight message while the work had in fact already run once, which is a caller being told
+    // one thing and the database holding another.
+    throw refusal(
+      'OPERATION_RUN_BUSY',
+      claimed.concurrent
+        ? `Operation run ${spec.runId} was created by another attempt at the same instant; its work has not been duplicated`
+        : `Operation run ${spec.runId} is already in flight on another owner`,
+    );
   }
 
   const checkpoint = (client: any) => async (step: string, detail?: Record<string, unknown>) => {
@@ -603,6 +613,14 @@ interface ClaimResult {
   ok: boolean;
   attempt: number;
   resumed: boolean;
+  /**
+   * True when this attempt LOST the primary key on the create, i.e. it collided with a run id
+   * someone else created in the same instant. Distinct from `resumed`: a resumer found a row that
+   * existed BEFORE it began and is entitled to take an expired or failed one over, while a
+   * concurrent loser must not run the work at all whatever the row says since. The caller cannot
+   * tell the two apart from `ok: false` alone, which is why the flag is carried.
+   */
+  concurrent?: boolean;
 }
 
 /**
@@ -612,14 +630,46 @@ interface ClaimResult {
  * is `running` with a LIVE lease is another owner's work in progress, and taking
  * it would run the same operation twice concurrently. Everything else is
  * claimable, which is what makes a retry after a crash work at all.
+ *
+ * ## THE SECOND REFUSAL RULE, AND WHY IT IS NOT THE SAME RULE
+ *
+ * "Everything else is claimable" was, until 2026-09-29, missing a case that is not
+ * about the row's state at all: **losing the primary key on the create.**
+ *
+ * Two callers race the `create`. One wins. The other gets P2002, falls through to the
+ * re-read, and applies the busy rule - which is `state === 'running' && leaseLive`.
+ * By the time the loser's re-read lands, the winner may already have committed
+ * `succeeded` with `leaseExpiresAt: null`, so the busy rule reads "not busy" and the
+ * loser TAKES OVER and runs the work anyway. Measured, with `Promise.allSettled`:
+ *
+ *     attempt 0: FULFILLED  state=succeeded resumed=false attempt=1
+ *     attempt 1: FULFILLED  state=succeeded resumed=true  attempt=2
+ *     operationRun rows: 1     work side effects: 2
+ *
+ * So two concurrent attempts of one run id both executed. That is the defect the
+ * `scan_dispatch` claim was added to prevent (`WK-010`), and it affected all six callers.
+ *
+ * THE FIX IS PRECISE, AND IT IS ABOUT PROVENANCE RATHER THAN STATE. A caller that LOST
+ * THE PRIMARY KEY did not find an old row to resume; it collided with a row created by
+ * someone else in the same instant. That is a CONCURRENT duplicate by construction, and a
+ * concurrent duplicate must never run the work regardless of what the row says since -
+ * including "succeeded", which means the work already happened once and running it again
+ * is exactly the doubling being prevented.
+ *
+ * **This does not break the resume-after-crash case, and the distinction is the whole
+ * point.** A crash leaves a row that existed BEFORE the retry began, so the retry never
+ * reaches the `create` and takes the ordinary path: an expired lease, a `failed` or an
+ * `abandoned` state is resumable, which is what `lifecycleSyncRunId` relies on (it is
+ * stable per device+OS, and every inventory POST calls it, so a device must be
+ * lifecycle-synced again and again). The two cases are separated by WHETHER THE CREATE
+ * LOST THE KEY, which is knowable and was being thrown away.
  */
 async function claimRun(spec: RunSpec, owner: string, leaseMs: number, now: () => number, durable: boolean): Promise<ClaimResult> {
   const at = now();
   const existing: any = await prisma.operationRun.findUnique({ where: { id: spec.runId } });
   if (!existing) {
     // A first attempt. Two callers racing here: one wins the primary key, the
-    // other gets P2002 and falls through to the update path below, which finds
-    // the winner's row and applies the same busy rule.
+    // other gets P2002 - and that loser is a CONCURRENT duplicate, not a resumer.
     try {
       await prisma.operationRun.create({
         data: {
@@ -639,6 +689,13 @@ async function claimRun(spec: RunSpec, owner: string, leaseMs: number, now: () =
       return { ok: true, attempt: 1, resumed: false };
     } catch (createErr: any) {
       if (createErr?.code !== 'P2002') throw createErr;
+      // P2002 with no row of our own: someone else created this run id while we
+      // were between the read and the write. Report the CURRENT attempt number
+      // rather than assuming `1`, and let the caller refuse - the loser's work must
+      // not run, and `attempt: 1` here would have claimed a first attempt that
+      // never happened.
+      const winner: any = await prisma.operationRun.findUnique({ where: { id: spec.runId }, select: { attempt: true } });
+      return { ok: false, attempt: Number(winner?.attempt || 1), resumed: false, concurrent: true };
     }
   }
 
