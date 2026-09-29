@@ -206,12 +206,16 @@ describe('OP-030: the AG-035 audit tool, RUN AS A PROGRAM', () => {
 
     const result = await audit(['--database', fileUrl(missing)]);
 
-    expect(result.code, 'auditing a database that is not there must be a NON-ZERO exit').not.toBe(0);
-    expect(result.stdout, 'a missing target is not a named outcome').toContain('outcome: target-missing');
+    // The DESTRUCTIVE consequence first, for the reason established in the test below: the
+    // exit code alone is a weaker claim than "it made a file", and putting the exit code
+    // first would let an earlier throw hide the more damning one. Reverting the missing-target
+    // stop makes this the assertion that fires, with the tool's own litter as the evidence.
     expect(
       existsSync(missing),
       'the tool CREATED the database it was told did not exist, then would have audited the empty result',
     ).toBe(false);
+    expect(result.stdout, 'a missing target is not a named outcome').toContain('outcome: target-missing');
+    expect(result.code, 'auditing a database that is not there must be a NON-ZERO exit').not.toBe(0);
   }, SPAWN_TIMEOUT);
 
   it('reports an UNREADABLE model as unreadable, and never as a clean audit', async () => {
