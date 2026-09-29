@@ -116,6 +116,33 @@ export interface ScanSchedOutcome {
  */
 const SCAN_DISPATCH_LEASE_MS = 120_000;
 
+/**
+ * WK-036: the START of the cadence window `now` falls in, for a platform-default cadence of
+ * `hours`. This is the ONLY value the default path may put in a claim's run id, and the reason
+ * it cannot be the eligibility anchor is the whole row.
+ *
+ * The eligibility anchor of the platform-default path is `now - hours * 3600000`, which is a
+ * ROLLING wall-clock value: two schedulers running a millisecond apart compute two different
+ * anchors. A claim whose id carried that value would mint a fresh id on every call, collide with
+ * nothing, and refuse nothing - a fix in appearance with a green suite behind it, because a claim
+ * that never refuses cannot fail.
+ *
+ * Flooring the instant to the cadence is the same bucketing the per-policy path gets for free:
+ * its anchor is `prevCronOccurrence(cron, tz, now)`, which is already quantised, so every tick in
+ * a day shares one anchor and therefore one run id. Here the quantisation has to be explicit, and
+ * it is a function of the CADENCE - a 24h cadence yields one id per UTC day, a 1h cadence one per
+ * hour - so the id changes exactly as often as the cadence the operator configured, and never
+ * pins a host to a single scan for ever (a per-device id with no time component is the failure
+ * the `WK-010` decision record rejects: "a device is scanned once ever").
+ *
+ * Exported and pinned by `wk036_default_cadence_claim.test.ts`, because a bucket derived from the
+ * current instant satisfies no property this function promises.
+ */
+export function cadenceBucketStart(now: Date, hours: number): number {
+  const span = Math.max(0.25, Number(hours) || 0) * 3600000;
+  return Math.floor(now.getTime() / span) * span;
+}
+
 // L3: overlap guard. The tick fires every 5 min but a large-fleet sweep
 // (per-device count + last-scan read + create + audit) can run longer —
 // without this, two overlapping ticks both observe inflight==0 and insert
@@ -328,20 +355,87 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
           if (inflight > 0) { out.skippedInflight++; continue; }
           const last: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: 'completed' }, orderBy: { finishedAt: 'desc' }, select: { finishedAt: true } });
           if (last?.finishedAt && new Date(last.finishedAt).getTime() >= anchor.getTime()) continue;
-          const created: any = await prisma.scan.create({ data: { deviceId: d.id, status: 'requested' } as any });
-          // P2: same oldest-wins duplicate guard as the per-policy path above.
+
+          // ---- WK-036: the SAME claim the per-policy path takes, and the same reporting half ----
+          //
+          // This path used to be `count` -> `create` -> `findFirst oldest` -> `delete loser`, under
+          // a comment that named itself a copy of the guard above. It is a TOCTOU: two ticks can
+          // each pass the count, each create, and each delete the other, and an agent heartbeat can
+          // collect the "loser" row BEFORE the delete - so the delete removed a scan that was
+          // already in someone's hands. The duplicate was then folded into `skippedInflight`, so a
+          // brief double-dispatch was indistinguishable from a tick that had nothing to do.
+          //
+          // The fix is the per-policy path's fix, applied here, and the ORDER of the two
+          // corrections matters: the id is BUCKETED FIRST (`cadenceBucketStart`), because this
+          // path's `anchor` above is a rolling `now - hours*3600000` and copying the recipe
+          // against it would mint a new id per call and guard nothing. `claimRefused` and
+          // `claimFailed` are counted SEPARATELY and audited separately, because "another
+          // scheduler owns this host and this cadence window" and "this worker has stopped
+          // scheduling" are different facts, and folding them is how a refusal becomes a skip.
+          const bucketStart = cadenceBucketStart(now, hours);
+          const runId = `scan_dispatch_default:${d.id}:${bucketStart}`;
+          let scan: any = null;
+          let refused = false;
           try {
-            const oldest: any = await prisma.scan.findFirst({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } }, orderBy: [{ startedAt: 'asc' }, { id: 'asc' }], select: { id: true } });
-            if (oldest && oldest.id !== created.id) {
-              await prisma.scan.delete({ where: { id: created.id } }).catch(() => {});
-              out.skippedInflight++;
+            const run = await runInTransaction(
+              {
+                runId,
+                kind: 'scan_dispatch',
+                targetId: d.id,
+                tenantId: dflt.id,
+                contentHash: `cadence-bucket:${bucketStart}`,
+                leaseMs: SCAN_DISPATCH_LEASE_MS,
+                onConcurrentDuplicate: 'refuse',
+              },
+              async (ctx: any) => {
+                // The re-check is INSIDE the claim, which is the point: the count above is a fast
+                // path and this is the authoritative one, on the transaction SQLite serialises.
+                const stillInflight = await ctx.tx.scan.count({ where: { deviceId: d.id, status: { in: ['requested', 'running'] } } });
+                if (stillInflight > 0) return null;
+                return ctx.tx.scan.create({ data: { deviceId: d.id, status: 'requested' } as any });
+              },
+              { op: 'scan-dispatch-platform-default' },
+            );
+            scan = run.value;
+          } catch (e: any) {
+            // A refused duplicate THROWS `OPERATION_RUN_BUSY`; it is not a result field. Kept apart
+            // from a claim that could not be TAKEN, which is a health signal rather than contention.
+            if (String(e?.code || '') === 'OPERATION_RUN_BUSY') refused = true;
+            else {
+              out.claimFailed++;
+              try {
+                const { appendAudit } = await import('../modules/audit/routes.js');
+                await appendAudit({
+                  action: 'scan.dispatch_claim_failed', targetType: 'device', targetId: d.id,
+                  afterJson: { runId, source: 'platform-default-cadence', hours, bucketStart: new Date(bucketStart).toISOString(), reason: String(e?.code || e?.message || e).slice(0, 200) },
+                } as any);
+              } catch { /* the audit is the observable, not the guard */ }
               continue;
             }
-          } catch {}
+          }
+          if (refused || !scan) {
+            // A refusal is a fact an operator can act on, so it is REPORTED and AUDITED rather
+            // than folded into `skippedInflight`, which is what this path used to do with a
+            // duplicate it had already created and then deleted.
+            out.claimRefused++;
+            try {
+              const { appendAudit } = await import('../modules/audit/routes.js');
+              await appendAudit({
+                action: 'scan.dispatch_claim_refused', targetType: 'device', targetId: d.id,
+                afterJson: { runId, source: 'platform-default-cadence', hours, bucketStart: new Date(bucketStart).toISOString(), reason: 'another scheduler holds the one-inflight claim for this host and cadence window' },
+              } as any);
+            } catch { /* the audit is the observable, not the guard */ }
+            continue;
+          }
+          // The oldest-wins cleanup is GONE, for the same reason it was removed above: after the
+          // claim this row IS legitimately the only one, and the old `prisma.scan.delete` was
+          // unconditional on its branch, so a match would have deleted a scan an agent had already
+          // collected - the exact failure the row was filed for. A superseded guard kept "just in
+          // case" is how a fix gets half-undone by a later edit.
           out.requested++;
           try {
             const { appendAudit } = await import('../modules/audit/routes.js');
-            await appendAudit({ action: 'scan.scheduled', targetType: 'scan', targetId: d.id, afterJson: { deviceId: d.id, host: d.hostname, reason: 'platform-default-cadence', hours } });
+            await appendAudit({ action: 'scan.scheduled', targetType: 'scan', targetId: d.id, afterJson: { deviceId: d.id, host: d.hostname, reason: 'platform-default-cadence', hours, runId } });
           } catch {}
         } catch { /* per-device failure is bounded */ }
       }
