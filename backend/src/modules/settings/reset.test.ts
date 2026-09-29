@@ -77,8 +77,28 @@ function itDestructive(name: string, body: () => Promise<void>, timeout?: number
       // The gate has already authorised this database in beforeAll, so a throw
       // here is a real failure, not a "could not run" — and the count test
       // catches it too.
-      console.log(`[reset] destructive gate OPEN — target ${destructiveTarget!.databasePath} (isolated per-run database)`);
-      destructiveSnapshot = snapshotDestructiveDatabase(destructiveTarget!);
+      console.log(`[reset] destructive gate OPEN - target ${destructiveTarget!.databasePath} (isolated per-run database)`);
+      // ONCE, for the whole run - and this was a live bug the lead found by
+      // bisection, not by reading. The snapshot used to be re-taken HERE, per
+      // destructive test, which meant the SECOND test snapshotted a database the
+      // FIRST test had already wiped. The module-scope `destructiveSnapshot` that
+      // `afterAll` restores was therefore the state AFTER a wipe, so the rollback
+      // restored an empty fleet and passed its own byte verification - a
+      // no-op rollback reported as a rollback, which is the exact failure the
+      // gate's own comments say it prevents.
+      //
+      // The cost was outside this file: the shared per-run database was left with
+      // ZERO devices, so a later `device.findFirst()` in another file
+      // (`tests/op030-rpm-evr-audit-program.test.ts`, 3 cases) threw "the
+      // provisioned throwaway database has no Device row". That file passed alone
+      // and failed in the full suite, so the symptom looked like its own.
+      //
+      // The first snapshot is the only one that held the seeded fleet, so it is
+      // the one that must survive. A snapshot that could not be taken throws, and
+      // a re-snapshot after a wipe is a snapshot of the damage.
+      if (!destructiveSnapshot) {
+        destructiveSnapshot = snapshotDestructiveDatabase(destructiveTarget!);
+      }
       return body();
     },
     timeout,
