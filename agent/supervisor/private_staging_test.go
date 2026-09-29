@@ -249,6 +249,12 @@ func TestTrivyStagingKeepsTheTarballInsideAPrivateDirectory(t *testing.T) {
 	payload := []byte("vmr-trivy-tarball-marker-4f2a\n")
 	run, seen, art := fakeDebExecutor(t, payload)
 
+	// AG-009 wave 6: reaching the staging machinery at all now requires a
+	// signed pin for this URL and these bytes, so the test says so instead of
+	// relying on there being no trust material configured. The claim under test
+	// - private staging - is unchanged.
+	ag009PinForPayload(t, "https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz", payload)
+
 	if !installTrivyFromReleaseWith(aptToolEnv{TempBase: base, Run: run},
 		"https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz") {
 		t.Fatal("a fully successful three-step sequence must report success")
@@ -310,6 +316,10 @@ func TestOsqueryStagingKeepsTheDebInsideAPrivateDirectory(t *testing.T) {
 	payload := []byte("vmr-osquery-deb-marker-8c31\n")
 	run, seen, art := fakeDebExecutor(t, payload)
 
+	// AG-009 wave 6: same reason as the trivy site above - a verified fetch is a
+	// configured host, so the precondition is stated rather than implied.
+	ag009PinForPayload(t, "https://pkg.osquery.io/deb/osquery_5.12.1-1.linux_amd64.deb", payload)
+
 	if !installOsqueryFromDirectDebWith(aptToolEnv{TempBase: base, Run: run},
 		"https://pkg.osquery.io/deb/osquery_5.12.1-1.linux_amd64.deb") {
 		t.Fatal("a fully successful three-step sequence must report success")
@@ -342,8 +352,12 @@ func TestAptProvisioningRefusesWithoutAnExecutor(t *testing.T) {
 	base := t.TempDir()
 	// Positive control: the same call WITH an executor reaches the staging
 	// machinery, so "nothing happened" below is attributable to the nil and not
-	// to a path that never worked.
-	run, seen, _ := fakeDebExecutor(t, []byte("x"))
+	// to a path that never worked. AG-009 wave 6: the control also needs the
+	// signed pin, since that is now a precondition for reaching the machinery
+	// at all - otherwise this control proves the executor argument is irrelevant.
+	controlPayload := []byte("x")
+	ag009PinForPayload(t, "https://example.invalid/t.tar.gz", controlPayload)
+	run, seen, _ := fakeDebExecutor(t, controlPayload)
 	if !installTrivyFromReleaseWith(aptToolEnv{TempBase: base, Run: run}, "https://example.invalid/t.tar.gz") {
 		t.Fatal("an executor was supplied and every step succeeded - the positive control is broken")
 	}
