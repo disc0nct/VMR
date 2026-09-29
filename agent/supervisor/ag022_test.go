@@ -389,14 +389,16 @@ func (f *ag022Fixture) awaitJournalState(taskID, state string) {
 // standIn makes `execute` run a recorder body INSTEAD of the real remediation,
 // for the whole rest of the test.
 //
-// It installs into the AG-020 seam DIRECTLY and removes it in `t.Cleanup`, and
-// that is not a style choice. The first version of this helper used
-// `withAG020TestBody(taskID, body, fn)`, which installs the body, runs `fn`, and
-// then DELETES it again. The seam was therefore never live at the moment the
-// command actually dispatched, the real `system_reboot` handler ran, and
-// `shutdown /r` was issued on the test machine (the run had to be interrupted
-// with `shutdown /a`). A stand-in that is not installed for the whole test is
-// not a stand-in.
+// It delegates to `installAG020TestBodyForTest`, which binds the removal to
+// `t.Cleanup`, and that is not a style choice. The first version of this helper
+// used the AG-020 seam's own callback wrapper - install, run fn, then DELETE -
+// which looked equivalent and was not. The seam was therefore never live at the
+// moment the command actually dispatched, the real `system_reboot` handler ran,
+// and `shutdown /r` was issued on the test machine (the run had to be
+// interrupted with `shutdown /a`). A stand-in that is not installed for the
+// whole test is not a stand-in; the seam's wrapper is now named
+// `withAG020TestBodyAroundExecute` so the two lifetimes cannot be confused, and
+// `TestAG020TestBodyLifetimes` pins the difference.
 //
 // The actions that ride this seam are mutating ones, precisely because the
 // refusal path is only interesting for a non-idempotent action. The seam sits
@@ -410,14 +412,7 @@ func (f *ag022Fixture) standIn(taskID string) {
 		f.rec.executed = append(f.rec.executed, taskID)
 		f.rec.mu.Unlock()
 	}
-	ag020TestBodies.mu.Lock()
-	ag020TestBodies.bodies[taskID] = record
-	ag020TestBodies.mu.Unlock()
-	f.t.Cleanup(func() {
-		ag020TestBodies.mu.Lock()
-		delete(ag020TestBodies.bodies, taskID)
-		ag020TestBodies.mu.Unlock()
-	})
+	installAG020TestBodyForTest(f.t, taskID, record)
 }
 
 // ag022Restart simulates the process boundary for everything that lived only in

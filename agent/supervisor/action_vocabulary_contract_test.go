@@ -26,6 +26,11 @@ import (
 //   - `offline_pkg_install` was in the agent gate and in the server enum but NOT in
 //     `shared/types.ts`, so the type that calls itself the canonical union cannot express an
 //     action the system actually dispatches.
+//   - AND, measured while extending it (AG-015, wave 6): the third direction was MISSING. The file
+//     compared server-enum -> gate and gate -> union, but nothing compared union -> gate, so a name
+//     added to `shared/types.ts` with no gate entry behind it left the contract GREEN. The decision
+//     record already described that check as failing, which made it a box a reviewer could tick. See
+//     `declaredUnionGaps` and `TestActionVocabularyUnionNamesAreAllExecutable` below.
 //
 // A NOTE ON `allowList`, because it is the trap that made my first measurement WRONG. `main.go`
 // declares a map called `allowList` with 21 actions, and it is TEST-ONLY - `dry_run_test.go`
@@ -56,6 +61,132 @@ var declaredAsymmetries = map[string]string{
 	// server enum is a SUBSET here, and that is the point of the check rather than a failure.
 	"posture_audit": "in shared and in both agent gates, deliberately ABSENT from the server's " +
 		"createSchema enum: audits flow through /posture/*, not /remediations",
+}
+
+// ASYMMETRIES IN THE THIRD DIRECTION, and this map is EMPTY on purpose.
+//
+// A name in the canonical union that is in NO agent gate is the row's own blast radius in one
+// sentence - "type-level promises can have no executable route" - and the decision record
+// (docs/decisions/2026-09-28-action-vocabulary-enforcement-point.md) states the rule as binding:
+// "Adding an action to the union without adding it to the gate is allowed only if the gate is
+// expected to follow; the contract fails, so it must be done in the same change."
+//
+// IT DID NOT FAIL, AND THAT WAS MEASURED rather than inferred. Before the check below existed,
+// adding `| "w6_vocab_probe_only"` to `shared/types.ts` left this file GREEN while the gate stayed
+// at 23 and the union went to 24 (`action vocabulary: shared=24 server createSchema=20 agent
+// gate=23`). A decision record that describes a check the guard does not perform is worse than no
+// record: a reviewer checks the box.
+//
+// So the map is here to be FILLED, never to be a silence. An entry must state its reason, and
+// `TestActionVocabularyUnionNamesAreAllExecutable` fails if an entry names a gap that has since
+// been closed - a stale exemption is a permanent one. There are no entries because the two sets
+// are EQUAL today (both 23), not because nobody looked.
+var declaredUnionGaps = map[string]string{}
+
+// unexecutableUnionNames returns the action names the canonical union declares that the agent's
+// real gate neither admits nor has a declared reason for.
+//
+// It is a PURE function on purpose. Every assertion in this file is a claim about a DIFFERENCE, and
+// a difference claim with no fixture to prove the comparison can produce one is the vacuous-guard
+// shape this repository keeps paying for: `len(x) != 0` is satisfied by a comparison that can never
+// find anything. The fixture in TestActionVocabularyUnionNamesAreAllExecutable drives this exact
+// function with a union that DOES carry an ungated name, so the live assertion below it is known to
+// be able to fail.
+func unexecutableUnionNames(union, gate map[string]bool, declared map[string]string) []string {
+	out := []string{}
+	for name := range union {
+		if _, inGate := gate[name]; inGate {
+			continue
+		}
+		if _, hasReason := declared[name]; hasReason {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// TestActionVocabularyUnionNamesAreAllExecutable enforces the THIRD direction, shared/types.ts ->
+// commandAllowedActions.
+//
+// The other two directions were already here: server enum -> gate, and gate -> union. This one was
+// missing, and it is the direction the row is actually about: the union is the type every caller is
+// checked against, so a name in it with no gate is a promise the host cannot keep. The sets are
+// equal today, so there is no exemption to declare.
+//
+// POSITIVE CONTROL FIRST, in the same test. Without it, `len(got) != 0` is a claim about an
+// ABSENCE and an absence claim needs a positive control: the fixture below proves this comparison
+// reports a name when there is one, using the live vocabulary plus one invented action, so the live
+// assertion cannot be passing because the comparison is blind.
+func TestActionVocabularyUnionNamesAreAllExecutable(t *testing.T) {
+	shared := setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1])
+	if len(shared) < 15 {
+		t.Fatalf("extracted only %d action(s) from the canonical union - the comparison below would "+
+			"prove nothing", len(shared))
+	}
+	gate := map[string]bool{}
+	for a := range commandAllowedActions {
+		gate[a] = true
+	}
+
+	// (1) THE POSITIVE CONTROLS, on a SYNTHETIC pair rather than on a copy of the live
+	// sources. Building the control from the live union was the first version, and it was wrong in
+	// a way the revert proof exposed: with a real ungated name present in shared/types.ts, the
+	// control reported THAT name as well as the invented one, failed on its own strict equality, and
+	// the live assertion never ran - so the revert proved the control was strict, not that the
+	// guard bites. A control that can be pre-empted by the defect it exists to detect is not a
+	// control. The live extraction is proved non-vacuous separately, by the count above.
+	const probe = "w6_vocab_gate_probe"
+	syntheticUnion := map[string]bool{"alpha": true, probe: true, "gamma": true}
+	syntheticGate := map[string]bool{"alpha": true, "gamma": true}
+	caught := unexecutableUnionNames(syntheticUnion, syntheticGate, map[string]string{})
+	if len(caught) != 1 || caught[0] != probe {
+		t.Fatalf("the comparison did not report the ungated union name %q, so it cannot see one and "+
+			"every assertion below would pass for the wrong reason (got %v)", probe, caught)
+	}
+	// The inverse, on the same fixture: a union whose every name IS gated must report nothing, or
+	// the control above could have been satisfied by a function that reports indiscriminately.
+	if got := unexecutableUnionNames(syntheticUnion,
+		map[string]bool{"alpha": true, probe: true, "gamma": true}, map[string]string{}); len(got) != 0 {
+		t.Fatalf("a union whose every name is gated was still reported as unexecutable (got %v) - "+
+			"the comparison reports indiscriminately, so the control above proves nothing", got)
+	}
+	// A DECLARED reason must suppress it, or the exemption list is decoration.
+	if got := unexecutableUnionNames(syntheticUnion, syntheticGate, map[string]string{probe: "declared"}); len(got) != 0 {
+		t.Fatalf("a declared gap for %q did not suppress the report (got %v) - the exemption "+
+			"mechanism does not work, so an entry added later would not silence anything", probe, got)
+	}
+
+	// (2) THE LIVE CLAIM.
+	if got := unexecutableUnionNames(shared, gate, declaredUnionGaps); len(got) > 0 {
+		t.Fatalf("action(s) declared in shared/types.ts that the agent's gate cannot execute: %v\n"+
+			"  The canonical union is the type every caller is checked against, so a name in it is a\n"+
+			"  promise. With no gate entry behind it, a caller that uses that spelling gets a task the\n"+
+			"  host refuses at decodeCommandEnvelope - the task then leaves `dispatched` only via the\n"+
+			"  terminal refusal report, and this file is the only thing that would have named the gap at\n"+
+			"  the moment it was typed.\n"+
+			"  Add the action to commandAllowedActions (command_envelope.go) in the SAME change, with a\n"+
+			"  real handler - or, if it is deliberately not executable yet, declare it in\n"+
+			"  declaredUnionGaps with its reason. Do NOT add an entry to make this green without saying\n"+
+			"  why: a declared gap is a decision, a missing gate entry is an accident.", got)
+	}
+
+	// (3) A DECLARED GAP MUST STILL BE REAL, in both directions. An entry whose action has since
+	// reached the gate is a permanent exemption that nothing will ever challenge.
+	for action, why := range declaredUnionGaps {
+		if !shared[action] {
+			t.Errorf("declaredUnionGaps names %q but shared/types.ts no longer declares it (%s) - "+
+				"delete the entry", action, why)
+		}
+		if gate[action] {
+			t.Errorf("declaredUnionGaps says %q is deliberately absent from the agent's gate, but it "+
+				"is present now (%s) - delete the entry; a declared gap that no longer exists is a "+
+				"permanent exemption", action, why)
+		}
+	}
+	t.Logf("union->gate: union=%d gate=%d declaredUnionGaps=%d (the two sets are meant to be equal)",
+		len(shared), len(gate), len(declaredUnionGaps))
 }
 
 // The shared union and the agent gate also differ in the OTHER direction, and those entries are

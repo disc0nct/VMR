@@ -227,13 +227,37 @@ func TestAllDistroDpkgParsingUnchanged(t *testing.T) {
 // --- B2: apk capability probe ---
 
 func TestAllDistroManagerCapsIncludeApk(t *testing.T) {
-	// Source-level: linux branch must probe apk (behavioral caps check only
-	// runs on linux; on windows managerCapabilities returns the windows set).
-	body := funcBody(t, "collectors.go", "managerCapabilities")
-	if !strings.Contains(body, `probe("apk", "apk")`) {
-		t.Fatalf("managerCapabilities linux branch must probe apk, got body without it")
+	// THE ASSERTION IS NOW ON THE COMPILED VOCABULARY, not on collectors.go's text.
+	//
+	// This used to read the source of `managerCapabilities` and require the
+	// literal `probe("apk", "apk")` in it, with a comment admitting it was
+	// "source-level" because the behavioural check only runs on Linux. That is
+	// the source-text trap this repository has already paid for once, and it is
+	// how AG-027's own vocabulary guard ended up with a `[a-z_]` character class
+	// that matched nothing. It also broke the moment the probe lists were moved
+	// into a declared table (which is the row's whole fix): the row the apk
+	// fallback was filed for had been closed by turning the list into DATA, and
+	// the check reported the closure as a defect.
+	//
+	// The declaration is now the artifact, so it is the artifact that is checked -
+	// on every platform, not only the one the suite happens to run on.
+	for _, key := range []string{"apk", "pacman", "apt", "dpkg", "yum", "dnf", "rpm", "zypper"} {
+		if _, ok := agentPublishedVocabulary(platformPosix)[key]; !ok {
+			t.Fatalf("the agent's declared posix capability vocabulary has no %q key (declared: %v). "+
+				"The apk/dpkg/apt fallback is the row's subject and a missing key is a host the "+
+				"server's gate cannot drive.", key, sortedAgentVocabularyKeys(platformPosix))
+		}
+	}
+	// A declared key that can never answer is indistinguishable from a host that
+	// lacks the manager, which is the false positive AG-027 exists to remove.
+	for _, d := range managerCapabilityVocabulary {
+		if d.Key == "apk" && len(d.Probe) == 0 && d.Derived == nil {
+			t.Fatalf("apk is declared but has neither a probe list nor a derived source, so it " +
+				"can only ever report false")
+		}
 	}
 	if runtime.GOOS == "windows" {
+		// The remaining assertions below read the WINDOWS report, which has no apk.
 		return
 	}
 	caps := managerCapabilities()
