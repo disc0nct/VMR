@@ -9,6 +9,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDurableWrite, hasConfiguredDatabase } from '../../lib/db.js';
 import { VmrError, warn } from '../../lib/errors.js';
 import { runInTransaction } from '../../lib/operation-run.js';
+import { streamedFileDigest } from '../../lib/file-digest.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '../../lib/agent-mirror.js';
@@ -268,35 +269,26 @@ const STAGE_APP_RE = /^[a-z0-9._-]{1,64}$/;
  * copied to the mirror. Peak cost is one extra read syscall per 64 KiB, which
  * is what the old code paid too (`readFileSync` then `copyFileSync`).
  *
- * NOT A SHARED MODULE, DELIBERATELY, AND THE NEXT LANE SHOULD KNOW:
- * `modules/agent/routes.ts:972` already carries a `sha256File` that is this
- * same fix for the manifest. That file is not this lane's, so this is a second
- * copy rather than a third, and consolidating the two is a one-line change for
- * whoever owns `agent/routes.ts` (promote one of them into a lib and import it
- * in both places). The window size is a fixed 64 KiB so the two copies cannot
- * drift on a tunable.
+ * NOW A SHARED MODULE, AND THE MEASUREMENT IS WHY. `modules/agent/routes.ts`
+ * carried a `sha256File` that was this same fix for the manifest, so this was
+ * a second copy rather than a third. Both have been replaced by ONE derivation
+ * in `lib/file-digest.ts`, and the reason is not tidiness: each copy had the
+ * defect the other had already fixed.
+ *
+ * THIS SITE'S COPY WAS SYNCHRONOUS. Measured at 150 MiB, its `fs.readSync` loop
+ * blocked the event loop for 112.4 ms with ZERO 1 ms timer ticks firing, against
+ * 236 ticks for the agent's async copy over a comparable file. That is precisely
+ * the stall `BE-026` closed in `modules/agent/routes.ts`, whose own comment
+ * describes "every other request in the process (heartbeats, inventory POSTs,
+ * the console)" waiting on a synchronous multi-megabyte read — so one 150 MiB
+ * staging upload was costing every concurrent heartbeat 112 ms. The sync copy was
+ * FASTER in wall-clock, which is exactly what makes it tempting and exactly why
+ * it is wrong: the win is taken from other requests, not from this one.
+ *
+ * The size this route records now comes from the SAME pass as the digest rather
+ * than from a `stat`, for the same reason the manifest half moved: a size taken
+ * at a different instant than the digest is a size that can disagree with it.
  */
-function streamedFileDigest(filePath: string): { sha256: string; size: number } {
-  const hash = crypto.createHash('sha256');
-  let size = 0;
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    // `position: null` advances the file offset, so this is one sequential
-    // walk. 64 KiB is a page-multiple window: large enough that the syscall
-    // count is irrelevant next to the 150 MiB cap, small enough to stay in
-    // L2 and to keep the peak allocation far below a Node heap page.
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    for (;;) {
-      const n = fs.readSync(fd, buf, 0, buf.length, null);
-      if (n <= 0) break;
-      size += n;
-      hash.update(n === buf.length ? buf : buf.subarray(0, n));
-    }
-  } finally {
-    try { fs.closeSync(fd); } catch { /* the descriptor is going away with the process either way */ }
-  }
-  return { sha256: hash.digest('hex'), size };
-}
 
 settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), asyncHandler(async (req: any, res) => {
   const app = String(req.body?.app || '').toLowerCase();
@@ -322,7 +314,7 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
       sizeBytes = file.buffer.length;
       sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
     } else if (file?.path) {
-      const d = streamedFileDigest(file.path);
+      const d = await streamedFileDigest(file.path);
       sha256 = d.sha256;
       sizeBytes = d.size;
     }

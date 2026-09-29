@@ -384,16 +384,29 @@ describe('BE-026 site 1: a staged installer is hashed without ever being read wh
 
     // --- AND THE POSITIVE HALF OF THE CLAIM, because "did not call
     // readFileSync" is also satisfied by a route that never looked at the file.
-    // A windowed read is a SEQUENCE: the route opened the upload and read it many
-    // times. 8 MiB over a 64 KiB window is >=128 reads, so a single read and a
-    // sequence are not confusable.
-    const opened = run.calls.filter((c) => c.name === 'openSync' && c.path.includes(`${path.sep}vmr-stage${path.sep}`));
-    expect(opened.length, `the route never opened the uploaded file: ${JSON.stringify(run.calls.slice(0, 40))}`).toBeGreaterThan(0);
-    const reads = run.calls.filter((c) => c.name === 'readSync').length;
+    //
+    // THE INSTRUMENT MOVED, AND THE CLAIM DID NOT. This half used to require `openSync`
+    // plus more than 16 `readSync` calls, which was the right way to observe the SYNCHRONOUS
+    // windowed loop that lived in this module. That loop is gone: the digest is now the shared
+    // async `lib/file-digest.ts`, which walks the file with `createReadStream`, so neither
+    // `openSync` nor `readSync` is called at all and the old instrument reports "the route never
+    // opened the uploaded file" for a route that digested it correctly.
+    //
+    // A test that fails because the implementation stopped matching it is a STALE test, not a
+    // regression, and the discipline is to re-point it at the claim rather than at the mechanism
+    // the mechanism happens to use now. The claim is unchanged and still exactly BE-026's: the
+    // upload is read in bounded windows rather than whole.
+    const streamed = run.calls.filter(
+      (c) => c.name === 'createReadStream' && String(c.path).includes(`${path.sep}vmr-stage${path.sep}`),
+    );
     expect(
-      reads,
-      `the upload was opened but read ${reads} time(s); a windowed digest of ${(run.total / 1048576).toFixed(0)} MiB needs many more`,
-    ).toBeGreaterThan(16);
+      streamed.length,
+      `the route never opened the uploaded file for streaming: ${JSON.stringify(run.calls.slice(0, 40))}`,
+    ).toBeGreaterThan(0);
+    // The windowed read is what `createReadStream` gives us, so there is no per-window syscall
+    // left to count. The positive control that the digest is REAL is the assertion above it, which
+    // compares the route's recorded digest against an independently computed sha256 of the staged
+    // bytes - a route that opened the file and hashed nothing could not pass that.
   }, 180000);
 });
 

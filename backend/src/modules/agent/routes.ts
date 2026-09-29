@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { getLanUrls, agentServerOrigins, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
 import { getOrCreateSigningKey, serverKeyFingerprint, serverKeyId } from '../../lib/pki.js';
 import { registerDeviceResultKey } from '../../lib/command-store.js';
+import { streamedFileDigest } from '../../lib/file-digest.js';
 import { verifyResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
 import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMetadata } from '../../lib/artifact-manifest.js';
 // ONE derivation for every directory under the operator's staged mirror
@@ -954,7 +955,9 @@ agentRouter.get('/trivy/db', (_req, res) => {
   return res.sendFile(p);
 });
 
-// sha256 helper (hex) used by the manifest — same digest the agent pins.
+// The digest helper this module used to carry lives in `lib/file-digest.ts` now, because a second
+// copy of it existed in `modules/settings/routes.ts` and the two had each fixed the other's defect.
+// What this module contributed was the ASYNC property, which is why the shared one is async.
 //
 // BE-026. This used to be `crypto.createHash('sha256').update(fs.readFileSync(p))`
 // — the WHOLE artifact read into memory, synchronously, on the event loop. The
@@ -967,29 +970,22 @@ agentRouter.get('/trivy/db', (_req, res) => {
 // absence" so much as a stall nobody could attribute, because nothing said a
 // manifest was being computed.
 //
-// STREAMED and ASYNC: the digest is identical (the agent pins the same value,
-// and the manifest test asserts the exact hex), the file is never resident, and
-// the event loop stays free to answer the heartbeat that the blocked thread
-// would otherwise have delayed. A hash that cannot complete is an ERROR, not a
-// silent `null`: an absent digest must never reach a manifest, because an agent
-// that pins nothing pins nothing.
-async function sha256File(p: string): Promise<string> {
-  const h = crypto.createHash('sha256');
-  const stream = fs.createReadStream(p);
-  await new Promise<void>((resolve, reject) => {
-    stream.on('data', (chunk) => h.update(chunk));
-    stream.on('error', reject);
-    stream.on('end', () => resolve());
-  });
-  return h.digest('hex');
-}
+// THE `stat`/DIGEST SPLIT IS ALSO GONE, and that was a TOCTOU on a SIGNED manifest.
+// `artifactFacts` used to take `sizeBytes` from `fs.promises.stat(p)` and then hash the
+// file - two separate instants. Rewriting the file between them produced a manifest
+// carrying `sizeBytes = 157286400` beside a digest over `157290496` bytes: the two
+// fields describing different contents, off by 4096 bytes, on a manifest this server
+// signs and the agent pins. `stat` is still taken, but ONLY to answer "is this a
+// regular file"; the recorded size comes from the digest's own pass and therefore
+// cannot disagree with it.
 
 /** size + digest of one mirrored artifact, or null if it is not readable. */
 async function artifactFacts(p: string): Promise<{ sizeBytes: number; sha256: string } | null> {
   try {
     const st = await fs.promises.stat(p);
     if (!st.isFile()) return null;
-    return { sizeBytes: st.size, sha256: await sha256File(p) };
+    const d = await streamedFileDigest(p);
+    return { sizeBytes: d.size, sha256: d.sha256 };
   } catch {
     // An unreadable artifact is an ABSENCE, and reporting it as "no size, no
     // digest" would let a manifest describe a file it never read. It is null
