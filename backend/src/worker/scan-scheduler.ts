@@ -102,6 +102,16 @@ export interface ScanSchedOutcome {
    * so a fleet-wide non-zero value is a worker that has stopped scheduling without saying so.
    */
   claimFailed: number;
+  /**
+   * WK-036: how many devices a sweep could not EVALUATE at all - the per-device `catch` fired before
+   * or outside the claim, so nothing was dispatched and nothing was contended. Counted apart from
+   * `skippedInflight` (nothing was needed) and from `claimFailed` (a claim could not be taken),
+   * because a fleet-wide non-zero value is a sweep that is quietly under-dispatching while every
+   * other counter on this object reads zero. It did not exist before WK-036: the per-device
+   * `catch {}` on both paths swallowed these, which is how a whole tick could dispatch nothing and
+   * report nothing.
+   */
+  deviceErrored: number;
   scopeNote?: string;
 }
 
@@ -113,6 +123,13 @@ export interface ScanSchedOutcome {
  * out a dead owner before anyone retries. 2 minutes is longer than the create-plus-audit work
  * inside the claim by orders of magnitude and short enough that a crashed scheduler costs one
  * tick, not a scan window.
+ *
+ * STATED BECAUSE IT IS NOT OBVIOUS AND IT IS NOT A LARGE MARGIN: this equals
+ * `operation-run.ts`'s `DEFAULT_TIMEOUT_MS` (also 120s), so a claim that ran all the way to its
+ * interactive-transaction timeout would already hold an expired lease and be take-over-able
+ * mid-flight. The work here is a COUNT and an INSERT, so it never approaches that, but the
+ * equality is a real coupling rather than a coincidence, and it is part of why the claim is
+ * described as a RECORD and the in-claim count as the invariant.
  */
 const SCAN_DISPATCH_LEASE_MS = 120_000;
 
@@ -120,6 +137,21 @@ const SCAN_DISPATCH_LEASE_MS = 120_000;
  * WK-036: the START of the cadence window `now` falls in, for a platform-default cadence of
  * `hours`. This is the ONLY value the default path may put in a claim's run id, and the reason
  * it cannot be the eligibility anchor is the whole row.
+ *
+ * PURE EPOCH ARITHMETIC, so there is no timezone and therefore no DST behaviour to get wrong -
+ * an hourly cadence yields one id per UTC hour and a 24h cadence one per UTC day, whatever the
+ * operator's locale. The two consequences below are properties of the bucket, stated here rather
+ * than left for a reader to infer, because both are seams:
+ *
+ *  - Two schedulers whose `now`s STRADDLE a bucket boundary get different ids, so the boundary is
+ *    an unexcluded seam. That is the same shape as the `WK-010` cross-tick residual and it is not
+ *    closed by this function.
+ *  - The claim is a per-(device, cadence-window) RECORD, not the lock. `claimRun` refuses only a
+ *    `running` row with a LIVE lease, so a `succeeded` row is taken over with `attempt++`; the
+ *    exclusion that actually holds is the in-claim inflight count, on the transaction SQLite
+ *    serialises. Editing `scan_frequency_hours` changes `span`, which re-keys every device's
+ *    bucket - harmless, because the count still guards, but it does hand out a fresh claim
+ *    mid-window.
  *
  * The eligibility anchor of the platform-default path is `now - hours * 3600000`, which is a
  * ROLLING wall-clock value: two schedulers running a millisecond apart compute two different
@@ -151,7 +183,7 @@ export function cadenceBucketStart(now: Date, hours: number): number {
 let schedRunning = false;
 
 export async function scheduleScansByPolicy(now: Date = new Date()): Promise<ScanSchedOutcome> {
-  const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0, claimRefused: 0, claimFailed: 0, scopeNote: 'scan_freq policies are per-tenant (override); platform-default scan_frequency_hours covers `default` tenant only' };
+  const out: ScanSchedOutcome = { policies: 0, requested: 0, skippedInflight: 0, claimRefused: 0, claimFailed: 0, deviceErrored: 0, scopeNote: 'scan_freq policies are per-tenant (override); platform-default scan_frequency_hours covers `default` tenant only' };
   if (shuttingDown) return out; // P2 Task 24: no new scan cycles after shutdown begins
   if (schedRunning) return out; // overlapping tick: the in-flight sweep owns the queue
   schedRunning = true;
@@ -308,7 +340,16 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
           const { appendAudit } = await import('../modules/audit/routes.js');
           await appendAudit({ action: 'scan.scheduled', targetType: 'scan', targetId: scan?.id || d.id, afterJson: { deviceId: d.id, host: d.hostname, policyId: p.id, policy: p.name, cron: cfg.cron, anchor: anchor.toISOString() } });
         } catch {}
-      } catch { /* per-device failure must not stop the sweep */ }
+      } catch (e: any) {
+        // Bounded, but no longer SILENT. This arm is the per-policy twin of the same catch on the
+        // platform-default path, and both used to swallow every throw outside their claim with no
+        // counter - so a fleet whose device reads were failing reported a clean zero on every field
+        // of `ScanSchedOutcome` while dispatching nothing. Counted, not audited: the device id is
+        // in the log line, and an audit row per failed device per tick is volume this does not need
+        // to justify in order to be visible.
+        out.deviceErrored++;
+        console.warn('[scan-scheduler] per-device failure (policy path)', d?.id, String(e?.code || e?.message || e).slice(0, 200));
+      }
     }
   }
   // Platform-level default cadence (Settings > Scan behavior): scan_frequency_hours
@@ -321,6 +362,10 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
       const gs: any = await prisma.platformSetting.findUnique({ where: { key: 'default_scan_group' } });
       const g = String(gs?.value || '*').trim() || '*';
       const anchor = new Date(now.getTime() - hours * 3600000);
+      // The OTHER quantisation, computed once beside the anchor because both are functions of
+      // `now` and `hours` alone and the contrast between them is the whole of WK-036: `anchor`
+      // ROLLS, `bucketStart` is FIXED to a grid, and only the second one may go in a claim id.
+      const bucketStart = cadenceBucketStart(now, hours);
       // Platform settings are global (no tenant column), so the platform
       // default must NOT sweep foreign tenants' hosts: it covers the
       // `default` tenant only. Non-default tenants get scans exclusively via
@@ -372,7 +417,21 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
           // `claimFailed` are counted SEPARATELY and audited separately, because "another
           // scheduler owns this host and this cadence window" and "this worker has stopped
           // scheduling" are different facts, and folding them is how a refusal becomes a skip.
-          const bucketStart = cadenceBucketStart(now, hours);
+          //
+          // TWO CONSEQUENCES OF ROUTING THROUGH THE CLAIM, stated rather than discovered later.
+          //
+          //  - The memory arm is GONE for this path, exactly as it already was for the per-policy
+          //    path: `runInTransaction` throws `OPERATION_RUN_REQUIRES_DATABASE` without a
+          //    configured `DATABASE_URL` instead of inventing a run that lives in a process-local
+          //    Map. In practice this is unreachable rather than a new outage - the sweep returns
+          //    at the `isDbAvailable()` gate at the top of this function when no database is
+          //    configured - but the demo-mode behaviour of the two paths is now identical, which
+          //    it was not before, and that is worth knowing rather than inferring.
+          //  - A device that ALREADY carries two `requested` rows from before this change is not
+          //    stranded by the removal of the cleanup. The fast-path count above sees both and
+          //    skips the device; `worker/scan-watchdog.ts` fails scans past their budget, and once
+          //    they are terminal the count drops and the next cadence window dispatches. The
+          //    cleanup was only ever removing a row a racing scheduler had just created.
           const runId = `scan_dispatch_default:${d.id}:${bucketStart}`;
           let scan: any = null;
           let refused = false;
@@ -417,30 +476,71 @@ async function scheduleScansByPolicyInner(now: Date, out: ScanSchedOutcome): Pro
             // A refusal is a fact an operator can act on, so it is REPORTED and AUDITED rather
             // than folded into `skippedInflight`, which is what this path used to do with a
             // duplicate it had already created and then deleted.
+            //
+            // TWO ARRIVALS SHARE THIS BRANCH AND THE REASON STRING MUST NOT CONFLATE THEM, because
+            // the `WK-010` decision record's check 2 REJECTs any audit `reason` that attributes
+            // one-inflight-per-device to the claim - that invariant is the in-claim COUNT, and the
+            // claim is a per-(device, cadence-window) record that a `succeeded` row makes
+            // take-over-able. So: a thrown `OPERATION_RUN_BUSY` is a CONTENDED CLAIM, and a claim
+            // this worker HELD that then found an inflight scan is the count refusing. Only the
+            // first is contention with a peer.
             out.claimRefused++;
             try {
               const { appendAudit } = await import('../modules/audit/routes.js');
               await appendAudit({
                 action: 'scan.dispatch_claim_refused', targetType: 'device', targetId: d.id,
-                afterJson: { runId, source: 'platform-default-cadence', hours, bucketStart: new Date(bucketStart).toISOString(), reason: 'another scheduler holds the one-inflight claim for this host and cadence window' },
+                afterJson: {
+                  runId, source: 'platform-default-cadence', hours, bucketStart: new Date(bucketStart).toISOString(),
+                  reason: refused
+                    ? 'another scheduler holds the one-inflight claim for this host and cadence window'
+                    : 'this scheduler held the claim, and the in-claim inflight count found a scan already requested for this host',
+                },
               } as any);
             } catch { /* the audit is the observable, not the guard */ }
             continue;
           }
-          // The oldest-wins cleanup is GONE, for the same reason it was removed above: after the
-          // claim this row IS legitimately the only one, and the old `prisma.scan.delete` was
-          // unconditional on its branch, so a match would have deleted a scan an agent had already
-          // collected - the exact failure the row was filed for. A superseded guard kept "just in
-          // case" is how a fix gets half-undone by a later edit.
+          // The oldest-wins cleanup is GONE, and the TRUE reason is narrower than "after the claim
+          // this row is the only one". The old branch read `findFirst` oldest and deleted
+          // `created.id` only when `oldest.id !== created.id`, so it could EVER fire only against a
+          // row created in the same tick - which is why a pre-existing duplicate pair was never
+          // its subject and is not stranded by its removal: such a device is stopped by the
+          // fast-path count above and resolves through agent collection or `scan-watchdog.ts`.
+          // What the branch did get wrong is the second half: its `prisma.scan.delete` was
+          // unconditional once the branch was taken, so a match removed a scan an agent had
+          // already collected - the exact failure the row was filed for. A superseded guard kept
+          // "just in case" is how a fix gets half-undone by a later edit.
           out.requested++;
           try {
             const { appendAudit } = await import('../modules/audit/routes.js');
-            await appendAudit({ action: 'scan.scheduled', targetType: 'scan', targetId: d.id, afterJson: { deviceId: d.id, host: d.hostname, reason: 'platform-default-cadence', hours, runId } });
+            // `targetType: 'scan'` with a DEVICE id is what this path has always written, and it is
+            // left as-is: the per-policy path stamps `scan?.id`, so the two are already inconsistent
+            // in the trail, and changing the target of a shipped audit action is a separate question
+            // from this row. The `runId` and `scanId` are carried in the payload so a reader can
+            // join the event to the row either way.
+            await appendAudit({ action: 'scan.scheduled', targetType: 'scan', targetId: d.id, afterJson: { deviceId: d.id, host: d.hostname, reason: 'platform-default-cadence', hours, runId, scanId: scan?.id || null } });
           } catch {}
-        } catch { /* per-device failure is bounded */ }
+        } catch (e: any) {
+          // The per-device failure stays BOUNDED - one host's throw must not stop the sweep - but it
+          // is not silent. Before WK-036 this `catch {}` was the same shape on both paths, and it is
+          // the reason a fleet can be silently under-dispatched with every counter reading zero; a
+          // bound reached quietly is this campaign's recurring defect one level down. Counted
+          // separately from `claimFailed`, which is a claim that could not be TAKEN: this is a
+          // device the sweep could not even evaluate.
+          out.deviceErrored++;
+          console.warn('[scan-scheduler] per-device failure', d?.id, String(e?.code || e?.message || e).slice(0, 200));
+        }
       }
     }
   } catch { /* settings unreadable: policy-only behavior */ }
+  // WK-036: THE OUTCOME HAS A READER, or the counters are decoration. The tick discards the returned
+  // object, so a fleet-wide `claimFailed` or `deviceErrored` was a fact computed and dropped - the
+  // `claimFailed` docstring above promises "a worker that has stopped scheduling without saying so"
+  // and nothing said so. One line per tick, and only when a health counter is non-zero, so a healthy
+  // tick stays quiet. Reported even when it is zero-free, deliberately NOT: a bound that is only
+  // reported when it is hit is a bound nobody is watching.
+  if (out.claimFailed > 0 || out.deviceErrored > 0) {
+    console.warn('[scan-scheduler] dispatch health', JSON.stringify({ requested: out.requested, skippedInflight: out.skippedInflight, claimRefused: out.claimRefused, claimFailed: out.claimFailed, deviceErrored: out.deviceErrored }));
+  }
   return out;
 }
 

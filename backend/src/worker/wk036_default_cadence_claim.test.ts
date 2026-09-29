@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // WK-036: the platform-default cadence path (`platformSetting.scan_frequency_hours`,
 // Settings > Scan behavior) still ran the exact `count` -> `create` -> `findFirst oldest` ->
@@ -35,15 +35,36 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     for (const row of ids.splice(0)) {
       await prisma.scan.deleteMany({ where: { deviceId: row.device } }).catch(() => {});
       await prisma.operationRun.deleteMany({ where: { targetId: row.device } }).catch(() => {});
-      await prisma.auditEvent.deleteMany({ where: { targetId: row.device } }).catch(() => {});
       await prisma.device.deleteMany({ where: { id: row.device } }).catch(() => {});
+      // The AUDIT rows are deliberately NOT deleted, and the deletion is not even attempted:
+      // `lib/audit-chain-append-only.ts` refuses `auditEvent.deleteMany` under VITEST because a
+      // mid-chain deletion is the tamper the hash chain exists to detect, so a `.catch()` around
+      // it would be a swallowed refusal rather than cleanup. The database is per-run and
+      // disposable, so the rows cost nothing, and every device id in this file is unique - so a
+      // leftover event can never satisfy another case's `findMany`.
     }
     // The platform settings are GLOBAL, so they are put back rather than left as this test's
     // values: a leaked `scan_frequency_hours=24` would change the default path's behaviour for
     // every later suite in the run.
+    //
+    // THE RESTORE IS NOT `.catch()`-GUARDED, deliberately. It is the one write in this file whose
+    // failure must FAIL the test rather than be swallowed: a restore that throws and is caught
+    // leaks the value, and the next `beforeEach` then snapshots the LEAK as "the original" - so the
+    // damage becomes permanent and undetectable within the same run. The read-back below is the
+    // belt to that braces: it compares the two keys against the snapshot this test took, so a
+    // restore that silently did the wrong thing is caught even if it did not throw.
     for (const [key, value] of Object.entries(savedSettings)) {
-      if (value === null) await prisma.platformSetting.deleteMany({ where: { key } }).catch(() => {});
-      else await prisma.platformSetting.upsert({ where: { key }, create: { key, value }, update: { value } } as any).catch(() => {});
+      if (value === null) await prisma.platformSetting.deleteMany({ where: { key } });
+      else await prisma.platformSetting.upsert({ where: { key }, create: { key, value }, update: { value } } as any);
+    }
+    for (const [key, value] of Object.entries(savedSettings)) {
+      const now: any = await prisma.platformSetting.findUnique({ where: { key } });
+      const nowValue = now ? String(now.value) : null;
+      expect(
+        nowValue,
+        `the test did not put the GLOBAL platform setting \`${key}\` back (now ${JSON.stringify(nowValue)}, ` +
+          `expected ${JSON.stringify(value)}), so every later suite in this run sees this file's cadence`,
+      ).toBe(value);
     }
   });
 
@@ -55,10 +76,20 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
    * then attributable to this device, and the fixture cannot be swept up by a device another
    * suite left behind.
    *
-   * The group is deliberately NOT `servers` and the criticality is below 4, because the seeded
-   * `scan_freq` policy is `{ group: 'servers', cron: '0 2 * * *', criticality: 4 }`. A device the
-   * policy covers is added to `policyCovered` and is SKIPPED by the default path - so a device in
-   * that shape would exercise the per-policy path while this file's name claimed otherwise.
+   * The group is deliberately NOT `servers` and the criticality is below 4, because the PRODUCTION
+   * seed's `scan_freq` policy is `{ group: 'servers', cron: '0 2 * * *', criticality: 4 }`
+   * (`src/seed.ts:129`). A device such a policy covers is added to `policyCovered` and is SKIPPED by
+   * the default path - so a device in that shape would exercise the per-policy path while this
+   * file's name claimed otherwise.
+   *
+   * THAT IS NOT THE ONLY WAY THIS FIXTURE CAN BE TAKEN OVER, and the second way is a real
+   * cross-file hazard: `scan-scheduler.test.ts` creates enabled `scan_freq` policies and has NO
+   * teardown, so with `fileParallelism: false` and one shared database a policy it leaks with
+   * `group: '*'` and `criticality: 1` matches this device and puts it in `policyCovered`. That file
+   * is not this lane's to edit, so instead of assuming the hazard away the fixture MEASURES it: if
+   * any enabled `scan_freq` policy covers this device, the fixture refuses and says so, because the
+   * honest failure is "another suite leaked a policy" rather than five cases mysteriously missing
+   * their positive control.
    */
   async function fixture(): Promise<{ device: string; group: string }> {
     const tag = Math.random().toString(36).slice(2, 9);
@@ -71,6 +102,27 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
       'no tenant named `default` exists, and the default path fails closed without one - so this ' +
         'file would assert against a path that never runs',
     ).toBeTruthy();
+
+    // The coverage check, done BEFORE the device is dispatched and stated as a hard failure.
+    const covering: any[] = await prisma.policy.findMany({
+      where: { type: 'scan_freq', enabled: true, tenantId: String(dflt.id) },
+      select: { id: true, name: true, configJson: true },
+    });
+    for (const p of covering) {
+      let cfg: any = {};
+      try { cfg = typeof p.configJson === 'string' ? JSON.parse(p.configJson) : (p.configJson || {}); } catch { continue; }
+      const pg = String(cfg.group || '*');
+      const minCrit = Number(cfg.criticality) > 0 ? Number(cfg.criticality) : 1;
+      const covers = (pg === '*' || pg === group) && 1 >= minCrit;
+      expect(
+        covers,
+        `an enabled scan_freq policy (id=${p.id} name=${p.name} group=${pg} criticality=${minCrit}) ` +
+          `covers the device this file needs to be UNCOVERED by, so every case below would be ` +
+          `exercising the PER-POLICY path while claiming to test the platform-default one. The ` +
+          `production seed's policy is group=servers/criticality=4 and cannot do this; a policy ` +
+          `leaked by another suite in this run can.`,
+      ).toBe(false);
+    }
 
     await prisma.platformSetting.upsert({ where: { key: 'scan_frequency_hours' }, create: { key: 'scan_frequency_hours', value: String(HOURS) }, update: { value: String(HOURS) } } as any);
     await prisma.platformSetting.upsert({ where: { key: 'default_scan_group' }, create: { key: 'default_scan_group', value: group }, update: { value: group } } as any);
@@ -124,11 +176,31 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     return scan;
   }
 
-  const claimIdFor = (device: string, now: Date) => `scan_dispatch_default:${device}:${sched.cadenceBucketStart(now, HOURS)}`;
+  /**
+   * The expected run id, computed INDEPENDENTLY of the function production calls.
+   *
+   * This is deliberate and it is the correction of a defect in the first version of this file: the
+   * helper originally called `sched.cadenceBucketStart(...)`, so `expect(run.id).toBe(claimIdFor
+   * (...))` shared its oracle with the code under test and could not fail for ANY defect inside
+   * `cadenceBucketStart` - a bucket returning `now.getTime()` passes. The boundary is therefore
+   * derived here from the cadence alone, and the id is spelled out literally.
+   */
+  const bucketSpanMs = HOURS * 3600000;
+  const expectedBucket = (now: Date) => Math.floor(now.getTime() / bucketSpanMs) * bucketSpanMs;
+  const claimIdFor = (device: string, now: Date) => `scan_dispatch_default:${device}:${expectedBucket(now)}`;
+
+  /**
+   * An instant safely INSIDE a cadence window, so a `+1000ms` step can never straddle the boundary.
+   * Taken from the middle of the window, this removes a 1-in-86,400 dependency on the wall clock -
+   * without it, a tick at 23:59:59.5 UTC computes a different bucket on the next tick and the
+   * "same window" cases below fail, or worse, the contended fixture's pre-created claim row is
+   * simply never the row the scheduler looks for and the contention silently does not happen.
+   */
+  const insideWindow = () => new Date(expectedBucket(new Date()) + bucketSpanMs / 2);
 
   it('POSITIVE CONTROL: one pass takes a CLAIM and creates exactly one scan row, and it is the default path', async () => {
     const { device } = await fixture();
-    const now = new Date();
+    const now = insideWindow();
     const out = await sched.scheduleScansByPolicy(now);
     await expectDefaultPathRan(device, claimIdFor(device, now));
     const rows = await prisma.scan.count({ where: { deviceId: device, status: { in: ['requested', 'running'] } } });
@@ -151,11 +223,10 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     // inflight count skips the second pass before the claim is ever reached, and the assertion
     // would pass for the wrong reason).
     const { device } = await fixture();
-    const t1 = new Date();
+    const t1 = insideWindow();
     await sched.scheduleScansByPolicy(t1);
-    // The bucketing assertion comes FIRST, before the shared positive-control helper, so a rolling
-    // anchor fails on THIS case's own claim about the id rather than on a helper that also
-    // happens to compute the expected id.
+    // The bucketing assertion comes FIRST, before the shared positive-control helper, and its
+    // expected value is computed here from the cadence rather than from the function under test.
     const firstRuns: any[] = await prisma.operationRun.findMany({ where: { targetId: device, kind: 'scan_dispatch' }, orderBy: { startedAt: 'asc' } });
     expect(
       firstRuns.length,
@@ -168,6 +239,20 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
         `${claimIdFor(device, t1)}, so it is derived from the rolling anchor and every scheduler ` +
         `mints its own id - the fix in appearance this row exists to prevent`,
     ).toBe(claimIdFor(device, t1));
+    // The property stated directly, so it holds even if the id format is ever renamed: the suffix is
+    // a multiple of the cadence, and `now` itself is not on that grid.
+    // Asserted against the CADENCE, not against `cadenceBucketStart`: `suffix % bucketSpanMs === 0`
+    // and `suffix !== t1.getTime()` both hold for any correct bucket and neither holds for a rolling
+    // `now` or a rolling `now - hours*3600000`, so this is the assertion that would have caught the
+    // fix in appearance even if the helper and the oracle below shared an implementation.
+    const suffix = Number(String(firstRuns[0].id).split(':').pop());
+    expect(
+      suffix % bucketSpanMs,
+      `the run id's time component ${suffix} is not a multiple of the ${HOURS}h cadence, so it is a ` +
+        `rolling wall-clock value rather than a bucket boundary`,
+    ).toBe(0);
+    expect(suffix, 'the run id carries the current instant rather than a bucket boundary').not.toBe(t1.getTime());
+    expect(suffix, 'the run id carries the eligibility anchor rather than a bucket boundary').not.toBe(t1.getTime() - bucketSpanMs);
     await expectDefaultPathRan(device, claimIdFor(device, t1));
 
     await prisma.scan.updateMany({ where: { deviceId: device }, data: { status: 'completed', finishedAt: new Date(t1.getTime() - 5 * 24 * 3600000) } });
@@ -179,12 +264,26 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     expect(
       ids.length,
       `two ticks inside one ${HOURS}h cadence window produced ${ids.length} claim rows ` +
-        `(${ids.join(', ')}), so the run id is derived from the CURRENT INSTANT and the claim ` +
-        `excludes nothing`,
+        `(${ids.join(', ')}), so the run id is derived from the CURRENT INSTANT: one scheduler's ` +
+        `dispatch is not RECORDED against a shared, per-window identity`,
     ).toBe(1);
     expect(ids[0]).toBe(claimIdFor(device, t1));
     // The taken-over row, not a fresh one: same id, attempt incremented.
     expect(runs[0].attempt, 'the second tick did not re-claim the SAME row, so the ids differ').toBe(2);
+
+    // WHAT THE BUCKET ACTUALLY BUYS, stated as a measurement so this case does not over-claim.
+    // The second tick is NOT excluded: `claimRun` refuses only a `running` row with a live lease,
+    // this one is `succeeded`, so it is taken over and the in-claim count decides. Since the first
+    // scan was completed above, the count is zero and the second tick legitimately dispatches -
+    // which is correct, because the cadence has not elapsed for this host. The invariant is
+    // therefore the COUNT inside the claim, not the id, exactly as the `WK-010` decision record
+    // says; the bucket's job is to make both ticks agree on WHICH dispatch is being recorded.
+    const inflight = await prisma.scan.count({ where: { deviceId: device, status: { in: ['requested', 'running'] } } });
+    expect(
+      inflight,
+      `${inflight} inflight rows for one host after two ticks in one cadence window: the second tick ` +
+        `should have re-dispatched (the first scan was completed, so the host is due again)`,
+    ).toBe(1);
   }, 60_000);
 
   it('the bucket does NOT pin the device forever: the next cadence window mints a NEW claim', async () => {
@@ -193,7 +292,7 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     // host exactly once, ever - a worse outage than the duplicate this row is about. The bucket has
     // to move with the cadence.
     const { device } = await fixture();
-    const t1 = new Date();
+    const t1 = insideWindow();
     await sched.scheduleScansByPolicy(t1);
     await expectDefaultPathRan(device, claimIdFor(device, t1));
 
@@ -226,7 +325,7 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     // DOES dispatch. Without it, "no scan row was created" below is satisfied by a scheduler that
     // dispatches nothing, which is the unfailable shape this campaign keeps finding.
     const { device } = await fixture();
-    const now = new Date();
+    const now = insideWindow();
     const control = await sched.scheduleScansByPolicy(now);
     await expectDefaultPathRan(device, claimIdFor(device, now));
     expect(control.requested, 'POSITIVE CONTROL FAILED: the uncontended pass dispatched nothing').toBeGreaterThan(0);
@@ -276,13 +375,55 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
     ).toBe(true);
   }, 60_000);
 
+  it('a device the sweep cannot EVALUATE is counted, not swallowed by the per-device catch', async () => {
+    // The absence class, one level down from the row. The per-device `catch {}` on this path
+    // (and on the per-policy path) swallowed EVERY throw outside the claim with no counter and no
+    // audit, so a fleet whose device reads were failing would be silently under-dispatched with
+    // every counter on `ScanSchedOutcome` reading zero. A bound reached quietly is the same defect
+    // this campaign keeps finding, so it is now `deviceErrored` and it is logged.
+    //
+    // INJECTED AT THE REAL CALL, not with `vi.mock`: a `vi.mock` module function that throws is a
+    // TEST ERROR even when production code catches it, so a mock could never have proven a `catch`
+    // block does anything. `vi.spyOn` on the module-level `prisma` is used instead, and the
+    // assertion is on the OUTCOME the caller reports, which is the thing the row is about.
+    const { device } = await fixture();
+    const realFindFirst: any = (prisma as any).scan.findFirst;
+    const real: any = (await import('../lib/prisma.js')).prisma;
+    const spy = vi.spyOn(real.scan, 'findFirst').mockImplementation(async (...args: any[]) => {
+      const where = (args[0] as any)?.where;
+      if (where && where.status === 'completed' && String(where.deviceId || '') === device) {
+        throw Object.assign(new Error('injected: last-completed-scan read failed'), { code: 'WK036_INJECTED' });
+      }
+      return realFindFirst.apply(real.scan, args as any);
+    });
+    try {
+      const out = await sched.scheduleScansByPolicy(insideWindow());
+      // POSITIVE CONTROL, in the same case: the failure was attributed to THIS device and this
+      // fixture, not to a scheduler that was going to do nothing anyway.
+      expect(
+        out.deviceErrored,
+        'the per-device throw was swallowed, so the sweep reported success while dispatching ' +
+          'nothing for this host - the silent under-dispatch this counter exists to make visible',
+      ).toBe(1);
+      expect(out.requested, 'a device the sweep could not evaluate was still counted as dispatched').toBe(0);
+      expect(out.claimRefused, 'an evaluation failure was reported as contention with a peer').toBe(0);
+      expect(out.claimFailed, 'an evaluation failure was reported as a claim that could not be taken').toBe(0);
+      const rows = await prisma.scan.count({ where: { deviceId: device } });
+      expect(rows, 'a device whose eligibility read threw was dispatched anyway').toBe(0);
+      const runs: any[] = await prisma.operationRun.findMany({ where: { targetId: device, kind: 'scan_dispatch' } });
+      expect(runs.length, 'a claim was taken for a device the sweep could not evaluate').toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60_000);
+
   it('two CONCURRENT invocations in one process are collapsed by the overlap latch, and still leave one row', async () => {
     // Stated as what it is: the module-level `schedRunning` latch means a second in-process
     // invocation returns the empty outcome, so this case cannot be the two-process race above and
     // does not pretend to be. What it does pin is that the concurrent form is SAFE - one row, no
     // exception - and it carries the positive control that the pair did dispatch something.
     const { device } = await fixture();
-    const now = new Date();
+    const now = insideWindow();
     const settled = await Promise.allSettled([sched.scheduleScansByPolicy(now), sched.scheduleScansByPolicy(now)]);
     const reasons = settled.filter((s) => s.status === 'rejected').map((s: any) => String(s.reason?.message || s.reason));
     expect(reasons, `a concurrent invocation threw: ${reasons.join(' | ')}`).toHaveLength(0);
@@ -317,8 +458,33 @@ describe('WK-036 - the platform-default cadence path CLAIMS, like the per-policy
       'the bucket did not move at the cadence boundary, so a host would be pinned to one scan ever',
     ).not.toBe(bucket(a, HOURS));
     expect(bucket(a, 1), 'a 1h cadence produced the same bucket as a 24h one').not.toBe(bucket(a, HOURS));
-    // A non-integer cadence must not collapse to a zero-length or negative bucket.
-    expect(bucket(a, 1.5)).toBeGreaterThan(0);
-    expect(bucket(a, 0.5)).toBeGreaterThan(0);
+
+    // A FRACTIONAL cadence, measured at its own granularity rather than "is it positive". The
+    // first version of this case asserted `bucket(a, 1.5) > 0`, which every epoch passes and which
+    // would also pass for a bucket returning `now.getTime()`. `modules/settings/routes.ts` accepts
+    // any string for `scan_frequency_hours` and the only caller gate is `hours >= 1`, so 90 minutes
+    // is reachable - and an implementation that truncated it to 1h would produce two ids per 90
+    // minutes, so the cadence boundary is checked at 5 400 000 ms and one millisecond either side.
+    const ninety = 1.5;
+    const ninetySpan = 90 * 60 * 1000;
+    const at90 = bucket(a, ninety);
+    expect(at90 % ninetySpan, `a 90-minute cadence produced ${at90}, which is not on a 90-minute grid`).toBe(0);
+    expect(bucket(new Date(at90 + ninetySpan - 1), ninety), 'the 90-minute bucket moved before its boundary').toBe(at90);
+    expect(bucket(new Date(at90 + ninetySpan), ninety), 'the 90-minute bucket did not move at its boundary').not.toBe(at90);
+    expect(bucket(a, 1), 'a 1h cadence shares the 90-minute boundary, so the two are not distinguished').not.toBe(at90);
+
+    // Below the caller's `hours >= 1` gate, and pinned as a hard floor rather than as "positive":
+    // a sub-hour cadence must not collapse to a zero-length bucket, which would make every instant
+    // its own window and reintroduce the rolling-anchor defect at a different scale.
+    const fifteen = 0.25;
+    const fifteenSpan = 15 * 60 * 1000;
+    expect(bucket(a, fifteen) % fifteenSpan, `a 15-minute cadence produced ${bucket(a, fifteen)}, which is not on a 15-minute grid`).toBe(0);
+    expect(bucket(new Date(1), fifteen), 'a 15-minute cadence moved the bucket within its first window').toBe(0);
+    // A cadence of ZERO - reachable only if the `hours >= 1` gate is ever removed - is CLAMPED to the
+    // 15-minute floor rather than producing a zero-length bucket, because `floor(now / 0)` is NaN
+    // and a NaN suffix would mint a fresh id on every call: the rolling-anchor defect again, at a
+    // different scale. Asserted as the clamp rather than as "is positive", which anything passes.
+    expect(bucket(a, 0), 'a zero cadence was not clamped to the 15-minute floor').toBe(bucket(a, fifteen));
+    expect(bucket(a, -5), 'a negative cadence was not clamped to the 15-minute floor').toBe(bucket(a, fifteen));
   });
 });
