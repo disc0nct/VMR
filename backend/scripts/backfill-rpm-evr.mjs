@@ -339,9 +339,12 @@ async function main() {
   });
   console.log(`\n  outcome: ${verdict.state}\n  ${verdict.detail}`);
 
+  // NOT an early return. The pre-fix code returned here, which meant `--apply` against a healthy
+  // database wrote NOTHING: the operator asked for the manifest that proves the audit ran and
+  // found nothing, and the tool declined to produce it. "No manifest" and "an empty manifest"
+  // are different facts and only one of them is evidence.
   if (verdict.state === 'clean') {
     console.log('\n  Nothing to repair: every candidate model was read and no rpm row stores a bare version.');
-    return verdict;
   }
 
   if (verdict.state === 'rows-found') {
