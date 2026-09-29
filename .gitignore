@@ -51,3 +51,16 @@ enroll-wizard-after.png
 playwright.edge.config.ts
 test-visual-out/
 *.png
+
+# Test debris written relative to process.cwd() by the trivy suites
+# (backend/src/worker/trivy-child-exit.test.ts and friends). These are EXTRACTED-ENGINE-BYTES
+# stubs and an empty marker directory, not build output, and nothing references them - but
+# nothing ignored them either, so one careless `git add backend/` puts a binary named
+# `trivy.exe` in the history. The ROOT CAUSE is the test writing against cwd instead of a
+# mkdtemp directory, which is the rule AGENTS.md already states ("A test file locates the
+# repository from import.meta.url, never from process.cwd()"). Ignoring the debris stops the
+# accident; it does not excuse the test, and the fix belongs there.
+backend/trivy
+backend/trivy.exe
+backend/--download-db-only/
+backend/.trivy-cache/
