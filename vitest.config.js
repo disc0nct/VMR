@@ -43,13 +43,24 @@ export default defineConfig({
     // from the ROOT config would force backend Prisma state into frontend
     // suites; root runs are not part of CI (CI runs per-workspace configs).
     //
-    // CONSEQUENCE, STATED RATHER THAN LEFT TO BE DISCOVERED: because the per-file
-    // database clone (backend/tests/per-file-test-db.ts) is a setupFile, a ROOT
-    // run gets the shared per-run database while a BACKEND run gets one clone per
-    // file. The DATABASE_URL published here is still the SAME absolute run-level
-    // URL the backend config publishes — the divergence is the per-file clone,
-    // not the path — so a file that locates the database from this string still
-    // finds the file this run provisioned.
+    // CONSEQUENCE, STATED RATHER THAN LEFT TO BE DISCOVERED, AND NOW MEASURED.
+    // Because the per-file database clone (backend/tests/per-file-test-db.ts) is
+    // a setupFile, a ROOT run gets the shared per-run database while a BACKEND
+    // run gets one clone per file. The DATABASE_URL published here is still the
+    // SAME absolute run-level URL the backend config publishes — the divergence
+    // is the per-file clone, not the path — so a file that locates the database
+    // from this string still finds the file this run provisioned.
+    //
+    // WHAT THE EXPOSURE IS, MEASURED BY RUNNING IT rather than by reading this
+    // comment: backend/tests/per-file-test-db.test.ts runs a real child vitest with
+    // no setupFiles configured, two probe files each holding a PrismaClient built
+    // from process.env.DATABASE_URL, and REQUIRES the run to fail with a named
+    // sibling leak. That case is the proof this paragraph is true, and it fails
+    // loudly if a future change closes the route without the comment being
+    // corrected. It is the one isolation route in this repository that is open,
+    // it is open by design, and root runs are not in CI — the per-workspace jobs
+    // run `backend/vitest.config.js` and `frontend/vitest.config.ts`, so the open
+    // route is not on any gate.
     env: {
       // Same VMR_TEST_DB lane parameterisation as backend/vitest.config.js — a
       // root run and a backend run must not disagree about which throwaway file
