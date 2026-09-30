@@ -10,9 +10,18 @@
 // into an `unresolved` scope (503 `TENANT_SCOPE_UNRESOLVED`) and
 // `deviceInTenant` converts a failed `prisma.device.findUnique` into `null`
 // (404 `NOT_FOUND`). No Prisma error from that route ever reaches the funnel,
-// so it was never a 500 producer. The last two `describe` blocks below pin
-// those two measured answers so the claim cannot be re-invented, and the
-// defect is proved on the routes that DO reach the funnel.
+// so it was never a 500 producer.
+//
+// UPDATED BY WAVE 15 (BE-061), and the sentence above is no longer wholly true.
+// The `deviceInTenant` half now raises a retryable `DB_UNAVAILABLE` on a
+// CONFIGURED primary, so the funnel IS reached and the classification branch
+// below does the work. The 404 that used to be produced there was a
+// success-shaped answer for a database that was never asked - worse than a 500,
+// because it blames the resource instead of the store - so the case that pinned
+// it now pins the fix, and asserts the GENUINE 404 (a device that is not there)
+// in the same test so the two cannot be collapsed into one. The `resolveClaim`
+// half is unchanged and still answers 503 `TENANT_SCOPE_UNRESOLVED` on its own
+// terms, one step earlier and without the funnel.
 //
 // The real defect is in `toErrorBody` (`src/lib/errors.ts`), which is the ONE
 // funnel every route inherits through `middleware/errorHandler.ts`. It handled
@@ -137,7 +146,12 @@ async function driveWithFailure(
 /** Spy one Prisma delegate method to reject with `err`, and report its call count. */
 function failAt(delegate: any, method: string, err: unknown) {
   const spy = vi.spyOn(delegate, method).mockRejectedValue(err);
-  return { calls: () => spy.mock.calls.length, injected: err };
+  // `restore` is exposed so a case that makes a SECOND request on the same route
+  // - to assert the honest answer the fix must preserve - can take the
+  // rejection away first. A delegate spy left rejecting turns the control
+  // request into a second copy of the injected one, which reads as a
+  // regression of the fix rather than as a broken control.
+  return { calls: () => spy.mock.calls.length, injected: err, restore: () => spy.mockRestore() };
 }
 
 const RETRYABLE: Array<[string, string]> = [
@@ -409,14 +423,20 @@ describe('BE-060: the route the wave-13 report named is NOT a 500 producer (meas
     }
   }, 30000);
 
-  it('bundle.zip?deviceId= with a failed device lookup answers 404 NOT_FOUND - a lie, but NOT a 500', async () => {
-    // MEASURED, and REPORTED rather than fixed: `lib/tenant.ts`
-    // `deviceInTenant` swallows a driver error into `null`, so a busy database
-    // is reported to the operator as a device that does not exist. That is a
-    // distinct defect in a file this lane does not own
-    // (backend/src/lib/tenant.ts:201); pinning the measurement here stops the
-    // next reader re-inventing it and stops a future fix from being reverted by
-    // accident.
+  it('bundle.zip?deviceId= with a failed device lookup answers 503 DB_UNAVAILABLE, and still 404 for a device that is absent', async () => {
+    // THIS CASE CHANGED ANSWER IN WAVE 15, and the change is BE-061's, not a
+    // regression in BE-060's classification. It used to read 404 `NOT_FOUND`
+    // here and its own comment said so ("MEASURED, and REPORTED rather than
+    // fixed ... backend/src/lib/tenant.ts:201"), because
+    // `deviceInTenant` swallowed the driver error into `null` and the caller
+    // turned `null` into a 404. That is a SUCCESS-shaped answer for a database
+    // that was never asked, so it was the worse of the two lies: confident,
+    // cacheable, and it blames the resource instead of the store. Wave 15
+    // changed `deviceInTenant` to raise a retryable `DB_UNAVAILABLE` on a
+    // CONFIGURED primary, which reaches this funnel and is classified by the
+    // branch this row's other cases cover. The 404 is not gone - it is RESERVED
+    // for a device that genuinely does not exist, asserted below in the same
+    // test, because collapsing the two would be a new defect.
     invalidateTenantCache();
     // Warm the claim cache first: `deviceInTenant` calls `currentTenantId`,
     // which must NOT be the call that fails, or the assertion below would be
@@ -424,16 +444,47 @@ describe('BE-060: the route the wave-13 report named is NOT a 500 producer (meas
     const warm = await call(app, 'get', '/api/v1/reports/evidence/bundle.zip', testBearer('SuperAdmin'));
     expect(warm.status, 'the control request must be a 200 bundle, or this case proves nothing').toBe(200);
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const seen: unknown[] = [];
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => { seen.push(a[0]); });
     const probe = failAt(prisma.device, 'findUnique', knownError('P2024', SENTINEL));
     try {
       const res = await call(app, 'get', '/api/v1/reports/evidence/bundle.zip?deviceId=dev_be060_probe', testBearer('Operator'));
       expect(probe.calls(), 'the injection never fired').toBeGreaterThan(0);
       expect(res.hung, `the route hung: ${res.error}`).toBe(false);
-      expect(res.status, `body ${JSON.stringify(res.body)}`).toBe(404);
-      expect(res.body?.code).toBe('NOT_FOUND');
+      expect(res.status, `body ${JSON.stringify(res.body)}`).toBe(503);
+      expect(res.body?.code).toBe('DB_UNAVAILABLE');
+      // The 404 shape must not survive anywhere in the answer.
+      expect(res.body?.code, 'a database that could not be read is not a device that does not exist').not.toBe('NOT_FOUND');
+      expect(res.body?.error).not.toBe('Not found');
+      // And the funnel received an error DERIVED FROM the injected one, so the
+      // 503 is this branch's classification of THAT failure rather than any 503
+      // the app could produce for another reason. It is not the Prisma object by
+      // identity and must not be asserted as such: `deviceInTenant` re-raises a
+      // `VmrError('DB_UNAVAILABLE')` (so a demo-mode read still answers null
+      // rather than a wall of 503s), and the wrapper is what the funnel sees.
+      // The link to the injected object is the wrapper's `details`, which
+      // carries the driver's own text - and which `toErrorBody` does NOT put in
+      // the body, which is why the assertion below on the body still holds.
+      const derived = seen.filter((e: any) => e?.name === 'VmrError' && String(e?.details ?? '').includes(SENTINEL));
+      expect(derived.length, `the funnel received no error derived from the injected one (it saw ${seen.map((e: any) => e?.name + ':' + e?.code).join(', ') || 'nothing'})`).toBeGreaterThan(0);
+      expect((derived[0] as any)?.code, 'the re-raised refusal must carry the retryable code, not INTERNAL').toBe('DB_UNAVAILABLE');
     } finally {
+      // The delegate spy is restored HERE and not left to `afterEach`: the
+      // assertion below is a second request on the same route, and a spy still
+      // rejecting `findUnique` would answer it 503 and make the genuine 404
+      // look like a regression of the fix.
+      probe.restore();
+      errorSpy.mockRestore();
       warnSpy.mockRestore();
       invalidateTenantCache();
     }
+
+    // THE DISTINCTION, asserted here so the fix cannot be "simplified" into
+    // making every unknown device a 503: a device id that is not in the table
+    // is a 404, and the database answered the question.
+    const absent = await call(app, 'get', '/api/v1/reports/evidence/bundle.zip?deviceId=dev_be060_absent', testBearer('Operator'));
+    expect(absent.hung, `the route hung: ${absent.error}`).toBe(false);
+    expect(absent.status, `body ${JSON.stringify(absent.body)}`).toBe(404);
+    expect(absent.body?.code).toBe('NOT_FOUND');
   }, 30000);
 });

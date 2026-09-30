@@ -4,6 +4,8 @@ import { FINDING_SETTLED, FINDING_VERIFIED } from '../../lib/statuses.js';
 import { deviceInTenant, resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
 import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { hasConfiguredDatabase } from '../../lib/db.js';
+import { VmrError } from '../../lib/errors.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
 import {
@@ -57,7 +59,19 @@ async function findingInTenant(findingId: string, deviceId: string, req: any): P
   if (!finding) return { status: 'not-owned' };
   if (String(finding.deviceId) !== String(deviceId)) return { status: 'not-owned' };
   if ((req as any)?.user?.role === 'SuperAdmin') return { status: 'ok', finding };
-  const dev = await deviceInTenant(finding.deviceId, req);
+  // `deviceInTenant` THROWS a retryable 503 when the device read itself fails
+  // with a configured database (it used to answer `null`, which is a 404 - "a
+  // device that does not exist" - for a database that could not be reached).
+  // That is the same three-state answer this function already has, so the
+  // throw is translated rather than allowed to escape: an unreadable store is
+  // `unavailable`, and `answerOwnership` turns that into a 503 carrying the
+  // reason, not a 404 that blames the resource.
+  let dev: any;
+  try {
+    dev = await deviceInTenant(finding.deviceId, req);
+  } catch {
+    return { status: 'unavailable', reason: 'device ownership lookup failed: the device store could not be read' };
+  }
   if (!dev) {
     // deviceInTenant answers null both for "not yours" and for "your tenant is
     // unresolvable"; the typed request scope is what tells the two apart, and
@@ -81,6 +95,26 @@ function answerOwnership(ownership: EvidenceOwnership, res: any): boolean {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────
+
+/**
+ * The `reason` a 503 body may carry, and the ONE thing it may never carry.
+ *
+ * Every refusal in this module used to build `reason: String(e).slice(0, 200)`,
+ * which puts the raw driver text in the HTTP response: with a Prisma failure
+ * that is the host, the port or the driver's own sentence, which is exactly
+ * what `lib/errors.ts` keeps server-side for the funnel ("the driver's own text
+ * never reaches the client"). A `reason` exists so an operator can tell a bad
+ * tenant claim from a broken tenant table, and neither needs the driver text to
+ * do that - so the rule here is the same rule the funnel uses: a message WE
+ * wrote is safe to return, anything else is not.
+ *
+ * The raw text is not lost. It is already on the `console.warn` line each of
+ * these handlers emits, which is where a stack belongs.
+ */
+function reportReason(e: unknown, fallback: string): string {
+  if (e instanceof VmrError) return e.message;
+  return fallback;
+}
 
 /**
  * P2 Task 14 / FE-022 — ONE period resolution for every report door.
@@ -260,6 +294,22 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
   const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
   const { parseJsonField } = await import('../../lib/db.js');
   const dbOk = await isDbAvailable();
+  // A CONFIGURED database that cannot answer is an OUTAGE, not an empty fleet
+  // and not a demo (wave 15). `isDbAvailable()` is false both when there is no
+  // `DATABASE_URL` at all and when `SELECT 1` itself fails, so without this
+  // check a total outage dropped straight through to the memory leg below and
+  // the route answered 200 with the demo array's numbers under the operator's
+  // own tenant. This is the read side of the rule `withDbWrite` already
+  // enforces for writes, and the throw carries that boundary's own code, so
+  // every caller of this helper (the three report routes and the compliance
+  // snapshotter) answers retryable 503 instead of a plausible rollup.
+  if (!dbOk && hasConfiguredDatabase()) {
+    throw new VmrError(
+      'DB_UNAVAILABLE',
+      'Database temporarily unavailable - retry the request',
+      'report summary: the configured database did not answer a liveness probe',
+    );
+  }
   let findings: any[] = [];
   let devices: any[] = [];
   let tasks: any[] = [];
@@ -310,7 +360,13 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
         resultJson: parseJsonField(t.resultJson),
         rollbackJson: parseJsonField(t.rollbackJson),
       }));
-      try { auditEvents = await prisma.auditEvent.findMany({ where: auditWhere, orderBy: { createdAt: 'desc' }, take: 200 }); } catch {}
+      // The audit sample is part of the payload (`auditEvents` is returned and
+      // `reappeared` is derived from it), so a failed read here is the same
+      // defect as a failed findings read and is NOT given a private empty
+      // answer. It used to be `try { ... } catch {}`, which left `auditEvents`
+      // at `[]` and `reappeared` at 0 — indistinguishable from a tenant with
+      // no audit history. The outer `try` now governs it, which rethrows.
+      auditEvents = await prisma.auditEvent.findMany({ where: auditWhere, orderBy: { createdAt: 'desc' }, take: 200 });
       auditEvents = auditEvents.map((a: any) => ({
         ...a,
         beforeJson: parseJsonField(a.beforeJson),
@@ -319,13 +375,29 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
       }));
       source = 'db';
     } catch (e) {
-      console.warn('[report/summary] DB query failed', String(e).slice(0,120));
+      // A CONFIGURED primary that threw is an outage, and the ONLY honest
+      // continuation is none: the memory leg below is demo mode, and in demo
+      // mode `dbOk` was already false so this arm is unreachable there. Before
+      // this, the fall-through set `source` to 'empty' and the route answered
+      // 200 from `vulnMod.findings` / `inventory.devices` / `memoryTasks` -
+      // the write boundary's forbidden failover, inverted onto a read, so an
+      // operator got a plausible summary that was never computed from their
+      // data. Rethrowing reaches the route's own 503 handler
+      // (`REPORT_COMPUTATION_UNAVAILABLE`), and the snapshotter records the
+      // failure and writes no row rather than persisting the demo numbers.
+      console.warn('[report/summary] DB query failed', String(e).slice(0, 120));
+      throw e;
     }
   }
   // The memory stores are process-global and carry no tenant attribution, so an
   // unresolved scope must not reach them either (P1 Task 5): the route already
   // answered 503, and this leg guarantees the fallback cannot answer instead.
-  if (!scopedOut && (!dbOk || source === 'empty')) {
+  // `source === 'empty'` is no longer a reason to fall back: with a configured
+  // database it can only be reached by a failed read, and the arm above now
+  // rethrows, so this condition is demo mode only. The explicit
+  // `!hasConfiguredDatabase()` is kept as the statement of that rule rather
+  // than relying on the rethrow above to preserve it.
+  if (!scopedOut && !hasConfiguredDatabase() && !dbOk) {
     // Fallback memory (same cap applies)
     try {
       const vulnMod: any = await import('../vuln/routes.js');
@@ -459,14 +531,21 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
   const uncappedWhere: any = tenantWhere;
   if (devicesUncapped === null) {
     if (dbOk) {
-      try { devicesUncapped = await prisma.device.count({ where: uncappedWhere }); } catch { devicesUncapped = devices.length; }
+      // UNKNOWN is not "the capped length" (wave 15). The fallback was
+      // `devicesUncapped = devices.length`, which then made `totalCapped`
+      // false - i.e. it asserted the loaded slice WAS the whole fleet, on a
+      // read that never ran. A `count()` that throws is rethrown so the route
+      // answers 503; a fleet that genuinely has N devices still returns N and
+      // still answers 200.
+      devicesUncapped = await prisma.device.count({ where: uncappedWhere });
     } else {
       devicesUncapped = devices.length;
     }
   }
   if (tasksUncapped === null) {
     if (dbOk) {
-      try { tasksUncapped = await prisma.remediationTask.count({ where: uncappedWhere }); } catch { tasksUncapped = tasks.length; }
+      // Same contract as the device count above: no count, no answer.
+      tasksUncapped = await prisma.remediationTask.count({ where: uncappedWhere });
     } else {
       tasksUncapped = tasks.length;
     }
@@ -795,7 +874,7 @@ reportRouter.get('/summary', asyncHandler(async (req, res) => {
     res.status(503).json({
       error: 'The report summary could not be computed',
       code: 'REPORT_COMPUTATION_UNAVAILABLE',
-      reason: String(e).slice(0, 200),
+      reason: reportReason(e, 'the data this summary is computed from could not be read'),
       period,
       window,
     });
@@ -818,22 +897,28 @@ reportRouter.get('/compliance', asyncHandler(async (req, res) => {
     let reports: any[] = [];
     let reportsWithHash: any[] = [];
     if (dbOk) {
-      try {
-        // P1 Task 14: the report HISTORY is tenant data. This read had no
-        // `where` at all, so any authenticated caller in any tenant was handed
-        // the last 20 `ComplianceReport` rows of the WHOLE platform — each one a
-        // CIS score, an SLA compliance percentage and device/finding counts for
-        // a fleet that was not theirs. `platform` is the only scope with no
-        // predicate, and it is an explicit SuperAdmin decision.
-        const reportWhere: any = scope.kind === 'tenant' ? { tenantId: scope.tenantId } : {};
-        const dbReports: any[] = await prisma.complianceReport.findMany({ where: reportWhere, orderBy: { generatedAt: 'desc' }, take: 20 });
-        reports = dbReports.map((r: any) => ({
-          ...r,
-          generatedAt: r.generatedAt instanceof Date ? r.generatedAt.toISOString() : r.generatedAt,
-          hash: crypto.createHash('sha256').update(JSON.stringify({ id: r.id, tenantId: r.tenantId, period: r.period, cisScore: r.cisScore, slaCompliance: r.slaCompliance, totalDevices: r.totalDevices, totalFindings: r.totalFindings, fixedCount: r.fixedCount, generatedAt: r.generatedAt })).digest('hex').slice(0,16),
-        }));
-        reportsWithHash = reports;
-      } catch {}
+      // P1 Task 14: the report HISTORY is tenant data. This read had no
+      // `where` at all, so any authenticated caller in any tenant was handed
+      // the last 20 `ComplianceReport` rows of the WHOLE platform — each one a
+      // CIS score, an SLA compliance percentage and device/finding counts for
+      // a fleet that was not theirs. `platform` is the only scope with no
+      // predicate, and it is an explicit SuperAdmin decision.
+      const reportWhere: any = scope.kind === 'tenant' ? { tenantId: scope.tenantId } : {};
+      const dbReports: any[] = await prisma.complianceReport.findMany({ where: reportWhere, orderBy: { generatedAt: 'desc' }, take: 20 });
+      reports = dbReports.map((r: any) => ({
+        ...r,
+        generatedAt: r.generatedAt instanceof Date ? r.generatedAt.toISOString() : r.generatedAt,
+        hash: crypto.createHash('sha256').update(JSON.stringify({ id: r.id, tenantId: r.tenantId, period: r.period, cisScore: r.cisScore, slaCompliance: r.slaCompliance, totalDevices: r.totalDevices, totalFindings: r.totalFindings, fixedCount: r.fixedCount, generatedAt: r.generatedAt })).digest('hex').slice(0,16),
+      }));
+      reportsWithHash = reports;
+      // The `try {} catch {}` this replaces was the worst instance of the class
+      // in the module. A failed history read left `reportsWithHash` empty, so
+      // the `if (!reportsWithHash.length)` leg below SYNTHESIZED a single
+      // `live-` row and answered 200 with it: a tenant that has twenty
+      // persisted compliance snapshots was shown a fabricated live one, with
+      // no field anywhere saying the history could not be read. The failure
+      // now reaches this route's own 503 handler. A tenant that genuinely has
+      // no history still gets the synthesized live row - that case never threw.
     }
     // If no persisted reports yet, synthesize current as one entry for UI table
     // (not persisted). It is LABELLED with the scope it was computed under: an
@@ -886,7 +971,7 @@ reportRouter.get('/compliance', asyncHandler(async (req, res) => {
     res.status(503).json({
       error: 'The compliance report could not be computed',
       code: 'REPORT_COMPUTATION_UNAVAILABLE',
-      reason: String(e).slice(0, 200),
+      reason: reportReason(e, 'the data this compliance report is computed from could not be read'),
       period,
       window,
     });
@@ -964,7 +1049,7 @@ reportRouter.get('/export/csv', requireRole('SuperAdmin', 'TenantAdmin', 'Analys
     return res.status(503).json({
       error: 'The findings CSV could not be produced',
       code: 'FINDINGS_EXPORT_UNAVAILABLE',
-      reason: String(e).slice(0, 200),
+      reason: reportReason(e, 'the findings this export would contain could not be read'),
     });
   };
   const { isDbAvailable, prisma } = await import('../../lib/prisma.js');
@@ -1302,9 +1387,18 @@ reportRouter.get('/compliance/pdf', asyncHandler(async (req, res) => {
     // audit sample (hash-chained events, most recent first) — tenant-scoped
     // via auditScope (P2 fix): the old unscoped take-8 leaked cross-tenant
     // action/target metadata into any caller's PDF.
+    //
+    // The `catch {}` this replaces answered a PDF with an EMPTY audit table for
+    // a store that could not be read, and an empty table on an attestation
+    // document is not a neutral omission - it reads as "no actions were
+    // recorded", which is a claim about the tenant's history, not about the
+    // database (wave 15). A configured database that cannot answer the sample
+    // read now refuses the document with a 503. A tenant that genuinely has no
+    // audit events still gets a PDF with an empty table: that case returns
+    // zero rows and never threw.
     let auditSample: any[] = [];
-    try {
-      if (dbOk) {
+    if (dbOk) {
+      try {
         const { auditScope } = await import('../audit/routes.js');
         // Named distinctly from the report's own `scope`: this is the AUDIT
         // predicate, and shadowing the report scope inside this block is how a
@@ -1318,8 +1412,17 @@ reportRouter.get('/compliance/pdf', asyncHandler(async (req, res) => {
           targetId: a.targetId,
           hashChain: a.hashChain,
         }));
+      } catch (e) {
+        console.warn('[report/compliance/pdf] audit sample unreadable', String(e).slice(0, 140));
+        res.setHeader('Content-Type', 'application/json');
+        return res.status(503).json({
+          error: 'The compliance PDF could not be produced: its audit sample could not be read',
+          code: 'REPORT_AUDIT_SAMPLE_UNAVAILABLE',
+          period,
+          window,
+        });
       }
-    } catch {}
+    }
 
     const input = {
       period,
