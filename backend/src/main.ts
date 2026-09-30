@@ -462,11 +462,38 @@ export async function deviceIdentityCheck(req: any, deviceId: string): Promise<'
             // 404 (not 403) on mismatch: do not disclose cross-tenant
             // existence — same convention as the route-level tenant guards.
             if (session.user.role !== 'SuperAdmin') {
+              // A FAILED READ IS NOT A MISMATCH. This used to be
+              // `catch { jwtTenantId = null; }`, and the `null` then fell into the
+              // 404 below - so a busy or locked database told an AGENT that its
+              // device did not exist. That is the most confident and most cacheable
+              // lie available: the operator goes looking for a bad device id while
+              // the real fault is the database, and a cached 404 keeps saying it
+              // after the database recovers.
+              //
+              // `resolveJwtTenantStrict` already draws the distinction and documents
+              // that a caller which catches the throw can still see it. This was
+              // that caller, and it threw the distinction away. The 404 itself is
+              // correct and deliberate - a genuine MISMATCH must not disclose
+              // cross-tenant existence - so the fix is not to weaken the 404 but to
+              // stop manufacturing mismatches out of outages.
+              //
+              // 503 is the same answer this function already gives for an unreadable
+              // device state a few lines up ("Device revocation state unavailable -
+              // retry shortly"), for the same reason: the caller is who it says it
+              // is, the request is well formed, and retrying is the correct response.
+              // Anything that is not specifically DB_UNAVAILABLE is re-thrown rather
+              // than relabelled, so a programming error cannot be reported as an
+              // outage an operator retries forever.
               let jwtTenantId: string | null = null;
               try {
                 const { resolveJwtTenantStrict } = await import('./lib/tenant.js');
                 jwtTenantId = await resolveJwtTenantStrict(session.user.tenantId);
-              } catch { jwtTenantId = null; }
+              } catch (e: any) {
+                if (String(e?.code ?? '') === 'DB_UNAVAILABLE') {
+                  return { status: 503, error: 'Device tenant could not be resolved - retry shortly' };
+                }
+                throw e;
+              }
               if (!jwtTenantId || String(jwtTenantId) !== String((dev as any)?.tenantId)) {
                 return { status: 404, error: 'Not found' };
               }

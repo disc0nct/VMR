@@ -17,7 +17,7 @@
  * Isolation: isolated test.db copy (globalSetup), never dev.db. Audit rows are
  * append-only (never deleted in cleanup); device+agent rows are removed.
  */
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import http from "node:http";
@@ -120,6 +120,70 @@ describe("device gate authMethod audit field (Task 4, additive)", () => {
       expect(r.status).toBe(200);
       expect(await latestGateAudit(dev.id)).toMatchObject({ authMethod: "jwt" });
     } finally { await cleanupDevice(dev.id); }
+  }, 30000);
+
+  it("A TENANT READ THAT FAILS answers 503, not 404 — a failed read is not a mismatch", async () => {
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
+    const dev = await createDevice("gate-tfail-" + uid(), null);
+    let fired = 0;
+    try {
+      // The single statement `resolveJwtTenantStrict` issues. Injected with
+      // `vi.spyOn` at that call rather than `vi.mock`: under vitest 4.1.11 an error
+      // thrown by a `vi.mock`-module function is reported as a TEST ERROR even when
+      // production code catches it, so it cannot prove what a catch does.
+      const spy = vi.spyOn(prisma.tenant, "findFirst").mockImplementation((async () => {
+        fired += 1;
+        throw Object.assign(new Error("injected: the tenant table is locked"), { code: "P1001" });
+      }) as never);
+
+      const r = await request(app)
+        .post(`/api/v1/agents/${dev.id}/heartbeat`)
+        .set("Authorization", op())
+        .send({ status: "online" });
+      const calls = fired;
+      spy.mockRestore();
+
+      expect(calls, "the injection never fired, so this case proves nothing").toBeGreaterThan(0);
+      // EXACT status. 404 here is the defect: it is the most confident and most
+      // cacheable lie available - it tells the operator their device id is wrong
+      // while the real fault is the database, and a cached 404 keeps saying it
+      // after the database recovers. Never `not.toBe(404)`: a 401 or a 403 would
+      // satisfy that while still being the wrong answer.
+      expect(
+        r.status,
+        `a failed tenant read must be retryable, got ${r.status} ${JSON.stringify(r.body).slice(0, 200)}`,
+      ).toBe(503);
+    } finally { await cleanupDevice(dev.id); }
+  }, 30000);
+
+  it("a GENUINE tenant MISMATCH still answers 404 — the non-disclosure property must not weaken", async () => {
+    expect(await isDbAvailable(), 'test.db required — refusing vacuous green').toBe(true);
+    // A real second tenant, so the JWT claim resolves to something real that is
+    // simply NOT this device's tenant. A claim that resolves to nothing would test
+    // the unresolvable path instead, and would be satisfied by the 503 above.
+    const other = await prisma.tenant.create({ data: { name: "gate-other-" + uid() } as any });
+    const dev = await createDevice("gate-mismatch-" + uid(), null);
+    try {
+      const token = `Bearer ${jwt.sign(
+        { sub: "gate-op", email: "gate-op@test.local", role: "Operator", tenantId: other.id, ver: 1 },
+        JWT_SECRET,
+        { expiresIn: "1h" },
+      )}`;
+      const r = await request(app)
+        .post(`/api/v1/agents/${dev.id}/heartbeat`)
+        .set("Authorization", token)
+        .send({ status: "online" });
+      // 404 and not 403 is the documented convention here: a mismatch must not
+      // disclose that the device exists in another tenant. This case exists to fail
+      // if the 503 change above ever widens into the mismatch path.
+      expect(
+        r.status,
+        `a cross-tenant mismatch must stay 404 to avoid disclosing existence, got ${r.status}`,
+      ).toBe(404);
+    } finally {
+      await cleanupDevice(dev.id);
+      await prisma.tenant.delete({ where: { id: other.id } }).catch(() => {});
+    }
   }, 30000);
 
   it("cert path: verified client cert matching the pin -> ok + authMethod=cert (+device authority)", async () => {
