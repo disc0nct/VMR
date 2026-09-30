@@ -577,23 +577,29 @@ vulnRouter.get('/:id', asyncHandler(async (req, res) => {
     if (!f) return null;
     // Linked remediation tasks for this finding (newest first). Empty array
     // when none — the finding page renders its remediation history from this.
-    let linkedTasks: any[] = [];
-    try {
-      const rows: any[] = await prisma.remediationTask.findMany({
-        where: { findingId: req.params.id },
-        select: { id: true, status: true, action: true, updatedAt: true, resultJson: true },
-        orderBy: { updatedAt: 'desc' },
-      });
-      const { diagnoseTaskFailure } = await import('../../lib/failure-diagnosis.js');
-      linkedTasks = rows.map((t: any) => {
-        const lt: any = { id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt };
-        try {
-          const d = diagnoseTaskFailure({ ...t, resultJson: t.resultJson });
-          if (d) lt.diagnosis = d;
-        } catch {}
-        return lt;
-      });
-    } catch { linkedTasks = []; }
+    //
+    // BE-065: this read sat inside a `catch { linkedTasks = []; }`, so a store
+    // that could not be asked rendered the finding page's remediation history
+    // as EMPTY — "nothing has ever been attempted on this finding" — for a
+    // finding an operator is usually looking at precisely because something was
+    // attempted. It also defeated the `withDb` boundary the route already sits
+    // behind. An empty array is still the answer when there genuinely are no
+    // tasks (the query RESOLVES with []), and the per-row `diagnoseTaskFailure`
+    // hook below stays: that one is a pure local call, not a store read.
+    const rows: any[] = await prisma.remediationTask.findMany({
+      where: { findingId: req.params.id },
+      select: { id: true, status: true, action: true, updatedAt: true, resultJson: true },
+      orderBy: { updatedAt: 'desc' },
+    });
+    const { diagnoseTaskFailure } = await import('../../lib/failure-diagnosis.js');
+    const linkedTasks = rows.map((t: any) => {
+      const lt: any = { id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt };
+      try {
+        const d = diagnoseTaskFailure({ ...t, resultJson: t.resultJson });
+        if (d) lt.diagnosis = d;
+      } catch {}
+      return lt;
+    });
     return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson), linkedTasks }, source: 'db' };
   }, async () => {
     const f = findings.find(x => x.id === req.params.id);
