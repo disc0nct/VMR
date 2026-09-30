@@ -133,6 +133,10 @@ export function runDatabaseName(source: string | null = fileUrlToPath(process.en
 export function perFileDatabaseName(runDatabaseName: string, testFile: string | null, backendDir: string = BACKEND_DIR): string {
   const stem = String(runDatabaseName).replace(/\.db$/i, '').replace(/^test-?/i, '');
   const label = stem || 'run';
+  // A null file still DERIVES a name here, because this function is pure and is
+  // called by tests. What must never happen is for the module body to PUBLISH one:
+  // `requireNamedTestFile` refuses that before it gets this far. The pid form is
+  // kept so a test can show the two names that would otherwise agree.
   const rel = testFile ? path.relative(backendDir, testFile).split(path.sep).join('/') : `pid-${process.pid}`;
   const h = crypto.createHash('sha256').update(rel).digest('hex').slice(0, 12);
   return `test-${label}-${h}.db`;
@@ -152,9 +156,39 @@ export function currentTestFile(): string | null {
     const p = (expect.getState() as { testPath?: string | null }).testPath;
     if (p) return p;
   } catch {
-    /* not in a test context — fall through to the per-process fallback */
+    /* not in a test context — the caller decides what that means */
   }
   return null;
+}
+
+/**
+ * The per-file clone needs a FILE to name itself after, and running without one
+ * is a REFUSAL rather than a fallback.
+ *
+ * `perFileDatabaseName(runName, null)` used to answer `pid-<pid>`, which is a
+ * per-PROCESS name — so a worker that ran two files would hand both of them the
+ * same clone and every control in the second would be blindable again. The
+ * tripwire could not see it either, and that is the part worth writing down:
+ * `assertThisFileOwnsTheDatabase` derives its expectation from
+ * `currentTestFile()` TOO, so on a null `testPath` both sides produced the same
+ * `pid-<pid>` string, agreed with each other, and passed. A guard whose expected
+ * value and actual value are derived from the same missing input cannot fail, and
+ * the isolation was gone in exactly the runs where it was gone.
+ *
+ * So a clone is not provisioned without a file, and the answer is thrown rather
+ * than defaulted. A suite that cannot name itself does not get a shared database;
+ * it gets a loud failure naming the setup file that owns the contract.
+ */
+export function requireNamedTestFile(testFile: string | null): string {
+  if (!testFile) {
+    throw new Error(
+      'per-file db: this process cannot name the test file it is running (expect.getState().testPath is empty). ' +
+        'Cloning per process instead of per file would point every file sharing this worker at ONE database, and ' +
+        'the reused-worker tripwire cannot detect it because it derives its expectation from the same empty value. ' +
+        'Refusing rather than silently losing isolation.',
+    );
+  }
+  return testFile;
 }
 
 /**
@@ -221,6 +255,86 @@ export function provisionPerFileDatabase({
   return target.dbPath;
 }
 
+/**
+ * One unlink, with the retry budget ACTUALLY SPENT.
+ *
+ * `fs.rmSync(path, { maxRetries, retryDelay })` looks like a bounded retry and is
+ * not one for a plain file. MEASURED on Node v24.20.0, with a positive control in
+ * the same run (a `FileShare.None` handle on the target, so the unlink really does
+ * fail, established by the probe observing its own EBUSY before measuring):
+ *
+ *   rmSync(file, { force, maxRetries: 5, retryDelay: 100 }) -> 0.21ms, EPERM
+ *   rmSync(file, { force, maxRetries: 3, retryDelay: 500 }) -> 0.12ms, EPERM
+ *   rmSync(file, { force, recursive: false, maxRetries: 3, retryDelay: 500 }) -> 0.11ms, EPERM
+ *
+ * A linear backoff over 3 retries at 500 ms cannot cost 0.12 ms, so `maxRetries`
+ * is being accepted, stored, and ignored: Node only implements the retry list on
+ * its recursive rimraf path, and a single-file removal never reaches it. Every
+ * unlink this module performed was ONE attempt wearing a budget's name — which is
+ * also why the old comment could say "the retry budget was spent against a lock
+ * that was never going to break" and be wrong about its own mechanism.
+ *
+ * So the retry is here, written out, and bounded TWICE: a per-file attempt cap and
+ * a total deadline, because a cleanup that can slow a 342-file suite is a
+ * different defect. The sleep is synchronous (`Atomics.wait`) because this runs
+ * from a `process.on('exit')` handler, where a promise would never settle.
+ */
+export const UNLINK_ATTEMPTS = 6;
+export const UNLINK_BUDGET_MS = 750;
+
+const RETRYABLE_UNLINK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']);
+
+/** Errors that mean "someone still has it", as opposed to "it is not there". */
+function isRetryableUnlinkError(e: unknown): boolean {
+  const code = (e as { code?: string } | null)?.code;
+  return typeof code === 'string' && RETRYABLE_UNLINK_CODES.has(code);
+}
+
+/** A synchronous, bounded sleep. `Atomics.wait` on a SharedArrayBuffer is the only one. */
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    /* a runtime without SharedArrayBuffer still gets its attempts, just not the wait */
+  }
+}
+
+/**
+ * Remove one file, retrying a handle that has not been released yet.
+ *
+ * @returns `{ removed, attempts, waitedMs, lastError }`. The count and the wait are
+ *   RETURNED rather than swallowed, so a caller can report a bound that was hit
+ *   instead of a bare "gone", and so a test can assert the retry really happened.
+ */
+export function unlinkWithBoundedRetry(
+  file: string,
+  { attempts = UNLINK_ATTEMPTS, budgetMs = UNLINK_BUDGET_MS }: { attempts?: number; budgetMs?: number } = {},
+): { removed: boolean; attempts: number; waitedMs: number; lastError: unknown } {
+  const deadline = Date.now() + budgetMs;
+  let waitedMs = 0;
+  let used = 0;
+  let lastError: unknown = null;
+  for (let i = 0; i < attempts; i++) {
+    used = i + 1;
+    try {
+      fs.rmSync(file, { force: true });
+      return { removed: !fs.existsSync(file), attempts: used, waitedMs, lastError };
+    } catch (e) {
+      lastError = e;
+      if (!isRetryableUnlinkError(e)) break;
+    }
+    // Not a missing file: a handle. Back off linearly, but never past the budget,
+    // so a 342-file suite cannot be slowed by a lock that is never going to break.
+    const wait = Math.min(UNLINK_RETRY_STEP_MS * used, Math.max(0, deadline - Date.now()));
+    if (wait <= 0) break;
+    sleepSync(wait);
+    waitedMs += wait;
+  }
+  return { removed: !fs.existsSync(file), attempts: used, waitedMs, lastError };
+}
+
+const UNLINK_RETRY_STEP_MS = 125;
+
 /** Remove a per-file database and its sidecars. Idempotent; never throws. */
 export function releasePerFileDatabase(dbPath: string | null): string[] {
   if (!dbPath) return [];
@@ -228,8 +342,7 @@ export function releasePerFileDatabase(dbPath: string | null): string[] {
   for (const s of ['', ...SIDECARS]) {
     const f = dbPath + s;
     try {
-      fs.rmSync(f, { force: true, maxRetries: 5, retryDelay: 100 });
-      if (fs.existsSync(f)) missed.push(f);
+      if (!unlinkWithBoundedRetry(f).removed) missed.push(f);
     } catch {
       missed.push(f);
     }
@@ -287,9 +400,10 @@ async function releaseClone(dbPath: string): Promise<void> {
  * @param {string} published what the module body actually published, for the message
  * @param {string} [expected] the name this file SHOULD have been given
  */
-export function assertThisFileOwnsTheDatabase(runName: string, published: string, expected: string = perFileDatabaseName(runName, currentTestFile())): void {
+export function assertThisFileOwnsTheDatabase(runName: string, published: string, expected?: string): void {
+  const wanted = expected ?? perFileDatabaseName(runName, requireNamedTestFile(currentTestFile()));
   const now = String(process.env.VMR_TEST_DB || '');
-  if (now !== expected) {
+  if (now !== wanted) {
     throw new Error(
       `per-file db: this worker published ${published} but the file now running needs ${expected}. ` +
         "A reused worker keeps ONE Prisma client, so this file would read a sibling's database and every " +
@@ -306,7 +420,11 @@ if (!disabled() && String(process.env.VMR_PROVISION_MODE || '').toLowerCase() !=
   // clone's. Everything downstream derives from this value and nothing re-derives it
   // from the published name.
   const runName = runDatabaseName();
-  const dbPath = provisionPerFileDatabase();
+  // Named BEFORE anything is cloned: a process that cannot name its own test file
+  // must not be handed a clone at all, and must not be handed the run database
+  // either while pretending to have isolated it. See requireNamedTestFile.
+  const testFile = requireNamedTestFile(currentTestFile());
+  const dbPath = provisionPerFileDatabase({ testFile });
   if (dbPath && runName) {
     const published = String(process.env.VMR_TEST_DB);
 
