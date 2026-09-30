@@ -381,12 +381,40 @@ authRouter.post('/enroll-token', asyncHandler(authRequired), requireRole('SuperA
   if ((req as any).user?.role === 'SuperAdmin') {
     tenantId = req.body?.tenantId || 't_default';
   } else {
-    try {
-      const { currentTenantId } = await import('../../lib/tenant.js');
-      tenantId = (await currentTenantId(req)) || 't_default';
-    } catch {
-      tenantId = 't_default';
+    // THE COMMENT ABOVE THIS ROUTE STATES THE INVARIANT, AND THE CODE BROKE IT IN
+    // TWO PLACES AT ONCE. It said: "only SuperAdmin may mint for an arbitrary
+    // tenant - everyone else is pinned to their own tenant (a TenantAdmin/Operator
+    // could otherwise enroll foreign hosts into their own scope or vice versa)".
+    //
+    // The old body was `tenantId = (await currentTenantId(req)) || 't_default'`
+    // inside a try whose catch also assigned `'t_default'`. So an UNRESOLVED scope
+    // widened to the platform default tenant, and a THROWN lookup - a locked
+    // database, a transient outage - did the same. Either way a TenantAdmin or
+    // Operator received an enroll token scoped to a tenant they do not own, and
+    // could enroll a host into it. That is the exact cross-tenant failure the
+    // comment above names, reachable by causing a database hiccup.
+    //
+    // An enroll token is a CREDENTIAL, so a scope that cannot be established must
+    // mint nothing. `currentTenantId` is the LOSSY view by design - it collapses
+    // "unresolved" and "absent" to null - so the honest three-valued answer is
+    // `resolveTenantScope`, the same derivation `inventory`'s create-device path
+    // already uses for the same decision. One shape, two routes.
+    const { resolveTenantScope, unresolvedScopeResponse } = await import('../../lib/tenant.js');
+    const scope = await resolveTenantScope(req, { allowPlatform: false });
+    if (scope.kind === 'unresolved') {
+      // Answers 503 when the database could not be asked and a typed refusal
+      // otherwise, so an outage is retryable and a bad claim is not.
+      return unresolvedScopeResponse(scope, res);
     }
+    if (scope.kind !== 'tenant') {
+      // A platform scope reaching a non-SuperAdmin is a claim this route must not
+      // honour, and it is refused rather than quietly pinned to the default.
+      return res.status(403).json({
+        error: 'Only a SuperAdmin platform request may mint an enrollment token for the platform scope',
+        code: 'FORBIDDEN',
+      });
+    }
+    tenantId = scope.tenantId;
   }
   const token = jwt.sign({ scope: 'enroll', tenantId }, getEnrollSecret(), { expiresIn: '15m', jwtid: randomUUID() });
   // AG-003: the enrollment challenge IS this token's jti. A device proves

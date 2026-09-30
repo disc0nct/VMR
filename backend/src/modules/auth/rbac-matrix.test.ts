@@ -62,6 +62,92 @@ describe("RBAC matrix: enroll-token + policy writes", () => {
   });
 });
 
+/**
+ * The enroll token is a CREDENTIAL, so a tenant scope that cannot be established
+ * must mint nothing.
+ *
+ * The route's own comment states the invariant: "only SuperAdmin may mint for an
+ * arbitrary tenant - everyone else is pinned to their own tenant (a
+ * TenantAdmin/Operator could otherwise enroll foreign hosts into their own scope
+ * or vice versa)". The old body broke exactly that, in two places at once:
+ * `tenantId = (await currentTenantId(req)) || 't_default'` widened an UNRESOLVED
+ * scope to the platform default, and the surrounding `catch` did the same on a
+ * THROWN lookup - which a locked database produces. Either way a non-SuperAdmin
+ * received a token scoped to a tenant they do not own, reachable by causing a
+ * database hiccup.
+ *
+ * No test covered either arm, which is why it survived: the existing TenantAdmin
+ * case signs a `t_default` claim, which resolves, so the fallback was never taken.
+ */
+describe("enroll-token minting: an unestablished scope mints NOTHING", () => {
+  const uid2 = () => Math.random().toString(36).slice(2, 8);
+
+  function bearerForTenant(role: string, tenantId: string) {
+    // The SAME `sub` the working `bearer()` above uses, and only the TENANT
+    // claim varies. My first attempt randomised `sub` as well and every case came
+    // back 401: the session check resolves the principal before the tenant scope
+    // is ever consulted, so a subject that is not a real user fails earlier and
+    // for an unrelated reason. Varying only the claim is what isolates the thing
+    // under test.
+    const token = jwt.sign(
+      { sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId, ver: 1 },
+      JWT_SECRET,
+      { expiresIn: '1h' },
+    );
+    return `Bearer ${token}`;
+  }
+
+  function claimsOf(token: string): any {
+    return jwt.verify(token, process.env.ENROLL_TOKEN_SECRET || 'dev_only_change_me_32_chars_min', {
+      algorithms: ['HS256'],
+    }) as any;
+  }
+
+  it("POSITIVE CONTROL: a claim that DOES resolve mints a token scoped to THAT tenant", async () => {
+    await requireDb('auth/rbac-matrix: the enroll-token pinning control');
+    // A real second tenant, so the control discriminates. With a `t_default`
+    // claim the token's tenant is `t_default` either way, so a control built on
+    // it would pass whether or not pinning works at all.
+    const mine = await prisma.tenant.create({ data: { name: 'rbac-own-' + uid2() } as any });
+    try {
+      const r = await request(app)
+        .post("/api/v1/auth/enroll-token")
+        .set("Authorization", bearerForTenant('TenantAdmin', mine.id))
+        .send({});
+      expect(r.status, 'POSITIVE CONTROL: a resolvable claim must still mint, or the refusal below proves nothing').toBe(200);
+      expect(typeof r.body.enrollToken, 'POSITIVE CONTROL: the control must actually receive a token').toBe('string');
+      const claims = claimsOf(r.body.enrollToken);
+      expect(
+        String(claims.tenantId),
+        'a TenantAdmin must be pinned to ITS OWN tenant, not to the platform default',
+      ).toBe(String(mine.id));
+    } finally {
+      await prisma.tenant.delete({ where: { id: mine.id } }).catch(() => {});
+    }
+  });
+
+  it("a claim that resolves to NOTHING mints no token at all - not one for the default tenant", async () => {
+    await requireDb('auth/rbac-matrix: the unresolvable-claim refusal');
+    const r = await request(app)
+      .post("/api/v1/auth/enroll-token")
+      .set("Authorization", bearerForTenant('TenantAdmin', 'no-such-tenant-' + uid2()))
+      .send({});
+
+    // The refusal, asserted by what it did NOT return. A status-only assertion
+    // would pass on any error, including a 500 from an unrelated bug; the
+    // assertion that matters is that no CREDENTIAL was issued. The message
+    // decodes any token that did come back, so a failure names the tenant the
+    // caller was actually handed rather than just "something was wrong".
+    const issued = typeof r.body?.enrollToken === 'string';
+    expect(
+      issued ? `a TenantAdmin whose tenant claim does not resolve was handed a credential scoped to ${String(claimsOf(r.body.enrollToken).tenantId)}` : '',
+      'an unestablished scope must mint nothing. The fallback it replaced minted a token for t_default, ' +
+        'which is the cross-tenant enrolment this routes own comment says must be impossible.',
+    ).toBe('');
+    expect(r.status, 'an unestablished scope is a typed refusal, never a 200 carrying a token').not.toBe(200);
+  });
+});
+
 // P1 Task 3 (BE-005): the role matrix is now decided by CURRENT user state, not
 // by the token's own claims. A token whose `ver` no longer matches the user's
 // sessionVersion is rejected at the session check with 401 BEFORE the RBAC
