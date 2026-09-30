@@ -2,6 +2,8 @@
 // resolved devices by raw id with no tenant check, so a tenant-A admin could
 // open a tenant-B device detail and even schedule tasks onto a tenant-B host).
 import { prisma } from './prisma.js';
+import { hasConfiguredDatabase } from './db.js';
+import { VmrError } from './errors.js';
 
 const CACHE_TTL_MS = 60_000;
 // Bounded claim->tenant cache: entries expire by TTL and the map is swept
@@ -190,7 +192,26 @@ export async function requireTenantScope(
  *  routes (posture, tenant-window enforcement) scope even platform callers by
  *  claim, and their lock tests pin that contract. SuperAdmin platform-view
  *  needs are served per-route (taskTenantAllowed, findingInTenant, and the
- *  remediation-create guard below), never by loosening this helper. */
+ *  remediation-create guard below), never by loosening this helper.
+ *
+ *  A FAILED READ IS NOT A MISSING ROW (wave 15). This used to end
+ *  `catch { return null }`, so a busy or locked database was reported to the
+ *  operator as *a device that does not exist* — a 404, which is the most
+ *  confident and most cacheable lie available and points at the wrong thing
+ *  entirely (the operator goes looking for a bad device id). The distinction
+ *  the file already makes one line above (`if (!tenantId) return null`, an
+ *  unresolvable tenant granting no access) is now made here too: a read that
+ *  could not be performed is a THROWN, retryable 503, and only a read that ran
+ *  and found nothing is a `null` a caller may turn into a 404.
+ *
+ *  The throw is a `VmrError('DB_UNAVAILABLE')` — 503 and retryable, by
+ *  `VmrError.CODE_STATUS` — so a caller that lets it reach the funnel gets the
+ *  answer BE-060 established, and a caller that catches it can still see the
+ *  code. It is thrown ONLY when a database is CONFIGURED: with no
+ *  `DATABASE_URL` this is demo mode, where "no database" genuinely does mean
+ *  "no devices", and the memory arm is the source of truth. That is the same
+ *  rule `withDbWrite` uses, and it is the reason the fix does not turn demo
+ *  mode into a wall of 503s. */
 export async function deviceInTenant(deviceId: string, req: any): Promise<any | null> {
   const tenantId = await currentTenantId(req);
   if (!tenantId) return null; // fail-closed: unresolvable tenant grants no access
@@ -198,7 +219,14 @@ export async function deviceInTenant(deviceId: string, req: any): Promise<any | 
     const d: any = await prisma.device.findUnique({ where: { id: deviceId } });
     if (!d) return null;
     return String(d.tenantId) === String(tenantId) ? d : null;
-  } catch { return null; }
+  } catch (e) {
+    if (!hasConfiguredDatabase()) return null; // demo mode: no store, so no devices
+    throw new VmrError(
+      'DB_UNAVAILABLE',
+      'Database temporarily unavailable - retry the request',
+      `device ownership read failed for ${deviceId}: ${String(e).slice(0, 160)}`,
+    );
+  }
 }
 
 /** Strict tenant-claim resolution for the device-identity gate (S3 finding).
@@ -206,7 +234,26 @@ export async function deviceInTenant(deviceId: string, req: any): Promise<any | 
  *  convention as est.ts), resolves other claims by id-or-name, and returns
  *  null for garbage — deliberately NO silent default fallback (the gate
  *  denies those instead of degrading tenancy to default, which previously
- *  let any tenant's Operator JWT drive any device). */
+ *  let any tenant's Operator JWT drive any device).
+ *
+ *  A FAILED READ IS NOT AN UNRESOLVABLE CLAIM (wave 15). `null` from this
+ *  function is a refusal the gate is entitled to make: the claim names no
+ *  tenant, or names one that does not exist. A tenant table that could not be
+ *  read is not that — it is the same "we could not look" the write boundary
+ *  answers 503 for, and a gate that turns it into a 404 sends the operator to
+ *  hunt a device id that was never the problem. So a throw from the lookup is
+ *  re-raised as a retryable `DB_UNAVAILABLE` whenever a database is
+ *  CONFIGURED, and stays a plain `null` in demo mode (where there is no tenant
+ *  table and `null` is the true answer).
+ *
+ *  KNOWN INCOMPLETE, reported not hidden: the one caller
+ *  (`src/main.ts` agent-path JWT fallback) wraps this in
+ *  `catch { jwtTenantId = null }` and then answers 404, so on that path the
+ *  throw is still converted back into a 404. Closing that needs the
+ *  `main.ts` catch to forward the error to the funnel, which is outside this
+ *  file. The change here is still required — it is what makes the failure
+ *  visible to that caller at all — but the 404 on the agent path is NOT yet
+ *  closed. */
 export async function resolveJwtTenantStrict(claim: unknown): Promise<string | null> {
   const c = String(claim || '').trim();
   try {
@@ -216,7 +263,12 @@ export async function resolveJwtTenantStrict(claim: unknown): Promise<string | n
     }
     const t = await prisma.tenant.findFirst({ where: { OR: [{ id: c }, { name: c }] }, select: { id: true } });
     return t?.id || null;
-  } catch {
-    return null;
+  } catch (e) {
+    if (!hasConfiguredDatabase()) return null; // demo mode: no tenant table exists
+    throw new VmrError(
+      'DB_UNAVAILABLE',
+      'Database temporarily unavailable - retry the request',
+      `JWT tenant-claim read failed: ${String(e).slice(0, 160)}`,
+    );
   }
 }
