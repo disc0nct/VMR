@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { __setPinnedTransportForTests } from '../../lib/public-destination.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * The n8n probe must reach a VALIDATED PUBLIC target before it will POST, and
@@ -180,7 +181,20 @@ describe('integration honesty: stubs labeled, never fake-connected', () => {
   }, 25000);
 
   it('POST /n8n/test with a real findingId uses the real finding', async () => {
-    if (!(await isDbAvailable())) return;
+    // `requireDb`, NOT `if (!(await isDbAvailable())) return;` - and this site is
+    // one of three the silent-skip ratchet CANNOT COUNT, which is why it survived
+    // every wave that drove the baseline down. The two spellings here differ only
+    // in where the probe result is bound, and the detector's classification puts
+    // this shape outside what it walks, so a skip here was invisible to the
+    // instrument whose whole job is to notice skips.
+    //
+    // And the cost of the old form is not theoretical: `isDbAvailable()` returns
+    // false for BOTH "DATABASE_URL is unset" and "`SELECT 1` threw" - typically
+    // SQLite reporting "database is locked" under contention. So the old line made
+    // a CONTENDED database indistinguishable from a broken environment, and this
+    // case returned having asserted nothing. `requireDb` distinguishes them and
+    // retries the transient one three times before concluding anything.
+    await requireDb('modules/intel/honesty.test.ts: POST /n8n/test with a real findingId');
     const saved = saveEnv(['N8N_WEBHOOK_URL']);
     delete process.env.N8N_WEBHOOK_URL;
     const restoreTransport = unreachableN8nTransport();

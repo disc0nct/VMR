@@ -5,6 +5,7 @@ import { app } from '../main.js';
 import { prisma, isDbAvailable } from './prisma.js';
 import { ensureTestUser, testToken } from '../../tests/jwt-test-helper.js';
 import { invalidateTenantCache, resolveTenantScope } from './tenant.js';
+import { requireDb } from '../../tests/require-db.js';
 
 /**
  * P1 Task 5 — tenant scope is a TYPED result, and `unresolved` is not a licence
@@ -85,7 +86,19 @@ async function seed(): Promise<void> {
 }
 
 async function sweep(): Promise<void> {
-  if (!(await isDbAvailable())) return;
+  // `requireDb`, NOT `if (!(await isDbAvailable())) return;`. Two reasons this one
+  // mattered more than a plain skip.
+  //
+  // First, it is UNCOUNTED: the silent-skip ratchet does not walk helper bodies,
+  // so this site never appeared in its census and no wave could drive it down.
+  //
+  // Second, and worse, a silent return from `sweep()` means the FIXTURE'S CLEANUP
+  // did not happen while the tests went on to run against rows the previous run
+  // left behind. A skip in a test body costs one case; a skip in the teardown
+  // silently changes what every later case in the file observes. And
+  // `isDbAvailable()` returns false for a mere "database is locked", so a
+  // contended box quietly disabled this file's cleanup.
+  await requireDb('lib/tenant-scope.test.ts: sweep()');
   try {
     await prisma.finding.deleteMany({ where: { id: { in: [ids.findingA, ids.findingB] } } });
     await prisma.vulnerability.deleteMany({ where: { id: { in: [ids.vulnA, ids.vulnB] } } });
