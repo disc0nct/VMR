@@ -4,7 +4,25 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
+
+/**
+ * The backend directory, from THIS FILE and never from `process.cwd()`.
+ *
+ * Measured, not argued. The root `vitest.config.js` collects this same file and
+ * loads no setupFiles, so a run from the repo root hands this module a different
+ * answer for "where is prisma/" than a run from `backend/` does - two answers to one
+ * question. The sibling file `backend/tests/postgres-migration-wiring.test.ts`
+ * records the same hazard with its own measurement, including why it is so easy to
+ * misread: the failure names a FILE that does not exist rather than the cwd
+ * assumption, so it reads as a repository problem.
+ *
+ * `import.meta.url` is fixed per module, so this value cannot be changed by how the
+ * process was launched. One constant and every use below, because a path restated
+ * per site is thirteen chances to drift.
+ */
+const BACKEND_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 // Parity lock (round-6): Prisma `contains` on the String-on-sqlite / Json-on-pg
 // columns (evidenceJson, paramsJson, resultJson, rollbackJson, configJson,
@@ -155,7 +173,7 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
     // schema but not in the lists is the silent-no-match-on-postgres bug.
     const dualityColumns = ['payloadJson'];
     for (const dir of ['schema.sqlite.prisma', 'schema.prisma']) {
-      const text = readFileSync(path.join(process.cwd(), 'prisma', dir), 'utf8');
+      const text = readFileSync(path.join(BACKEND_DIR, 'prisma', dir), 'utf8');
       for (const column of dualityColumns) {
         expect(text, `${dir} no longer declares ${column}`).toMatch(new RegExp(`^\\s+${column}\\s+`, 'm'));
       }
@@ -189,7 +207,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
   let databaseUrl = '';
 
   function prismaCli(): string {
-    const require = createRequire(path.join(process.cwd(), 'noop.js'));
+    const require = createRequire(path.join(BACKEND_DIR, 'noop.js'));
     const pkgPath = require.resolve('prisma/package.json');
     const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { bin?: string | Record<string, string> };
     const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.prisma;
@@ -212,7 +230,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
     // Refuse anything that names the live snapshot.
     expect(databaseUrl).not.toContain('dev.db');
     execFileSync(process.execPath, [prismaCli(), 'migrate', 'deploy', '--schema=prisma/schema.sqlite.prisma'], {
-      cwd: process.cwd(),
+      cwd: BACKEND_DIR,
       env: { ...process.env, DATABASE_URL: databaseUrl },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -241,7 +259,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
     // Now the drift check itself: the columns the MIGRATION built vs the
     // columns the Prisma model DECLARES.
     const declared = (() => {
-      const schema = readFileSync(path.join(process.cwd(), 'prisma', 'schema.sqlite.prisma'), 'utf8');
+      const schema = readFileSync(path.join(BACKEND_DIR, 'prisma', 'schema.sqlite.prisma'), 'utf8');
       const block = schema.slice(schema.indexOf('model SchemaRepairAudit {'));
       const body = block.slice(0, block.indexOf('\n}'));
       return [...body.matchAll(/^\s{2}(\w+)\s+\S/gm)].map((match) => match[1]).sort();
@@ -254,7 +272,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
 
     // The same for the PostgreSQL model: it must declare the SAME fields, or
     // the two providers would not be interchangeable.
-    const pgSchema = readFileSync(path.join(process.cwd(), 'prisma', 'schema.prisma'), 'utf8');
+    const pgSchema = readFileSync(path.join(BACKEND_DIR, 'prisma', 'schema.prisma'), 'utf8');
     const pgBlock = pgSchema.slice(pgSchema.indexOf('model SchemaRepairAudit {'));
     const pgBody = pgBlock.slice(0, pgBlock.indexOf('\n}'));
     const pgDeclared = [...pgBody.matchAll(/^\s{2}(\w+)\s+\S/gm)].map((match) => match[1]).sort();
@@ -278,14 +296,14 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
     // Two directories, two providers. A single shared directory is how a
     // SQLite history ever gets replayed into PostgreSQL, and both roots must
     // stay independently deployable.
-    const sqliteLock = readFileSync(path.join(process.cwd(), 'prisma', 'migrations', 'migration_lock.toml'), 'utf8');
-    const postgresLock = readFileSync(path.join(process.cwd(), 'prisma', 'postgres-migrations', 'migration_lock.toml'), 'utf8');
+    const sqliteLock = readFileSync(path.join(BACKEND_DIR, 'prisma', 'migrations', 'migration_lock.toml'), 'utf8');
+    const postgresLock = readFileSync(path.join(BACKEND_DIR, 'prisma', 'postgres-migrations', 'migration_lock.toml'), 'utf8');
     expect(sqliteLock).toContain('provider = "sqlite"');
     expect(postgresLock).toContain('provider = "postgresql"');
     // The repair migration exists in BOTH roots, and both name the same marker
     // so a preflight report is recognised by either provider.
     for (const dir of ['migrations', 'postgres-migrations']) {
-      const file = path.join(process.cwd(), 'prisma', dir, '20260925080000_finding_duplicate_repair', 'migration.sql');
+      const file = path.join(BACKEND_DIR, 'prisma', dir, '20260925080000_finding_duplicate_repair', 'migration.sql');
       const sql = readFileSync(file, 'utf8');
       expect(fs.existsSync(file), `${dir} is missing the repair migration`).toBe(true);
       expect(sql).toContain("'20260925080000_finding_duplicate_repair'");
@@ -302,7 +320,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
     // the unique index, and the repair must remain a separate forward-only
     // file rather than an edit to it.
     const historical = readFileSync(
-      path.join(process.cwd(), 'prisma', 'migrations', '20260908200000_finding_unique_device_vuln', 'migration.sql'),
+      path.join(BACKEND_DIR, 'prisma', 'migrations', '20260908200000_finding_unique_device_vuln', 'migration.sql'),
       'utf8',
     );
     expect(historical).toContain('CREATE UNIQUE INDEX "Finding_deviceId_vulnerabilityId_key"');
@@ -317,7 +335,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
     // legitimately sit between them, so that was never true of this ledger and
     // the assertion was wrong rather than the history.)
     const dirs = fs
-      .readdirSync(path.join(process.cwd(), 'prisma', 'migrations'), { withFileTypes: true })
+      .readdirSync(path.join(BACKEND_DIR, 'prisma', 'migrations'), { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
       .sort();
@@ -333,7 +351,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
 
   it('declares the repair migration in both dialects, with the provider stamped', () => {
     for (const [dir, provider] of [['migrations', 'sqlite'], ['postgres-migrations', 'postgresql']] as const) {
-      const sql = readFileSync(path.join(process.cwd(), 'prisma', dir, '20260925080000_finding_duplicate_repair', 'migration.sql'), 'utf8');
+      const sql = readFileSync(path.join(BACKEND_DIR, 'prisma', dir, '20260925080000_finding_duplicate_repair', 'migration.sql'), 'utf8');
       expect(sql).toContain(`'${provider}'`);
       // Both must stamp the audit row the same way, or the two providers'
       // records would not be comparable.
@@ -355,7 +373,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
 
     const dirNames = (root: string) =>
       fs
-        .readdirSync(path.join(process.cwd(), 'prisma', root), { withFileTypes: true })
+        .readdirSync(path.join(BACKEND_DIR, 'prisma', root), { withFileTypes: true })
         .filter((e) => e.isDirectory())
         .map((e) => e.name)
         .sort();
@@ -446,7 +464,7 @@ describe('pg-parity: the applied SQLite history matches what the schema declares
       const offences: string[] = [];
       for (const [root, needles, other] of dialect) {
         for (const dir of dirNames(root)) {
-          const file = path.join(process.cwd(), 'prisma', root, dir, 'migration.sql');
+          const file = path.join(BACKEND_DIR, 'prisma', root, dir, 'migration.sql');
           if (!fs.existsSync(file)) {
             offences.push(`${root}/${dir}: no migration.sql`);
             continue;
