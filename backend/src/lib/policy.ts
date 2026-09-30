@@ -18,9 +18,51 @@
  * the 'default' tenant and devices belong to that same tenant.
  */
 import { prisma } from './prisma.js';
+import { hasConfiguredDatabase } from './db.js';
+import { VmrError } from './errors.js';
 
 const TTL_MS = 60_000;
 let cached: { id: string | null; at: number } = { id: null, at: 0 };
+
+/**
+ * WHY THESE TWO CATCHES USED TO BE `return null` / `return []`, AND WHY THAT WAS A
+ * SAFETY DEFECT RATHER THAN A DEFENSIVE ONE.
+ *
+ * `policiesScoped` is the ONLY sanctioned policy read path in this repository -
+ * the rules exist to stop a raw `policy.findMany` from reopening a cross-tenant
+ * leak - so its failure behaviour is the failure behaviour of every policy in the
+ * platform. Both catches converted a database error into "there are no policies",
+ * and most policies here are RESTRICTIVE: exclusion suppresses CVEs, freeze halts
+ * remediation, maintenance_window narrows when work may run. So a locked or
+ * unreachable database did not merely lose data, it silently turned the safety net
+ * OFF while the UI kept drawing every restriction as enabled. The console shows
+ * "no freeze in effect" because a freeze is configured.
+ *
+ * The second catch was worse than it looks. `defaultTenantId` returning null makes
+ * the effective tenant list EMPTY, so `policiesScoped` returned `[]` at the
+ * `if (!eff.length)` guard and never reached its own query at all - one swallowed
+ * error silently short-circuited the second.
+ *
+ * The decision is `hasConfiguredDatabase()`, NOT `isDbAvailable()`, and that is
+ * deliberate and measured: `isDbAvailable()` runs an UNCACHED `SELECT 1` on every
+ * call, and this function is on the findings-list hot path, so routing the decision
+ * through it would add a database round-trip to every request to buy a distinction
+ * the environment already answers for free. No `DATABASE_URL` is explicit demo mode
+ * and "no policies" is the honest answer there. A CONFIGURED database that cannot
+ * be asked gets 503 DB_UNAVAILABLE, which is retryable, and the caller can tell it
+ * apart from an empty policy set.
+ */
+function refuseOrDemo(): never | null {
+  return hasConfiguredDatabase()
+    ? (() => {
+        throw new VmrError(
+          'DB_UNAVAILABLE',
+          'Policy store could not be read - retry the request',
+          'policiesScoped: the primary refused and restrictive policies must not read as absent',
+        );
+      })()
+    : null;
+}
 
 /** Tenant id of the platform 'default' tenant (cached; null if absent). */
 export async function defaultTenantId(): Promise<string | null> {
@@ -29,7 +71,11 @@ export async function defaultTenantId(): Promise<string | null> {
   try {
     const t: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } });
     id = t?.id || null;
-  } catch { id = null; }
+  } catch { refuseOrDemo(); id = null; }
+  // The cache is written ONLY after a successful read. A refusal above throws
+  // before this line, so a transient outage can no longer poison the cache with
+  // "there is no default tenant" for a minute - which the old `catch { id = null }`
+  // did, and which is a second way the same failure became a silent absence.
   cached = { id, at: Date.now() };
   return id;
 }
@@ -43,7 +89,7 @@ export async function policiesScoped(type: string, tenantId?: string | null, mod
   if (!eff.length) return [];
   try {
     return await prisma.policy.findMany({ where: { type, enabled: true, tenantId: { in: eff } }, orderBy: { updatedAt: 'desc' } });
-  } catch { return []; }
+  } catch { refuseOrDemo(); return []; }
 }
 
 /** The single most-recently-updated visible policy, or null. */
