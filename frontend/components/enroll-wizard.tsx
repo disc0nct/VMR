@@ -99,7 +99,6 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
       autoMinted.current = true;
       requestToken(true);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canGenerate]);
 
   useEffect(() => {

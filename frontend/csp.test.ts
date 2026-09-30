@@ -15,7 +15,6 @@ import { describe, expect, it } from "vitest";
 import { createRequire } from "node:module";
 
 const require_ = createRequire(import.meta.url);
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const nextConfig = require_("./next.config.js") as {
   headers(): Promise<{ source: string; headers: { key: string; value: string }[] }[]>;
   CSP_DIRECTIVES: string[];

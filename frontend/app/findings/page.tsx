@@ -628,7 +628,6 @@ export default function FindingsPage() {
     if (!urlApplied) return;
     setPage(1);
     setExpandedGroups(new Set());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     void ensurePage(1, true);
   }, [filterKey, urlApplied]);
 
@@ -641,7 +640,6 @@ export default function FindingsPage() {
     // of issuing a second, identical request for the same filter set.
     if (!urlApplied) return;
     if (!pagerPrimed.current) { pagerPrimed.current = true; return; }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     void ensurePage(page, false);
   }, [page, view, urlApplied]);
 
