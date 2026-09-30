@@ -240,25 +240,46 @@ describe('WK-008 — one open auto-remediation task per finding, CLAIMED', () =>
 
   it('a LATER evaluation RE-CLAIMS the finished run and converges on the winner, without re-announcing it', async () => {
     const f = await fixture();
-    // A barrier that releases the first arrival and HOLDS the second until the
-    // first evaluation's task is COMMITTED. The held caller's outer dedup read
-    // has already run and was empty, so when it finally reaches the claim the
-    // run is `succeeded` - the one interleaving the self-release property
-    // exists for, and the one the 2026-09-29 provenance fix deliberately still
-    // allows: a caller that FINDS the row may take it over, a caller that LOST
-    // the create may not. The task row and the `succeeded` marker commit in the
-    // same transaction, so seeing the task IS seeing the completed run.
+    // A barrier that holds the FIRST arrival until the SECOND is also parked at
+    // the seam, and then holds the second until the first evaluation's task is
+    // COMMITTED. The held caller's outer dedup read has already run and was empty,
+    // so when it finally reaches the claim the run is `succeeded` - the one
+    // interleaving the self-release property exists for, and the one the
+    // 2026-09-29 provenance fix deliberately still allows: a caller that FINDS the
+    // row may take it over, a caller that LOST the create may not. The task row and
+    // the `succeeded` marker commit in the same transaction, so seeing the task IS
+    // seeing the completed run.
+    //
+    // THE FIRST VERSION OF THIS BARRIER RELEASED THE FIRST CALLER IMMEDIATELY and
+    // relied on the second caller simply turning up next. That is a race against
+    // the scheduler, and it lost: in a full run on a loaded box the second
+    // `evaluate()` had not reached the seam by the time the first had already
+    // created and committed, so the positive control below reported 1 of 2 and the
+    // case failed for a reason that had nothing to do with the property under test.
+    // The interleaving has to be PRODUCED, which is what `twoPartyBarrier` above
+    // exists for; this is the same idiom with a second phase.
+    //
+    // It also carried a `held` promise that was resolved and NEVER AWAITED - a
+    // barrier that read like it held a caller and held nothing. The wait is real
+    // now, and the 8s bound is this file's own: a backstop that turns a caller
+    // which never arrives into a failed assertion instead of a hung suite, never
+    // the mechanism the interleaving depends on.
     let arrived = 0;
-    let releaseHeld!: () => void;
-    const held = new Promise<void>((res) => { releaseHeld = res; });
+    let secondAtSeam!: () => void;
+    const bothAtSeam = new Promise<void>((res) => { secondAtSeam = res; });
     setAutoRemediateBarrierForTests(async () => {
       arrived += 1;
-      if (arrived === 1) return;
+      if (arrived === 1) {
+        await Promise.race([bothAtSeam, new Promise((r) => setTimeout(r, 8000))]);
+        return;
+      }
+      // The first caller is now provably parked BEFORE its create, so waiting for
+      // that create to commit cannot race it.
+      secondAtSeam();
       for (let i = 0; i < 400; i += 1) {
         if (await prisma.remediationTask.count({ where: { deviceId: f.device.id } })) break;
         await new Promise((r) => setTimeout(r, 25));
       }
-      releaseHeld();
     });
     try {
       await Promise.all([evaluate(f), evaluate(f)]);

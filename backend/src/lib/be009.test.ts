@@ -53,7 +53,30 @@ function writeCrl(contents: string): void {
  * window exists to serve.
  */
 function breakCrl(contents = 'not json at all'): void {
+  const before = fs.statSync(crlFile()).mtimeMs;
   fs.writeFileSync(crlFile(), contents, 'utf8');
+  const after = fs.statSync(crlFile()).mtimeMs;
+  if (after === before) {
+    // THE REASON THIS HELPER IS NOT A ONE-LINER, and it was a real flake the lead
+    // found by running this file six times, not by reading it. The reader treats a
+    // cached list as fresh when the file's mtime is UNCHANGED and the 60s TTL has
+    // not expired (pki.ts, `crlCache.mtimeMs === mtimeMs`), so whether this
+    // helper actually broke anything depended on whether two writes straddled a
+    // filesystem last-write-time tick. NTFS refreshes that stamp on a timer, so
+    // the two writes share a value on a fast machine and split on a loaded one -
+    // which is why the stale-window POSITIVE CONTROL failed in 2 of 6 identical
+    // runs while the rest of the file was stable, and why it passed alone and
+    // failed in a full suite. The state under test was always correct; the TRIGGER
+    // for observing it was not deterministic.
+    //
+    // So the mtime is moved explicitly when the filesystem did not move it. The
+    // bounded window is deliberately untouched: `crlCache.at` is the cache's own
+    // timestamp, so this does NOT age the five-second failed-read window, and this
+    // test still exercises "inside the window". The next test is the one that ages
+    // it on purpose to prove the window is a bound.
+    const nudged = new Date(after + 1000);
+    fs.utimesSync(crlFile(), nudged, nudged);
+  }
 }
 
 /**
@@ -130,6 +153,27 @@ describe('BE-009a — the three states, and which of them are "not revoked"', ()
     // ...then break the file INSIDE the bounded window, with the cache left
     // alone. The last-known-good list keeps answering, and it says so.
     breakCrl();
+    // A POSITIVE CONTROL for the PREMISE, and it is here because the premise is
+    // the whole test. The reader keys its cache on this file's mtime and compares
+    // with `===`, so if the two writes above did not produce a stamp it can tell
+    // apart, "the list went bad" was never established and the reader took its
+    // cache-hit path - serving `crl`, not `crl-stale`. The assertions below would
+    // then be checking the healthy path under a failure-path label.
+    //
+    // It is deliberately NOT `expect(newMtime).not.toBe(oldMtime)`. That was the
+    // first attempt and it is a guard that cannot fail: `mtimeMs` is a float and
+    // no filesystem operation round-trips one exactly, so the comparison passes
+    // whatever happened. Measured rather than assumed - a probe wrote, stat-ed and
+    // wrote again, then read back `...528.7146` becoming `...528.715` after a
+    // utimes round trip. What IS checkable without depending on timestamp
+    // granularity is that a re-read cannot possibly succeed, because the bytes on
+    // disk are not a list.
+    expect(
+      () => JSON.parse(fs.readFileSync(crlFile(), 'utf8')),
+      'breakCrl must leave bytes no reader can parse, or this case asserts the ' +
+        'cache-hit path under a failure-path label',
+    ).toThrow();
+
     const stale = revocationStateFor(REVOKED_SERIAL);
     expect(stale.source).toBe('crl-stale');
     expect(stale.staleServed, 'serving stale data must be reported, not silent').toBe(true);
