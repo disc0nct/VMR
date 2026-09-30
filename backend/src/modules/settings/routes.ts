@@ -13,6 +13,7 @@ import { streamedFileDigest } from '../../lib/file-digest.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '../../lib/agent-mirror.js';
+import { breakerConfigSubstitutions } from '../remediation/breaker-instance.js';
 
 export const settingsRouter = Router();
 
@@ -126,9 +127,24 @@ settingsRouter.put('/', requireRole('SuperAdmin'), asyncHandler(async (req: any,
   res.json({ ok: true, key: stored?.key ?? key, value: stored?.value ?? value });
 }));
 
+// The circuit breaker is part of auto-remediation, so the dials an operator
+// configured and the ones actually in force belong on THIS surface rather than
+// in a log the operator has to know to read. `substitutions` is empty on a
+// correctly configured deployment and names every dial that was set to a value
+// the reader would not accept, with the default that replaced it — the ledger's
+// OP-032, whose SILENCE is closed here while the substitution itself remains.
+//
+// Deliberately NOT added to `auditDegradedState()`. That counter answers
+// "did audit events land somewhere other than the durable chain", and folding a
+// breaker misconfiguration into it would report `degraded: true` for an event
+// trail that is entirely intact — a false signal on the one surface whose whole
+// job is to be trustworthy about the ledger.
 settingsRouter.get('/auto-remediation', asyncHandler(async (_req: any, res) => {
   const enabled = await isAutoRemediationEnabled();
-  res.json({ auto_remediation_enabled: enabled });
+  res.json({
+    auto_remediation_enabled: enabled,
+    breaker_config_substitutions: breakerConfigSubstitutions(),
+  });
 }));
 
 // --- Trivy engine + DB lifecycle (Settings page) ---

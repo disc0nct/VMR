@@ -26,13 +26,20 @@ export const REMEDIATION_BREAKER_DOC_POINTER = 'backend/.env.example';
 //
 // WHAT IS STILL WRONG, AND IS NOT FIXED HERE, so the next reader does not
 // assume the knobs are safe: a value that is unparseable, zero or negative is
-// SILENTLY REPLACED BY THE DEFAULT, and the RATE arm does the same for anything
-// above 1. No log, no counter, no error. A breaker dial an operator sets badly is
-// discarded and the platform runs a breaker they did not configure, while their
-// configuration file says they set it. Making this refuse instead of fall back
-// means refusing platform boot over a typo in a SAFETY interlock — a
-// fail-closed-vs-fail-open product decision, not a documentation fix — so it is
-// raised in the ledger as OP-032 rather than taken here.
+// still REPLACED BY THE DEFAULT, and the RATE arm does the same for anything
+// above 1. What changed is that the replacement is no longer SILENT: every
+// substitution is named in a boot warning and reported by
+// `breakerConfigSubstitutions()`, and `GET /api/v1/settings/auto-remediation`
+// carries the list. The configured value is still not the value the breaker runs
+// with — it is now impossible for that to go unnoticed.
+//
+// The decision NOT to refuse at boot is deliberate and is the product call: a
+// typo in a safety interlock would otherwise stop the whole platform, and a
+// breaker that cannot start is a worse outage than a breaker on its default.
+// Failing OPEN on a dial is bounded (the default is a working configuration) and
+// is now loud. Refusing would be fail-closed and total. This row stays open in
+// the ledger because the substitution itself remains, and only the silence is
+// closed.
 /**
  * ONE enumeration of the breaker dials, in the module that reads them.
  *
@@ -56,6 +63,74 @@ export const REMEDIATION_BREAKER_DIALS = [
 ] as const;
 
 /**
+ * ONE read of the dials, producing the configuration AND the substitutions that
+ * produced it.
+ *
+ * Two outputs from one loop, deliberately. A second pass over
+ * `REMEDIATION_BREAKER_DIALS` to work out what was thrown away would be a
+ * restatement of the acceptability rule, and this repository has been bitten by a
+ * restated expression four times — the two copies drift, and the copy that
+ * reports is the one nobody reads.
+ */
+function readBreakerConfig(env: NodeJS.ProcessEnv): {
+  config: BreakerConfig;
+  substitutions: BreakerDialSubstitution[];
+} {
+  const byField: Record<string, number> = {
+    windowMs: DEFAULT_BREAKER_CONFIG.windowMs,
+    minSample: DEFAULT_BREAKER_CONFIG.minSample,
+    failureRateThreshold: DEFAULT_BREAKER_CONFIG.failureRateThreshold,
+    consecutiveFailuresPerDevice: DEFAULT_BREAKER_CONFIG.consecutiveFailuresPerDevice,
+    autoResetMs: DEFAULT_BREAKER_CONFIG.autoResetMs,
+  };
+  const substitutions: BreakerDialSubstitution[] = [];
+  for (const dial of REMEDIATION_BREAKER_DIALS) {
+    const v = env[dial.variable];
+    const x = v ? Number(v) : NaN;
+    // The bounded dial carries its own upper bound; the rest only require a
+    // positive number. Both arms DISCARD rather than refuse — see the note above
+    // this function and ledger row OP-032 — and both now RECORD that they did.
+    const acceptable = Number.isFinite(x) && x > 0 && (!('max' in dial) || x <= (dial as { max: number }).max);
+    if (acceptable) {
+      byField[dial.field] = x;
+      continue;
+    }
+    const used = DEFAULT_BREAKER_CONFIG[dial.field as keyof typeof DEFAULT_BREAKER_CONFIG];
+    byField[dial.field] = used;
+    // AN UNSET DIAL IS NOT A SUBSTITUTION. Absent means "use the default", which
+    // is what an absent dial means; reporting it would make every deployment
+    // announce five problems it does not have, and a warning that is always
+    // printed is a warning nobody reads.
+    if (v === undefined) continue;
+    substitutions.push({
+      variable: dial.variable,
+      field: dial.field,
+      configured: v,
+      used,
+      reason: !v ? 'is empty' : !Number.isFinite(x) ? 'is not a number' : x <= 0 ? 'is not positive' : 'is above the maximum for a fraction dial',
+    });
+  }
+  return { config: byField as unknown as BreakerConfig, substitutions };
+}
+
+/**
+ * One dial an operator SET to a value the reader would not accept, and the
+ * default that replaced it.
+ */
+export interface BreakerDialSubstitution {
+  /** The environment variable as the operator wrote it. */
+  variable: string;
+  /** The `BreakerConfig` key the value would have landed in. */
+  field: string;
+  /** Exactly what was configured, so the message can quote it back verbatim. */
+  configured: string;
+  /** The default that is actually in force. */
+  used: number;
+  /** Why the configured value was not usable. */
+  reason: string;
+}
+
+/**
  * Read the breaker configuration out of an environment.
  *
  * `env` is injectable and defaults to `process.env` for the same reason
@@ -67,33 +142,52 @@ export const REMEDIATION_BREAKER_DIALS = [
  * variables were set.
  */
 export function breakerConfigFromEnv(env: NodeJS.ProcessEnv = process.env): BreakerConfig {
-  const n = (k: string, d: number) => {
-    const v = env[k];
-    const x = v ? Number(v) : NaN;
-    return Number.isFinite(x) && x > 0 ? x : d;
-  };
-  const byField: Record<string, number> = {
-    windowMs: DEFAULT_BREAKER_CONFIG.windowMs,
-    minSample: DEFAULT_BREAKER_CONFIG.minSample,
-    failureRateThreshold: DEFAULT_BREAKER_CONFIG.failureRateThreshold,
-    consecutiveFailuresPerDevice: DEFAULT_BREAKER_CONFIG.consecutiveFailuresPerDevice,
-    autoResetMs: DEFAULT_BREAKER_CONFIG.autoResetMs,
-  };
-  for (const dial of REMEDIATION_BREAKER_DIALS) {
-    const v = env[dial.variable];
-    const x = v ? Number(v) : NaN;
-    // The bounded dial carries its own upper bound; the rest only require a
-    // positive number. Both arms DISCARD rather than refuse — see the note
-    // above this function and ledger row OP-032.
-    const acceptable = Number.isFinite(x) && x > 0 && (!('max' in dial) || x <= (dial as { max: number }).max);
-    byField[dial.field] = acceptable ? x : DEFAULT_BREAKER_CONFIG[dial.field as keyof typeof DEFAULT_BREAKER_CONFIG];
-  }
-  return byField as unknown as BreakerConfig;
+  return readBreakerConfig(env).config;
+}
+
+/**
+ * What `breakerConfigFromEnv` would DISCARD from this environment, from the same
+ * loop. `env` is injectable for the same reason and for the same guard: a test
+ * that cannot ask the question cannot assert the answer, and the singleton below
+ * only ever reports on `process.env`.
+ */
+export function breakerConfigSubstitutionsFor(
+  env: NodeJS.ProcessEnv = process.env,
+): BreakerDialSubstitution[] {
+  return readBreakerConfig(env).substitutions;
+}
+
+let bootSubstitutions: BreakerDialSubstitution[] = [];
+
+/**
+ * The substitutions that were in force when this process read its environment.
+ *
+ * Read-only, because it is a report about a decision already made: changing the
+ * running breaker's configuration is `REMEDIATION_BREAKER_*` plus a restart, and
+ * a setter here would be a second way to do the same thing with none of the
+ * guarantees.
+ */
+export function breakerConfigSubstitutions(): readonly BreakerDialSubstitution[] {
+  return bootSubstitutions;
 }
 
 const globalAny = globalThis as any;
+
+// Read the environment ONCE, and publish both halves of the answer. The warn
+// runs at import, which is boot: an operator reading a startup log sees exactly
+// which safety dial they configured is not the one in force.
+const bootRead = readBreakerConfig(process.env);
+bootSubstitutions = bootRead.substitutions;
+for (const s of bootSubstitutions) {
+  console.warn(
+    `[breaker] ${s.variable}="${s.configured}" ${s.reason}; running the DEFAULT ${s.used} for ${s.field}. ` +
+      'The configured value is DISCARDED, not refused, so the platform still starts - fix the value or the ' +
+      'breaker in force is not the one you configured.',
+  );
+}
+
 export const remediationBreaker: RemediationBreaker =
-  globalAny.__vmrRemediationBreaker ?? new RemediationBreaker(breakerConfigFromEnv());
+  globalAny.__vmrRemediationBreaker ?? new RemediationBreaker(bootRead.config);
 globalAny.__vmrRemediationBreaker = remediationBreaker;
 
 export function getRemediationBreaker(): RemediationBreaker {

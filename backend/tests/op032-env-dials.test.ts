@@ -53,7 +53,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { EPSS_DIALS, EPSS_LIMITS, epssConfigFromEnv, parseEpssConfig } from '../src/worker/epss-config.js';
-import { REMEDIATION_BREAKER_DIALS, REMEDIATION_BREAKER_DOC_POINTER, breakerConfigFromEnv } from '../src/modules/remediation/breaker-instance.js';
+import { REMEDIATION_BREAKER_DIALS, REMEDIATION_BREAKER_DOC_POINTER, breakerConfigFromEnv, breakerConfigSubstitutionsFor, breakerConfigSubstitutions } from '../src/modules/remediation/breaker-instance.js';
 import { DEFAULT_BREAKER_CONFIG } from '../src/modules/remediation/breaker.js';
 
 const BACKEND_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -339,11 +339,14 @@ describe('OP-032 — the breaker dials are documented, and the silent fallback i
       'POSITIVE CONTROL: with nothing set the reader must yield the shipped default',
     ).toBe(DEFAULT_BREAKER_CONFIG.failureRateThreshold);
 
-    // The silent substitution, asserted as a FACT so the next reader cannot
-    // believe the documentation made it safe. This is the remainder of OP-032 and
-    // it is deliberately NOT treated as a passing test of correct behaviour: no
-    // log, no counter, no error — the value an operator set is simply not the
-    // value the breaker runs with.
+    // The substitution itself, asserted as a FACT so the next reader cannot
+    // believe reporting it made it safe. The value an operator set is still not
+    // the value the breaker runs with — that is the remainder of OP-032 and it
+    // stays open. What is closed is the SILENCE: see the describe block below,
+    // which asserts that every one of these is now named, with the value that
+    // replaced it. If this loop ever starts throwing, the substitution half of
+    // OP-032 is closed properly and this assertion and the ledger row both need
+    // updating.
     for (const [variable, field] of [
       ['REMEDIATION_BREAKER_RATE', 'failureRateThreshold'],
       ['REMEDIATION_BREAKER_WINDOW_MS', 'windowMs'],
@@ -372,6 +375,99 @@ describe('OP-032 — the breaker dials are documented, and the silent fallback i
     expect(
       rate.includes('REMEDIATION_BREAKER_RATE'),
       'the rate line must exist to carry that warning',
+    ).toBe(true);
+  });
+});
+
+/**
+ * OP-032, the half that IS closed: the substitution still happens, and it is no
+ * longer invisible.
+ *
+ * The row stays open because the configured value is still not the value the
+ * breaker runs with. What changed is that a reader cannot now believe otherwise
+ * by omission: every discarded dial is named, with the literal text the operator
+ * wrote, the reason it was unusable, and the default that replaced it.
+ */
+describe('OP-032 — a DISCARDED dial is reported, not silent', () => {
+  it('a POSITIVE CONTROL, then every unusable shape is named with what replaced it', () => {
+    // Establish the reporter is live in this same body first. Without this, a
+    // reporter that returned an empty array for every input would pass every
+    // assertion below, which is the "no poller ran" shape.
+    const clean = breakerConfigSubstitutionsFor({
+      REMEDIATION_BREAKER_RATE: '0.4',
+      REMEDIATION_BREAKER_WINDOW_MS: '60000',
+    } as NodeJS.ProcessEnv);
+    expect(
+      clean.length,
+      'POSITIVE CONTROL: two LEGAL dials must report no substitution, or every "it reported" assertion below is vacuous',
+    ).toBe(0);
+
+    // Each shape that the reader refuses, and the word it refuses it for. The
+    // cases are named so a failure says WHICH arm regressed.
+    const cases: { label: string; env: NodeJS.ProcessEnv; variable: string; field: string; reason: RegExp }[] = [
+      { label: 'unparseable', env: { REMEDIATION_BREAKER_WINDOW_MS: 'not-a-number' }, variable: 'REMEDIATION_BREAKER_WINDOW_MS', field: 'windowMs', reason: /not a number/i },
+      { label: 'zero', env: { REMEDIATION_BREAKER_MIN_SAMPLE: '0' }, variable: 'REMEDIATION_BREAKER_MIN_SAMPLE', field: 'minSample', reason: /not positive/i },
+      { label: 'negative', env: { REMEDIATION_BREAKER_CONSECUTIVE: '-1' }, variable: 'REMEDIATION_BREAKER_CONSECUTIVE', field: 'consecutiveFailuresPerDevice', reason: /not positive/i },
+      { label: 'empty string', env: { REMEDIATION_BREAKER_AUTO_RESET_MS: '' }, variable: 'REMEDIATION_BREAKER_AUTO_RESET_MS', field: 'autoResetMs', reason: /empty/i },
+      { label: 'above the fraction bound', env: { REMEDIATION_BREAKER_RATE: '30' }, variable: 'REMEDIATION_BREAKER_RATE', field: 'failureRateThreshold', reason: /above the maximum/i },
+    ];
+    for (const c of cases) {
+      const reported = breakerConfigSubstitutionsFor(c.env);
+      expect(reported.length, `${c.label}: exactly the one dial set here must be reported, got ${JSON.stringify(reported)}`).toBe(1);
+      const s = reported[0]!;
+      expect(s.variable, `${c.label}: the report must name the variable the operator set`).toBe(c.variable);
+      expect(s.field, `${c.label}: the report must name the config field that was overridden`).toBe(c.field);
+      expect(s.configured, `${c.label}: the report must quote what the operator wrote, not a normalised form of it`).toBe(String(c.env[c.variable]));
+      expect(s.used, `${c.label}: the report must state the default now in force`).toBe(
+        DEFAULT_BREAKER_CONFIG[c.field as keyof typeof DEFAULT_BREAKER_CONFIG],
+      );
+      expect(c.reason.test(s.reason), `${c.label}: reason was ${JSON.stringify(s.reason)}, which does not explain the refusal`).toBe(true);
+    }
+  });
+
+  it('an UNSET dial is not a substitution, or every deployment would announce five problems', () => {
+    // The distinction that makes the report worth reading: absent means "use the
+    // default", which is what absent means. Only a dial that was SET to something
+    // unusable is a substitution.
+    expect(
+      breakerConfigSubstitutionsFor({} as NodeJS.ProcessEnv).length,
+      'an empty environment is a correctly configured deployment and must report nothing',
+    ).toBe(0);
+    expect(
+      breakerConfigSubstitutionsFor({ REMEDIATION_BREAKER_RATE: '0.9' } as NodeJS.ProcessEnv).length,
+      'one legal dial out of five unset must still report nothing',
+    ).toBe(0);
+  });
+
+  it('a set-and-legal dial is reported as honoured, never as substituted', () => {
+    // The negative arm of the control above, stated separately so a change that
+    // reported EVERY dial would fail here even if it kept the count right for the
+    // empty environment.
+    const reported = breakerConfigSubstitutionsFor({ REMEDIATION_BREAKER_RATE: '0.9' } as NodeJS.ProcessEnv);
+    expect(reported.map((s) => s.variable)).not.toContain('REMEDIATION_BREAKER_RATE');
+  });
+
+  it('the boot observable exists, is a list, and agrees with the reader about process.env', () => {
+    // The singleton's report is a pure function of the SAME environment the
+    // config was read from, so the two must not disagree. If they did, the
+    // operator would be told about a different environment than the one the
+    // breaker was built from.
+    const published = breakerConfigSubstitutions();
+    expect(Array.isArray(published), 'the boot report must be a list, so a caller can tell "none" from "not wired"').toBe(true);
+    expect(
+      published.length,
+      'the boot report must be the same length as the reader reports for process.env — ' +
+        `published ${published.length}, reader ${breakerConfigSubstitutionsFor(process.env).length}`,
+    ).toBe(breakerConfigSubstitutionsFor(process.env).length);
+  });
+
+  it('the doc pointer now says the value is REPORTED, or the example describes a reader that does not exist', () => {
+    // The example is what an operator reads before setting the value, so it has
+    // to describe the reporting too — not only the discarding.
+    const comment = documentedComment('REMEDIATION_BREAKER_RATE');
+    expect(
+      /report|warn|log/i.test(comment),
+      `the breaker block must tell the operator a bad value is REPORTED as well as discarded; it says: ${comment}`,
     ).toBe(true);
   });
 });
