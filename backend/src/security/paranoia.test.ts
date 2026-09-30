@@ -68,26 +68,6 @@ describe('paranoia — security hardening', () => {
   // it: alive at exactly `iat`, dead at exactly `exp`. The old form could only
   // ever observe "some throw at now+10", which is also what a thousand
   // unrelated failures look like.
-  // The verdict here is a function of the TOKEN, not of the machine.
-  //
-  // It used to sign with `expiresIn: '1s'` and `jwt.verify` it on the next
-  // statement, so the whole budget was one second of wall clock:
-  //
-  //   jsonwebtoken@9.0.3 sign.js   -> iat = floor(Date.now()/1000); exp = iat + 1
-  //   jsonwebtoken@9.0.3 verify.js -> clockTimestamp = options.clockTimestamp
-  //                                            || floor(Date.now()/1000)
-  //                                 -> clockTimestamp >= exp  =>  TokenExpiredError
-  //
-  // so the test failed IFF the wall-clock second advanced between the two
-  // statements, and a green run and a red run were both consistent with a
-  // correct tree. MEASURED, not argued: the original body failed 0 in 20,000
-  // executions on an idle box and 1 in 4,000 under a 24 MB heap churn, while the
-  // pinned body failed 0 in 25,500 interleaved with it in the SAME process.
-  //
-  // The fix is not a wider expiry -- that only moves the coin flip, and a 5s
-  // token is still a coin flip on a loaded box. `clockTimestamp` is the option
-  // the library itself provides for exactly this, and driving it from the token's
-  // OWN claims makes the test assert the boundary rather than wait for it.
   //
   // The CLOCK MOVE is what makes this a proof rather than a comment. Scoped to
   // `Date` only, so no timer in this file is faked, and restored in a `finally`.
