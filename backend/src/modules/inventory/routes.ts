@@ -1343,12 +1343,12 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
             const key = keyOf((s as any).name, (s as any).vendor);
             if (!key) continue;
             presentScopes.add(scope);
-            presentKeys.add(`${scope} ${key}`);
+            presentKeys.add(JSON.stringify([scope, key]));
           }
           if (presentScopes.size > 0) {
             const stored: any[] = await prisma.software.findMany({ where: { deviceId: updated.id }, select: { id: true, name: true, vendor: true } });
             const staleIds = stored
-              .filter((row: any) => presentScopes.has(scopeOf(row.vendor)) && !presentKeys.has(`${scopeOf(row.vendor)} ${keyOf(row.name, row.vendor)}`))
+              .filter((row: any) => presentScopes.has(scopeOf(row.vendor)) && !presentKeys.has(JSON.stringify([scopeOf(row.vendor), keyOf(row.name, row.vendor)])))
               .map((row: any) => row.id);
             if (staleIds.length > 0) {
               await prisma.software.deleteMany({ where: { id: { in: staleIds } } });
