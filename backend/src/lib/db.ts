@@ -11,17 +11,61 @@ export function hasConfiguredDatabase(): boolean {
   return !!process.env.DATABASE_URL;
 }
 
+/**
+ * THE READ boundary, and the twin of `withDbWrite` below. Same contract, same
+ * two answers, and the same reason it is written this way.
+ *
+ * WHAT IT WAS. `dbOk -> try fn / catch -> fallback`, where `dbOk` came from
+ * `isDbAvailable()` - which answers false for BOTH "no DATABASE_URL" and
+ * "`SELECT 1` failed" (lib/prisma.ts:45). So a total outage on a CONFIGURED
+ * deployment took the memory arm with no error, no log and no counter, and 32
+ * production call sites answered a plausible body for a database that was never
+ * asked: all-zero fleet counts, a fabricated CLEAN EOL rollup
+ * (`fleetPctEol: 0`), an in-memory audit chain reported as "this tenant has no
+ * history", and `null` read as a 404 for a row that exists.
+ *
+ * WHY IT IS WORSE THAN THE 500s BE-060 REMOVED. A 500 says something broke. A
+ * fabricated zero says the fleet is empty, the audit trail is clean, and the
+ * EOL posture is healthy - on a store that could not be asked. The console
+ * renders those as facts.
+ *
+ * THE CONTRACT, and the part that must not rot:
+ *  - no DATABASE_URL (explicit demo mode): the fallback IS the demo arm and runs.
+ *    Every one of the 32 fallbacks is an in-memory or derived-from-memory
+ *    store; a census of all 32 (TypeScript AST, not grep) found ZERO whose
+ *    primary arm throws deliberately, so nothing is reclassified by this.
+ *  - a configured primary that cannot be reached (`SELECT 1` fails): 503
+ *    DB_UNAVAILABLE. The fallback is NEVER consulted.
+ *  - a configured primary whose QUERY throws: 503 DB_UNAVAILABLE. Same answer,
+ *    and the throw is still logged here on the `[db]` tag so an outage at this
+ *    boundary is countable rather than silent.
+ *  - a `VmrError` the arm throws DELIBERATELY passes through with its own
+ *    status and code, exactly as `withDurableWrite` does. A tenant guard or a
+ *    conflict reading as an outage is its own lie. (Measured: none of the 32
+ *    primary arms throws today; this is the door left open for the next one.)
+ *
+ * WHAT THIS DOES NOT CHANGE, in either direction. A tenant that genuinely has
+ * no devices still answers an empty list with 200, and a row that genuinely
+ * does not exist still answers 404 - both are the `fn` arm RESOLVING, and
+ * resolution is untouched. Only "the database could not be asked" changes
+ * shape. `isDbAvailable()` is still called, deliberately: it is what keeps the
+ * module-level `dbAvailable` flag current for `requireDb()`, and dropping it
+ * would leave that flag stuck at its boot value forever after a failed
+ * `$connect`.
+ */
 export async function withDb<T>(fn: () => Promise<T>, fallback: () => T | Promise<T>): Promise<T> {
-  const dbOk = await isDbAvailable();
-  if (dbOk) {
-    try {
-      return await fn();
-    } catch (e) {
-      console.warn('[db] query failed, using fallback', String(e).slice(0,120));
-      return await fallback();
-    }
+  if (!hasConfiguredDatabase()) return await fallback();
+  if (!(await isDbAvailable())) {
+    console.warn('[db] read refused: primary unreachable (isDbAvailable SELECT 1 failed), fallback NOT consulted');
+    throw new VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request', 'primary unreachable');
   }
-  return await fallback();
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof VmrError) throw e;
+    console.warn('[db] read failed, fallback NOT consulted', String(e).slice(0, 200));
+    throw new VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request', String(e).slice(0, 200));
+  }
 }
 
 // Write-path twin of withDb (failover-404 fix, 2026-09-23: a DELETE whose
