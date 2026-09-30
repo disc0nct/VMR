@@ -49,7 +49,37 @@ const auth = () => testBearer('Operator');
 
 let deviceId = '';
 
-const REPORT = {
+/**
+ * The report's `auditedAt`, derived from the clock and NEVER a literal.
+ *
+ * This was `'2026-09-28T10:00:00.000Z'`, and that made the whole file a TIME BOMB
+ * rather than a test. The route refuses a posture report older than 48 h
+ * (`STALE_REPORT`, 409) because an old report would overwrite a newer one with a
+ * worse truth. So the fixture aged out of the very window it was posting into, and
+ * from 2026-09-30T10:00Z onward every case here failed for a reason that has
+ * nothing to do with the transaction rollback it exists to prove. Measured: at the
+ * time of the fix the literal was 49 h old - one hour past the rule.
+ *
+ * Five cases, not the four a lane reported, and the fifth is the one worth reading:
+ * one case asserted `status` against the set `[500, 503]` and the route was
+ * correctly answering `409 STALE_REPORT`. A stale refusal read as a transaction
+ * failure.
+ *
+ * A hard-coded timestamp in a fixture that a time window applies to is not a
+ * fixture, it is a scheduled failure with no alarm on it.
+ */
+const freshAudit = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
+
+/**
+ * A factory, not an object literal with a getter.
+ *
+ * A getter was my first attempt and it is a trap here: `runId` is built from
+ * `REPORT.auditedAt` in one test and `post(report())` serialises the object in
+ * another, so a getter would hand the two DIFFERENT timestamps and the run row
+ * would never be found by the id the test computed from it. One stamp per call
+ * site, produced by one function.
+ */
+const report = (offsetMs = 0) => ({
   tool: 'lynis',
   toolVersion: '1.2.3',
   score: 70,
@@ -57,12 +87,12 @@ const REPORT = {
   failed: 2,
   warned: 0,
   osName: 'Debian',
-  auditedAt: '2026-09-28T10:00:00.000Z',
+  auditedAt: freshAudit(offsetMs),
   findings: [
     { checkId: 'be021-a', title: 'A failed', severity: 'high', status: 'fail', cisId: 'CIS-1', detail: 'a', suggestion: 'fix a' },
     { checkId: 'be021-b', title: 'B failed', severity: 'medium', status: 'fail', cisId: 'CIS-2', detail: 'b', suggestion: 'fix b' },
   ],
-};
+});
 
 async function post(body: any) {
   return request(app).post(`/api/v1/devices/${deviceId}/posture`).set('Authorization', auth()).send(body);
@@ -128,7 +158,7 @@ afterEach(async () => {
 
 describe('BE-021: a posture report commits as one unit or not at all', () => {
   it('POSITIVE CONTROL: an unbroken report lands the audit, its findings, the snapshot, the audit event and a run row', async () => {
-    const r = await post(REPORT);
+    const r = await post(report());
     expect(r.status, `healthy report refused: ${JSON.stringify(r.body).slice(0, 300)}`).toBe(200);
     expect(r.body.ok).toBe(true);
     expect(r.body.stored).toBe(2);
@@ -157,9 +187,22 @@ describe('BE-021: a posture report commits as one unit or not at all', () => {
     // and the findings write is the one that fails.
     const restore = failOneStatementInside('postureFinding', 'createMany', () => new Error('be021-sentinel: findings write refused'));
     try {
-      const r = await post(REPORT);
+      const r = await post(report());
       // The write did not happen, so this is not a 200 claiming a stored report.
-      expect([500, 503], `a failed report must not answer 200: ${JSON.stringify(r.body).slice(0, 300)}`).toContain(r.status);
+      // EXACT, and measured rather than assumed. This was
+      // `expect([500, 503]).toContain(r.status)` - a set containing 500, and 500
+      // is exactly what a MISSING EXPORT answers, so the assertion could not
+      // distinguish "the ingest write failed and was reported" from "this route
+      // is not wired up at all". It also swallowed a genuinely different answer:
+      // while the fixture was stale the route correctly returned 409
+      // STALE_REPORT and this assertion reported it as a transaction failure.
+      // Probed by forcing the subject to 0 and reading the real value: 503, with
+      // body "The posture report could not be stored: the database ...".
+      //
+      // The load-bearing assertion in this case is the `count === 0` below. This
+      // one only has to be RIGHT rather than permissive, which is why 500 does not
+      // belong in it.
+      expect(r.status, `a failed report must not answer 200: ${JSON.stringify(r.body).slice(0, 300)}`).toBe(503);
       // THE POINT: no audit row survives, because a truncated finding set is
       // what `verifyPostureRemediations` reads as "every failing check is now
       // passing".
@@ -174,10 +217,11 @@ describe('BE-021: a posture report commits as one unit or not at all', () => {
   }, 60000);
 
   it('the run row records the FAILED attempt, so "the report did not land" is a durable fact', async () => {
-    const runId = `posture_ingest:${deviceId}:${REPORT.auditedAt}`;
+    const body = report();
+    const runId = `posture_ingest:${deviceId}:${body.auditedAt}`;
     const restore = failOneStatementInside('postureFinding', 'createMany', () => new Error('be021-sentinel: boom'));
     try {
-      const r = await post(REPORT);
+      const r = await post(body);
       expect(r.status).not.toBe(200);
       const runs = await prisma.operationRun.findMany({ where: { id: runId, kind: 'posture_ingest' } });
       expect(runs.length, 'a failed report left no run record to look up').toBe(1);
@@ -190,8 +234,21 @@ describe('BE-021: a posture report commits as one unit or not at all', () => {
     // The other direction through the same unit: the LAST write fails.
     const restore = failOneStatementInside('device', 'update', () => new Error('be021-sentinel: device snapshot refused'));
     try {
-      const r = await post(REPORT);
-      expect([500, 503], `a failed report must not answer 200: ${JSON.stringify(r.body).slice(0, 300)}`).toContain(r.status);
+      const r = await post(report());
+      // EXACT, and measured rather than assumed. This was
+      // `expect([500, 503]).toContain(r.status)` - a set containing 500, and 500
+      // is exactly what a MISSING EXPORT answers, so the assertion could not
+      // distinguish "the ingest write failed and was reported" from "this route
+      // is not wired up at all". It also swallowed a genuinely different answer:
+      // while the fixture was stale the route correctly returned 409
+      // STALE_REPORT and this assertion reported it as a transaction failure.
+      // Probed by forcing the subject to 0 and reading the real value: 503, with
+      // body "The posture report could not be stored: the database ...".
+      //
+      // The load-bearing assertion in this case is the `count === 0` below. This
+      // one only has to be RIGHT rather than permissive, which is why 500 does not
+      // belong in it.
+      expect(r.status, `a failed report must not answer 200: ${JSON.stringify(r.body).slice(0, 300)}`).toBe(503);
       expect(await prisma.postureAudit.count({ where: { deviceId } })).toBe(0);
       expect(await prisma.postureFinding.count({ where: { deviceId } })).toBe(0);
     } finally { restore(); }
@@ -205,7 +262,7 @@ describe('BE-021: a posture report commits as one unit or not at all', () => {
     // remediations are therefore untouched.
     const restore = failOneStatementInside('postureFinding', 'createMany', () => new Error('be021-sentinel: findings write refused'));
     try {
-      const r = await post(REPORT);
+      const r = await post(report());
       expect(r.status).not.toBe(200);
       expect(await prisma.postureAudit.count({ where: { deviceId } })).toBe(0);
       // The latest-audit read is the surface the console and the sweeper use, and
@@ -218,10 +275,12 @@ describe('BE-021: a posture report commits as one unit or not at all', () => {
   it('POSITIVE CONTROL on recovery: the same device accepts a good report straight after a failed one', async () => {
     const restore = failOneStatementInside('postureFinding', 'createMany', () => new Error('be021-sentinel: transient'));
     try {
-      const bad = await post(REPORT);
+      const bad = await post(report());
       expect(bad.status).not.toBe(200);
     } finally { restore(); }
-    const good = await post({ ...REPORT, auditedAt: '2026-09-28T11:00:00.000Z' });
+    // Strictly NEWER than the failed attempt, which is what makes this a recovery
+    // case rather than a replay: the latest-audit read has to prefer it.
+    const good = await post(report(1000));
     expect(good.status, `recovery refused: ${JSON.stringify(good.body).slice(0, 300)}`).toBe(200);
     expect(await prisma.postureAudit.count({ where: { deviceId } })).toBe(1);
     expect(await prisma.postureFinding.count({ where: { deviceId } })).toBe(2);
