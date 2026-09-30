@@ -623,9 +623,13 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   // Tenant guard (round-8 finding 1): triage/dismiss writes are tenant-scoped
   // like every other finding write — a non-SuperAdmin caller moves ONLY rows
   // in their own tenant (404, never 403: no cross-tenant existence
-  // disclosure). Checked BEFORE withDb: withDb swallows arm throws into the
-  // memory fallback, so an in-arm throw would not reliably 404. Errors fail
-  // closed (unknown owner or unresolvable caller tenant → 404).
+  // disclosure). Checked BEFORE withDb. It used to say "withDb swallows arm
+  // throws into the memory fallback, so an in-arm throw would not reliably 404"
+  // — that is no longer true and the guard is now the better of the two: a
+  // store that cannot be read raises DB_UNAVAILABLE (both triage doors
+  // re-throw it, so the request answers a retryable 503), while an UNREADABLE
+  // owner still fails closed at 404 exactly as before. Errors fail closed
+  // (unknown owner or unresolvable caller tenant → 404).
   if (role !== 'SuperAdmin') {
     const owner: string | null = await withDb(async () => {
       const f: any = await prisma.finding.findUnique({ where: { id }, select: { tenantId: true } });

@@ -906,6 +906,12 @@ integrationRouter.post('/n8n/test', asyncHandler(async (req, res) => {
     } catch { delivered = false; }
     res.json({ delivered, status, url, findingId: usedFindingId, synthetic: !usedFindingId, dispatch: result, signatureHeader: 'X-VMR-Signature (sha256=HMAC-SHA256(secret, rawBody))', hint: delivered ? 'n8n received the event' : 'Check the n8n Webhook node is active (Test URL vs Production URL) and reachable' });
   } catch (e: any) {
+    // A DB_UNAVAILABLE is OUR boundary reporting that the finding read could not
+    // be performed (lib/db.ts `withDb`), and it must not be re-labelled a
+    // dispatch failure: 500 INTERNAL tells the operator the code has a bug on a
+    // condition a retry converges. Same rule, same code, already used by the
+    // bulk triage door (modules/vuln/routes.ts:763).
+    if (e?.code === 'DB_UNAVAILABLE') throw e;
     // Adapter/network throw must not become an unhandled rejection (process crash)
     return res.status(500).json({ error: 'The n8n test dispatch could not be completed.', code: 'INTERNAL', ...internalTrace('integration/n8n/test', e) });
   }
