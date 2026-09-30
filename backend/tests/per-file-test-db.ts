@@ -76,17 +76,72 @@
  *   - It does not clone on a non-`file:` URL. A postgres-backed run has no file to
  *     copy, and answering "no isolation" there is honest; answering anything else
  *     would be a claim nothing backs.
+ *
+ * THE PARENT IS SEALED BEFORE IT IS COPIED, because a clone of a WRITABLE parent is
+ * not isolation
+ * --------------------------------------------------------------------------
+ * A clone is a byte copy of the run database, so the run database is the PARENT of
+ * every clone, and this module used to leave that parent writable for the whole run.
+ * A row written into the parent is therefore inherited by every clone created after
+ * that write: silently, with no error, no warning and no tripwire, because each
+ * sibling genuinely published its own clone of a genuinely-written parent. That is
+ * the shared-database defect `WK-038` and `WK-041` record, arriving through a
+ * different door, and it is why those two rows are NOT closed by this module alone.
+ *
+ * So `provisionPerFileDatabase` SEALS the parent (chmod 0444) before it copies it and
+ * VERIFIES the seal took, and then unseals the CLONE, because MEASURED on this box
+ * `fs.copyFileSync` carries the read-only attribute across and every clone would
+ * otherwise be born unwritable.
+ *
+ * The seal is applied HERE, in the one module that makes the copy, rather than in the
+ * provisioning code, for a reason worth stating: this file is a `setupFiles` entry,
+ * so the repo-root config - which loads none, and has no clones to protect - never
+ * seals anything. There is no configuration flag to forget and no divergence between
+ * two configs to keep in agreement, which is the class of problem this repository has
+ * been bitten by repeatedly.
+ *
+ * A suite that genuinely has to write the run database says so with
+ * `withWritableRunDatabase(dbPath, fn, { reason })` in `provision-isolated-db.mjs`,
+ * which is REFUSED outside a test run, demands a stated reason, and RE-SEALS in a
+ * `finally`. An override nobody can see is an override nobody notices paying for it.
  */
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, expect } from 'vitest';
-import { BACKEND_DIR, LIVE_DEV_DB, resolveTestDatabase, testDatabaseUrl } from './provision-isolated-db.mjs';
+import {
+  DB_SIDECARS as SIDECARS,
+  LIVE_DEV_DB,
+  isPerFileCloneName,
+  perFileDatabaseName,
+  releaseTestDatabase,
+  releaseTestDatabase as releasePerFileDatabase,
+  resolveTestDatabase,
+  runDatabaseSealState,
+  sealRunDatabase,
+  testDatabaseUrl,
+  unlinkWithBoundedRetry,
+  UNLINK_ATTEMPTS,
+  UNLINK_BUDGET_MS,
+} from './provision-isolated-db.mjs';
+
+/**
+ * The shape helpers, the bounded unlink and the release live in the provisioner,
+ * because three places have to agree about them: this module NAMES a clone, its own
+ * test asserts the name, and the run teardown has to RECOGNISE the names this run left
+ * behind. A restated pattern in the sweeper is a pattern that one day stops matching
+ * the files it exists to remove - and a sweep that matches nothing reports a clean zero.
+ * Re-exported here so this file's import surface is unchanged for its test.
+ */
+export {
+  isPerFileCloneName,
+  perFileDatabaseName,
+  releaseTestDatabase as releasePerFileDatabase,
+  unlinkWithBoundedRetry,
+  UNLINK_ATTEMPTS,
+  UNLINK_BUDGET_MS,
+};
 
 export const PER_FILE_ENV = 'VMR_TEST_PER_FILE_DB';
-
-/** SQLite sidecars that belong to a per-file database and must not survive it. */
-const SIDECARS = ['-wal', '-shm', '-journal'] as const;
 
 function disabled(): boolean {
   const v = String(process.env[PER_FILE_ENV] ?? '').toLowerCase();
@@ -115,31 +170,6 @@ export function fileUrlToPath(url: string | undefined): string | null {
  */
 export function runDatabaseName(source: string | null = fileUrlToPath(process.env.DATABASE_URL)): string | null {
   return source ? path.basename(source) : null;
-}
-
-/**
- * The per-file database's bare filename, derived from the RUN database's name and
- * the test file's own path.
- *
- * Derived, not invented: the run's name keeps its lane so two lanes can never
- * collide, and the hash is of the file's path RELATIVE TO THE BACKEND ROOT so the
- * same file always gets the same name — a name you can read back in a directory
- * listing is worth more than a short one. The result is a bare filename matching
- * `^test(-.+)?\.db$`, which is the shape `tests/stale-test-db.ts` recognises, and
- * that is not cosmetic: a per-file database this module creates must be one the
- * age-based reaper can still take away, and the reaper's whole safety argument is
- * that it decides by shape and age rather than by recognising a precious name.
- */
-export function perFileDatabaseName(runDatabaseName: string, testFile: string | null, backendDir: string = BACKEND_DIR): string {
-  const stem = String(runDatabaseName).replace(/\.db$/i, '').replace(/^test-?/i, '');
-  const label = stem || 'run';
-  // A null file still DERIVES a name here, because this function is pure and is
-  // called by tests. What must never happen is for the module body to PUBLISH one:
-  // `requireNamedTestFile` refuses that before it gets this far. The pid form is
-  // kept so a test can show the two names that would otherwise agree.
-  const rel = testFile ? path.relative(backendDir, testFile).split(path.sep).join('/') : `pid-${process.pid}`;
-  const h = crypto.createHash('sha256').update(rel).digest('hex').slice(0, 12);
-  return `test-${label}-${h}.db`;
 }
 
 /**
@@ -238,8 +268,26 @@ export function provisionPerFileDatabase({
   }
 
   fs.mkdirSync(root, { recursive: true });
-  for (const s of SIDECARS) fs.rmSync(target.dbPath + s, { force: true, maxRetries: 3, retryDelay: 50 });
+  for (const s of SIDECARS) fs.rmSync(target.dbPath + s, { force: true });
+
+  // SEAL THE PARENT, and prove the seal took, BEFORE the copy. This is the line that
+  // makes the clone an isolation boundary rather than a copy of a shared, writable
+  // file. `sealRunDatabase` throws rather than returning on a seal that did not take,
+  // because a seal that silently failed would report per-file isolation over a parent
+  // that is still writable - which is the exact claim this closes.
+  //
+  // It is idempotent on purpose: the FIRST file of a run seals, and every file after
+  // it finds the parent already sealed, so a 342-file run pays one chmod rather than
+  // 342 and there is no ordering question about which file owns the seal.
+  sealRunDatabase(source);
+
   fs.copyFileSync(source, target.dbPath);
+
+  // ... and UNSEAL the clone, because MEASURED on this box `fs.copyFileSync` carries
+  // the read-only attribute across: a clone of a sealed parent is born 0444 and every
+  // write in every suite fails with SQLITE_READONLY. Copying a read-only file is fine;
+  // the clone is a working database, not a read-only exhibit.
+  fs.chmodSync(target.dbPath, 0o666);
 
   // The copy is the whole mechanism, so its one cheap falsifiable check is that the
   // bytes arrived. A truncated clone that every suite then reads is a green run
@@ -256,99 +304,43 @@ export function provisionPerFileDatabase({
 }
 
 /**
- * One unlink, with the retry budget ACTUALLY SPENT.
+ * The PARENT this clone came from must still be sealed, and this is the check that
+ * runs PER FILE.
  *
- * `fs.rmSync(path, { maxRetries, retryDelay })` looks like a bounded retry and is
- * not one for a plain file. MEASURED on Node v24.20.0, with a positive control in
- * the same run (a `FileShare.None` handle on the target, so the unlink really does
- * fail, established by the probe observing its own EBUSY before measuring):
+ * The seal is established by the first file's setup and never lifted on the happy
+ * path, so a file that finds a writable parent is evidence that something unsealed it
+ * mid-run - a suite that reached for the parent and left it that way, or a
+ * `withWritableRunDatabase` whose `finally` did not run. Both are the same defect: a
+ * row written into the parent after this point would be inherited by this file's own
+ * clone and by every clone made after it.
  *
- *   rmSync(file, { force, maxRetries: 5, retryDelay: 100 }) -> 0.21ms, EPERM
- *   rmSync(file, { force, maxRetries: 3, retryDelay: 500 }) -> 0.12ms, EPERM
- *   rmSync(file, { force, recursive: false, maxRetries: 3, retryDelay: 500 }) -> 0.11ms, EPERM
+ * It lives in a `beforeAll` for the reason the reused-worker tripwire does: an ES
+ * module body runs ONCE PER PROCESS, so a per-file assertion made there would be
+ * evaluated for one file out of 342 and be a guard that cannot fail. `beforeAll` in a
+ * setup file DOES re-run per file.
  *
- * A linear backoff over 3 retries at 500 ms cannot cost 0.12 ms, so `maxRetries`
- * is being accepted, stored, and ignored: Node only implements the retry list on
- * its recursive rimraf path, and a single-file removal never reaches it. Every
- * unlink this module performed was ONE attempt wearing a budget's name — which is
- * also why the old comment could say "the retry budget was spent against a lock
- * that was never going to break" and be wrong about its own mechanism.
- *
- * So the retry is here, written out, and bounded TWICE: a per-file attempt cap and
- * a total deadline, because a cleanup that can slow a 342-file suite is a
- * different defect. The sleep is synchronous (`Atomics.wait`) because this runs
- * from a `process.on('exit')` handler, where a promise would never settle.
+ * @param {string} runName the RUN database's name, NOT the published clone's
+ * @param {string} source the run database's absolute path
  */
-export const UNLINK_ATTEMPTS = 6;
-export const UNLINK_BUDGET_MS = 750;
-
-const RETRYABLE_UNLINK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']);
-
-/** Errors that mean "someone still has it", as opposed to "it is not there". */
-function isRetryableUnlinkError(e: unknown): boolean {
-  const code = (e as { code?: string } | null)?.code;
-  return typeof code === 'string' && RETRYABLE_UNLINK_CODES.has(code);
-}
-
-/** A synchronous, bounded sleep. `Atomics.wait` on a SharedArrayBuffer is the only one. */
-function sleepSync(ms: number): void {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    /* a runtime without SharedArrayBuffer still gets its attempts, just not the wait */
-  }
+export function assertRunDatabaseIsStillSealed(runName: string, source: string): void {
+  const state = runDatabaseSealState(source);
+  if (state.sealed) return;
+  throw new Error(
+    `per-file db: the RUN database ${source} is WRITABLE again (${state.note}) before ${runName} cloned it. ` +
+      'It is the PARENT of every clone, so a row written into it from this point on is inherited by this file and ' +
+      'by every file after it, with no error and no tripwire. A suite that must write it has to say so with ' +
+      'withWritableRunDatabase(..., { reason }), which re-seals in a finally.',
+  );
 }
 
 /**
- * Remove one file, retrying a handle that has not been released yet.
+ * Remove a per-file database and its sidecars. Idempotent; never throws.
  *
- * @returns `{ removed, attempts, waitedMs, lastError }`. The count and the wait are
- *   RETURNED rather than swallowed, so a caller can report a bound that was hit
- *   instead of a bare "gone", and so a test can assert the retry really happened.
+ * A thin alias over `releaseTestDatabase` in the provisioner, where the bounded
+ * unlink lives, because the run teardown's sweep has to unlink the same class of
+ * file with the same retry and there is no version of "the bounded retry" that two
+ * copies of it can agree about. Re-exported under this name at the top of the file.
  */
-export function unlinkWithBoundedRetry(
-  file: string,
-  { attempts = UNLINK_ATTEMPTS, budgetMs = UNLINK_BUDGET_MS }: { attempts?: number; budgetMs?: number } = {},
-): { removed: boolean; attempts: number; waitedMs: number; lastError: unknown } {
-  const deadline = Date.now() + budgetMs;
-  let waitedMs = 0;
-  let used = 0;
-  let lastError: unknown = null;
-  for (let i = 0; i < attempts; i++) {
-    used = i + 1;
-    try {
-      fs.rmSync(file, { force: true });
-      return { removed: !fs.existsSync(file), attempts: used, waitedMs, lastError };
-    } catch (e) {
-      lastError = e;
-      if (!isRetryableUnlinkError(e)) break;
-    }
-    // Not a missing file: a handle. Back off linearly, but never past the budget,
-    // so a 342-file suite cannot be slowed by a lock that is never going to break.
-    const wait = Math.min(UNLINK_RETRY_STEP_MS * used, Math.max(0, deadline - Date.now()));
-    if (wait <= 0) break;
-    sleepSync(wait);
-    waitedMs += wait;
-  }
-  return { removed: !fs.existsSync(file), attempts: used, waitedMs, lastError };
-}
-
-const UNLINK_RETRY_STEP_MS = 125;
-
-/** Remove a per-file database and its sidecars. Idempotent; never throws. */
-export function releasePerFileDatabase(dbPath: string | null): string[] {
-  if (!dbPath) return [];
-  const missed: string[] = [];
-  for (const s of ['', ...SIDECARS]) {
-    const f = dbPath + s;
-    try {
-      if (!unlinkWithBoundedRetry(f).removed) missed.push(f);
-    } catch {
-      missed.push(f);
-    }
-  }
-  return missed;
-}
 
 /**
  * Release the clone, and CLOSE THE DATABASE FIRST.
@@ -424,17 +416,24 @@ if (!disabled() && String(process.env.VMR_PROVISION_MODE || '').toLowerCase() !=
   // must not be handed a clone at all, and must not be handed the run database
   // either while pretending to have isolated it. See requireNamedTestFile.
   const testFile = requireNamedTestFile(currentTestFile());
+  // The PARENT, captured before DATABASE_URL is replaced with the clone's. The seal
+  // check below needs the parent's real path, and re-deriving it from the published
+  // name afterwards would derive a name OF a name and check the clone instead.
+  const runPath = fileUrlToPath(process.env.DATABASE_URL);
   const dbPath = provisionPerFileDatabase({ testFile });
-  if (dbPath && runName) {
+  if (dbPath && runName && runPath) {
     const published = String(process.env.VMR_TEST_DB);
 
     const remove = () => {
       const missed = releasePerFileDatabase(dbPath);
       if (missed.length) {
-        // Reported, not thrown: a file Windows still holds open is reaped by
-        // `sweepStaleTestDatabases` 24h later, and a cleanup that turns a green
-        // run red is worse than a leftover the reaper already owns.
-        console.warn(`[per-file-db] could not remove ${missed.length} file(s) for this file; the age reaper will: ${missed.join('; ')}`);
+        // Reported, not thrown: a file Windows still holds open is not recoverable from
+        // here, because the holder is a Prisma client a suite created for itself and it
+        // is still open. The 24h age reaper would eventually take it, but the run
+        // teardown in tests/global-setup-isolated-db.mjs gets there first and
+        // deterministically, once every worker has exited. What is left here is the
+        // report, because a bound that is hit and never printed is the absence class.
+        console.warn(`[per-file-db] could not remove ${missed.length} file(s) for this file; the run teardown will: ${missed.join('; ')}`);
       }
     };
 
@@ -452,12 +451,19 @@ if (!disabled() && String(process.env.VMR_PROVISION_MODE || '').toLowerCase() !=
     // keeps paying for.
     beforeAll(() => assertThisFileOwnsTheDatabase(runName, published));
 
+    // THE PARENT-SEAL CHECK, in a `beforeAll` for the same reason as the one above.
+    // Sealing happens in the module body, which is once per PROCESS, so the check has
+    // to be per FILE to mean anything — and it is the check that turns "the parent is
+    // sealed" from a claim in a comment into a reading taken 342 times a run.
+    beforeAll(() => assertRunDatabaseIsStillSealed(runName, runPath));
+
     // Primary: the file's own end, with the database CLOSED first — without the
     // disconnect every unlink came back EBUSY and one 29-file arm left 29 databases
-    // behind, which is the accumulation the age reaper exists to stop, manufactured
-    // by the thing meant to stop it. Backstop: a worker killed between files never
-    // reaches an `afterAll`, so a synchronous removal is registered on process exit
-    // as well. A cleanup that only runs on the happy path is not a cleanup.
+    // behind. Backstop: a worker killed between files never reaches an `afterAll`,
+    // so a synchronous removal is registered on process exit as well. A cleanup that
+    // only runs on the happy path is not a cleanup. NEITHER reaches every orphan,
+    // though: the holder is a client the FILE created, so on exit the file is still
+    // locked. The run teardown owns what these two cannot have.
     afterAll(() => releaseClone(dbPath));
     process.on('exit', remove);
 
