@@ -3,16 +3,45 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { STALE_TEST_DB_AGE_MS } from './stale-test-db.js';
 import sweepSetup from './global-setup-sweep-test-dbs.js';
+
+/**
+ * `backend/` and the repository root, from THIS FILE and never from `process.cwd()`.
+ *
+ * This file previously derived four paths from the working directory, and every one of
+ * them assumed the directory vitest happened to be invoked from. That is the hazard the
+ * repository already documents with a measurement in
+ * `backend/tests/postgres-migration-wiring.test.ts:28-40`, including why it is so easy
+ * to misread: a cwd-derived path that is wrong fails by NAMING A FILE THAT DOES NOT
+ * EXIST, so it reads as a repository problem rather than the assumption it is. This
+ * file also spawned a child `vitest` against `join(cwd, '..', 'node_modules', ...)`, so
+ * it was sensitive to the launch directory twice over - once for its own assertions and
+ * once for the process it started.
+ *
+ * `import.meta.url` is fixed per module, so neither value can change with how the
+ * process was launched. Two constants rather than four restated `..` chains, because a
+ * path restated per site is four chances to drift - and the four sites here did not even
+ * agree on depth: three wanted `backend/` and `vitestBin()` wanted the repository root,
+ * because `backend/node_modules/vitest/vitest.mjs` does not exist here and the binary
+ * lives one level higher.
+ */
+const BACKEND_DIR = dirname(fileURLToPath(import.meta.url)).replace(/[\\/]tests$/, '');
+const REPO_ROOT = dirname(BACKEND_DIR);
 
 function mkdirSyncSafe(p: string): void {
   mkdirSync(p, { recursive: true });
 }
 
-/** vitest's own entry, resolved from this package rather than from a global PATH lookup. */
+/** vitest's own entry, resolved from THIS package rather than from a global PATH lookup. */
 function vitestBin(): string {
-  return join(process.cwd(), '..', 'node_modules', 'vitest', 'vitest.mjs');
+  // The REPOSITORY root, not the backend root: this used to be
+  // `join(process.cwd(), '..', 'node_modules', ...)`, which assumed cwd was `backend`
+  // AND that the binary sits beside it. It does not - measured here,
+  // `backend/node_modules/vitest/vitest.mjs` does not exist and the root's does - so the
+  // old path worked by two coincidences at once rather than by knowing where it was.
+  return join(REPO_ROOT, 'node_modules', 'vitest', 'vitest.mjs');
 }
 
 /**
@@ -144,7 +173,7 @@ describe('the stale-test-database sweep is wired into the vitest global setup', 
     // against THIS FILE, which lives in tests/. Rather than hardcode the directory, take the
     // entry's own basename - the two agree because the check above already proved the file is on
     // disk at the config's path, and a mismatch would throw here rather than pass quietly.
-    const resolved = join(process.cwd(), mine!.replace(/^\.\//, ''));
+    const resolved = join(BACKEND_DIR, mine!.replace(/^\.\//, ''));
     expect(existsSync(resolved), `the registered sweep hook does not exist on disk: ${resolved}`).toBe(true);
     // The DEFAULT export, specifically. A named `setup` is not a weaker version of this - it is
     // one vitest 4.1.11 REJECTS, aborting the whole run before any test executes. A check that
@@ -169,7 +198,7 @@ describe('the stale-test-database sweep is wired into the vitest global setup', 
       writeFileSync(
         join(dir, 'vitest.config.js'),
         `export default { test: { include: ['t/**/*.test.js'], globalSetup: [${JSON.stringify(
-          join(process.cwd(), 'tests', 'global-setup-sweep-test-dbs.ts'),
+          join(BACKEND_DIR, 'tests', 'global-setup-sweep-test-dbs.ts'),
         )}] } };\n`,
       );
       mkdirSyncSafe(join(dir, 't'));
@@ -200,7 +229,7 @@ describe('the stale-test-database sweep is wired into the vitest global setup', 
   it('the age the wired hook uses is the same constant the rule is tested against', () => {
     // Two derivations of "how old is too old" would drift, and the drift is invisible: the unit
     // tests would pass against their own constant while the hook swept with another.
-    const hooks = readdirSync(join(process.cwd(), 'tests')).filter((n) => n.startsWith('global-setup-sweep-test-dbs'));
+    const hooks = readdirSync(join(BACKEND_DIR, 'tests')).filter((n) => n.startsWith('global-setup-sweep-test-dbs'));
     expect(hooks.length, 'the sweep hook is not in backend/tests, where the other global setup lives').toBe(1);
     expect(STALE_TEST_DB_AGE_MS).toBe(24 * 60 * 60 * 1000);
   });
