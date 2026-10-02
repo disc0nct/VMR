@@ -36,13 +36,53 @@ export const auditRouter = Router();
 // out-of-scope rows exist anywhere in the table.
 // Exported for the report module (its auditEvents section needs the same
 // legacy mapping; findings/devices/tasks use real tenantIds).
+//
+// READ THE SIGN OF `tenantFiltered` BEFORE CHANGING EITHER CATCH IN HERE,
+// because the name reads backwards and both arms are correct in the direction
+// they run. `chainVerdict` (below) reads `tenantFiltered: true` as
+// `{chainValid: null, chainValidOf: 'none', chainScope: 'tenant-filtered'}` -
+// NO verdict at all. `tenantFiltered: false` is the arm that lets
+// `verifyChainWindow(page)` publish a `chainValid`. So:
+//
+//   - a foreign tenant, and a default tenant whose OUT-OF-SCOPE count could not
+//     be performed, BOTH answer `true` = "this slice is filtered, I refuse to
+//     certify a contiguous chain over it". A failed count is the CONSERVATIVE
+//     arm, not a certificate of continuity it never verified, and a case in
+//     src/modules/be066.test.ts pins that direction by injecting the failure.
+//   - only `outside === 0` - a count that was actually performed and says there
+//     is nothing outside the scope - answers `false`.
+//
+// BE-066, THE ARM THAT WAS NOT CONSERVATIVE: the default-tenant LOOKUP, five
+// lines below. It read `.catch(() => null)`, so a failed read produced
+// `isDefault === false`, which NARROWS the predicate from `[own-id,
+// 't_default']` to `[own-id]` alone. Legacy rows are stamped with the literal
+// 't_default', so a locked tenant table made the default tenant's audit page
+// answer 200 with `events: []` and `total: 0` - "this tenant has no history",
+// which is the statement BE-063 removed from `GET /audit/verify`. It is also
+// the WRITE/READ ASYMPTOMY INVERTED: `appendAudit` is fail-closed by design (a
+// configured database that cannot take the append throws
+// `VmrError('DB_UNAVAILABLE')` and counts into `durableFailures`, which
+// `GET /audit/verify` publishes as `durability`), so the read side of the same
+// ledger was the only one that would publish a number it had not derived.
 export async function auditScope(req: any): Promise<{ where: any; tenantFiltered: boolean }> {
   const { currentTenantId } = await import('../../lib/tenant.js');
   const tenantId = await currentTenantId(req);
   // Fail closed: an unresolvable tenant matches nothing (never the full
   // chain), and the slice is definitionally non-consecutive.
   if (!tenantId) return { where: { tenantId: { in: [] } }, tenantFiltered: true };
-  const dflt: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }).catch(() => null);
+  // On the READ BOUNDARY, for the reason above. `withDb` answers three ways:
+  // no DATABASE_URL runs the demo arm (`null` - there is no tenant table to ask,
+  // and the memory chain carries literal 't_default' rows, so the caller's own
+  // single-id scope is the demo answer); a CONFIGURED primary that is
+  // unreachable, or whose query throws, answers 503 DB_UNAVAILABLE; a query
+  // that RESOLVES with no default tenant answers `null` and nothing else. The
+  // caller of this function is already inside `asyncHandler` (both audit routes)
+  // or inside a try that answers 503 (modules/report/routes.ts), so a throw is
+  // a shape every consumer already knows.
+  const dflt: any = await withDb(
+    () => prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }),
+    () => null,
+  );
   const isDefault = !!dflt && String(dflt.id) === String(tenantId);
   const scopeIds = isDefault ? [String(tenantId), 't_default'] : [String(tenantId)];
   const where: any = { tenantId: scopeIds.length === 1 ? scopeIds[0] : { in: scopeIds } };
@@ -51,6 +91,15 @@ export async function auditScope(req: any): Promise<{ where: any; tenantFiltered
     const outside = await prisma.auditEvent.count({ where: { tenantId: { notIn: scopeIds } } });
     return { where, tenantFiltered: outside > 0 };
   } catch {
+    // BE-066: FAIL CLOSED, and this arm was already correct - `true` means
+    // "this slice is tenant-filtered", which `chainVerdict` turns into
+    // `chainValid: null, chainScope: 'tenant-filtered'`. A count that could not
+    // be performed must NOT be read as `outside === 0`, which is the only value
+    // that lets a window be certified. Changed on purpose? No: pinned on
+    // purpose, by a case that injects exactly this failure and requires the
+    // refusal. The route's OWN count and page read sit inside `withDb`, so a
+    // store that is entirely unreadable answers 503 at the boundary rather than
+    // reaching here at all.
     return { where, tenantFiltered: true };
   }
 }

@@ -546,17 +546,67 @@ export async function suggestFindingIds(deviceId: string, pkg: string, limit = 5
   } catch { return []; }
 }
 
-// Unified task loader: DB primary, memory fallback
-async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory' } | null> {
-  if (await isDbAvailable()) {
-    try {
-      const t = await prisma.remediationTask.findUnique({ where: { id } });
-      if (t) return { task: serializeTask(t), where: 'db' };
-    } catch {}
-  }
+// The memory store, on its own. BE-066 splits it out of `loadTask` so the same
+// lookup can be reached from two places that mean DIFFERENT things by it: the
+// demo arm (no DATABASE_URL, where it IS the ledger) and the primary arm's
+// resolved-null arm (below).
+async function loadTaskFromMemory(id: string): Promise<{ task: any; where: 'memory' } | null> {
   const mem: any[] = (remediationRouter as any).memoryTasks || [];
   const t = mem.find(x => x.id === id);
   return t ? { task: t, where: 'memory' } : null;
+}
+
+/**
+ * Unified task loader: DB primary, memory fallback — ON THE READ BOUNDARY.
+ *
+ * BE-066. WHAT IT WAS, and why 20 call sites were wrong at once:
+ *
+ *     if (await isDbAvailable()) {
+ *       try { const t = await prisma.remediationTask.findUnique(...); if (t) return {task, where:'db'}; }
+ *       catch {}
+ *     }
+ *     ... memory lookup ... return null
+ *
+ * THREE different facts collapsed into that one `null`:
+ *
+ *   (a) no DATABASE_URL (explicit demo mode)  — the memory store IS the ledger;
+ *   (b) a CONFIGURED primary cannot be asked  — `isDbAvailable()` false, or the
+ *       query threw;
+ *   (c) the row genuinely does not exist      — the query RESOLVED with null.
+ *
+ * (b) and (c) are different answers and both produced 404 `NOT_FOUND` through
+ * the caller's own `if (!found) return res.status(404)`. A 404 is a confident,
+ * cacheable statement that the task id names nothing, produced by a request
+ * that never reached the database — BE-063's class, at twenty sites instead of
+ * one, and the reason it needed ONE derivation rather than twenty edits.
+ *
+ * THE DERIVATION IS `withDb` (lib/db.ts), because it already holds the contract:
+ * no DATABASE_URL runs the demo arm; a CONFIGURED primary that is unreachable,
+ * or whose query throws, answers 503 DB_UNAVAILABLE with the fallback NEVER
+ * consulted; a query that RESOLVES with no row is an answer, not an outage; and
+ * a `VmrError` thrown deliberately keeps its own status. `isDbAvailable()` is
+ * still called — `withDb` calls it exactly once per invocation, where this
+ * function called it once before — so the fix adds ZERO database round-trips.
+ *
+ * THE MEMORY FALLBACK IS STILL CONSULTED AFTER A RESOLVED `null`, and that is
+ * not sentiment. `memoryTasks` is populated ON A CONFIGURED DEPLOYMENT at the
+ * rollback inverse below (a `remediationTask.create` that threw) and at
+ * `inventory/routes.ts` (the device-uninstall fallback), so a task this process
+ * created can exist ONLY there. Dropping the fallback would turn a real task
+ * into a permanent 404 — a new defect in the opposite direction, and the reason
+ * the primary arm calls the same lookup rather than returning null.
+ *
+ * WHAT THIS DOES NOT CHANGE: a task that genuinely does not exist still answers
+ * 404, a task that genuinely exists still answers 200, and demo mode still
+ * serves the in-memory store. Only "the database could not be asked" changes
+ * shape.
+ */
+async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory' } | null> {
+  return withDb(async () => {
+    const t = await prisma.remediationTask.findUnique({ where: { id } });
+    if (t) return { task: serializeTask(t), where: 'db' as const };
+    return loadTaskFromMemory(id);
+  }, () => loadTaskFromMemory(id));
 }
 
 // H1 tenant guard (round-7): every per-task route must prove the task belongs
@@ -2186,6 +2236,19 @@ async function bulkDispatchOne(id: string, user: any, body: any): Promise<{ stat
   try {
     await dispatchTaskCore(req, res);
   } catch (e: any) {
+    // BE-066: a DELIBERATE refusal keeps its own status and code. The core sits
+    // on the read boundary now, so a configured database that could not be asked
+    // arrives here as `VmrError('DB_UNAVAILABLE')` — a condition a retry
+    // converges — and flattening it into `WORKER_CORE_THREW` answers "the
+    // platform has a code bug" instead. 503 is already in
+    // `RETRYABLE_DISPATCH_CODES`, so the per-item verdict marks the row busy
+    // (it stays scheduled for the next window or tick) instead of failed.
+    // Anything that is NOT a deliberate refusal is still a crash, and a crash is
+    // still a crash.
+    if (e instanceof VmrError) {
+      const eb = toErrorBody(e);
+      return { status: eb.status, body: eb.body };
+    }
     return { status: 500, body: { error: String(e?.message || e).slice(0, 200), code: 'WORKER_CORE_THREW' } };
   }
   return { status: res.statusCode, body: res.body };
@@ -4203,22 +4266,38 @@ remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
     send(b: any) { this.body = b; return this; },
   };
   let inverseThrew: unknown = null;
+  // BE-066: the core sits on the read boundary, so a configured database that
+  // could not be asked reaches this catch as a DELIBERATE 503 refusal. The
+  // pre-existing `inverseDispatched || inverseThrew ? null : ...` below reads a
+  // throw as "not a refusal", so a database outage would have been recorded in
+  // the hash chain as `remediation.rollback_dispatched` — an undo published to
+  // the wire that never left the server. A boundary refusal is therefore lifted
+  // out of the crash path and reported as the refusal it is.
+  let inverseBoundaryRefusal: { status: number; code: string; error: string } | null = null;
   try {
     await dispatchTaskCore(inverseReq, inverseRes);
-  } catch (e) { inverseThrew = e; warn('remediation rollback dispatch', e, 200); }
+  } catch (e) {
+    inverseThrew = e;
+    warn('remediation rollback dispatch', e, 200);
+    const eb = toErrorBody(e);
+    if (eb.status >= 500 || eb.status === 429) {
+      inverseBoundaryRefusal = { status: eb.status, code: eb.body.code, error: String(eb.body.error).slice(0, 300) };
+    }
+  }
   const inverseDispatched = String((inverseRes.body as any)?.task?.status || '') === 'dispatched';
   // A refused gate is REPORTED, not swallowed. The row stays `scheduled` (the
   // auto-dispatch worker and the next window pick it up) and the operator is
   // told which gate said no, instead of reading a `rollback_dispatched` audit
   // for an undo that never left the server.
-  const inverseRefusal = inverseDispatched || inverseThrew ? null : {
-    status: Number(inverseRes.statusCode) || 409,
-    code: String((inverseRes.body as any)?.code || 'ROLLBACK_DISPATCH_REFUSED'),
-    error: String(
-      (inverseRes.body as any)?.error
-      || (inverseThrew ? String((inverseThrew as any)?.message || inverseThrew) : 'inverse was queued but not dispatched')
-    ).slice(0, 300),
-  };
+  const inverseRefusal = inverseBoundaryRefusal
+    || (inverseDispatched || inverseThrew ? null : {
+      status: Number(inverseRes.statusCode) || 409,
+      code: String((inverseRes.body as any)?.code || 'ROLLBACK_DISPATCH_REFUSED'),
+      error: String(
+        (inverseRes.body as any)?.error
+        || (inverseThrew ? String((inverseThrew as any)?.message || inverseThrew) : 'inverse was queued but not dispatched')
+      ).slice(0, 300),
+    });
   if (inverseRefusal) {
     audit('remediation.rollback_deferred', rollbackTask.id, {
       from: task.id,
