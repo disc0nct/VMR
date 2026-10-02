@@ -50,12 +50,16 @@ const DECAY_WINDOW_DAYS = 90;
 /**
  * Every decaying literal known today, as `relative/path|date`.
  *
- * Recorded 2026-10-02. All of these are currently GREEN - measured, by running the
- * 17 files that carry them: 17 of 17 files, 260 tests, exit 0. So this is a record of
- * what is decaying, not a list of known failures. Several are genuinely at risk
- * rather than merely recent: `policy/rings-freeze.test.ts` carries eight literals
- * spread over 32 days, and freeze and maintenance-window semantics are relative-time
- * concepts, which is exactly the shape that broke in `be-021`.
+ * Recorded 2026-10-02, then CORRECTED the same day: the first list held 18 entries
+ * across 11 files and five of those files were false positives, because they pass
+ * "now" into the code under test and therefore never read the ambient clock. What
+ * remains is 7 entries across the 6 files that actually do. The first draft pointed
+ * at `rings-freeze.test.ts` as the top risk on the grounds that freeze-window
+ * semantics are relative-time; that file cannot decay, and the genuinely exposed one
+ * is `report/period-contract.test.ts`, with 18 ambient clock reads beside its dates.
+ *
+ * All of these are currently GREEN - measured, by running the files that carry them.
+ * So this is a record of what is decaying, not a list of known failures.
  *
  * REMOVING AN ENTRY IS THE FIX. When a fixture stops needing a literal it should
  * derive the value from the clock, as `be-021` now does, and the entry comes out of
@@ -63,20 +67,9 @@ const DECAY_WINDOW_DAYS = 90;
  */
 const KNOWN_DECAYING = [
   'src/lib/msu-job.test.ts|2026-09-26',
-  'src/modules/policy/rings-freeze.test.ts|2026-08-31',
-  'src/modules/policy/rings-freeze.test.ts|2026-09-01',
-  'src/modules/policy/rings-freeze.test.ts|2026-09-07',
-  'src/modules/policy/rings-freeze.test.ts|2026-09-15',
-  'src/modules/policy/rings-freeze.test.ts|2026-09-16',
-  'src/modules/remediation/ag-017-typed-compensation.test.ts|2026-09-29',
-  'src/modules/remediation/ag-018.test.ts|2026-09-28',
-  'src/modules/remediation/safety.test.ts|2026-08-29',
-  'src/modules/remediation/safety.test.ts|2026-08-31',
   'src/modules/report/period-contract.test.ts|2026-09-26',
   'src/worker/epss-refresh.test.ts|2026-09-25',
   'src/worker/epss-refresh.test.ts|2026-09-26',
-  'src/worker/lifecycle-feed-status.test.ts|2026-09-01',
-  'src/worker/lifecycle-feed-status.test.ts|2026-09-26',
   'src/worker/msrc-claim.test.ts|2026-09-25',
   'src/worker/qa-hardening.test.ts|2026-09-15',
   'src/worker/wk036_default_cadence_claim.test.ts|2026-09-29',
@@ -101,15 +94,32 @@ function walk(dir: string, out: string[] = []): string[] {
  * 106-hour-old "time bomb" in a file that is no longer armed. An instrument that
  * cannot tell code from documentation is an instrument that will be ignored.
  *
+ * TWO INDEPENDENT CONDITIONS, and the second one is the correction. The first draft
+ * flagged any recent date literal, and that was wrong for half the tree: a fixture
+ * that passes "now" INTO the code under test cannot age, however recent its dates.
+ * `policy/rings-freeze.test.ts` calls `isFrozen(new Date('2026-09-07T10:00:00Z'),
+ * policies, 'servers')` - the instant is an explicit input and `isFrozen` is pure,
+ * so the window and the instant move together and nothing ever crosses anything.
+ * Measured across the baseline: FIVE of eleven files read no ambient clock at all,
+ * and all five were false positives.
+ *
+ * Worse, the first draft pointed at the wrong risk. It reasoned that
+ * `rings-freeze.test.ts` was the most dangerous because freeze-window semantics are
+ * relative-time - but that file never asks what time it is, so it cannot decay. The
+ * genuinely exposed one is `report/period-contract.test.ts` with EIGHTEEN ambient
+ * clock reads beside its 2026-09-26 literals. A guard whose ranking is wrong is worse
+ * than no guard, because it sends the reader to the wrong file with confidence.
+ *
+ * So a literal only decays if the file that holds it ALSO reads the ambient clock.
+ * Both conditions are decidable from the file's own text.
+ *
  * MEMOISED, deliberately. This reads every one of the 349 backend test files, and it
  * is called once per case - so without the cache it does 698 file reads to answer a
  * question that cannot change between two cases in the same file. Measured: that
  * difference was most of this file's runtime, and it is the reason the budget below
- * is declared rather than inherited. The cache is keyed on nothing and never
- * invalidated within a run, which is correct: the tree does not change underneath a
- * test run, and a cache that had to be invalidated would be a second thing to get
- * wrong.
+ * is declared rather than inherited.
  */
+const AMBIENT_CLOCK = /Date\.now\(\)|new Date\(\s*\)|\.toISOString\(\)/;
 let cached: string[] | null = null;
 function scanDecaying(): string[] {
   if (cached) return cached;
@@ -118,6 +128,14 @@ function scanDecaying(): string[] {
   for (const file of walk(BACKEND)) {
     const rel = path.relative(BACKEND, file).split(path.sep).join('/');
     const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+    // Condition 2, decided first because it is the cheaper one and it is the one
+    // that removed the false positives.
+    const readsAmbientClock = lines.some((l) => {
+      const t = l.trim();
+      if (t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) return false;
+      return AMBIENT_CLOCK.test(l);
+    });
+    if (!readsAmbientClock) continue;
     for (const line of lines) {
       const t = line.trim();
       if (t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) continue;
@@ -151,6 +169,36 @@ describe('fixtures do not decay silently', () => {
     expect(missing, 'POSITIVE CONTROL: the scan is not reproducing literals this file already knows about').toEqual([]);
   }, 30000);
 
+  it('a literal in a file that passes NOW IN explicitly is NOT flagged, however recent', () => {
+    // The negative control for the refinement above, and it is the check that stops
+    // "less strict" from quietly becoming "wrong": a refined rule that simply matched
+    // less would pass every positive assertion in this file while having stopped
+    // working. So this asserts a REAL file, with REAL recent literals, is absent from
+    // the scan - and states why it cannot decay.
+    //
+    // `policy/rings-freeze.test.ts` holds eight literals spread across 32 days, all
+    // recent, and it calls `isFrozen(new Date('2026-09-07T10:00:00Z'), policies,
+    // 'servers')`. The instant is an explicit INPUT and `isFrozen` is pure, so the
+    // window and the instant travel together and no date ever crosses anything. The
+    // first draft of this guard flagged it, and ranked it the single most dangerous
+    // file in the set, on the reasonable-sounding grounds that freeze-window semantics
+    // are relative-time. They are - but this file never asks what time it is, so the
+    // relative-time reasoning does not reach it.
+    const found = scanDecaying();
+    expect(
+      found.filter((k) => k.startsWith('src/modules/policy/rings-freeze.test.ts')),
+      'a file that passes the instant IN cannot decay, so flagging it is a false positive and the guard loses its readers',
+    ).toEqual([]);
+    // And the file genuinely does hold recent literals, or the assertion above would
+    // be satisfied by the file having none - which is the vacuous version of this
+    // control.
+    const src = readFileSync(path.join(BACKEND, 'src/modules/policy/rings-freeze.test.ts'), 'utf8');
+    expect(
+      /'20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(src),
+      'CONTROL: that file must actually contain such a literal, or its absence from the scan proves nothing',
+    ).toBe(true);
+  }, 30000);
+
   it('no NEW hard-coded timestamp is decaying, and the residual may only shrink', () => {
     const found = new Set(scanDecaying());
     const known = new Set(KNOWN_DECAYING);
@@ -159,10 +207,11 @@ describe('fixtures do not decay silently', () => {
       fresh,
       'A hard-coded date within ' +
         DECAY_WINDOW_DAYS +
-        ' days of today is a fixture authored relative to a clock, so it will keep aging and may cross a route\'s ' +
-        'window without anyone noticing - which is exactly how be-021.test.ts began failing on the wrong day. ' +
-        'Derive the value from the clock instead (see src/modules/inventory/be-021.test.ts, report()), or if the ' +
-        'literal is genuinely historical data, move it outside the window deliberately and say why.',
+        ' days of today, in a file that ALSO reads the ambient clock, is a fixture authored relative to a clock, so it ' +
+        'will keep aging and may cross a route\'s window without anyone noticing - which is exactly how ' +
+        'be-021.test.ts began failing on the wrong day. Derive the value from the clock instead (see ' +
+        'src/modules/inventory/be-021.test.ts, report()), or if the literal is genuinely historical data, move it ' +
+        'outside the window deliberately and say why.',
     ).toEqual([]);
 
     // The residual is allowed to shrink and is NOT allowed to be replaced: an
