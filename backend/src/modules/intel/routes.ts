@@ -38,13 +38,15 @@ async function currentStatus() {
       prisma.vulnerability.count({ where: { kev: true } }),
     ]);
     let lastImport: string | null = lastImportMarker;
+    // BE-065: this derivation sat inside `catch { lastImport = null; }`, so an
+    // unreadable store reported "no intel import has ever happened" on
+    // GET /intel/status. `null` is still the honest answer when the newest
+    // finding genuinely does not exist; only a store that could not be asked
+    // changes shape, and it now reaches the `withDb` boundary this read already
+    // sits behind as a retryable 503 DB_UNAVAILABLE.
     if (!lastImport) {
-      try {
-        const latest = await prisma.finding.findFirst({ orderBy: { firstSeen: 'desc' }, select: { firstSeen: true } });
-        lastImport = latest ? latest.firstSeen.toISOString() : null;
-      } catch {
-        lastImport = null;
-      }
+      const latest = await prisma.finding.findFirst({ orderBy: { firstSeen: 'desc' }, select: { firstSeen: true } });
+      lastImport = latest ? latest.firstSeen.toISOString() : null;
     }
     return { lastImport, cveCount, kevCount, sources: INTEL_SOURCES, source: 'db' };
   }, async () => {

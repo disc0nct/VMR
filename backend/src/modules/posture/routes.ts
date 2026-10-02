@@ -317,18 +317,23 @@ postureRouter.get('/remediations', asyncHandler(async (req, res) => {
       return rows.map(withProvenance);
     }
     // Tenant prefilter (TN2): without it a tenant-A list call leaks
-    // tenant-B rows. Fail-closed default: an unresolvable tenant (null tid,
-    // DB error) sees an EMPTY set, never the unscoped fleet. Every JWT
-    // carries a tenant claim, so no legitimate caller needs the legacy
-    // unscoped fallback.
+    // tenant-B rows. Fail-closed default: an unresolvable tenant (null tid)
+    // sees an EMPTY set, never the unscoped fleet. Every JWT carries a tenant
+    // claim, so no legitimate caller needs the legacy unscoped fallback.
+    //
+    // BE-065: the `catch {}` that used to sit here turned an UNREADABLE device
+    // store into `tenantIds: []` and the page answered `remediations: []` - the
+    // console drew a tenant with no outstanding posture work, for a store it
+    // had never been able to ask. An unresolvable tenant still yields an empty
+    // set (that is the `if (tid)` guard, and it is not a catch); only a store
+    // that could not be read now reaches the `withDb` boundary, which answers
+    // a retryable 503 DB_UNAVAILABLE and does not consult the demo arm.
     let scope: any = { deviceId: { in: [] } };
-    try {
-      const tid = await scopedTenantId(req);
-      if (tid) {
-        const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
-        scope = { deviceId: { in: tdevs.map((d: any) => d.id) } };
-      }
-    } catch {}
+    const tid = await scopedTenantId(req);
+    if (tid) {
+      const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
+      scope = { deviceId: { in: tdevs.map((d: any) => d.id) } };
+    }
     const rows: any[] = await prisma.postureRemediation.findMany({
       where: scope,
       orderBy: { updatedAt: 'desc' },
@@ -548,14 +553,18 @@ postureRouter.get('/findings', asyncHandler(async (req, res) => {
     // page. Fail-closed: an unresolvable tenant yields an empty device set,
     // never the whole fleet (previous null-tid branch enumerated every
     // device row for SuperAdmin-without-tenant/no-user callers).
+    //
+    // BE-065: `catch { tenantIds = []; }` here made an UNREADABLE device store
+    // answer `audits: []` - a fleet page with zero hosts, which is what a
+    // perfectly-audited fleet looks like. It defeated the `withDb` boundary
+    // this read already sits behind. The `if (tid)` guard (an unresolvable
+    // tenant -> empty set) is NOT a catch and is unchanged.
     let tenantIds: string[] = [];
-    try {
-      const tid = await scopedTenantId(req);
-      if (tid) {
-        const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
-        tenantIds = tdevs.map((d: any) => d.id);
-      }
-    } catch { tenantIds = []; }
+    const tid = await scopedTenantId(req);
+    if (tid) {
+      const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
+      tenantIds = tdevs.map((d: any) => d.id);
+    }
     // Device-anchored latest-per-device: groupBy lists every device holding
     // audits (no take:300 pre-truncate, so fleets past 300 devices keep all
     // hosts); a lightweight id scan resolves each device's latest audit id
@@ -708,13 +717,11 @@ postureRouter.get('/devices/:id/history', asyncHandler(async (req, res) => {
 postureRouter.get('/uncatalogued-top', asyncHandler(async (req, res) => {
   const result = await withDb(async () => {
     let tenantIds: string[] = [];
-    try {
-      const tid = await scopedTenantId(req);
-      if (tid) {
-        const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
-        tenantIds = tdevs.map((d: any) => d.id);
-      }
-    } catch { tenantIds = []; }
+    const tid = await scopedTenantId(req);
+    if (tid) {
+      const tdevs = await prisma.device.findMany({ where: { tenantId: tid }, select: { id: true } });
+      tenantIds = tdevs.map((d: any) => d.id);
+    }
     // Device-anchored like GET /findings: every device's latest audit feeds
     // the grouping (no take:300 pre-truncate on large fleets).
     const groups2: any[] = await (prisma.postureAudit.groupBy as any)({
