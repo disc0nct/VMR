@@ -5,6 +5,7 @@ import { app } from "../../main.js";
 import { prisma } from "../../lib/prisma.js";
 import { requireDb } from "../../../tests/require-db.js";
 import { testJwtSecret } from "../../../tests/jwt-test-helper.js";
+import { getEnrollSecret } from "../../lib/vault.js";
 
 // Signed with the app's own secret source (vault getJwtSecret), never a
 // per-file default that can disagree with the verifier on a fresh checkout.
@@ -98,9 +99,23 @@ describe("enroll-token minting: an unestablished scope mints NOTHING", () => {
   }
 
   function claimsOf(token: string): any {
-    return jwt.verify(token, process.env.ENROLL_TOKEN_SECRET || 'dev_only_change_me_32_chars_min', {
-      algorithms: ['HS256'],
-    }) as any;
+    // THE APP'S OWN SECRET SOURCE, never a per-file default.
+    //
+    // This file already says that, eight lines above, about the JWT secret - and I
+    // broke the rule for the second secret in the same file. I had
+    // `process.env.ENROLL_TOKEN_SECRET || 'dev_only_change_me_32_chars_min'`, while
+    // the route signs with `getEnrollSecret()`. Those disagree in TWO ways, both
+    // silent: `getEnrollSecret()` substitutes `'dev_enroll_secret_change_me'` when
+    // the variable is unset, and also when it is set but starts with `dev_` or
+    // `change_me` or is under 16 chars - and in every one of those cases my default
+    // was a third, different string.
+    //
+    // It passed in isolation and failed in the full suite, which is the signature of
+    // exactly this bug: the token verifies only while nothing else has moved the
+    // environment out from under it. A test whose result depends on what ran before
+    // it is not testing the thing it names, and the comment at the top of this file
+    // had already been written by someone who was bitten by the same thing once.
+    return jwt.verify(token, getEnrollSecret(), { algorithms: ['HS256'] }) as any;
   }
 
   it("POSITIVE CONTROL: a claim that DOES resolve mints a token scoped to THAT tenant", async () => {
