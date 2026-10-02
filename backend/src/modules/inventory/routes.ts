@@ -1009,11 +1009,36 @@ inventoryRouter.get('/:id', asyncHandler(async (req, res) => {
     // installed with NO open findings because the host's trivy run reported
     // it clean (Ubuntu backports) — without that context an analyst may
     // re-flag it manually. Count resolved-finding evidence per package name.
+    //
+    // BE-067. The `.catch(() => [])` this carried is the SAME defect BE-065
+    // closed at five sites, and it survived that row for a reason worth naming:
+    // BE-065's census walked `TryStatement` -> `catchClause`, and a promise
+    // `.catch()` is not a try statement. The instrument could not see the shape,
+    // so the shape was left. Re-running a census widened to
+    // `CallExpression(.catch)` over production `modules/**` finds exactly three
+    // of them, all in this file, and this is the one whose substitute is a
+    // published answer.
+    //
+    // It mattered because it sits INSIDE the `withDb` primary arm (BE-063)
+    // established two waves ago: the boundary would have answered a retryable
+    // 503 `DB_UNAVAILABLE` and never consulted the demo arm, but this catch
+    // consumed the error first, so the boundary never saw it. What the device
+    // page then rendered was `scannerPatchedNames: []` — "this host has no
+    // scanner-patched packages" — for a store that could not be asked, which is
+    // the context an analyst reads BEFORE re-flagging a backported package by
+    // hand. The silent answer does not merely omit context; it asserts that
+    // there is none.
+    //
+    // Deleting the clause is the whole fix, and it adds NO round-trip: the read
+    // was already being issued on this path and `withDb` already ran its
+    // `isDbAvailable()` probe. A device with genuinely ZERO resolved findings
+    // still answers 200 with `scannerPatchedNames: []` — that arm is the query
+    // RESOLVING with no rows, not the query failing, and it is pinned.
     const resolvedRows = await prisma.finding.findMany({
       where: { deviceId: d.id, status: { in: ['verified_fixed', 'verified', 'dismissed', 'false_positive'] } },
       select: { evidenceJson: true },
       take: 2000,
-    }).catch(() => [] as any[]);
+    });
     const patchedNames = new Set<string>();
     for (const row of resolvedRows) {
       let ev: any = row.evidenceJson;
@@ -2141,13 +2166,76 @@ const postureSchema = z.object({
   })).max(500),
 });
 
-/** Posture ingestion gate: platformSetting posture_auto_audit (default ON). */
+/**
+ * Posture ingestion gate: platformSetting posture_auto_audit (default ON).
+ *
+ * BE-067. THIS CONTROL FAILED OPEN, WHICH IS WORSE THAN EVERY OTHER SITE IN THE
+ * CLASS, AND THE REASON IS STRUCTURAL RATHER THAN INCIDENTAL.
+ *
+ * WHAT IT WAS:
+ *
+ *     if (!(await isDbAvailable())) return true;   // memory fallback
+ *     try {
+ *       const s = await prisma.platformSetting.findUnique({ key: 'posture_auto_audit' });
+ *       return s ? s.value !== 'false' : true;
+ *     } catch { return true; }
+ *
+ * Both unreachable arms answered `true` — "posture auditing is ENABLED" — and
+ * the caller at `POST /:id/posture` uses that answer to DECIDE WHETHER TO STORE
+ * THE REPORT. Every other defect this campaign has closed fails closed or fails
+ * silently; this one fails OPEN, so a control the operator switched off keeps
+ * being enforced-on-the-operator's-behalf... inverted: it keeps being enforced
+ * when the operator has DISABLED it.
+ *
+ * WHAT THE CONTROL ACTUALLY GATES, and why that is not a hint field. With the
+ * gate open, the route goes on to write a `PostureAudit` row, its findings, a
+ * denormalised device `postureScore`/`postureGrade`/`postureAt` snapshot, and a
+ * `posture.audit_ingested` audit event — and then it runs
+ * `verifyPostureRemediations`, whose rule is that a `checkId` ABSENT from the
+ * new findings is VERIFIED. So the gated action is not "a row is stored": it is
+ * "an operator's pending posture remediation is marked REMEDIATED". A control
+ * that fails open lets THAT proceed, and the evidence it was derived from is a
+ * report the operator asked the platform not to accept.
+ *
+ * WHY `isDbAvailable()` WAS ITSELF PART OF THE DEFECT. It answers false for
+ * both "no DATABASE_URL" (explicit demo mode — nothing to gate with, so `true`
+ * is right) and "`SELECT 1` failed" (a CONFIGURED primary that cannot be asked
+ * — where `true` asserts an operator decision nobody made). That is the same
+ * conflation BE-063 removed from `withDb`, reached here through a guard instead
+ * of a boundary.
+ *
+ * THE FIX, and why it is `withDb` rather than a narrower change. The gate needs
+ * THREE answers and the old code had two:
+ *
+ *   - the setting is `false`            -> refuse the report (409 POSTURE_DISABLED)
+ *   - no setting row / value is not
+ *     `false` / NO DATABASE_URL         -> accept it (the genuinely-absent case,
+ *                                          which must NOT change: demo mode has
+ *                                          no platformSetting table at all)
+ *   - a CONFIGURED store cannot be asked -> a THIRD answer, which is neither
+ *                                          `true` nor `false`
+ *
+ * The third is `withDb`'s own contract: no DATABASE_URL runs the fallback (the
+ * demo arm, `true`); a configured primary that is unreachable, or whose query
+ * throws, raises `VmrError('DB_UNAVAILABLE')` and the fallback is NEVER
+ * consulted. That throw reaches the caller inside `asyncHandler`, so the flat
+ * funnel answers `503 { error, code: 'DB_UNAVAILABLE' }` and the report is
+ * REFUSED rather than stored — retryable, and it never claims an operator
+ * decision was made. `isDbAvailable()` is still called, exactly once, inside
+ * `withDb`, where the old code called it once itself: ZERO added round-trips on
+ * this path (measured and pinned by a case in be067.test.ts).
+ *
+ * WHAT IS DELIBERATELY UNCHANGED. A platform with no `posture_auto_audit` row
+ * still accepts reports (default ON, unchanged). A platform that set the value
+ * to `'false'` still answers 409 `POSTURE_DISABLED` (unchanged). Demo mode still
+ * accepts reports (unchanged). Only "the setting could not be read on a
+ * configured deployment" changes shape.
+ */
 export async function postureAutoAuditEnabled(): Promise<boolean> {
-  if (!(await isDbAvailable())) return true; // memory fallback: nothing to gate with
-  try {
+  return withDb(async () => {
     const s = await prisma.platformSetting.findUnique({ where: { key: 'posture_auto_audit' } });
     return s ? s.value !== 'false' : true;
-  } catch { return true; }
+  }, () => true); // demo arm ONLY (no DATABASE_URL): nothing to gate with
 }
 
 inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
