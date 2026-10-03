@@ -227,13 +227,42 @@ const text = fs.readFileSync(LEDGER, "utf8");
 const rows = parseRows(text);
 
 describe("the ledger's derived queue views are derived from its rows", () => {
+  /**
+   * A severity that actually HAS open rows, rather than a hardcoded `P1`.
+   *
+   * This file used to say `P1` throughout, which was fine while `AG-035` and
+   * `BE-036` were open and then broke the moment they were closed on operator
+   * decisions: the positive control failed on `expect(openIdsOf(rows, "P1").length)
+   * .toBeGreaterThan(0)`, and the "drops an open id" case refused with "no open P1 to
+   * perturb - the fixture below would be vacuous".
+   *
+   * **BOTH FAILURES WERE THE GUARD WORKING, NOT A REGRESSION.** A test that cannot
+   * run its fixture should refuse loudly rather than pass vacuously, and that is
+   * exactly what the second one did - it would have been easy to relax the assertion to
+   * `toBeGreaterThanOrEqual(0)` and turn a correct refusal into a green run that proves
+   * nothing about the queue. The empty P1 list is a GOOD state, not something to work
+   * around.
+   *
+   * So the fix is to stop hardcoding a severity. The property under test is "a queue
+   * row's id cell is exactly the open ids of that severity", which holds for any
+   * severity that has open rows - so pick the first one that does. If NO severity had
+   * open rows the queue properties would be untestable, and saying so is better than
+   * manufacturing a fixture.
+   */
+  const SEV = ["P1", "P2", "P0", "P3"].find((s) => openIdsOf(rows, s).length > 0) ?? "P1";
+
   it("found the rows and the table (positive control for every assertion below)", () => {
     expect(rows.length).toBeGreaterThanOrEqual(100);
     expect(text).toContain("## Remediation Queues");
     // A derivation that produced no open rows would make every equality below
-    // "[] === []" - the exact vacuity this file exists to prevent.
-    expect(openIdsOf(rows, "P1").length).toBeGreaterThan(0);
-    expect(findQueueRow(text, "P1")).not.toBeNull();
+    // "[] === []" - the exact vacuity this file exists to prevent. So the control is
+    // over SEV, the severity actually carrying open rows, rather than over a literal
+    // that can legitimately reach zero.
+    expect(
+      openIdsOf(rows, SEV).length,
+      `no severity has any open row, so every queue assertion below would be vacuous (SEV=${SEV})`,
+    ).toBeGreaterThan(0);
+    expect(findQueueRow(text, SEV)).not.toBeNull();
     expect(followUpOpenP1(text)).not.toBeNull();
   });
 
@@ -312,12 +341,15 @@ describe("the ledger's derived queue views are derived from its rows", () => {
   it("a queue row that DROPS an open id is reported, and this comparison can say no", () => {
     // Revert-proof of the `openButNotNamed` half, driven through the real
     // functions over a synthetic ledger rather than by editing the real one.
-    const first = openIdsOf(rows, "P1")[0];
-    expect(first, "no open P1 to perturb - the fixture below would be vacuous").toBeTruthy();
-    const shortList = openIdsOf(rows, "P1").filter((x) => x !== first);
-    const synthetic = rewriteQueueIdCell(text, "P1", shortList.map((x) => "`" + x + "`").join(", "));
-    expect(synthetic, "the P1 queue row was not found, so nothing was perturbed").not.toBe(text);
-    const m = queueMismatches(synthetic, rows, "P1");
+    // SEV, not a literal: see the note where it is declared. This case REFUSED when
+    // P1 reached zero open rows rather than passing vacuously, which is the behaviour
+    // this whole file exists to insist on.
+    const first = openIdsOf(rows, SEV)[0];
+    expect(first, `no open ${SEV} to perturb - the fixture below would be vacuous`).toBeTruthy();
+    const shortList = openIdsOf(rows, SEV).filter((x) => x !== first);
+    const synthetic = rewriteQueueIdCell(text, SEV, shortList.map((x) => "`" + x + "`").join(", "));
+    expect(synthetic, `the ${SEV} queue row was not found, so nothing was perturbed`).not.toBe(text);
+    const m = queueMismatches(synthetic, rows, SEV);
     expect(m.missing).toBe(false);
     expect(agrees(m)).toBe(false);
     expect(m.missing === false && m.openButNotNamed).toEqual([first]);
@@ -326,17 +358,17 @@ describe("the ledger's derived queue views are derived from its rows", () => {
   it("a queue row that NAMES a closed id is reported - the direction a one-sided compare misses", () => {
     const synthetic = rewriteQueueIdCell(
       text,
-      "P1",
-      `${openIdsOf(rows, "P1").map((x) => "`" + x + "`").join(", ")}, \`FE-999\``,
+      SEV,
+      `${openIdsOf(rows, SEV).map((x) => "`" + x + "`").join(", ")}, \`FE-999\``,
     );
-    expect(synthetic, "the P1 queue row was not found, so nothing was perturbed").not.toBe(text);
-    const m = queueMismatches(synthetic, rows, "P1");
+    expect(synthetic, `the ${SEV} queue row was not found, so nothing was perturbed`).not.toBe(text);
+    const m = queueMismatches(synthetic, rows, SEV);
     expect(m.missing).toBe(false);
     expect(agrees(m)).toBe(false);
     expect(m.missing === false && m.namedButNotOpen).toEqual(["FE-999"]);
     // The control that makes the case above evidence: with nothing perturbed the
     // same function agrees. If it always disagreed, the assertion would pass for
     // the wrong reason.
-    expect(agrees(queueMismatches(text, rows, "P1"))).toBe(true);
+    expect(agrees(queueMismatches(text, rows, SEV))).toBe(true);
   });
 });

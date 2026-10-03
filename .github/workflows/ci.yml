@@ -66,6 +66,19 @@ jobs:
           # their own databases on. This is a THROWAWAY CI service, so the
           # password is a literal here on purpose.
           VMR_TEST_POSTGRES_URL: postgresql://vmr:vmr_ci_only@127.0.0.1:55432/vmr
+          # ENFORCE the native-PostgreSQL half rather than merely ATTEMPTING it.
+          # Without this the provider gate stands its PostgreSQL tests DOWN when the
+          # server is unreachable and records them as a stated limitation - which is
+          # the right behaviour for a laptop and the wrong behaviour for the only
+          # place this half can actually run. A green job would then not prove the
+          # half executed at all, and "the suite found nothing, so it reported
+          # success" is precisely the shape this repository keeps refusing.
+          #
+          # Safe to enable here and only here: the service above carries a real
+          # health check (`pg_isready -U vmr -d vmr`, 10 retries), so GitHub does not
+          # start a step until PostgreSQL answers. The Windows contract jobs and any
+          # local run deliberately do NOT set it.
+          VMR_REQUIRE_POSTGRES: '1'
         run: npm run test:sqlite -- --fileParallelism false
         # (DATABASE_URL is pinned to the isolated file:./test.db by backend/vitest.config.js)
 
