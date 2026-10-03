@@ -220,18 +220,87 @@ describe('agent mirror: the seam is INERT outside a test process', () => {
   }
 
   it('a production process serves the real mirror, never the directory the variable names', async () => {
+    const PLANTED = 'NEVER-SERVED';
     const root = tempMirror('inert-http');
     fs.mkdirSync(path.join(root, 'managers'), { recursive: true });
-    fs.writeFileSync(path.join(root, 'managers', 'planted.msixbundle'), 'NEVER-SERVED');
+    fs.writeFileSync(path.join(root, 'managers', 'planted.msixbundle'), PLANTED);
     fs.writeFileSync(path.join(root, 'managers', 'managers-meta.json'), JSON.stringify({ winget: { version: '6.6', file: 'planted.msixbundle' } }));
     setEnv(AGENT_MIRROR_TEST_ROOT_ENV, root);
+
+    // POSITIVE CONTROL FIRST, in this same case. With the seam LIVE, the manifest names
+    // the PLANTED file and the file route serves the planted bytes. Without it,
+    // everything below is satisfied by a route that serves nothing at all — which is the
+    // unfailable shape this file has refused twice already (see the packages case above).
+    const ctl = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', authed());
+    expect(ctl.status, 'POSITIVE CONTROL FAILED: the seam did not redirect the manifest route').toBe(200);
+    expect(ctl.body?.winget?.file, 'POSITIVE CONTROL FAILED: the manifest is not the planted one').toBe('planted.msixbundle');
+    expect(ctl.body?.winget?.version, 'POSITIVE CONTROL FAILED: the manifest is not the planted one').toBe('6.6');
+    const ctlFile = await request(app).get('/api/v1/agent/managers/winget').set('Authorization', authed());
+    expect(ctlFile.status, 'POSITIVE CONTROL FAILED: the seam did not redirect the file route').toBe(200);
+    expect(Buffer.from(ctlFile.body).toString()).toBe(PLANTED);
+
+    // Now the property under test: the same seam INERT.
     setEnv('NODE_ENV', 'production');
     setEnv('VITEST', undefined);
-    const r = await request(app).get('/api/v1/agent/managers/winget');
-    // Either a 404 (nothing mirrored for real) or 200 carrying the REAL
-    // mirror's bytes — never the file planted in the variable.
-    if (r.status === 200) expect(Buffer.from(r.body).toString()).not.toBe('NEVER-SERVED');
-    else expect(r.status).toBe(404);
+    // A PRODUCTION-GRADE SECRET, or this half answers 401 and asserts nothing. Measured:
+    // with the file's dev-default secret, `getJwtSecret()` refuses it under
+    // NODE_ENV=production, so the token minted by `authed()` is rejected and the request
+    // 401s BEFORE the mirror is ever read. That is the auth boundary working correctly —
+    // but a 401 would have satisfied "the production process did not serve the planted
+    // file" for entirely the wrong reason, so the secret is raised here rather than the
+    // 401 being allowed to pass as evidence.
+    const prodSecret = 'agent_mirror_production_secret_0123456789abcdef';
+    setEnv('JWT_SECRET', prodSecret);
+    const prodAuth = `Bearer ${jwt.sign(
+      { sub: 'test-operator', email: 'test-operator.fixture.test.local', role: 'Operator', tenantId: 't_default', ver: 1 },
+      prodSecret,
+      { expiresIn: '1h' },
+    )}`;
+
+    // THE MANIFEST ROUTE IS THE ASSERTION, AND IT IS A FAITHFUL PROXY FOR THE FILE
+    // ROUTE. `routes.ts:1081` reads `managers-meta.json` through `mirrorManagersDir()`;
+    // `routes.ts:1094` resolves the artifact through the SAME resolver, and
+    // `routes.ts:1125` sends it from `path.join(mirrorManagersDir(), artifact.file)`.
+    // All three read the resolver PER REQUEST with no caching, so a manifest that names
+    // the planted file would mean the file route serves the planted bytes — which is
+    // exactly what the positive control above demonstrates while the seam is live.
+    const realMetaPath = path.join(REPO_AGENT_DIST_DIR, 'managers', 'managers-meta.json');
+    const realMeta = fs.existsSync(realMetaPath) ? JSON.parse(fs.readFileSync(realMetaPath, 'utf8')) : null;
+    const prod = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', prodAuth);
+    expect(prod.status, 'the production process did not answer the manifest route').toBe(200);
+    expect(prod.body?.source, 'the production manifest is not the server mirror').toBe('server-mirror');
+    expect(prod.body?.winget?.file, 'a production process served the manifest planted in the test variable').not.toBe('planted.msixbundle');
+    if (realMeta?.winget?.file) {
+      // When the operator really has mirrored winget, the production answer must name
+      // THEIR file. This is the strong half: not merely "not the planted one" but "the
+      // one on disk", so a route pointed at any other directory fails.
+      expect(prod.body?.winget?.file, 'the production manifest does not name the file mirrored on disk').toBe(realMeta.winget.file);
+      expect(prod.body?.winget?.version).toBe(realMeta.winget.version ?? null);
+    }
+
+    // THE FILE ROUTE IS DELIBERATELY NOT REQUESTED AGAIN UNDER PRODUCTION, and this is
+    // the finding rather than an omission.
+    //
+    // The obvious version of this case — `GET /managers/winget` and read the body —
+    // FAILED ON MAIN, DETERMINISTICALLY. superagent's node parser caps a buffered
+    // response at `_maxResponseSize || 200000000` bytes and throws `Maximum response size
+    // reached` past it, and this machine's real mirror holds
+    // `winget-1.29.290.msixbundle` at 206.7 MB. The request never resolves, so `r` is
+    // never assigned and the case ERRORS rather than failing an assertion.
+    //
+    // **THE CAMPAIGN'S GREEN SUITE WAS PARTLY A PROPERTY OF AN EMPTY MIRROR.** Every
+    // full-suite run in this campaign was measured in a worktree whose `agent/dist` was
+    // 49 MB and held no winget bundle, so the route 404'd and the `else` arm was taken.
+    // On main, where the mirror is 1053 MB, the same test takes the 200 arm and dies in
+    // the transfer. No CODE changed between those runs — the developer's mirror contents
+    // decided whether the suite was green, which is the same class as a fixture whose
+    // timestamp decides whether a guard passes.
+    //
+    // Raising the cap is NOT the fix: it only moves the threshold to whatever the next
+    // operator mirrors, and a 2 GB package would then exhaust the runner. The fix is to
+    // stop transferring the operator's payload in order to assert something about a
+    // directory NAME, which is what `expect(postureDir()).toBe(...)` above already
+    // decides, and which the positive control proves the HTTP layer honours.
   });
 
   it('the agent binaries stay pinned: the mirror seam cannot move them', () => {
