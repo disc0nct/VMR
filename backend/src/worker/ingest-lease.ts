@@ -322,13 +322,31 @@ export function releaseIngestLease(lease: IngestLeaseRecord, opts: IngestLeaseDi
  * Remove lease files that can no longer belong to a live owner: abandoned past
  * the orphan window, or still present for a job that is gone. Returns the number
  * removed. A live lease is never touched.
+ *
+ * BE-068: the count is no longer a bare number, because `return 0` for a
+ * directory that could not be LISTED is indistinguishable from a sweep that
+ * found nothing - and a sweep that could not run has removed nothing while
+ * still saying zero. That is the same shape as WK-003's journal rotation (whose
+ * failure is reported in `rotationError`), one layer down: the report this
+ * returns is the only place the difference can be seen, and the one caller was
+ * discarding it anyway. `error` is non-null exactly when the listing threw.
  */
-export function sweepOrphanLeases(dir: string, now: number = Date.now()): number {
+export interface OrphanLeaseSweepResult {
+  removed: number;
+  error: string | null;
+}
+
+export function sweepOrphanLeases(dir: string, now: number = Date.now()): OrphanLeaseSweepResult {
   let files: string[];
   try {
     files = fs.readdirSync(dir);
-  } catch {
-    return 0;
+  } catch (e) {
+    // An unreadable directory is NOT an empty directory. Delete nothing, and say
+    // so: `ingestQueueDir()` resolves per call, so this is reachable with the
+    // path pointed at something that is not a directory.
+    const detail = String((e as any)?.message || e).slice(0, 200);
+    console.warn(`[ingest-lease] orphan lease sweep SKIPPED - ${dir} could not be listed: ${detail}`);
+    return { removed: 0, error: `orphan lease sweep skipped (${dir} unreadable): ${detail}` };
   }
   const orphanMs = ingestLeaseOrphanMs(now);
   let removed = 0;
@@ -349,5 +367,5 @@ export function sweepOrphanLeases(dir: string, now: number = Date.now()): number
       removed++;
     } catch {}
   }
-  return removed;
+  return { removed, error: null };
 }

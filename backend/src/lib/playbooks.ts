@@ -96,7 +96,13 @@ export function listPlaybooks(dir: string): PlaybookDef[] {
   let entries: string[] = [];
   try {
     entries = fs.readdirSync(dir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml')).sort();
-  } catch {
+  } catch (e) {
+    // BE-068: an unreadable directory is not an empty directory. This function
+    // has no production caller today, so the consequence is latent rather than
+    // live - which is exactly why the reporting is added now, while the cost is
+    // a log line, rather than when the first caller arrives and finds a list it
+    // cannot tell apart from an operator who simply has no playbooks.
+    console.warn(`[playbooks] playbook listing FAILED - ${dir} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
     return [];
   }
   const out: PlaybookDef[] = [];

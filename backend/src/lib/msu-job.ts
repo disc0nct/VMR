@@ -163,7 +163,21 @@ export function loadMsuJobStore(): Record<string, MsuJobRecord> {
       }
     }
     return out;
-  } catch {
+  } catch (e) {
+    // BE-068: `{}` here is the same lie as an empty store, and this store is the
+    // one the console's MSU download panel reads: an unreadable or truncated
+    // `msu-fetch-jobs.json` reported "no KB has ever been downloaded" for a host
+    // that may have several in flight. Worse, `saveMsuJobStore` writes whatever
+    // it was handed, so a later save would overwrite the corrupt file with the
+    // empty view. Report it. (The BE-034 header above is why this reads from
+    // disk at all; making the read silent undid half of that.)
+    //
+    // A store file that is genuinely ABSENT is a different fact - a first boot -
+    // and stays quiet, or every clean start would log a failure that is not one.
+    const target = msuJobStorePath();
+    if (fs.existsSync(target)) {
+      console.warn(`[msu-job] job store UNREADABLE at ${target} - reporting zero jobs: ${String((e as any)?.message || e).slice(0, 200)}`);
+    }
     return {};
   }
 }

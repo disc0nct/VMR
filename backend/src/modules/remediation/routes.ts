@@ -1388,6 +1388,19 @@ remediationRouter.post('/', asyncHandler(async (req, res) => {
     // `rmSync` can take it. Creating the task anyway produced a task whose agent
     // fetch 404s mid-install. Refusing here names the remedy instead.
     const mirrored = await mirroredBundleOnDisk(params?.sha256);
+    if (mirrored.unreadable) {
+      // BE-068: a store that could not be listed is not a store without the
+      // bundle. Deliberately BEFORE the `!present` arm and deliberately with no
+      // audit row: `remediation.offline_bundle_missing` is a durable statement
+      // that the bytes are gone, and they may not be. No remedy is offered
+      // because there is nothing for the operator to do but wait and retry.
+      return res.status(503).json({
+        error: `The offline bundle store could not be read, so whether ${String(params?.sha256 || '').slice(0, 12)}... is still mirrored is unknown. This is a retryable server-side condition, not a missing bundle - retry shortly, and do not re-run fallback-resolve on the strength of this response.`,
+        code: 'BUNDLE_STORE_UNREADABLE',
+        action,
+        sha256: String(params?.sha256 || '').toLowerCase(),
+      });
+    }
     if (!mirrored.present) {
       await audit('remediation.offline_bundle_missing', String(deviceId), {
         action,
@@ -4907,8 +4920,18 @@ const OFFLINE_PKG_WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operat
 const OFFLINE_PKG_EXT: Record<string, string> = { deb: 'deb', rpm: 'rpm', apk: 'apk', arch: 'pkg.tar.zst' };
 
 // backend/src/modules/remediation/routes.ts -> 3x up = backend/ -> data/offline-pkg.
+// BE-068: the SAME override worker/offline-bundle-gc.ts already reads
+// (`VMR_OFFLINE_PKG_DIR`), whose own comment at line 123 says its default
+// "mirrors remediation/routes.ts offlinePkgBaseDir". It mirrored the DEFAULT and
+// not the override, so the writer side could be pointed at a scratch store while
+// this reader could not - and the arm that needed proving here is precisely the
+// one that cannot be reached without redirecting this path. One derivation, one
+// override, one answer to "where are the bundles". Unset in every deployment
+// manifest in this repository, so production behaviour is unchanged.
 async function offlinePkgBaseDir(): Promise<string> {
   const pathMod: any = await import('node:path');
+  const override = String(process.env.VMR_OFFLINE_PKG_DIR || '').trim();
+  if (override) return pathMod.resolve(override);
   const urlMod: any = await import('node:url');
   const here = urlMod.fileURLToPath((import.meta as any).url);
   return pathMod.resolve(pathMod.dirname(here), '..', '..', '..', 'data', 'offline-pkg');
@@ -4931,13 +4954,42 @@ async function offlinePkgBaseDir(): Promise<string> {
  * half - the durable reservation - is `reserveResolvedOfflineBundle` below, which
  * makes the RESOLVE create the task instead of leaving the window to the operator.
  */
-export async function mirroredBundleOnDisk(sha256: unknown): Promise<{ present: boolean; sizeBytes?: number; file?: string }> {
+export async function mirroredBundleOnDisk(sha256: unknown): Promise<{ present: boolean; unreadable?: true; sizeBytes?: number; file?: string }> {
   const sha = String(sha256 || '').trim().toLowerCase();
   if (!OFFLINE_PKG_SHA_RE.test(sha)) return { present: false };
   const fsMod: any = await import('node:fs');
   const pathMod: any = await import('node:path');
+  let baseDir = '';
+  // BE-068. THE WORST MEMBER OF THE FAMILY, and the only one that writes a
+  // durable record of the wrong answer. This used to answer `{ present: false }`
+  // for a store it could not LIST, and the caller turns that into a 409
+  // `BUNDLE_NOT_MIRRORED` whose body says "is not in this server's mirror ANY
+  // MORE" and whose remedy is "re-run fallback-resolve to pin the bytes again".
+  // On an unreadable store every clause of that is false, and it is written to
+  // the audit chain by `remediation.offline_bundle_missing` - so an operator who
+  // acts on it re-downloads a bundle that was never gone. A THIRD answer is
+  // needed, and the two must stay distinguishable exactly as
+  // `lib/offline-bundle-gc.ts`'s `referencedBundleShas` does: `null` for a store
+  // that could not be read, so the sweeper deletes nothing, and the difference
+  // from "the store is empty" is never left to the caller's imagination.
+  //
+  // THE BASE DIRECTORY IS PROBED SEPARATELY, and that is the whole subtlety.
+  // `readdirSync(<base>/<sha>)` throws ENOENT for a bundle that is genuinely not
+  // there - which is the common case, not an outage - so treating that throw as
+  // "unreadable" would convert every legitimate BUNDLE_NOT_MIRRORED into a 503
+  // telling the operator to retry and NOT to re-run fallback-resolve, which is
+  // the opposite of the remedy they need. A base that does not exist at all is an
+  // EMPTY store (a first boot), and a base that exists but cannot be listed is an
+  // unreadable one. Only the second is an outage.
   try {
-    const dir = pathMod.join(await offlinePkgBaseDir(), sha);
+    baseDir = await offlinePkgBaseDir();
+    if (fsMod.existsSync(baseDir)) fsMod.readdirSync(baseDir);
+  } catch (e) {
+    console.warn(`[remediation] offline bundle store UNREADABLE at ${baseDir || '(base dir unresolved)'}: ${String((e as any)?.message || e).slice(0, 200)}`);
+    return { present: false, unreadable: true };
+  }
+  try {
+    const dir = pathMod.join(baseDir, sha);
     const names: string[] = fsMod.readdirSync(dir);
     const bin = names.find((n) => /^package\./.test(n));
     if (!bin) return { present: false };
@@ -4946,8 +4998,12 @@ export async function mirroredBundleOnDisk(sha256: unknown): Promise<{ present: 
     // A zero-byte artifact is not a bundle: it would be served and installed.
     if (!st.isFile() || !(st.size > 0)) return { present: false };
     return { present: true, sizeBytes: st.size, file: full };
-  } catch {
-    return { present: false };
+  } catch (e) {
+    // ENOENT here is the honest absent answer: this sha has no directory. Every
+    // other code is a store that could not be read under a path that exists.
+    if ((e as any)?.code === 'ENOENT') return { present: false };
+    console.warn(`[remediation] offline bundle dir UNREADABLE for sha=${sha.slice(0, 12)} under ${baseDir}: ${String((e as any)?.message || e).slice(0, 200)}`);
+    return { present: false, unreadable: true };
   }
 }
 

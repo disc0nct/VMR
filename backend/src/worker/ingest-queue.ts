@@ -208,6 +208,12 @@ export interface IngestGcOutcome {
   rotationError: string | null;
   /** Bytes the live journal held when GC looked at it. */
   journalBytes: number;
+  /**
+   * BE-068: how many orphan lease files the sweep removed. A sweep that could
+   * not list the directory removed none and reports why in `rotationError`, so
+   * this zero is never "the queue was swept and there was nothing to sweep".
+   */
+  leasesRemoved: number;
 }
 export function gcIngestQueue(now: number = Date.now()): IngestGcOutcome {
   let purged = 0;
@@ -266,10 +272,21 @@ export function gcIngestQueue(now: number = Date.now()): IngestGcOutcome {
     }
     // Lease files for jobs that no longer exist (or that were abandoned past
     // the orphan window) are pure disk leak otherwise.
-    sweepOrphanLeases(dir, now);
-    return { purged, rotated, rotationError, journalBytes };
+    //
+    // BE-068: this call used to DISCARD its result, so even a sweep that could
+    // not list the directory reported nothing here - the same "a failure that
+    // reads as a quiet window" the rotation arm above already fixed by putting
+    // it in `rotationError`. It is now folded into the same field, so one
+    // operator-visible report says whether the queue was actually swept.
+    const leaseSweep = sweepOrphanLeases(dir, now);
+    if (leaseSweep.error) rotationError = rotationError ? `${rotationError}; ${leaseSweep.error}` : leaseSweep.error;
+    return { purged, rotated, rotationError, journalBytes, leasesRemoved: leaseSweep.removed };
   } catch (e) {
-    return { purged, rotated: false, rotationError: String((e as any)?.message || e).slice(0, 200), journalBytes };
+    // BE-068: reports the same way the rotation arm above does - the outcome
+    // carries the reason AND the log says so, because an unreadable queue root
+    // means the purge loop never ran at all.
+    console.warn(`[ingest-queue] queue GC FAILED: ${String((e as any)?.message || e).slice(0, 200)}`);
+    return { purged, rotated: false, rotationError: String((e as any)?.message || e).slice(0, 200), journalBytes, leasesRemoved: 0 };
   }
 }
 
@@ -336,7 +353,15 @@ export function journalFilesOldestFirst(): string[] {
   let names: string[] = [];
   try {
     names = fs.readdirSync(dir);
-  } catch {
+  } catch (e) {
+    // BE-068: `[]` here is not "there are no journals" - it is "the directory
+    // could not be listed", and the difference is the whole row. `readJournalEntries`
+    // walks whatever this returns, so a silent `[]` made every completed ingest
+    // job read back as one that never existed (the symptom WK-003 fixed at the
+    // rotation end) while the per-file arm at line 306 kept its own comment
+    // saying an unreadable journal is survivable. Delete nothing, lose nothing,
+    // and SAY it.
+    console.warn(`[ingest-queue] journal listing FAILED - ${dir} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
     return [];
   }
   const live = 'journal.jsonl';
@@ -376,7 +401,17 @@ function scanQueue(now: number = Date.now()): QueueScan {
   let files: string[] = [];
   try {
     files = fs.readdirSync(ingestQueueDir());
-  } catch {
+  } catch (e) {
+    // BE-068: THE WORST MEMBER OF THE FAMILY, and the reason the family got a
+    // guard rather than four fixes. This is the ingest worker's POLL: an
+    // unreadable queue root answered `{ jobs: [], pending: [] }`, which is the
+    // shape of "there is no work", so the worker went idle and reported an idle
+    // queue while nothing could reach the store it drains. The census could not
+    // see this arm because its substituted value is an OBJECT LITERAL, not one of
+    // the bare tokens its regex looks for - the same blind spot as the
+    // pre-declared-variable arms at `inventory/routes.ts:2613` and
+    // `remediation/routes.ts:529`.
+    console.warn(`[ingest-queue] queue scan SKIPPED - ${ingestQueueDir()} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
     return { jobs: [], pending: [] };
   }
   const jobs: IngestJobRecord[] = [];
@@ -477,7 +512,12 @@ export function replayJournal(now: number = Date.now()): number {
   let files: string[] = [];
   try {
     files = fs.readdirSync(dir);
-  } catch {
+  } catch (e) {
+    // BE-068: same rule as `journalFilesOldestFirst` above. The returned count is
+    // the worker's own "I requeued N stranded jobs", and a directory that could
+    // not be listed produces 0 with the same shape as a queue with nothing
+    // stranded in it.
+    console.warn(`[ingest-queue] journal replay SKIPPED - ${dir} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
     files = [];
   }
   for (const f of files) {
