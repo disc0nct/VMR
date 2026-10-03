@@ -29,6 +29,7 @@
 import { prisma, isDbAvailable } from '../lib/prisma.js';
 import { isKernelPinnedPkg } from '../lib/finding-index.js';
 import { isSqliteUrl } from '../lib/db.js';
+import { VmrError, toErrorBody } from '../lib/errors.js';
 import { dispatchTaskCore, promoteLinkedFinding, SAFE_PKG_RE, INVALID_PKG_RE } from '../modules/remediation/routes.js';
 import {
   newKeysetTraversal, beginKeysetPass, closeKeysetPass, nextKeysetPage,
@@ -129,6 +130,52 @@ async function coreDispatch(taskId: string): Promise<{ status: number; body: any
   try {
     await dispatchTaskCore(req, res);
   } catch (e: any) {
+    // BE-067. TWO CLASSES WERE COLLAPSED INTO ONE, AND ONLY ONE OF THEM IS A
+    // FAULT. `WORKER_CORE_THREW` means "the dispatch core has a bug": it is
+    // backed off exponentially, given an attempt CEILING of 5, and on reaching
+    // that ceiling it FAILS the task, REOPENS the linked finding, feeds the
+    // breaker a failure and writes a `needs_attention` audit for an operator.
+    // Every one of those is correct for a crash and wrong for a refusal.
+    //
+    // WHAT REACHES HERE, MEASURED (TypeScript AST, not grep: `dispatchTaskCore`
+    // is walked for its transitive local callees, and its FIRST statement is
+    // `loadTask`). Since BE-066 moved `loadTask` onto `withDb`, a CONFIGURED
+    // database that cannot be asked raises `VmrError('DB_UNAVAILABLE')` from
+    // that very first line. That is a condition a retry converges on, and this
+    // worker's OWN classifier already says so — `'DB_UNAVAILABLE'` is in
+    // `RETRY_CODES` (auto-dispatch.ts:42) — but the throw never reached the
+    // branch, because the catch relabelled it first.
+    //
+    // SO THE LIE, STATED PRECISELY: a transient database outage during
+    // auto-dispatch was reported to operators as a deterministic bug in the
+    // platform's dispatch core. After five ticks (about 30 minutes of outage)
+    // every due task would be marked FAILED with `errorCode: WORKER_CORE_THREW`,
+    // its finding reopened, the host's breaker tripped, and a `needs_attention`
+    // event written — none of which is true, and all of which an operator has
+    // to unpick by hand. A 503 that the classifier would have retried forever is
+    // the exact opposite of that.
+    //
+    // WHY THIS DOES NOT CONTRADICT `wk-005-core-throw-classification.test.ts`,
+    // and the reason is structural rather than a matter of opinion: that test
+    // pins the CLASSIFIER by substituting the whole `coreDispatch` through
+    // `__setAutoDispatchCoreForTests`, and the first line of this function is
+    // `if (coreOverrideForTests) return coreOverrideForTests(taskId);`. The
+    // try/catch below is therefore never entered under that seam, so the test
+    // pins how a `WORKER_CORE_THREW` RESPONSE is handled and says nothing about
+    // which throws produce one. Both arms survive it unchanged: an ordinary
+    // `Error` is still `{ 500, WORKER_FAULT_CODE }`, byte for byte.
+    //
+    // ONE DERIVATION, NOT TWO. `bulkDispatchOne` in `modules/remediation/routes.ts`
+    // drives the SAME `dispatchTaskCore` through the same synthetic req/res and
+    // already carries this exact split (BE-066). `coreDispatch` is its twin and
+    // was the one that was missed; the two now agree instead of disagreeing
+    // about whether a database outage is a refusal or a defect. `toErrorBody` is
+    // the repository's own classifier, so a `VmrError` keeps its own status and
+    // code and the envelope stays the flat `{ error, code }`.
+    if (e instanceof VmrError) {
+      const eb = toErrorBody(e);
+      return { status: eb.status, body: eb.body };
+    }
     // WK-005: the code is NAMED here rather than inlined at the catch-all, so
     // the fault class has one spelling that both the classifier and the test
     // read. Before this, `WORKER_CORE_THREW` existed only as a literal that no

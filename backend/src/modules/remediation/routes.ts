@@ -3630,7 +3630,24 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
         const rj: any = req.body || {};
         return res.json({ ok: true, kind: 'posture', exitCode: rj.exitCode });
       }
-    } catch {}
+      // BE-067. This `catch {}` was the SAME defect one layer up, and fixing
+      // only `handlePostureCommandResult` would have left the 404 standing: the
+      // throw would have been swallowed here and the very next line would still
+      // have answered `404 NOT_FOUND` for a command that exists. A boundary can
+      // be correct while the read underneath it is still silent — this is the
+      // caller half of that sentence.
+      //
+      // A `VmrError` from the posture module is a DELIBERATE answer (a proof
+      // rejection, or the 503 `DB_UNAVAILABLE` its now-honest read raises), so
+      // it is re-thrown to the flat funnel rather than converted into an
+      // existence claim. Anything else is a bug in this module and is logged
+      // before it, because a bare `catch {}` here made an entire class of
+      // failures indistinguishable from an unknown command id.
+    } catch (e: any) {
+      if (e instanceof VmrError) throw e;
+      warn('posture result dispatch', e, 200);
+      throw e;
+    }
     return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   }
   const { task, where } = found;
@@ -4598,11 +4615,51 @@ remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
       // lightweight KB proving the deployment path must NOT "fix" an unrelated
       // CVE — that would recreate the reporting mismatch this check exists for.
       if (verified) {
+        // BE-067. The substituted value was `null`, and the answer is: OMIT the
+        // key and name the gap explicitly. The three candidate answers were
+        // refuse, omit, or report-unverifiable, and they are not equally good:
+        //
+        //  * REFUSING is wrong. The KB install itself was already proven by the
+        //    agent's device-truth probe above (`kbPresent=true` + exit 0/3010);
+        //    the MSRC catalogue lookup only decides whether the LINKED FINDING
+        //    may be flipped. Refusing the whole verification would discard a
+        //    remediation the host genuinely performed because an unrelated
+        //    catalogue was unreachable — a second substituted value, in the
+        //    pessimistic direction.
+        //  * `null` IS the defect. `kbCveMatch: null` publishes a FIELD in a
+        //    verification evidence bundle whose entire purpose is to be a claim
+        //    about what was checked. The key is present, so any consumer asking
+        //    "was the KB→CVE coherence check performed?" reads yes; the value
+        //    says nothing about why it has no answer. It is the same shape as
+        //    every site this campaign has closed: an absence rendered as a fact.
+        //  * OMITTING is the precedent. `observedPreExecutionState` at line 2610
+        //    already does exactly this — a resolved-but-absent row sets
+        //    `present: false`, an unreadable one OMITS the key — and it is the
+        //    discipline to copy, because it is what makes "checked, and the
+        //    answer is no" distinguishable from "not checked".
+        //
+        // Omitting alone would make the gap invisible, and an invisible gap is
+        // not a safe answer either, so both halves are done: the key is omitted
+        // (so no consumer can read its presence as "the check ran") AND an
+        // explicit marker names it, so the condition is countable rather than
+        // something an auditor has to notice is missing.
+        //
+        // THE VERDICT IS UNCHANGED, and that is the part that matters most.
+        // `evidence.kbCveMatch === true` is false for an absent key exactly as
+        // it is false for `null`, so a lookup that could not be performed still
+        // refuses to flip the finding — this fails CLOSED and did before. Only
+        // the published shape changes. A lookup that RUNS and reports the KB
+        // does not target the CVE still publishes `kbCveMatch: false`
+        // unchanged; that arm is the query resolving, and it is pinned.
         try {
           const { lookupKbsCached } = await import('../intel/kb-lookup.js');
           const kbl = await lookupKbsCached(finding.vulnerability.cveId);
           evidence.kbCveMatch = kbl.kbs.includes(kb);
-        } catch { evidence.kbCveMatch = null; }
+        } catch (e: any) {
+          warn('remediation kb-cve coherence lookup', e, 200);
+          evidence.kbCveMatchUnavailable = true;
+          evidence.note = `The KB-to-CVE coherence check could not be performed for ${finding.vulnerability.cveId} (${String(e?.message || e).slice(0, 160)}), so the linked finding was NOT flipped to verified_fixed. Unrelated to the installed KB, which the agent's device-truth probe did verify.`;
+        }
         if (evidence.kbCveMatch === true) {
       // Operator terminal decisions stay: never flip dismissed/false_positive/
       // risk_accepted rows to verified_fixed from a task verification. P1 Task 6

@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, withDurableWrite } from '../../lib/db.js';
-import { VmrError } from '../../lib/errors.js';
+import { withDb, withDurableWrite, hasConfiguredDatabase } from '../../lib/db.js';
+import { VmrError, warn } from '../../lib/errors.js';
 import { signCommand } from '../../lib/pki.js';
 import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
 import { deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
@@ -850,7 +850,53 @@ export interface PostureCommandResultOutcome {
 }
 
 export async function handlePostureCommandResult(id: string, body: any, opts: { deviceIdentity?: boolean } = {}): Promise<boolean | PostureCommandResultOutcome> {
-  if (!(await isDbAvailable())) return false;
+  // BE-067. FIRST ESTABLISH WHAT THE BOOLEAN MEANS, because at this site the
+  // substituted value is NOT obviously the dangerous one and assuming either way
+  // would have produced the wrong fix.
+  //
+  // The sole caller is `modules/remediation/routes.ts` in the `POST
+  // /remediations/:id/result` fallback arm, and it reads the return as:
+  //
+  //     refused object -> answer that status/code
+  //     `true`        -> 200 { ok: true, kind: 'posture' }
+  //     anything else -> fall through to 404 NOT_FOUND
+  //
+  // So `false` means ONE thing and it is a confident claim: "this id names no
+  // posture command". That is a statement about EXISTENCE, not about health —
+  // which is why it is the dangerous answer when the store could not be asked
+  // and the honest one when the store answered. It is NOT the safe direction
+  // here (a false negative would only strand a command); it is the CONFIDENT
+  // direction, and a 404 is cacheable.
+  //
+  // There were THREE arms that produced that confident `false` from an
+  // unevaluated question, and only the fourth was legitimate:
+  //
+  //  1. `if (!(await isDbAvailable())) return false;` — the same conflation
+  //     BE-063 removed from `withDb`: false for BOTH "no DATABASE_URL" (demo
+  //     mode, where there is no posture store at all and `false` is correct)
+  //     and "`SELECT 1` failed" (a CONFIGURED store that could not be asked).
+  //  2. `prisma.postureAuditRequest.findUnique` throwing -> the catch below.
+  //  3. `prisma.postureRemediation.findUnique` throwing -> the catch below.
+  //  4. Both reads RESOLVING with no row. This is the genuine absence and it
+  //     must still answer `false` -> 404. That arm is asserted.
+  //
+  // WHY IT MATTERS TO A DEVICE AND NOT ONLY TO AN OPERATOR. This is the agent's
+  // result callback. A device that ran a posture audit or applied a posture
+  // remediation posts here and is told 404 "Not found"; the audit request stays
+  // `running` forever, the operator sees the dead "Run audit now" the live-E2E
+  // note above already had to fix once for a different reason, and the device's
+  // next retry is refused the same way. The command was real and its result was
+  // dropped — by a store that was never successfully asked whether it existed.
+  //
+  // THE FIX is `hasConfiguredDatabase()` — a PURE ENV CHECK — for arm 1, and
+  // letting the reads' own errors reach the boundary for arms 2 and 3. Note what
+  // that costs, measured: `isDbAvailable()` ran an UNCACHED `SELECT 1` on every
+  // posture result, so replacing it with the env check REMOVES one database
+  // round-trip per result rather than adding one. That is the opposite of the
+  // usual cost of this fix and it is why the env check is the right instrument
+  // here and `withDb` would have been overkill: this function already owns a
+  // `try` whose failure is now honest.
+  if (!hasConfiguredDatabase()) return false; // demo mode ONLY: no posture store exists
   const exit = body?.exitCode !== undefined && body?.exitCode !== null ? Number(body.exitCode) : undefined;
   const stdout = typeof body?.stdout === 'string' ? body.stdout : '';
   const proofBody: any = (body?.resultProof && typeof body.resultProof === 'object' && !Array.isArray(body.resultProof)) ? body.resultProof : null;
@@ -941,8 +987,25 @@ export async function handlePostureCommandResult(id: string, body: any, opts: { 
       await appendAuditSafe({ action: ok ? 'posture.remediation_applied' : 'posture.remediation_failed', targetType: 'device', targetId: rem.deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, exitCode: exit } });
       return true;
     }
+    // Arm 4: BOTH reads resolved and neither row exists. The genuine absence,
+    // and the only `false` this function is entitled to answer on a configured
+    // deployment. Unchanged by this fix.
     return false;
-  } catch { return false; }
+  } catch (e: any) {
+    // BE-067. Arms 2 and 3. This catch turned "the store could not be asked
+    // whether this command exists" into "this command does not exist", and the
+    // caller turns `false` into a 404. Deleting the clause is the whole fix: the
+    // throw now reaches the route's error funnel, which classifies a
+    // database-unavailable Prisma error as a retryable 503 `DB_UNAVAILABLE` and
+    // a deliberate `VmrError` with its own status — neither of which is a
+    // confident statement about existence.
+    //
+    // It is logged on a countable tag rather than dropped, because the whole
+    // class is invisible by construction: a 404 for a command that exists looks
+    // exactly like a 404 for a command that never did.
+    warn('posture command result', e, 200);
+    throw e;
+  }
 }
 
 // Verification hook: called by the posture ingestion route after a new audit
