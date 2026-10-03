@@ -1,12 +1,34 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, afterAll, beforeEach } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { app } from "../../main.js";
+import { msuDir as storeMsuDir, msuCatalogPath } from "../../lib/msu-store.js";
+import { AGENT_MIRROR_TEST_ROOT_ENV, postureDir } from "../../lib/agent-mirror.js";
+
+// Every mirror fixture in this file lands in a PER-RUN MIRROR, never in the
+// operator's agent/dist. The posture block used to write posture-meta.json into
+// the real mirror; it now stages through the one seam (lib/agent-mirror.ts), and
+// the mirror tools are fixtures rather than something the developer has to have
+// staged for the assertions to run at all.
+let mirrorRoot = "";
+const previousSeam = process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+beforeAll(() => {
+  mirrorRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vmr-routes-mirror-"));
+  process.env[AGENT_MIRROR_TEST_ROOT_ENV] = mirrorRoot;
+});
+afterAll(() => {
+  if (previousSeam === undefined) delete process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+  else process.env[AGENT_MIRROR_TEST_ROOT_ENV] = previousSeam;
+  try { fs.rmSync(mirrorRoot, { recursive: true, force: true }); } catch { /* temp will do */ }
+});
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 // H5: discovery manifests require device-or-JWT (no longer anonymous).
 function authed(role = "Operator") {
-  const token = jwt.sign({ sub: "test-routes", email: "routes@test.local", role, tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" });
+  const token = jwt.sign({ sub: "test-routes", email: "routes@test.local", role, tenantId: "t_default" , ver: 1 }, JWT_SECRET, { expiresIn: "1h" });
   return `Bearer ${token}`;
 }
 
@@ -91,10 +113,8 @@ describe("agent install + heartbeat failover contract", () => {
 
   it("msu-catalog lists known KB numbers (no file data)", async () => {
     const fs = require("node:fs");
-    const path = require("node:path");
-    const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-    const catalogPath = path.join(distDir, "msu-catalog.json");
-    // Save + restore the REAL catalog (the KB gate reads it live): a
+    const catalogPath = msuCatalogPath();
+    // Save + restore the surrounding catalog (the KB gate reads it live): a
     // previous fixture write+rm here deleted it and broke T05's dispatch.
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "4012212": { file: "x.msu" }, "9999999": { file: "y.msu" } }));
@@ -110,13 +130,11 @@ describe("agent install + heartbeat failover contract", () => {
 });
 
 describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
-  // Anchor to THIS file's location (vitest cwd is the repo root, not backend/):
-  // backend/src/modules/agent -> 4x up = repo root -> agent/dist.
-  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-  const msuDir = path.join(distDir, "msu");
-  const catalogPath = path.join(distDir, "msu-catalog.json");
+  // One resolver for the MSU store (msu/ + msu-catalog.json). Under vitest it
+  // is the per-run mirror the provisioner staged (VMR_TEST_MSU_ROOT), so these
+  // fixtures never touch a developer's live agent/dist.
+  const msuDir = storeMsuDir();
+  const catalogPath = msuCatalogPath();
   const msuPath = path.join(msuDir, "test-kb-fixture.msu");
 
   it("404s with the known-KB list when the KB is not cached", async () => {
@@ -162,63 +180,73 @@ describe("GET /api/v1/agent/msu/:kb (KB catalog)", () => {
 });
 
 describe("GET /api/v1/agent/posture/* (Lynis + Apotrope mirror)", () => {
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-  const postureDir = path.join(distDir, "posture");
-  const metaPath = path.join(postureDir, "posture-meta.json");
-  // P2: explicit skip with reason (not a bare early return that records a
-  // vacuous pass) when the operator-staged mirror is absent on bare checkouts.
-  const itMirror = fs.existsSync(path.join(postureDir, "lynis-3.1.7.tar.gz")) ? it : it.skip;
+  // Resolved PER CALL, never at describe-collection time: a module-scope
+  // `const metaPath = path.join(postureDir(), ...)` is evaluated before the
+  // file's beforeAll publishes the seam, so it names the operator's real
+  // mirror and every "fixture" write lands in agent/dist. (That is how this
+  // block overwrote a developer's posture-meta.json once already.)
+  const metaPath = () => path.join(postureDir(), "posture-meta.json");
+  const LYNIS = "LYNIS-TARBALL-FIXTURE-BYTES";
+  const APOTROPE = "APOTROPE-EXE-FIXTURE-BYTES";
+  const sha256 = (b: string) => require("node:crypto").createHash("sha256").update(b).digest("hex");
 
-  itMirror("manifest lists mirrored lynis + apotrope with server-computed sha256 + versions", async () => {
-    // Requires the operator-staged mirror (agent/dist/posture/).
+  beforeEach(() => {
+    fs.mkdirSync(postureDir(), { recursive: true });
+    fs.writeFileSync(path.join(postureDir(), "lynis-3.1.7.tar.gz"), LYNIS);
+    fs.writeFileSync(path.join(postureDir(), "apotrope.exe"), APOTROPE);
+    fs.writeFileSync(metaPath(), JSON.stringify({
+      lynis: { version: "3.1.7", tarball: { file: "lynis-3.1.7.tar.gz" } },
+      apotrope: { version: "0.2.0", exe: { file: "apotrope.exe" } },
+    }));
+  });
+
+  it("manifest lists mirrored lynis + apotrope with server-computed sha256 + versions", async () => {
     const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
     expect(r.status).toBe(200);
     expect(r.body.available).toBe(true);
+    expect(r.body.source).toBe("server-mirror");
     expect(r.body.lynis.version).toBe("3.1.7");
     expect(r.body.lynis.file).toBe("lynis-3.1.7.tar.gz");
-    expect(r.body.lynis.sha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(r.body.lynis.sizeBytes).toBeGreaterThan(0);
+    // Server-computed over the mirrored bytes, never trusted from the meta.
+    expect(r.body.lynis.sha256).toBe(sha256(LYNIS));
+    expect(r.body.lynis.sizeBytes).toBe(LYNIS.length);
     expect(r.body.apotrope.version).toBe("0.2.0");
     expect(r.body.apotrope.file).toBe("apotrope.exe");
-    expect(r.body.apotrope.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.body.apotrope.sha256).toBe(sha256(APOTROPE));
+    expect(r.body.apotrope.sizeBytes).toBe(APOTROPE.length);
   });
 
-  itMirror("serves the lynis tarball + apotrope exe with pinned-hash headers", async () => {
+  it("serves the lynis tarball + apotrope exe with pinned-hash headers", async () => {
     const rl = await request(app).get("/api/v1/agent/posture/lynis");
     expect(rl.status).toBe(200);
-    expect(rl.headers["x-posture-sha256"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(rl.headers["x-posture-sha256"]).toBe(sha256(LYNIS));
+    expect(Buffer.from(rl.body).toString()).toBe(LYNIS);
     const ra = await request(app).get("/api/v1/agent/posture/apotrope");
     expect(ra.status).toBe(200);
-    expect(ra.headers["x-posture-sha256"]).toMatch(/^[0-9a-f]{64}$/);
+    expect(ra.headers["x-posture-sha256"]).toBe(sha256(APOTROPE));
+    expect(Buffer.from(ra.body).toString()).toBe(APOTROPE);
   });
 
-  it("404s with the staging hint when nothing is mirrored", async () => {
-    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : null;
-    fs.writeFileSync(metaPath, JSON.stringify({ lynis: { version: "9", tarball: { file: "no-such-file.tar.gz" } } }));
-    try {
-      const r = await request(app).get("/api/v1/agent/posture/lynis");
-      expect(r.status).toBe(404);
-      expect(r.body.error).toContain("not mirrored");
-      expect(r.body.hint).toContain("sync-posture");
-    } finally {
-      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
-      else fs.rmSync(metaPath, { force: true });
-    }
+  it("404s with the staging hint when the meta names a file the mirror lacks", async () => {
+    fs.writeFileSync(metaPath(), JSON.stringify({ lynis: { version: "9", tarball: { file: "no-such-file.tar.gz" } } }));
+    const r = await request(app).get("/api/v1/agent/posture/lynis");
+    expect(r.status).toBe(404);
+    expect(r.body.error).toContain("not mirrored");
+    expect(r.body.hint).toContain("sync-posture");
+  });
+
+  it("404s with the staging hint when nothing is mirrored at all", async () => {
+    fs.rmSync(metaPath(), { force: true });
+    const r = await request(app).get("/api/v1/agent/posture/lynis");
+    expect(r.status).toBe(404);
+    expect(r.body.hint).toContain("sync-posture");
   });
 
   it("path-traversal guard: meta entries cannot escape the posture dir", async () => {
-    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, "utf8") : null;
-    fs.writeFileSync(metaPath, JSON.stringify({ apotrope: { version: "0", exe: { file: "../trivy/trivy-db.tar.gz" } } }));
-    try {
-      const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
-      expect(r.status).toBe(200);
-      expect(r.body.apotrope).toBeNull();
-    } finally {
-      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
-      else fs.rmSync(metaPath, { force: true });
-    }
+    fs.writeFileSync(metaPath(), JSON.stringify({ apotrope: { version: "0", exe: { file: "../trivy/trivy-db.tar.gz" } } }));
+    const r = await request(app).get("/api/v1/agent/posture/manifest").set("Authorization", authed());
+    expect(r.status).toBe(200);
+    expect(r.body.apotrope).toBeNull();
   });
 });
 
@@ -278,5 +306,86 @@ describe("S2: ?serverUrl= reflected script injection", () => {
     const shLine = shAssignment(sh.text);
     expect(shLine).not.toMatch(/(?<!\\)\$\(/);
     expect(shLine).toContain("\\$(");
+  });
+});
+
+// AG-007: the origin list the server hands an agent is an authorization
+// boundary, not a convenience. A configured https origin must be the ONLY
+// thing an agent is told about (never an http LAN fallback discovered on the
+// server host), and a production deployment with no configured origin must
+// fail closed instead of advertising plaintext addresses.
+describe("AG-007: server origins handed to agents stay pinned", () => {
+  const savedPublic = process.env.VMR_PUBLIC_URL;
+  const savedServer = process.env.SERVER_URL;
+  const savedNodeEnv = process.env.NODE_ENV;
+  const savedJwt = process.env.JWT_SECRET;
+  afterEach(() => {
+    if (savedPublic === undefined) delete process.env.VMR_PUBLIC_URL; else process.env.VMR_PUBLIC_URL = savedPublic;
+    if (savedServer === undefined) delete process.env.SERVER_URL; else process.env.SERVER_URL = savedServer;
+    if (savedNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = savedNodeEnv;
+    if (savedJwt === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = savedJwt;
+  });
+
+  it("/server-urls answers with the configured origin only, never a LAN http fallback", async () => {
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", authed());
+    expect(r.status).toBe(200);
+    expect(r.body.urls).toEqual(["https://vmr.example.com:8443"]);
+    expect(r.body.primary).toBe("https://vmr.example.com:8443");
+    expect(JSON.stringify(r.body)).not.toContain("http://");
+  });
+
+  it("/server-urls fails closed in production with no configured origin", async () => {
+    delete process.env.VMR_PUBLIC_URL;
+    delete process.env.SERVER_URL;
+    process.env.NODE_ENV = "production";
+    // Production refuses a placeholder JWT secret (lib/vault.ts), so this case
+    // must present a real one or the manifest gate 401s before the route runs.
+    const savedSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "ag007_production_probe_secret_0123456789abcdef";
+    try {
+      // P1 Task 3: the subject must be a real User — the manifest gate applies
+      // the same current-state session check as every other authenticated path.
+      const { prisma } = await import("../../lib/prisma.js");
+      const tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+      await prisma.user.upsert({
+        where: { id: "ag007" },
+        update: { role: "Operator", enabled: true, sessionVersion: 1 },
+        create: { id: "ag007", email: "ag007@test.local", passwordHash: "fixture", role: "Operator", tenantId: tenant?.id || "t_default", enabled: true, sessionVersion: 1 },
+      });
+      const token = jwt.sign({ sub: "ag007", email: "ag007@test.local", role: "Operator", tenantId: "t_default", ver: 1 }, process.env.JWT_SECRET, { expiresIn: "1h" });
+      const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", `Bearer ${token}`);
+      expect(r.status).toBe(503);
+      expect(r.body.code).toBe("BOOTSTRAP_ORIGIN_UNCONFIGURED");
+      expect(r.body.urls ?? []).toEqual([]);
+    } finally {
+      if (savedSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = savedSecret;
+    }
+  });
+
+  it("the heartbeat advertises pinned origins only (an agent can never be steered by the response)", async () => {
+    const { prisma, isDbAvailable } = await import("../../lib/prisma.js");
+    if (!(await isDbAvailable())) throw new Error("DB unavailable: AG-007 heartbeat pin cannot be vacuously skipped");
+    const uid = () => Math.random().toString(36).slice(2, 10);
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+    delete process.env.SERVER_URL;
+    let tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+    if (!tenant) tenant = await prisma.tenant.create({ data: { name: "default" } as any });
+    const dev: any = await prisma.device.create({
+      data: { id: "ag007_" + uid(), tenantId: tenant.id, hostname: "ag007-" + uid(), os: "Linux", osVersion: "22.04", arch: "x64", criticality: 2, group: "servers" } as any,
+    });
+    await prisma.agent.create({ data: { deviceId: dev.id, version: "0.1.0", status: "active", lastHeartbeat: new Date() } as any });
+    try {
+      const hb = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", authed()).send({ status: "online" });
+      expect(hb.status).toBe(200);
+      // The agent merges this list into its failover pool. It must therefore be
+      // exactly the operator-configured origin - an http LAN address here is the
+      // downgrade this finding closes.
+      expect(hb.body.serverUrls).toEqual(["https://vmr.example.com:8443"]);
+    } finally {
+      try { await prisma.agent.deleteMany({ where: { deviceId: dev.id } }); } catch {}
+      try { await prisma.device.delete({ where: { id: dev.id } }); } catch {}
+    }
   });
 });

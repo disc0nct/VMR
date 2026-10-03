@@ -1,5 +1,6 @@
 import { describe, it, expect, afterAll } from 'vitest';
-import { prisma, isDbAvailable } from './prisma.js';
+import { prisma } from './prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 import { evaluateWindowsOs } from './lifecycle-sync.js';
 
 // Round-6 MSRC->KB auto-close, oracle half: a Win7 host carrying the fixing KB
@@ -35,7 +36,11 @@ async function seed() {
 
 describe('evaluateWindowsOs KB oracle', () => {
   it('KB-installed windows-os finding auto-closes as false_positive; others stay open', async () => {
-    if (!(await isDbAvailable())) return;
+    // requireDb() THROWS rather than returning a boolean, so there is no value
+    // here a caller could skip on. It is the first statement of the callback, so
+    // it is on the unconditional path: a broken or unreachable test database now
+    // fails this test instead of reporting it as a pass having asserted nothing.
+    await requireDb('msrc-oracle/kb-installed-fp');
     const { covered, mappedButMissing, unmapped } = await seed();
     const r = await evaluateWindowsOs(deviceId);
     expect(r.evaluated).toBe(true);

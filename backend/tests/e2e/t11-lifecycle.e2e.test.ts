@@ -26,11 +26,12 @@ import { app } from "../../src/main.js";
 import { prisma, isDbAvailable } from "../../src/lib/prisma.js";
 import { computeRiskScore, applyEolUplift } from "../../src/lib/risk.js";
 import { checkOverdue } from "../../src/worker/slaChecker.js";
+import { expectAuditChainIntact, expectAuditListScope, verifyEndpoint } from '../audit-chain-assertions.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 function bearer(role: string) {
   const sub = `test-${role.toLowerCase()}`;
-  const token = jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId: "t_default" }, JWT_SECRET, {
+  const token = jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId: "t_default" , ver: 1 }, JWT_SECRET, {
     expiresIn: "1h",
   });
   return `Bearer ${token}`;
@@ -265,10 +266,22 @@ describe("T11 E2E — EOL lifecycle flow", () => {
   });
 
   it("T11.8 audit chain valid with the lifecycle.* events recorded", async () => {
-    const audit = await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor"));
-    expect(audit.status).toBe(200);
-    expect(audit.body.chainValid).toBe(true);
-    const events: any[] = audit.body.events || [];
+    // The chain claim belongs on the endpoint that can DECIDE it. This file
+    // asserted `body.chainValid === true` on the LIST endpoint, which is null BY
+    // DESIGN whenever the page cannot be certified as a contiguous slice - and it
+    // failed in the full suite for exactly that reason while passing alone. See
+    // tests/audit-chain-assertions.ts.
+    await expectAuditChainIntact(
+      await verifyEndpoint(bearer('Auditor')),
+      't11-lifecycle.e2e.test.ts: T11.8 with the lifecycle.* events recorded',
+    );
+    // The list endpoint keeps the assertion it CAN make.
+    expectAuditListScope(
+      await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor")),
+      't11-lifecycle.e2e.test.ts: T11.8 list scope',
+    );
+    const verified = await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor"));
+    const events: any[] = verified.body.events || [];
     expect(events.some((e: any) => e.action === "lifecycle.eol_detected" && e.targetId === detectorFindingId)).toBe(true);
     for (const action of ["lifecycle.exception_created", "lifecycle.exception_approved", "sla.suppressed_eol_exception"]) {
       expect(events.some((e: any) => e.action === action)).toBe(true);

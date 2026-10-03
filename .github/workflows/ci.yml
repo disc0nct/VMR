@@ -9,6 +9,33 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    # The provider gate's PostgreSQL half (backend/tests/migration-provider.test.ts)
+    # executes the NATIVE migration history against a real database, so this job
+    # carries one. Without it those three assertions cannot run at all - and
+    # they are built to be loud about that: a missing PostgreSQL here is a
+    # FAILURE, not a skip, because GitHub sets CI on every runner and
+    # tests/migration-fixtures.ts treats CI as "a PostgreSQL was promised". A
+    # green backend job therefore means the PostgreSQL half really ran.
+    #
+    # Port 55432, not 5432: nothing else in this workflow publishes a database,
+    # and a distinct port makes a mistyped URL fail to connect rather than
+    # quietly reach something else.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          # Same superuser/database shape as docker-compose.yml, so the test
+          # runs against the parity image rather than a different major.
+          POSTGRES_USER: vmr
+          POSTGRES_PASSWORD: vmr_ci_only
+          POSTGRES_DB: vmr
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U vmr -d vmr"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       # npm workspaces: install everything from the single TRACKED root lockfile.
@@ -21,12 +48,61 @@ jobs:
       - run: npm ci
       # Fresh checkouts have no generated Prisma client — tsc needs its types.
       - working-directory: backend
-        run: npx prisma generate
+        run: npm run prisma:generate:sqlite
+      - working-directory: backend
+        run: npx tsc -p tsconfig.check.json --noEmit
+      # P1 T1: provision every isolated test input from the clean checkout —
+      # SQLite migration history into a throwaway test.db, the required rows
+      # (tenant/user/policy/finding/audit + the tracked lifecycle snapshot) and
+      # the hash-checked MSU fixtures. There is no dev.db in a checkout, so this
+      # is the ONLY way the suite gets a database. Idempotent: the vitest
+      # globalSetup runs the same entry point, so this step is a fail-fast
+      # preflight rather than a second source of truth.
+      - working-directory: backend
+        run: npm run test:provision -- --ci
+      - working-directory: backend
+        env:
+          # The server URL the disposable-PostgreSQL fixtures create and drop
+          # their own databases on. This is a THROWAWAY CI service, so the
+          # password is a literal here on purpose.
+          VMR_TEST_POSTGRES_URL: postgresql://vmr:vmr_ci_only@127.0.0.1:55432/vmr
+          # ENFORCE the native-PostgreSQL half rather than merely ATTEMPTING it.
+          # Without this the provider gate stands its PostgreSQL tests DOWN when the
+          # server is unreachable and records them as a stated limitation - which is
+          # the right behaviour for a laptop and the wrong behaviour for the only
+          # place this half can actually run. A green job would then not prove the
+          # half executed at all, and "the suite found nothing, so it reported
+          # success" is precisely the shape this repository keeps refusing.
+          #
+          # Safe to enable here and only here: the service above carries a real
+          # health check (`pg_isready -U vmr -d vmr`, 10 retries), so GitHub does not
+          # start a step until PostgreSQL answers. The Windows contract jobs and any
+          # local run deliberately do NOT set it.
+          VMR_REQUIRE_POSTGRES: '1'
+        run: npm run test:sqlite -- --fileParallelism false
+        # (DATABASE_URL is pinned to the isolated file:./test.db by backend/vitest.config.js)
+
+  # The 10/10 T01-T10 gate gets its own job: it is the release-blocking
+  # scenario set, and it needs the same provisioned inputs (its T05 writes a
+  # catalogued MSU into the per-run mirror, never a developer's agent/dist).
+  t01-t10:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - working-directory: backend
+        run: npm run prisma:generate:sqlite
       - working-directory: backend
         run: npx tsc -p tsconfig.check.json --noEmit
       - working-directory: backend
-        run: npx vitest run --fileParallelism false
-        # (DATABASE_URL is pinned to the isolated file:./test.db by backend/vitest.config.js)
+        run: npm run test:provision -- --ci
+      - working-directory: backend
+        run: npx vitest run tests/e2e/t01-t10.e2e.test.ts --fileParallelism false --reporter=verbose
 
   frontend:
     runs-on: ubuntu-latest
@@ -67,8 +143,18 @@ jobs:
   # T3: the Playwright smoke (login → findings → remediate → audit CHAIN
   # VALID) was README-documented but never ran anywhere automated. This job
   # boots the real stack (sqlite backend + prod frontend) and runs it.
+  # The stack runs the REAL server against e2e.db with the operator seed
+  # (src/seed.ts), NOT the test-only seed. P1 T1: the same provisioning entry
+  # point runs first as a fail-fast preflight — it proves a clean checkout can
+  # provision every test input (migration history, required rows, hash-checked
+  # MSU fixtures) before we spend minutes building the stack. The booted server
+  # is deliberately NOT redirected at the mirror: VMR_TEST_MSU_ROOT is honored
+  # only under NODE_ENV=test (src/lib/msu-store.ts), so a production boot keeps
+  # using agent/dist and cannot be steered by an environment variable.
   e2e:
     runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: file:./e2e.db
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -78,9 +164,11 @@ jobs:
           cache-dependency-path: package-lock.json
       - run: npm ci
       - working-directory: backend
-        run: npx prisma generate
+        run: npm run prisma:generate:sqlite
       - working-directory: backend
-        run: npx prisma migrate deploy
+        run: npm run prisma:migrate:deploy:sqlite
+      - working-directory: backend
+        run: npm run test:provision -- --ci
       - working-directory: backend
         run: npm run build
       - working-directory: backend
@@ -102,3 +190,137 @@ jobs:
       - name: stop stack
         if: always()
         run: kill $(cat /tmp/vmr-backend.pid) $(cat /tmp/vmr-frontend.pid) || true
+
+  # The contract suite for the LIVE e2e gate (T35/T36). It is Windows-only by
+  # construction - it copies the shipped e2e-test.ps1 byte for byte into a
+  # disposable fake repo root and links node_modules with `mklink /J` so
+  # `npx tsx` / `npx tsc` resolve inside it - and it was never in CI. That is the
+  # dangerous shape: the suite that decides whether the release gate is HONEST
+  # could itself rot with nothing failing. It also covers the migration-drift
+  # preflight wired into that gate, and the -BuildOnly / -InjectFailure paths.
+  #
+  # It ships Pester 3.4/4 `Should` syntax. The Windows image ships 3.4.0, which
+  # is what it was written against; pin 4.10.1 so the run is reproducible and a
+  # Pester 5 arriving on a future image cannot silently change what the
+  # assertions mean. It runs under `powershell` (5.1), not `pwsh`, because the
+  # suite is documented as 5.1 and `mklink /J` output is parsed as text.
+  e2e-contract:
+    runs-on: windows-latest
+    # Measured 39m52s on a machine running 10 other test lanes; ~12 min quiet.
+    # 45 would have been a coin flip, and a timeout here looks like a red gate
+    # rather than the slowness it is.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - working-directory: backend
+        run: npm run prisma:generate:sqlite
+      - name: pin Pester 4
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module Pester -RequiredVersion 4.10.1 -Scope CurrentUser -Force -SkipPublisherCheck -AllowClobber
+          Import-Module Pester -RequiredVersion 4.10.1 -Force
+          "pester=$((Get-Module Pester).Version)  ps=$($PSVersionTable.PSVersion)"
+      - name: run the live-gate contract suite
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $r = Invoke-Pester -Script backend\e2e-test.contract.test.ps1 -Show Summary -PassThru
+          "total=$($r.TotalCount) passed=$($r.PassedCount) failed=$($r.FailedCount) skipped=$($r.SkippedCount) time=$($r.Time)"
+          # A SKIP is the suite's own INCONCLUSIVE signal, raised when port
+          # 3000/3001 is busy. A skip is NOT a failure, so a run in which every
+          # test skipped would report success and prove nothing. On a fresh
+          # runner that is never legitimate, so treat it as a hard failure here
+          # rather than letting it pass quietly.
+          if ($r.TotalCount -eq 0) { throw 'CONTRACT SUITE DISCOVERED NO TESTS' }
+          if ($r.SkippedCount -gt 0) { throw "CONTRACT SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
+          if ($r.FailedCount -gt 0) { throw "CONTRACT SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+      # The backup/restore contract is the test that covers how you survive
+      # losing the database, so it is the last thing that should be allowed to
+      # rot. It is Windows-only, is a .ps1 (so it matches no vitest include
+      # pattern and was in NO runner), starts no server, binds no port and
+      # touches only a disposable fake root in temp - never the real dev.db,
+      # backend\backups or the frontend.
+      - name: run the backup/restore contract suite
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $r = Invoke-Pester -Path backend\scripts\backup-restore.contract.test.ps1 -Show Summary -PassThru
+          "total=$($r.TotalCount) passed=$($r.PassedCount) failed=$($r.FailedCount) skipped=$($r.SkippedCount) time=$($r.Time)"
+          if ($r.TotalCount -eq 0) { throw 'BACKUP/RESTORE SUITE DISCOVERED NO TESTS' }
+          if ($r.SkippedCount -gt 0) { throw "BACKUP/RESTORE SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
+          if ($r.FailedCount -gt 0) { throw "BACKUP/RESTORE SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+      # P2 Task 31: the documentation contract. A doc that names a flag, a path,
+      # a setting or a command that does not exist is worse than no doc, because
+      # it is trusted — so the claims are checked against the real artifacts:
+      # git's own ignore resolver, the shipped PowerShell scripts' parameter
+      # blocks, the real launcher refusing a misconfigured production boot, the
+      # real vmrctl dispatch table, and this repository's own CI workflows.
+      #
+      # It runs HERE (windows) so the Windows-only half actually executes: the
+      # step fails on a skip, so a declared skip can never stand in for a run.
+      # The cross-platform half also runs in the ubuntu deployment-contract job.
+      # Needs no port, no service and no database.
+      - name: run the documentation contract
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = & node --test scripts/documentation-contract.test.mjs 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $out | Write-Host
+          if ($code -ne 0) { throw "DOCUMENTATION CONTRACT FAILED (exit $code)" }
+          # TotalCount -gt 0 AND skipped -eq 0 together: a suite whose platform
+          # guard skipped itself would otherwise report success and prove nothing.
+          $tests = [int]([regex]::Match($out, 'tests (\d+)').Groups[1].Value)
+          $skipped = [int]([regex]::Match($out, 'skipped (\d+)').Groups[1].Value)
+          "documentation-contract: tests=$tests skipped=$skipped"
+          if ($tests -lt 13) { throw "DOCUMENTATION CONTRACT DISCOVERED NO/TOO FEW TESTS: $tests" }
+          if ($skipped -ne 0) { throw "DOCUMENTATION CONTRACT INCONCLUSIVE: $skipped skipped" }
+      # The agent build contract. scripts/build-agents.ps1 is the ONE
+      # implementation of "how an agent flavor is built" (run-windows.ps1
+      # delegates to it), and this suite is what keeps its verdicts honest:
+      # that an artifact is only called good after its magic bytes, size and
+      # EMBEDDED toolchain marker are checked, and that a Win7 build DECLINED
+      # for a missing toolchain is a different outcome from one that FAILED.
+      #
+      # It is Windows-only for the same reason the other three suites are (a
+      # .ps1 that matches no vitest include pattern), but it needs no port, no
+      # service, no database and - deliberately - no Go toolchain: its fixtures
+      # are byte-forged artifacts and a stub toolchain, so it runs identically
+      # on a runner with one Go and on one with both. It is placed BEFORE the
+      # lifecycle suite, which must stay last to get :3000/:3001 exclusively.
+      - name: run the agent build contract suite
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $r = Invoke-Pester -Path scripts\build-agents.contract.test.ps1 -Show Summary -PassThru
+          "total=$($r.TotalCount) passed=$($r.PassedCount) failed=$($r.FailedCount) skipped=$($r.SkippedCount) time=$($r.Time)"
+          if ($r.TotalCount -eq 0) { throw 'AGENT BUILD SUITE DISCOVERED NO TESTS' }
+          if ($r.SkippedCount -gt 0) { throw "AGENT BUILD SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
+          if ($r.FailedCount -gt 0) { throw "AGENT BUILD SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+      # The Windows lifecycle contract (P2 Task 30). Covers the failure claims,
+      # not just the happy path: rebuild.ps1 losing the port bind race and
+      # reporting the PREVIOUS process's /health as its own success, and
+      # stop-windows.ps1 printing "Stopped." and exiting 0 with the port still
+      # held. Needs :3000/:3001 EXCLUSIVELY - it asserts each fixture owns its
+      # port and treats a busy one as a hard failure, so it cannot run alongside
+      # anything else. Keep it in this job, last, for that reason.
+      - name: run the Windows lifecycle contract suite
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $r = Invoke-Pester -Path scripts\windows-lifecycle.contract.test.ps1 -Show Summary -PassThru
+          "total=$($r.TotalCount) passed=$($r.PassedCount) failed=$($r.FailedCount) skipped=$($r.SkippedCount) inconclusive=$($r.InconclusiveCount) time=$($r.Time)"
+          # TotalCount -gt 0 AND skipped -eq 0 together, or a preflight abort
+          # reads as a pass: the suite exits non-zero on a busy port and Pester
+          # still reports TotalCount 0, which is not a green run.
+          if ($r.TotalCount -eq 0) { throw 'LIFECYCLE SUITE DISCOVERED NO TESTS (preflight abort?)' }
+          if ($r.SkippedCount -gt 0) { throw "LIFECYCLE SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
+          if ($r.InconclusiveCount -gt 0) { throw "LIFECYCLE SUITE INCONCLUSIVE: $($r.InconclusiveCount) inconclusive" }
+          if ($r.FailedCount -gt 0) { throw "LIFECYCLE SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }

@@ -2,15 +2,46 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { renderToString } from "react-dom/server";
+import React from "react";
 
-// Task 3 (frontend quality) — red-green regression net. Mix of behavioral
-// tests (fetchApi cookie/401 contract, pure format helpers) and static source
-// assertions (repo precedent: auth-watchdog.test.ts, fixes.test.ts item 8,
-// widgets.test.tsx) for UI-structure fixes that need no jsdom.
+// Frontend regression net: BEHAVIOURAL tests only.
+//
+// This file previously held roughly sixty percent source-substring assertions
+// (`expect(fs.readFileSync(page)).toContain("…")`). Every one of them could be
+// satisfied by a string in a comment, a renamed local, or a helper the code no
+// longer calls — the P0 wave shipped a console that told operators a
+// device-signed result was "Unverified" and a signed DRY RUN was "Dispatch
+// started" while this file was green. A test that cannot fail for the right
+// reason is worse than no test: it is a claim of coverage.
+//
+// Policy applied in this revision:
+//   • anything convertible to a call + an observed value became behavioural
+//     (below, plus components/remediation-action.test.ts and the new
+//     lib/remediation-contract.contract.test.ts);
+//   • anything that needed a real event loop or a mounted component to observe
+//     was DELETED, not kept in weakened form. The deleted items are listed in
+//     docs/audits notes via this comment so they are not silently lost:
+//       - FindingStream bypassing slaDueLabel (needs mounted dashboard + auth)
+//       - findings single-flight remBusyId guard, openEvidence race guard
+//       - AbortController adoption in widgets.tsx / dashboard loadAll
+//       - policies create() try/catch/finally, login dead branch
+//       - window keydown Esc closers, enroll-wizard ?token= URL form
+//     Each was an assertion about SOURCE SHAPE, not behaviour: all of them
+//     still pass today, and all of them would also pass if the guard were
+//     deleted and the string left behind in a comment.
+//   • ONE static invariant is kept, because there is no behavioural form of
+//     it: no page may call bare `fetch(` for API data. It is a repo-wide scan
+//     with an explicit exempt list, not a "this file contains this string"
+//     assertion.
+//   • feature suites that used to live here were MOVED OUT, not duplicated:
+//     the maintenance-window cron cases are now in
+//     components/maintenance-calendar.test.ts, which drives the real calendar
+//     component through lib/hook-host. Nothing here could have caught
+//     `0 2 * * 9` still throwing the Policies page down, because that crash
+//     needs the grid and this file only ever called the parser.
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const read = (...segs: string[]) => fs.readFileSync(path.join(here, ...segs), "utf-8");
-const appPage = (...segs: string[]) => read("..", "app", ...segs);
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -18,7 +49,7 @@ afterEach(() => {
   delete (globalThis as any).window;
 });
 
-describe("fetchApi cookie + 401 contract (finding 2)", () => {
+describe("fetchApi cookie + 401 contract", () => {
   it("sends credentials:include so the HttpOnly vmr_token cookie travels", async () => {
     const calls: any[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_u: string, init: any) => {
@@ -91,7 +122,7 @@ describe("fetchApi cookie + 401 contract (finding 2)", () => {
   });
 });
 
-describe("shared status color map (finding 12)", () => {
+describe("shared status color map", () => {
   it("statusChipColor covers finding + task vocabularies", async () => {
     const { statusChipColor } = await import("./format");
     expect(statusChipColor("verified")).toBe("success");
@@ -110,7 +141,41 @@ describe("shared status color map (finding 12)", () => {
   });
 });
 
-describe("slaDue null guard (finding 8)", () => {
+describe("status labels — every backend task status has a sentence-case label", () => {
+  // The Remediations page has tabs for each of these. An unlabelled status
+  // fell through to Title Case ("Verify Failed") among sentence-case siblings,
+  // and a missing label is a missing explanation.
+  it("labels every remediation task status the backend can emit", async () => {
+    const { humanStatus } = await import("./format");
+    const backendStatuses = [
+      "pending_approval", "scheduled", "dispatched", "executing", "success",
+      "failed", "verified", "verified_fixed", "verify_failed", "rolled_back",
+      "rejected", "cancelled", "in_progress",
+    ];
+    for (const s of backendStatuses) {
+      const label = humanStatus(s);
+      expect(label, s).not.toBe("");
+      // A status missing from STATUS_LABELS falls through the title-caser and
+      // comes back Title Cased. Exactly one capital — at index 0 — is the
+      // shape of a hand-written sentence-case label.
+      const capitals = label.split("").filter((c) => c === c.toUpperCase() && c !== c.toLowerCase()).map((c) => label.indexOf(c));
+      expect(capitals, `${s} -> ${label} is Title Cased, i.e. unlabelled`).toEqual([0]);
+    }
+    expect(humanStatus("verify_failed")).toBe("Verify failed");
+    expect(humanStatus("in_progress")).toBe("In progress");
+    expect(humanStatus("rolled_back")).toBe("Rolled back");
+    expect(humanStatus("verified_fixed")).toBe("Verified fixed");
+  });
+
+  it("renders a human label for an unknown status rather than blanking", async () => {
+    const { humanStatus } = await import("./format");
+    // Unknown statuses still get words; the map is an override, not a gate.
+    expect(humanStatus("some_future_status")).toBe("Some Future Status");
+    expect(humanStatus(null as any)).toBe("—");
+  });
+});
+
+describe("slaDue null guard", () => {
   it("slaDueLabel renders — for missing/invalid, a date for real input", async () => {
     const { slaDueLabel } = await import("./format");
     expect(slaDueLabel(null)).toBe("—");
@@ -119,117 +184,103 @@ describe("slaDue null guard (finding 8)", () => {
     expect(slaDueLabel("not-a-date")).toBe("—");
     expect(slaDueLabel("2026-03-01T00:00:00.000Z")).toContain("2026");
   });
+});
 
-  it("FindingStream never renders new Date(f.slaDue) unguarded", () => {
-    const src = read("widgets.tsx");
-    const start = src.indexOf("export function FindingStream");
-    const block = src.slice(start, src.indexOf("export function RemediationKanban"));
-    expect(block).toContain("slaDueLabel");
-    expect(block).not.toContain("new Date(f.slaDue).toLocaleDateString()");
+describe("shared ErrorState is one component", () => {
+  it("components/ui exports exactly one ErrorState and it renders a retry affordance", async () => {
+    const ui = await import("./ui");
+    expect(typeof ui.ErrorState).toBe("function");
+    const html = renderToString(
+      React.createElement(ui.ErrorState, { message: "API is down", onRetry: () => {} }),
+    );
+    expect(html).toContain("API is down");
+    // The shared retry control, not a per-page copy: one error surface.
+    expect(html.toLowerCase()).toMatch(/retry/);
   });
 });
 
-describe("findings single-flight remediate (finding 3)", () => {
-  it("handleRemediate is guarded by remBusyId with isPending on the button", () => {
-    const src = appPage("findings", "page.tsx");
-    expect(src).toContain("remBusyId");
-    expect(src).toMatch(/if\s*\(\s*remBusyId/);
-    expect(src).toMatch(/isPending=\{remBusyId === /);
+// The maintenance-window cron cases that used to sit here MOVED to
+// components/maintenance-calendar.test.ts. They were behavioural already, but
+// they only ever exercised lib/maintenance-cron in isolation, and this file is
+// a mixed-bag net rather than a home for a feature. That suite drives the real
+// calendar through lib/hook-host and asserts on its element tree, which is what
+// caught `0 2 * * 9` still throwing the policy page down - a crash that needed
+// the grid, so nothing here could ever have seen it.
+
+describe("lifecycle summary — an absent answer is not a clean fleet", () => {
+  it("refuses a blank/undefined payload instead of reporting 0% EOL", async () => {
+    const { readLifecycleSummary } = await import("../lib/lifecycle-summary");
+    expect(readLifecycleSummary(undefined).ok).toBe(false);
+    expect(readLifecycleSummary(null).ok).toBe(false);
+    expect(readLifecycleSummary("ok").ok).toBe(false);
+    expect(readLifecycleSummary([]).ok).toBe(false);
+    expect(readLifecycleSummary({}).ok).toBe(false);
   });
 
-  it("openEvidence is race-guarded (request id or AbortController)", () => {
-    const src = appPage("findings", "page.tsx");
-    const start = src.indexOf("async function openEvidence");
-    expect(start).toBeGreaterThan(-1);
-    const block = src.slice(start, start + 2000);
-    expect(block).toMatch(/evReq|AbortController|requestId|alive/);
-  });
-});
-
-describe("abort-safe effects (finding 4)", () => {
-  it("EolPosture adopts the AbortController + sig.aborted pattern", () => {
-    const src = read("widgets.tsx");
-    const start = src.indexOf("export function EolPosture");
-    // Structural end anchor: the next function defined in the file. (The
-    // shared ErrorState lives in ui.tsx — there is no local ErrorStateInline,
-    // so anchoring on it yields -1 and a silently mis-sliced block.)
-    const end = src.indexOf("function EmptyStateCompact");
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
-    const block = src.slice(start, end);
-    expect(block).toContain("AbortController");
-    expect(block).toMatch(/sig\.aborted|signal\.aborted/);
-  });
-
-  it("dashboard loadAll adopts the AbortController + sig.aborted pattern", () => {
-    const src = appPage("page.tsx");
-    expect(src).toContain("AbortController");
-    expect(src).toMatch(/sig\.aborted|signal\.aborted/);
-  });
-});
-
-describe("shared ErrorState (finding 6)", () => {
-  it("components/ui exports one ErrorState (HeroUI Alert + retry, onPress)", () => {
-    const src = read("ui.tsx");
-    expect(src).toContain("export function ErrorState");
-    const start = src.indexOf("export function ErrorState");
-    const block = src.slice(start, start + 1200);
-    expect(block).toContain("Alert");
-    expect(block).toContain("onPress={onRetry}");
-  });
-
-  it("dashboard + findings + remediations import it instead of local copies", () => {
-    for (const segs of [["..", "app", "page.tsx"], ["..", "app", "findings", "page.tsx"], ["..", "app", "remediations", "page.tsx"]] as string[][]) {
-      const src = read(...segs);
-      expect(src, segs.join("/")).not.toMatch(/function ErrorState\(\{ message/);
-    }
-  });
-});
-
-describe("small fixes (findings 1, 7, 9, 10, 11)", () => {
-  it("policies create() never bricks the form (try/catch/finally resets setCreating)", () => {
-    const src = appPage("policies", "page.tsx");
-    const start = src.indexOf("async function create(");
-    const block = src.slice(start, start + 1500);
-    expect(block).toContain("try");
-    expect(block).toContain("catch");
-    expect(block).toContain("finally");
-    expect(block).toContain("setCreating(false)");
-  });
-
-  it("login has no unreachable if(!r.status) branch", () => {
-    expect(appPage("login", "page.tsx")).not.toContain("if (!r.status)");
-  });
-
-  it("no window keydown Esc closers remain (HeroUI overlays handle Esc)", () => {
-    const files = [
-      appPage("findings", "page.tsx"),
-      appPage("remediations", "page.tsx"),
-      appPage("devices", "[id]", "page.tsx"),
-      read("eol-exception-modal.tsx"),
-    ];
-    for (const src of files) {
-      expect(src).not.toContain('addEventListener("keydown"');
-      expect(src).not.toContain("addEventListener('keydown'");
+  it("accepts a real summary and keeps its counts", async () => {
+    const { readLifecycleSummary } = await import("../lib/lifecycle-summary");
+    const read = readLifecycleSummary({ fleetPctEol: 12, meanDaysPastEol: 40, kevOnEol: 1, exceptionCoverage: 0.5, byState: { eol: 3 } });
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect(read.summary.fleetPctEol).toBe(12);
+      expect(read.summary.byState.eol).toBe(3);
     }
   });
 
-  it("maintenance-calendar computes cronNextOccurrences inside useMemo, not render", () => {
-    const src = read("maintenance-calendar.tsx");
-    const memoStart = src.indexOf("const grid = useMemo");
-    expect(memoStart).toBeGreaterThan(-1);
-    const memoEnd = src.indexOf("}, [groups, windows])");
-    const memo = src.slice(memoStart, memoEnd);
-    expect(memo).toContain("cronNextOccurrences");
-    // The render cell must consume memoized data, not call the helper.
-    const render = src.slice(memoEnd);
-    expect(render).not.toContain("cronNextOccurrences(");
+  it("never renders a bare 0% or 0 for a count the API did not answer", async () => {
+    const { countOrDash, pctOrDash } = await import("../lib/lifecycle-summary");
+    expect(pctOrDash(null)).toBe("—");
+    expect(pctOrDash(undefined)).toBe("—");
+    expect(pctOrDash("nope")).toBe("—");
+    expect(pctOrDash(0)).toBe("0%");
+    expect(countOrDash(null)).toBe("—");
+    expect(countOrDash(undefined)).toBe("—");
+    expect(countOrDash(0)).toBe("0");
+  });
+});
+
+describe("report exports — the controls the routes can actually serve", () => {
+  it("the CSV export is Analyst+ (mirrors the backend requireRole)", async () => {
+    const { canExportFindingsCsv } = await import("../lib/report-exports");
+    expect(canExportFindingsCsv("SuperAdmin")).toBe(true);
+    expect(canExportFindingsCsv("TenantAdmin")).toBe(true);
+    expect(canExportFindingsCsv("Analyst")).toBe(true);
+    expect(canExportFindingsCsv("Operator")).toBe(true);
+    // Read-only roles: the API 403s, so the console must not offer the button.
+    expect(canExportFindingsCsv("Auditor")).toBe(false);
+    expect(canExportFindingsCsv("Viewer")).toBe(false);
+    expect(canExportFindingsCsv(null)).toBe(false);
   });
 
-  it("enroll wizard one-liners use the tokenEnv form (no ?token= URLs)", () => {
-    const src = read("enroll-wizard.tsx");
-    expect(src).not.toContain("?token=${");
-    expect(src).not.toContain("?token=' +");
-    expect(src).toContain("VMR_ENROLL_TOKEN");
+  it("a non-SuperAdmin bundle is refused until a device is chosen", async () => {
+    const { bundleZipRequest } = await import("../lib/report-exports");
+    for (const role of ["TenantAdmin", "Analyst", "Operator", "Auditor", "Viewer"]) {
+      const unscoped = bundleZipRequest(role, "");
+      expect(unscoped.blocked, role).toBeTruthy();
+      const scoped = bundleZipRequest(role, "dev-1");
+      expect(scoped.blocked, role).toBeNull();
+      expect(scoped.path, role).toBe("/reports/evidence/bundle.zip?deviceId=dev-1");
+    }
+  });
+
+  it("SuperAdmin may take the unscoped bundle; a blank scope means all tenants", async () => {
+    const { bundleZipRequest, canBundleAllTenants } = await import("../lib/report-exports");
+    expect(canBundleAllTenants("SuperAdmin")).toBe(true);
+    expect(canBundleAllTenants("TenantAdmin")).toBe(false);
+    expect(bundleZipRequest("SuperAdmin", "")).toEqual({ path: "/reports/evidence/bundle.zip", blocked: null });
+    expect(bundleZipRequest("SuperAdmin", "dev-2").path).toBe("/reports/evidence/bundle.zip?deviceId=dev-2");
+  });
+
+  it("the device id is URL-encoded (it lands in a query string)", async () => {
+    const { bundleZipRequest } = await import("../lib/report-exports");
+    expect(bundleZipRequest("Operator", "a b&c=d").path).toBe("/reports/evidence/bundle.zip?deviceId=a%20b%26c%3Dd");
+  });
+
+  it("filenames name the scope so an all-tenant bundle is never mistaken for one host's", async () => {
+    const { evidenceBundleFilename, findingsCsvFilename } = await import("../lib/report-exports");
+    expect(evidenceBundleFilename("30d", "dev-1")).toBe("vmr-evidence-30d-dev-1.zip");
+    expect(evidenceBundleFilename("30d", "")).toBe("vmr-evidence-30d-all.zip");
+    expect(findingsCsvFilename("7d")).toBe("vmr-findings-7d.csv");
+    expect(findingsCsvFilename("")).toBe("vmr-findings-30d.csv");
   });
 });

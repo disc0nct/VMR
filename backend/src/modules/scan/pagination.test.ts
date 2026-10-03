@@ -3,9 +3,10 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 // Regression: GET /api/v1/scans ignored limit/offset (unbounded findMany).
@@ -22,8 +23,18 @@ describe('scans list pagination', () => {
     await prisma.device.delete({ where: { id: devId } }).catch(() => {});
   }
 
+  // This is the FIXTURE BUILDER, and it is called only from test bodies, so the
+  // right guard here is one that throws: a database that is missing or
+  // unreachable must fail the test that needs it, not hand back a `false` the
+  // caller turns into a silent pass. It therefore returns void - there is no
+  // longer a value a caller could skip on, and the early returns that consumed
+  // one are gone from both test bodies below rather than left as dead skips.
+  //
+  // `cleanup()` above keeps its soft guard on purpose: it is a teardown, it runs
+  // from `finally` blocks AND from `afterAll`, and a teardown that throws is worse
+  // than a teardown that does nothing.
   async function setup() {
-    if (!(await isDbAvailable())) return false;
+    await requireDb('scan-pagination/setup');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     await prisma.device.create({
@@ -34,11 +45,10 @@ describe('scans list pagination', () => {
       const r = await request(app).post('/api/v1/scans/trigger').set('Authorization', op()).send({ deviceId: devId });
       expect(r.status).toBe(201);
     }
-    return true;
   }
 
   it('pages with disjoint windows and a stable total', async () => {
-    if (!(await setup())) return;
+    await setup();
     try {
       const q = (qs: string) => request(app).get(`/api/v1/scans?deviceId=${devId}${qs}`).set('Authorization', op());
       const w0 = await q('&limit=2&offset=0');
@@ -66,7 +76,7 @@ describe('scans list pagination', () => {
   });
 
   it('clamps limit/offset and defaults sanely', async () => {
-    if (!(await setup())) return;
+    await setup();
     try {
       const q = (qs: string) => request(app).get(`/api/v1/scans?deviceId=${devId}${qs}`).set('Authorization', op());
       const def = await q('');

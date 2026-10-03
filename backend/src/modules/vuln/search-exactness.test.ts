@@ -3,9 +3,14 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+// BE-036: three cases that used to `return` on a false `isDbAvailable()` and so
+// reported success having asserted nothing. `requireDb()` cannot return a
+// boolean, so there is no value a caller could skip with. The `afterAll`
+// `isDbAvailable()` is a teardown question, not a skip, and stays.
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const analyst = () => `Bearer ${jwt.sign({ sub: 'test-analyst', email: 'a@test.local', role: 'Analyst', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const analyst = () => `Bearer ${jwt.sign({ sub: 'test-analyst', email: 'a@test.local', role: 'Analyst', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 const isSqlite = () => (process.env.DATABASE_URL || '').startsWith('file:');
 
@@ -57,7 +62,7 @@ async function teardown() {
 
 describe('Search exactness + pkg: qualifier + severity param', () => {
   it('(a) ranks exact package/alias equality before substring/description matches', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/search-exactness.test.ts');
     await setup();
     try {
       const r = await request(app).get(`/api/v1/findings?q=${PKG}&limit=10`).set('Authorization', analyst());
@@ -73,7 +78,7 @@ describe('Search exactness + pkg: qualifier + severity param', () => {
   });
 
   it('(b) q=pkg:<name> matches exact case-insensitive package evidence only', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/search-exactness.test.ts');
     await setup();
     try {
       const r = await request(app).get(`/api/v1/findings?q=pkg:${PKG}`).set('Authorization', analyst());
@@ -91,7 +96,7 @@ describe('Search exactness + pkg: qualifier + severity param', () => {
   });
 
   it('(c) explicit severity param uses risk bands (critical>=90, high 70-89, medium 40-69, low 0-39)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/search-exactness.test.ts');
     await setup();
     try {
       const med = await request(app).get(`/api/v1/findings?severity=medium`).set('Authorization', analyst());

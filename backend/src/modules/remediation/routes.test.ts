@@ -3,11 +3,15 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { msuCatalogPath } from "../../lib/msu-store.js";
+import { ensureTestUser } from '../../../tests/jwt-test-helper.js';
+import { requireDb } from '../../../tests/require-db.js';
+import { expectAuditChainIntact, expectAuditListScope, verifyEndpoint } from '../../../tests/audit-chain-assertions.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
   const s = sub || ('test-' + role.toLowerCase());
-  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const op = (sub?: string) => bearer('Operator', sub);
@@ -80,7 +84,7 @@ async function ensureKevPolicy(): Promise<{ id: string; owned: boolean }> {
 
 describe('remediation routes — approve auth/SoD + result attestation', () => {
   it('happy path: create→approve→schedule→result→verify→rollback', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-happy-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'H');
     // Precheck honesty (fix25): dispatch needs fresh agent-reported disk.
@@ -110,8 +114,13 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       });
       expect(res.status).toBe(200);
       expect(res.body.task.status).toBe('success');
-      expect(res.body.task.resultJson.attestation).toBe('agent');
-      expect(res.body.task.resultJson.attestationSig).toBe('ed25519:routes-test-agent-sig');
+      // AG-003: a well-formed-but-unverifiable attestationSig is no longer
+      // provenance. This post comes from an operator JWT with no device proof,
+      // so it is recorded as operator-claimed and carries no signature at all
+      // (the server never signs a caller's success). The device-proof half of
+      // the contract lives in result-attestation.test.ts.
+      expect(res.body.task.resultJson.attestation).toBe('operator-claimed');
+      expect(String(res.body.task.resultJson.attestationSig || '')).toBe('');
 
       await setSoftware(dev.id, '3.0.14');
       const ver = await request(app).post(`/api/v1/remediations/${taskId}/verify`).set('Authorization', op()).send({});
@@ -128,7 +137,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   }, 30000);
 
   it('approve: anonymous → 401 (never a random approver); spoofed approverId → 409, nothing recorded', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-auth-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'A');
     try {
@@ -144,7 +153,7 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       expect(viewer.status).toBe(403);
 
       // Spoofed identity: JWT says alice, body claims mallory → 409, no approval recorded
-      const aliceSub = 'alice-spoof-' + uid();
+      const aliceSub = await ensureTestUser('alice-spoof-' + uid(), 'Operator');
       const spoof = await request(app).post(`/api/v1/remediations/${taskId}/approve`).set('Authorization', op(aliceSub)).send({ approverId: 'mallory' });
       expect(spoof.status).toBe(409);
 
@@ -164,12 +173,12 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   });
 
   it('KEV quorum: same-actor retry is idempotent, distinct second approver schedules', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-kev-' + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'K', { kev: true, risk: 95 });
     const ens = await ensureKevPolicy();
-    const aliceSub = 'alice-rt-' + uid();
-    const bobSub = 'bob-rt-' + uid();
+    const aliceSub = await ensureTestUser('alice-rt-' + uid(), 'Operator');
+    const bobSub = await ensureTestUser('bob-rt-' + uid(), 'Operator');
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
         deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg: 'openssl', targetVersion: '3.0.14' },
@@ -199,20 +208,33 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
   }, 25000); // full 6-step chain on a 100k-audit DB exceeds the 5s default under load
 
   it('L1: concurrent approvers never lose a quorum vote (optimistic merge)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-race-' + uid());
-    const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'R', { kev: true, risk: 95 });
-    const ens = await ensureKevPolicy();
+    const vulnIds: string[] = [];
+    await ensureKevPolicy();
     try {
       // Several rounds: each fires both human approvals concurrently. The
       // merge loop must converge to [alice, bob] + scheduled every time —
       // the old blind write dropped one vote (quorum stuck at 1/2).
       for (let round = 0; round < 3; round++) {
-        const aliceSub = `alice-race-${uid()}`;
-        const bobSub = `bob-race-${uid()}`;
+        // P1 Task 3: the concurrent approvers must be real Users (authRequired
+        // reloads the subject to compare its session version before the
+        // approval is recorded under that sub).
+        const aliceSub = await ensureTestUser(`alice-race-${uid()}`, 'Operator');
+        const bobSub = await ensureTestUser(`bob-race-${uid()}`, 'Operator');
+        // A FRESH finding per round. This loop used to queue a second task
+        // for the same finding while the first was still `scheduled`, which
+        // FE-002 now refuses (two open tasks for one finding = two patch
+        // attempts on the host). The behaviour under test is the approval
+        // merge, not the ability to re-queue an open finding, so the fixture
+        // gives each round its own finding and the assertions below are
+        // unchanged.
+        const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, 'R', { kev: true, risk: 95 });
+        vulnIds.push(vuln.id);
         const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
           deviceId: dev.id, findingId: finding.id, action: 'pkg_update', params: { pkg: 'openssl', targetVersion: '3.0.14' },
         });
+        expect(c.status).toBe(201);
         const taskId = c.body.task.id;
         const [ra, rb] = await Promise.all([
           request(app).post(`/api/v1/remediations/${taskId}/approve`).set('Authorization', op(aliceSub)).send({}),
@@ -226,12 +248,12 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
         expect(String(row.status)).toBe('scheduled');
       }
     } finally {
-      await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
+      await cleanup({ deviceId: dev.id, vulnIds });
     }
   }, 60000);
 
-  it('result: malformed attestationSig → 400; empty → server-signed fallback; provenance recorded', async () => {
-    if (!(await isDbAvailable())) return;
+  it('result: malformed attestationSig → 400; provenance is honest and the server never signs a success', async () => {
+        await requireDb('routes');
     const { tenant, dev } = await createDevice('rt-att-' + uid());
     const { vuln } = await createVulnFinding(dev.id, (tenant as any).id, 'S');
     try {
@@ -250,23 +272,29 @@ describe('remediation routes — approve auth/SoD + result attestation', () => {
       const bad2 = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 0, stdout: 'x', attestationSig: 'sha256:deadbeef' });
       expect(bad2.status).toBe(400);
 
-      // Empty sig on success → server-signed fallback, provenance 'server'
+      // AG-003: the server-signed fallback is GONE. An operator-posted success is
+      // recorded as 'operator-claimed' with no signature at all - the platform
+      // never certifies a caller's own success (see result-attestation.test.ts
+      // for the device-proof half of the contract).
       const srv = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 0, stdout: 'upgraded' });
       expect(srv.status).toBe(200);
-      expect(srv.body.task.resultJson.attestation).toBe('server');
-      expect(String(srv.body.task.resultJson.attestationSig)).toMatch(/^ed25519:/);
+      expect(srv.body.task.resultJson.attestation).toBe('operator-claimed');
+      expect(String(srv.body.task.resultJson.attestationSig || '')).toBe('');
+      expect(JSON.stringify(srv.body.task.resultJson)).not.toMatch(/"attestation":"server"/);
 
-      // Well-formed agent sig → provenance 'agent', sig preserved verbatim
+      // A well-formed but UNVERIFIABLE string is not provenance: it is kept out
+      // of the attestation field entirely rather than laundered as 'agent'.
       const ag = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 0, stdout: 'upgraded', attestationSig: 'ed25519:agent-claim-123_ABC' });
       expect(ag.status).toBe(200);
-      expect(ag.body.task.resultJson.attestation).toBe('agent');
-      expect(ag.body.task.resultJson.attestationSig).toBe('ed25519:agent-claim-123_ABC');
+      expect(ag.body.task.resultJson.attestation).toBe('operator-claimed');
+      expect(String(ag.body.task.resultJson.attestationSig || '')).toBe('');
 
-      // Failed result with no sig → 'none'
+      // An operator-posted FAILURE is also operator-claimed: 'none' is reserved
+      // for a device report that carried no proof at all.
       const fail = await request(app).post(`/api/v1/remediations/${await mk()}/result`).set('Authorization', op()).send({ exitCode: 1, stdout: 'boom' });
       expect(fail.status).toBe(200);
       expect(fail.body.task.status).toBe('failed');
-      expect(fail.body.task.resultJson.attestation).toBe('none');
+      expect(fail.body.task.resultJson.attestation).toBe('operator-claimed');
     } finally {
       await cleanup({ deviceId: dev.id, vulnIds: [vuln.id] });
     }
@@ -365,11 +393,18 @@ describe("POST /api/v1/remediations/bulk (optimized batch ops)", () => {
       const au = await request(app).get("/api/v1/audit?action=remediation.approved").set("Authorization", admin());
       const mine = (au.body.events || []).filter((e: any) => ids.includes(e.targetId));
       expect(mine.length).toBe(3);
-      // chain validity is only meaningful on the UNFILTERED chain (each event
-      // seals the previous global event, not the previous filtered one)
-      const full = await request(app).get("/api/v1/audit?limit=50").set("Authorization", admin());
-      expect(full.body.chainValid).toBe(true);
-    } finally {
+      // The chain claim belongs on the endpoint that can DECIDE it - see
+      // tests/audit-chain-assertions.ts for why, and for the four other suites that
+      // asked the LIST endpoint the same unanswerable question.
+      await expectAuditChainIntact(
+        await verifyEndpoint(admin()),
+        'remediation/routes.test.ts: after a batch triage',
+      );
+      // And the list endpoint keeps the assertion it CAN make.
+      expectAuditListScope(
+        await request(app).get("/api/v1/audit?limit=50").set("Authorization", admin()),
+        'remediation/routes.test.ts: list scope after a batch triage',
+      );    } finally {
       await cleanup({ deviceId: dev.id, vulnIds });
     }
   });
@@ -421,16 +456,16 @@ describe("POST /api/v1/remediations/bulk (optimized batch ops)", () => {
 
 describe("KB catalog stamping + wusa-exit verification", () => {
   const fs = require("node:fs");
-  const path = require("node:path");
-  const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../../..", "agent", "dist");
-  const catalogPath = path.join(distDir, "msu-catalog.json");
+  // One resolver for the MSU catalog: under vitest it is the per-run mirror the
+  // provisioner staged (VMR_TEST_MSU_ROOT), never the live agent/dist.
+  const catalogPath = msuCatalogPath();
 
   it("stamps msuUrl+sha256 into patch_install params when the KB is catalogued", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const crypto = require("node:crypto");
     const sha = crypto.createHash("sha256").update("MSU-TEST-BYTES").digest("hex");
-    // Save + restore the REAL catalog (the KB gate reads it live): a fixture
-    // write+rm here previously deleted it and broke T05's dispatch.
+    // Save + restore the surrounding catalog (the KB gate reads it live): a
+    // fixture write+rm here previously deleted it and broke T05's dispatch.
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "7777777": { file: "KB7777777.msu", sha256: sha } }));
     const { tenant, dev } = await createDevice("rt-msu-" + uid());
@@ -451,7 +486,7 @@ describe("KB catalog stamping + wusa-exit verification", () => {
   });
 
   it("does NOT stamp msuUrl when the catalog entry lacks sha256 (agent fail-closes) — records msuSkipped", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.writeFileSync(catalogPath, JSON.stringify({ "8888888": { file: "KB8888888.msu" } }));
     const { tenant, dev } = await createDevice("rt-msu-nosha-" + uid());
@@ -472,7 +507,7 @@ describe("KB catalog stamping + wusa-exit verification", () => {
   });
 
   it("verifies a KB patch_install from the wusa exit code (0 or 3010)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('routes');
     const { tenant, dev } = await createDevice("rt-kb-verify-" + uid());
     const { vuln, finding } = await createVulnFinding(dev.id, (tenant as any).id, "V");
     try {

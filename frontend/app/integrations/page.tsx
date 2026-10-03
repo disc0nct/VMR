@@ -6,7 +6,7 @@ import { Card, Button, Skeleton, RefreshButton } from "../../components/ui";
 import { Alert, Chip, Label, ListBox, Select, Table } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { useRole } from "../../components/rbac";
-import { fetchApi, fetchRaw } from "../../components/api";
+import { describeApiFailure, fetchApi, fetchRaw, requireArrayField } from "../../components/api";
 
 
 type Provider = {
@@ -79,10 +79,27 @@ export default function IntegrationsPage() {
   const [testResults, setTestResults] = useState<Record<string, { loading: boolean; data?: any; error?: string }>>({});
   const [dispatches, setDispatches] = useState<any[]>([]);
   const [dispatchLoading, setDispatchLoading] = useState(true);
+  const [dispatchError, setDispatchError] = useState("");
   const [n8nMsg, setN8nMsg] = useState("");
   const [dispatchMsg, setDispatchMsg] = useState("");
   const [openFindings, setOpenFindings] = useState<any[]>([]);
   const [pickedFindingId, setPickedFindingId] = useState<string>("");
+  // The picker list is AUXILIARY, and its read state is kept separately from its
+  // contents. The old `.catch(() => {})` plus `Array.isArray(d.findings) ? … :
+  // []` meant a 500, a proxy HTML page, or a body with no `findings` key all
+  // rendered the note "No open findings — Test CEF Dispatch will send a labeled
+  // synthetic probe event": a failed read presented as a fleet with nothing
+  // open. The CEF action is unaffected either way (that is the point), but the
+  // operator must be able to tell WHICH of the two they are looking at.
+  const [openFindingsState, setOpenFindingsState] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [openFindingsError, setOpenFindingsError] = useState("");
+  // `GET /findings` is PAGINATED (vuln/routes.ts: DEFAULT_LIMIT 500, MAX_LIMIT
+  // 1000) and its `total` is the pre-pagination count of the FILTERED set. So
+  // the number this page states — how many open findings the picker is drawing
+  // from — is the real one, and the picker says when it is showing a subset of
+  // it. It used to state none, which is how a capped source becomes an
+  // invisible one.
+  const [openFindingsTotal, setOpenFindingsTotal] = useState<number | null>(null);
   const [colWidths] = useState<Record<string, number>>(loadColWidths);
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
   function handleSortChange(d: SortDescriptor) {
@@ -93,19 +110,36 @@ export default function IntegrationsPage() {
   // P3: generation guard — the 15s poll can overlap a slow fetch; only the
   // latest generation paints (same pattern as dashboard/remediations).
   const dispSeq = useRef(0);
+  // The dispatch table is a deliberately small recent-activity window, NOT a
+  // paginated log. The server's `total` is `logs.length` (integration routes
+  // /dispatches and /logs both answer `total: logs.length`), i.e. the size of
+  // the window it just sent — there is no fleet-wide total to show. The label
+  // used to read "5 shown • total 5", which reads like "5 of everything" and
+  // understates a busy integration.
+  const DISPATCH_WINDOW = 5;
   const fetchDispatches = useCallback(async () => {
     const my = ++dispSeq.current;
     const alive = () => my === dispSeq.current;
     setDispatchLoading(true);
+    if (alive()) setDispatchError("");
     try {
-      const j = await fetchApi("/integrations/dispatches?limit=5");
-      if (alive()) setDispatches(j.dispatches || j.logs || []);
+      const j = await fetchApi(`/integrations/dispatches?limit=${DISPATCH_WINDOW}`);
+      // The window is this page's whole content. `j.dispatches || []` turned a
+      // `{}` body from a failed transport into "No dispatches", which reads as
+      // a working SIEM link that has simply never fired. GET /dispatches always
+      // sends `dispatches` (integration/routes.ts: `{ dispatches, total }`).
+      if (alive()) setDispatches(requireArrayField(j, "dispatches", "/integrations/dispatches"));
     } catch {
       // fallback to logs endpoint
       try {
-        const j2 = await fetchApi("/integrations/logs?limit=5");
-        if (alive()) setDispatches(j2.logs || j2.dispatches || []);
-      } catch {}
+        const j2 = await fetchApi(`/integrations/logs?limit=${DISPATCH_WINDOW}`);
+        if (alive()) setDispatches(requireArrayField(j2, "logs", "/integrations/logs"));
+      } catch (e2) {
+        // Both windows unreadable. The old `catch {}` left the page saying
+        // "No dispatches — run a Test connection", i.e. pointing the operator
+        // at their SIEM config when the API never answered at all.
+        if (alive()) setDispatchError(describeApiFailure(e2, "Cannot reach the API to read the dispatch log (is the backend on :3001?)."));
+      }
     }
     if (alive()) setDispatchLoading(false);
   }, []);
@@ -119,12 +153,36 @@ export default function IntegrationsPage() {
   // Optional finding picker for the CEF dispatch: default to the first open
   // finding from GET /findings; when none exist the backend's labeled
   // synthetic probe is used instead (see handleDispatchAll).
+  //
+  // Only the PICKER depends on this read. The action does not, and must not:
+  // a fleet with nothing open is exactly when you want to smoke-test the SIEM
+  // link, and so is a moment when the findings read is failing.
   useEffect(() => {
-    fetchApi("/findings?status=open").then(d => {
-      const list = Array.isArray(d.findings) ? d.findings.filter((f: any) => f.status === "open" || !f.status) : [];
-      setOpenFindings(list.slice(0, 10));
-      if (list.length && !pickedFindingId) setPickedFindingId(list[0].id);
-    }).catch(() => {});
+    let alive = true;
+    setOpenFindingsState("loading");
+    setOpenFindingsError("");
+    fetchApi("/findings?status=open&limit=10")
+      .then((d: any) => {
+        if (!alive) return;
+        // A body with no `findings` list is a FAILED read, not an empty fleet:
+        // this is the same `requireArrayField` rule the rest of the console
+        // applies, and the one that stops a misrouted 200 from reading as
+        // "clean".
+        const list = requireArrayField(d, "findings", "/findings?status=open");
+        const open = list.filter((f: any) => f.status === "open" || !f.status);
+        setOpenFindingsTotal(typeof d.total === "number" && Number.isFinite(d.total) ? d.total : open.length);
+        setOpenFindings(open.slice(0, 10));
+        setOpenFindingsState("ready");
+        if (open.length && !pickedFindingId) setPickedFindingId(open[0].id);
+      })
+      .catch((e: unknown) => {
+        if (!alive) return;
+        setOpenFindings([]);
+        setOpenFindingsTotal(null);
+        setOpenFindingsError(describeApiFailure(e, "Could not read open findings, so the CEF dispatch will send a labeled synthetic probe instead."));
+        setOpenFindingsState("unavailable");
+      });
+    return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -197,11 +255,26 @@ export default function IntegrationsPage() {
       : { cve: "CVE-2024-3094", risk: 95, host: "synthetic-probe", test: true, synthetic: true };
     setDispatchMsg(picked ? `Dispatching CEF for ${payload.cve}…` : "Dispatching synthetic probe (no open findings — labeled test event)…");
     try {
-      await fetchApi("/integrations/wazuh/dispatch", {
+      // BE-045: the answer's `delivered` IS the receipt, so the button reads it
+      // instead of treating any 2xx as a dispatch. It used to say "Dispatched
+      // CEF for <CVE> to SIEM" on every 2xx, including the air-gapped
+      // `200 { delivered: false, code: INTEGRATION_NOT_CONFIGURED }` — so the
+      // console told the operator an alert reached a SIEM that was never
+      // contacted, and cleared the message before anyone checked. A not-delivered
+      // answer now says what the receipt said, and the `role="alert"` note carries
+      // it.
+      const res: any = await fetchApi("/integrations/wazuh/dispatch", {
         method: "POST",
         json: { event: "remediation.dispatched", payload, format: "CEF" },
       });
-      setDispatchMsg(picked ? `Dispatched CEF for ${payload.cve} to SIEM (stub if no WAZUH_URL)` : "Dispatched synthetic probe CEF to SIEM (stub if no WAZUH_URL)");
+      const what = picked ? `CEF for ${payload.cve}` : "the synthetic probe CEF";
+      if (res?.delivered === true) {
+        const at = res?.integration?.providerStatus ? ` (HTTP ${res.integration.providerStatus})` : "";
+        setDispatchMsg(`Dispatched ${what} to SIEM${at}`);
+      } else {
+        const reason = res?.integration?.reason ? ` — ${res.integration.reason}` : "";
+        setDispatchMsg(`NOT delivered: ${what}${reason}. ${res?.error || "The SIEM endpoint did not accept the event."}`);
+      }
       fetchDispatches();
       setTimeout(() => setDispatchMsg(""), 4000);
     } catch (e: any) {
@@ -230,8 +303,14 @@ export default function IntegrationsPage() {
       />
       <Content>
         <div className="mono text-2xs text-text-muted">Dispatch activity below is global across all providers — per-provider history is shown on each card.</div>
-        {openFindings.length > 0 && (
-          <div className="flex items-center gap-2 flex-wrap">
+        {/* The action row is NOT gated on having open findings. `handleDispatchAll`
+            has a labeled synthetic-probe fallback for a clean fleet (and the
+            backend dispatch endpoint defaults the same way), so hiding the
+            control behind `openFindings.length > 0` removed the only way to
+            smoke-test the SIEM link exactly when you most want to: on a fleet
+            with nothing open. Only the finding PICKER is conditional. */}
+        <div className="flex items-center gap-2 flex-wrap">
+          {openFindings.length > 0 ? (
             <div className="w-full max-w-md">
               <Select value={pickedFindingId} onChange={(v) => { if (v != null) setPickedFindingId(String(v)); }}>
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted">CEF dispatch finding</Label>
@@ -250,17 +329,41 @@ export default function IntegrationsPage() {
                   </ListBox>
                 </Select.Popover>
               </Select>
+              {/* The picker draws from a PAGINATED read (`GET /findings`, cap
+                  500), so the count stated here is the pre-pagination `total`
+                  and the page says when the list on offer is a subset of it. A
+                  picker silently holding 10 of 600 reads as a fleet of 10. */}
+              {openFindingsTotal != null && openFindingsTotal > openFindings.length && (
+                <div className="mt-1 text-2xs mono text-text-muted">Showing the first {openFindings.length} of {openFindingsTotal} open findings — the CEF event names one of these, not the fleet.</div>
+              )}
             </div>
-            <div className="flex items-center gap-2 ml-auto">
-              <Button variant="secondary" size="sm" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />Export n8n workflow</Button>
-              <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
-                <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}><Send size={14} className="shrink-0" />Test CEF Dispatch</Button>
-              </span>
-            </div>
+          ) : openFindingsState === "unavailable" ? (
+            /* A failed read is NOT an empty fleet. The action below is identical
+               either way — that is the whole point of this control — but the
+               operator is told which of the two they have, so a green synthetic
+               probe is never read as "nothing to report". */
+            <span className="text-2xs mono text-danger max-w-md" role="alert">
+              Could not read open findings ({openFindingsError || "the request failed"}). Test CEF Dispatch is still available and will send a labeled synthetic probe.
+            </span>
+          ) : openFindingsState === "loading" ? (
+            <span className="text-2xs mono text-text-muted max-w-md">Reading open findings…</span>
+          ) : (
+            <span className="text-2xs mono text-text-muted max-w-md">
+              No open findings — Test CEF Dispatch will send a labeled synthetic probe event.
+            </span>
+          )}
+          <div className="flex items-center gap-2 ml-auto">
+            <Button variant="secondary" size="sm" onClick={handleExportN8n}><Workflow size={14} className="shrink-0" />Export n8n workflow</Button>
+            <span title={canDispatch ? "Send a CEF test event to the SIEM" : `Requires Operator role — you are ${roleLabel}`}>
+              <Button variant="secondary" size="sm" disabled={!canDispatch} onClick={handleDispatchAll}><Send size={14} className="shrink-0" />Test CEF Dispatch</Button>
+            </span>
           </div>
-        )}
-        {n8nMsg && <div className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
-        {dispatchMsg && <div className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2">{dispatchMsg}</div>}
+        </div>
+        {n8nMsg && <div role="status" className="text-xs text-accent bg-accent/10 border border-accent/20 rounded px-3 py-2">{n8nMsg}</div>}
+        {/* `role="status"`: the CEF result is a STATUS, not an error, and it now
+            has to be readable as one — including the "NOT delivered" answer, which
+            is the case an operator most needs announced and least used to get. */}
+        {dispatchMsg && <div role="status" className="text-xs text-text-secondary bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2">{dispatchMsg}</div>}
 
         <div className="bg-[var(--bg-code)] border border-[var(--border-default)] rounded px-3 py-2 mono text-2xs text-text-muted">
           <span className="font-semibold text-text-secondary">Lab mode:</span> All adapters stub when env vars not set (<span className="mono">WAZUH_URL</span>,{" "}
@@ -354,6 +457,8 @@ export default function IntegrationsPage() {
                     <div className="mono text-2xs text-text-muted mb-1">Dispatches — {p.name} only</div>
                     {dispatchLoading ? (
                       <Skeleton className="h-6" />
+                    ) : dispatchError ? (
+                      <div className="mono text-2xs text-danger">Dispatch history unavailable — see the error below.</div>
                     ) : mine.length === 0 ? (
                       <div className="mono text-2xs text-text-muted">No {p.name} dispatches yet — trigger a test.</div>
                     ) : (
@@ -388,6 +493,11 @@ export default function IntegrationsPage() {
           {dispatchLoading ? (
             <div className="p-4">
               <Skeleton className="h-8" />
+            </div>
+          ) : dispatchError ? (
+            <div className="p-6 text-center" role="alert">
+              <div className="mono text-xs text-danger">{dispatchError}</div>
+              <div className="mono text-2xs text-text-muted mt-2">A failed read, not an empty dispatch log. Retry, and check the API.</div>
             </div>
           ) : dispatches.length === 0 ? (
             <div className="p-6 text-center">
@@ -449,7 +559,7 @@ export default function IntegrationsPage() {
           )}
           <div className="px-4 py-2 border-t border-[var(--border-default)] mono text-2xs text-text-muted flex items-center justify-between">
             <span>HMAC: X-VMR-Signature = sha256=HMAC(secret,rawBody) • CEF: CEF:0|VMR|Remediation|1.0|...|cs1=CVE</span>
-            <span>{dispatches.length} shown • total {dispatches.length}</span>
+            <span>{dispatches.length} most recent shown{dispatches.length >= DISPATCH_WINDOW ? " — older dispatches are not listed here" : ""}</span>
           </div>
         </Card>
 

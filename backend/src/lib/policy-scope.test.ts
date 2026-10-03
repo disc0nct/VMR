@@ -1,5 +1,6 @@
 import { describe, it, expect, afterAll } from 'vitest';
-import { prisma, isDbAvailable } from './prisma.js';
+import { prisma } from './prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 import { policyScoped, policiesScoped, defaultTenantId } from './policy.js';
 
 // Round-6 (R6-4) regression: policies are TENANT-SCOPED. A permissive
@@ -35,7 +36,7 @@ async function mkDeviceWithFinding(tenantId: string, risk: number) {
 
 describe('R6-4 tenant-scoped policies', () => {
   it('helper semantics: override isolates, union shares default', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/policy-scope.test.ts');
     const dflt = await defaultTenantId();
     await mkTenantB();
     await mkPolicy(dflt!, { riskThreshold: 10, allowActions: ['pkg_update'] });
@@ -52,7 +53,7 @@ describe('R6-4 tenant-scoped policies', () => {
   }, 30000);
 
   it('trigger gate: default-tenant policy creates no task on tenant-B device; B policy does', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/policy-scope.test.ts');
     const dflt = await defaultTenantId();
     await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, create: { key: 'auto_remediation_enabled', value: 'true' }, update: { value: 'true' } });
     const arm = { riskThreshold: 50, allowActions: ['pkg_update'], requireApproval: false };
@@ -71,7 +72,7 @@ describe('R6-4 tenant-scoped policies', () => {
   }, 60000);
 
   it('policyCache memoizes per sweep: stale null within one map, fresh map re-reads', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('lib/policy-scope.test.ts');
     await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, create: { key: 'auto_remediation_enabled', value: 'true' }, update: { value: 'true' } });
     const tC = await prisma.tenant.create({ data: { name: 'ft-tenant-c-' + uid() } as any });
     const arm = { riskThreshold: 50, allowActions: ['pkg_update'], requireApproval: false };

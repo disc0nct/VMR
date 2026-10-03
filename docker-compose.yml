@@ -1,21 +1,146 @@
 # VMR On-Prem stack.
 # Secrets/passwords are interpolated from a local .env file (auto-loaded by docker compose).
 # The setup script (setup-onprem.sh) writes that .env with strong random values.
-# Safe defaults are provided so `docker compose up` also works standalone (dev only).
 # Lab services (gvm, wazuh, ocsinventory, glpi, grafana) are isolated in lab/docker-compose.lab.yml
 # with profiles: ["lab-full"] — default `docker compose up` is pg+backend+frontend only.
 # Lab network is private 192.168.56.0/24 (Vagrant host-only, see lab/Vagrantfile).
 # Run lab: docker compose -f lab/docker-compose.lab.yml --profile lab-full up
 # Windows-native dev keeps working without Docker: DATABASE_URL=file:./dev.db, npm run dev (0 mandatory Docker).
+#
+# --- THE DEPLOYMENT CONTRACT (P1 Task 33) ---------------------------------------
+# Every public URL in this stack comes from ONE operator input set. Nothing here
+# invents a second scheme, and nothing here is a production default you can boot
+# by accident:
+#
+#   VMR_DEPLOY_MODE      development | production. This file maps it to NODE_ENV
+#                        (they are the same switch, so there is no second knob to
+#                        disagree with). Default: development.
+#   VMR_PUBLIC_URL       the ONE public API origin (https). Agent origins,
+#                        installer scripts, /health and the offline-bundle origin
+#                        pin all read it. SERVER_URL is its legacy alias and is
+#                        given the SAME value, never a second origin.
+#   VMR_CONSOLE_URL      the browser-facing console origin (https in production).
+#                        The CORS allow-list is derived from it.
+#   VMR_PUBLIC_API_URL   the API base the console bakes AT BUILD TIME. It must be
+#                        exactly <VMR_PUBLIC_URL>/api/v1; the backend preflight
+#                        refuses a mismatch instead of shipping a console that
+#                        calls a different server.
+#   JWT_SECRET / ENROLL_TOKEN_SECRET / TLS_CERT_PATH / TLS_KEY_PATH
+#                        have NO defaults here on purpose: the production
+#                        preflight (backend/src/lib/deploy-contract.ts, run by
+#                        `node dist/main.js` before it listens) refuses shipped
+#                        defaults, change_me placeholders, short secrets, missing
+#                        TLS files, a certificate that does not cover the public
+#                        host, a missing vault key and an enabled webhook
+#                        integration without its signing secret.
+#
+# Development (the default, NOT a security boundary — plain HTTP on loopback):
+#   docker compose up --build
+#
+# Production (https everywhere, one public host, TLS provisioned):
+#   VMR_DEPLOY_MODE=production \
+#   VMR_PUBLIC_URL=https://vmr.example.com:3001 \
+#   VMR_CONSOLE_URL=https://vmr.example.com \
+#   VMR_PUBLIC_API_URL=https://vmr.example.com:3001/api/v1 \
+#   docker compose --profile full --profile tls up -d --build
+#   …or just run `sudo bash setup-onprem.sh` (with VMR_PUBLIC_HOST set), which
+#   generates the secrets, provisions ./tls, writes the .env above and starts the
+#   stack with the tls profile.
+#
+# The `tls` profile is the console's TLS terminator (nginx -> frontend). The
+# console container itself speaks plain HTTP on the compose network; a production
+# deployment must publish it over TLS, so the production profile includes it and
+# VMR_CONSOLE_URL is the https origin it serves.
+#
+# --- WHAT THIS STACK PUBLISHES (P1 Task 34) ----------------------------------
+# Only three services are meant to be reachable from off-host, because only
+# three are an operator's or an agent's access path:
+#
+#   frontend    :3000  the console (dev) / behind console-tls (production)
+#   backend     :3001  the API + agent install endpoints
+#   console-tls   :443  the console over TLS (profile tls)
+#
+# Everything else is INFRASTRUCTURE and is bound to 127.0.0.1 or not published
+# at all. The backend, the migration runner and the evidence client all reach it
+# over the private compose network by service name, so a host publication bought
+# nothing and cost a listening unauthenticated port on every interface:
+#
+#   postgres :5432   loopback only   (psql on the box; never from the LAN)
+#   redis    :6379   loopback only   (and requirepass, below)
+#   minio    :9001   loopback only   (operator console; the S3 API :9000 is NOT
+#                                   published — the backend uses http://minio:9000
+#                                   and setup-onprem.sh joins the container's own
+#                                   network namespace for the bucket bootstrap)
+#   nats     :4222   NOT published   (reserved/unwired: the backend has no NATS
+#                 :8222               client, so nothing consumes either port)
+#   awx      :8052   loopback only   (lab profile; VMR_AWX_HOST_PORT/loopback only)
+#
+# A remote operator who genuinely needs one of these reaches it over an SSH
+# tunnel from the server itself, or publishes it deliberately in their own
+# override file. There is no first-class need for them to be on the LAN.
+#
+# --- BOOT ORDER (P2 Task 30) -------------------------------------------------
+#   postgres(healthy) -> migrate(exit 0) -> backend(healthy) -> frontend(healthy)
+#                                                     -> console-tls
+# `migrate` is a one-shot service, not a container that stays up: it applies the
+# PostgreSQL migrations and exits, and the API is not started until it has. Every
+# edge after it is a HEALTH edge, not a "started" edge, because "started" is
+# true while the service is still failing to bind or still running its boot
+# self-heal. Nothing in this graph points backwards (migrate never depends on
+# the application), so there is no circular readiness wait.
+#
+# --- WHAT THIS STACK ACCEPTS (P1 Task 34) -------------------------------------
+# There are NO default credentials anywhere in this file. A password that ships
+# in a public repository is not a password: with an empty value the postgres and
+# minio entrypoints refuse to initialise, so an unconfigured deployment fails
+# loudly instead of running on a credential everyone knows. setup-onprem.sh
+# generates every value below into .env (chmod 600); a by-hand development run
+# generates one itself:
+#   printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
+# Note `${VAR:?}` is deliberately NOT used: Compose interpolates the whole file,
+# so a required variable would also refuse `docker compose up` for services
+# outside the active profile.
+#
+#   POSTGRES_PASSWORD     database password (loopback-published postgres)
+#   MINIO_ROOT_USER/PASSWORD  object-store credentials for the evidence bucket
+#   REDIS_PASSWORD        when set, redis is started with requirepass and the
+#                         backend presents the same password; when unset the
+#                         cache stays open on loopback only
+#
+# The backend additionally refuses a production deployment whose JWT/ENROLL/
+# VAULT/WEBHOOK secrets are missing, short, placeholders or shipped defaults
+# (backend/src/lib/deploy-contract.ts).
+# --- THE IMAGE BUILD CONTRACT (P2 Task 38) ------------------------------------
+# Every image builds from the REPOSITORY ROOT, not from ./backend or ./frontend.
+# The only tracked lockfile in this repository is the root package-lock.json
+# (AGENTS.md: the per-workspace lockfiles are gitignored), so a context narrowed
+# to a child directory cannot see it. Both Dockerfiles therefore COPY the root
+# manifests and run `npm ci`, which is the lockfile-bound install: given no
+# lockfile it exits NONZERO, where `npm install` exits 0 and floats to whatever
+# the registry serves that day. Before this, CI's root `npm ci` governed nothing
+# about the contents of the images it deployed.
+#
+#   docker compose build            # ./backend and ./frontend, both locked
+#
+# scripts/documentation-contract.test.mjs re-derives this from the real files: it
+# resolves each declared build context, requires the root lockfile and every
+# workspace manifest to be reachable inside it, requires the install instruction
+# to be the lockfile-bound form, and refuses a `node:` base image whose tag is
+# below the highest engines.node the lockfile actually contains.
+# ---------------------------------------------------------------------------
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: vmr
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vmr_local_only}
+      # No default: an unset value makes the postgres entrypoint refuse to
+      # initialise rather than accept a password from this file.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: vmr
-    ports: ["5432:5432"]
+    # Loopback only. The API and the migration runner use postgres:5432 on the
+    # compose network; only an operator on the box needs the host port.
+    ports: ["127.0.0.1:${VMR_PG_HOST_PORT:-5432}:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U vmr"], interval: 5s, retries: 10 }
 
@@ -23,8 +148,22 @@ services:
     profiles: ["full"]
     image: redis:7-alpine
     restart: unless-stopped
-    ports: ["6379:6379"]
-    command: ["redis-server", "--appendonly", "yes"]
+    # Loopback only (revocations/rate-limits live here; an open cache is not a
+    # public service). ${REDIS_PASSWORD:+...} is a Compose `:+` conditional:
+    # requirepass appears only when a password was actually generated, so the
+    # unset case is "no authentication on loopback", never a default password.
+    # $$ escapes the $ so the container's own shell performs the expansion and
+    # the value never lands in the rendered command.
+    ports: ["127.0.0.1:${VMR_REDIS_HOST_PORT:-6379}:6379"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: ["sh", "-c", "exec redis-server --appendonly yes $${REDIS_PASSWORD:+--requirepass \"$$REDIS_PASSWORD\"}"]
+    # Proves at runtime that the password the backend is given is the password
+    # the cache demands (a mismatch is unhealthy instead of silent).
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli $${REDIS_PASSWORD:+-a \"$$REDIS_PASSWORD\"} ping | grep -q PONG"]
+      interval: 10s
+      retries: 5
     volumes: [redisdata:/data]
 
   # NATS JetStream (RESERVED, currently unused): the backend has no NATS
@@ -32,47 +171,108 @@ services:
   # resolves false and delivery stays on the pre-existing Redis pub/sub +
   # file-journal path). The service is kept for a future Task-6 wiring; do
   # not treat NATS_URL as a live path today. Safe to omit.
+  # P1 Task 34: neither the client port nor the monitoring port is published.
+  # Nothing on the host consumes them, and an unauthenticated message broker on
+  # every interface is not something an unused service should cost. When the
+  # backend actually gains a NATS client, publish it deliberately — with
+  # authentication — from an override file.
   nats:
     profiles: ["full"]
     image: nats:2.10-alpine
     restart: unless-stopped
     command: ["-js", "-m", "8222"]
-    ports: ["4222:4222", "8222:8222"]
 
   minio:
     profiles: ["full"]
     image: minio/minio:RELEASE.2024-06-13T22-53-53Z
     restart: unless-stopped
     command: server /data --console-address ":9001"
-    ports: ["9000:9000", "9001:9001"]
+    # Only the human console is published, and only on loopback. The S3 API
+    # (:9000) is reached over the compose network (S3_ENDPOINT) and by the
+    # installer's `mc` bootstrap, which joins this container's network namespace
+    # — so the API publication was never used. Override `ports` to reach either
+    # one from another host.
+    ports: ["127.0.0.1:${VMR_MINIO_CONSOLE_PORT:-9001}:9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-vmr}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-vmrminio123}
+      # No default: an unset value makes minio refuse to start.
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
     volumes: [miniodata:/data]
 
+  # --- ONE-SHOT MIGRATION PHASE (P2 Task 30) --------------------------------
+  # The application must never be reachable against an unmigrated database, and
+  # "up" must not mean "up and then crashing because CommandNonce does not
+  # exist". Compose expresses that as a job: this service applies the PostgreSQL
+  # migrations and EXITS. backend/frontend do not start until it has exited 0.
+  #
+  # It is the SAME image and therefore the SAME migration code path the backend
+  # container would run (the image ENTRYPOINT applies the migrations and then
+  # execs the command, so `true` is the "migration is all I needed" command).
+  # Nothing is duplicated: there is one runner, one migration directory, one
+  # baseline, and the runner's own advisory lock + applied-history table make a
+  # second execution a no-op, which is why the backend keeps its entrypoint
+  # migration as well (belt and braces for a container started on its own).
+  #
+  # restart: "no" is load-bearing. A failed migration must stop the stack, not
+  # be retried into a loop that looks like progress.
+  migrate:
+    build: { context: ., dockerfile: backend/Dockerfile }
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-}@postgres:5432/vmr
+      NODE_ENV: ${VMR_DEPLOY_MODE:-development}
+      VMR_PG_MIGRATIONS_DIR: /app/prisma/postgres-migrations
+      VMR_PG_MIGRATION_RUNNER: /app/dist-scripts/migrate-postgres.js
+      VMR_PG_BASELINE: /app/prisma/postgres-migrations/20260924000000_baseline/migration.sql
+    # The entrypoint runs the migration, then execs this. Exit 0 == migrated.
+    command: ["true"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes: [./backend:/app, /app/node_modules, /app/dist-scripts]
+
   backend:
-    build: { context: ./backend, dockerfile: Dockerfile }
+    build: { context: ., dockerfile: backend/Dockerfile }
     restart: unless-stopped
     ports: ["3001:3001"]  # same PORT serves HTTPS instead of HTTP when TLS_CERT_PATH/TLS_KEY_PATH are set
     environment:
-      DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-vmr_local_only}@postgres:5432/vmr
-      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://vmr:${POSTGRES_PASSWORD:-}@postgres:5432/vmr
+      # The same REDIS_PASSWORD the cache requires (empty password => no AUTH is
+      # sent, which matches a cache started without requirepass).
+      REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379
       # NATS command bus (RESERVED, currently unused — see the nats service
       # note above). Unset/empty (default); setting it changes nothing until
       # a backend NATS client is wired.
       NATS_URL: ${NATS_URL:-}
       S3_ENDPOINT: http://minio:9000
       S3_ACCESS_KEY: ${MINIO_ROOT_USER:-vmr}
-      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-vmrminio123}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-}
       S3_BUCKET: vmr-evidence
-      JWT_SECRET: ${JWT_SECRET:-dev_only_change_me_32_chars_min}
-      ENROLL_TOKEN_SECRET: ${ENROLL_TOKEN_SECRET:-dev_enroll_secret_change_me}
-      SERVER_URL: http://${VMR_PUBLIC_HOST:-localhost}:3001
-      CORS_ORIGIN: http://${VMR_PUBLIC_HOST:-localhost}:3000
-      LOG_LEVEL: info
-      NODE_ENV: production
+      # --- deployment mode: ONE switch, mapped straight to NODE_ENV -----------
+      NODE_ENV: ${VMR_DEPLOY_MODE:-development}
+      # --- the ONE public origin --------------------------------------------
+      # VMR_PUBLIC_URL is the canonical value; SERVER_URL is the legacy alias and
+      # must carry the same origin. No scheme is hard-coded here: the defaults
+      # below are the DEVELOPMENT loopback values and are refused in production.
+      VMR_PUBLIC_URL: ${VMR_PUBLIC_URL:-http://localhost:3001}
+      SERVER_URL: ${VMR_PUBLIC_URL:-http://localhost:3001}
+      # The console origin, explicit so CORS never has to guess the deployment.
+      VMR_CONSOLE_URL: ${VMR_CONSOLE_URL:-http://localhost:3000}
+      CORS_ORIGIN: ${VMR_CONSOLE_URL:-http://localhost:3000}
+      # The base the console bakes at build time (must be <VMR_PUBLIC_URL>/api/v1).
+      VMR_PUBLIC_API_URL: ${VMR_PUBLIC_API_URL:-http://localhost:3001/api/v1}
+      # Secrets: no defaults. The production preflight refuses unset, shipped
+      # default, change_me and short values (and the vault key, which the
+      # installer generates as VAULT_MASTER_KEY).
+      JWT_SECRET: ${JWT_SECRET:-}
+      ENROLL_TOKEN_SECRET: ${ENROLL_TOKEN_SECRET:-}
+      VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      # Container TLS paths — the repo's ./tls is bind-mounted read-only at /tls.
+      # A host path here is a common mistake: the preflight reports the file it
+      # could not find. setup-onprem.sh writes the container paths.
       TLS_CERT_PATH: ${TLS_CERT_PATH:-}
       TLS_KEY_PATH: ${TLS_KEY_PATH:-}
+      LOG_LEVEL: info
       SLA_CHECK_INTERVAL_MS: ${SLA_CHECK_INTERVAL_MS:-60000}
       # Single-instance warning: without --profile full, Redis/NATS/MinIO are absent and
       # revocations/rate-limits/realtime are in-memory only. Run `docker compose --profile full up`
@@ -82,32 +282,116 @@ services:
     # `required: false` needs Compose >= 2.20.
     depends_on:
       postgres: { condition: service_healthy }
+      # The migration JOB must have completed successfully. `service_started` here
+      # was the whole defect: the API was published and its port bound while the
+      # schema was still being created.
+      migrate: { condition: service_completed_successfully }
       redis: { condition: service_started, required: false }
       nats: { condition: service_started, required: false }
       minio: { condition: service_started, required: false }
-    # /app/dist anonymous volume keeps the image-built output visible even though
-    # ./backend is bind-mounted over /app (fresh clones have no local dist/).
-    volumes: [./backend:/app, /app/node_modules, /app/dist, ./tls:/tls:ro]
+    # /app/dist and /app/dist-scripts anonymous volumes keep the image-built
+    # output visible even though ./backend is bind-mounted over /app (fresh
+    # clones have no local dist/ or dist-scripts/). dist-scripts holds the
+    # PostgreSQL migration runner that ENTRYPOINT /usr/local/bin/vmr-entrypoint.sh
+    # executes BEFORE `node dist/main.js`; without the volume the bind mount
+    # hides it and the container dies on MODULE_NOT_FOUND instead of migrating.
+    # The entrypoint is deliberately not overridden here: an `entrypoint:` key
+    # would remove the migration step entirely.
+    volumes: [./backend:/app, /app/node_modules, /app/dist, /app/dist-scripts, ./tls:/tls:ro]
+    # P2 Task 30: a health signal the REST of the stack can gate on. Without it
+    # `service_started` is the strongest condition available, and "started" is
+    # true while the server is still binding, still running its boot self-heal
+    # and still failing.
+    #
+    # The scheme follows TLS_CERT_PATH, because this container serves HTTPS on
+    # :3001 whenever it is set - a hard-coded http:// probe reports a perfectly
+    # healthy TLS deployment as unhealthy forever. Certificate verification is
+    # relaxed ONLY for this loopback in-container probe; the operator-facing,
+    # certificate-VALIDATING check is setup-onprem.sh section 9 (curl --cacert).
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const p=process.env.TLS_CERT_PATH?'https':'http';process.env.NODE_TLS_REJECT_UNAUTHORIZED='0';fetch(p+'://127.0.0.1:3001/health',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      # Covers the boot self-heal (denormalize) before the first verdict.
+      start_period: 40s
 
   frontend:
     build:
-      context: ./frontend
-      dockerfile: Dockerfile
+      # OP-010: the ROOT context, because the only tracked lockfile is the root
+      # package-lock.json. A ./frontend context cannot see it, so the image used
+      # to run `npm install` and float to whatever the registry served that day.
+      context: .
+      dockerfile: frontend/Dockerfile
       # NEXT_PUBLIC_* is baked at build time — pass it as a build arg, not runtime env.
+      # The value comes from the deployment contract, never from a second scheme.
       args:
-        NEXT_PUBLIC_API_URL: http://${VMR_PUBLIC_HOST:-localhost}:3001/api/v1
+        NEXT_PUBLIC_API_URL: ${VMR_PUBLIC_API_URL:-http://localhost:3001/api/v1}
     restart: unless-stopped
     ports: ["3000:3000"]
     environment:
-      NEXT_PUBLIC_API_URL: http://${VMR_PUBLIC_HOST:-localhost}:3001/api/v1
-    depends_on: [backend]
+      NEXT_PUBLIC_API_URL: ${VMR_PUBLIC_API_URL:-http://localhost:3001/api/v1}
+    # `service_started` used to mean "the API container was created", so the
+    # console came up pointing at an API that was not listening yet (and, before
+    # the migration job existed, at a schema that did not exist). Gate on the
+    # API's own health signal instead. Acyclic: migrate -> postgres,
+    # backend -> migrate, frontend -> backend, console-tls -> frontend.
+    depends_on:
+      backend: { condition: service_healthy }
     volumes: [./frontend:/app, /app/node_modules, /app/.next]
+    # /login is the console's unauthenticated surface: it is what an operator
+    # hits first and it needs no session, so it is the honest readiness probe.
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/login',{signal:AbortSignal.timeout(5000)}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 30s
+
+  # Console TLS terminator (profile "tls" — required by a production deployment).
+  # The console container speaks plain HTTP on the compose network; browsers must
+  # not be pointed at it. This publishes the SAME ./tls certificate on
+  # VMR_CONSOLE_PORT (default 443) and proxies to the console, which is why a
+  # production VMR_CONSOLE_URL is an https origin. A development deployment does
+  # not start it and uses http://localhost:3000.
+  console-tls:
+    profiles: ["tls"]
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    environment:
+      VMR_CONSOLE_UPSTREAM: frontend:3000
+      VMR_CONSOLE_LISTEN_PORT: "443"
+      VMR_TLS_CERT: /tls/vmr.crt
+      VMR_TLS_KEY: /tls/vmr.key
+    ports: ["${VMR_CONSOLE_PORT:-443}:443"]
+    volumes:
+      - ./tls:/tls:ro
+      # envsubst template: the nginx image substitutes the VMR_* variables above.
+      # No bare $nginx_variable is used, so envsubst cannot eat one.
+      - ./deploy/nginx-console.conf.template:/etc/nginx/templates/console.conf.template:ro
+    # The TLS terminator must not accept traffic for a console that is not
+    # serving yet - a browser pointed at :443 during a cold boot got a 502 and
+    # no explanation.
+    depends_on:
+      frontend: { condition: service_healthy }
 
   # --- AWX orchestration (F06) — optional, profile isolated so Windows sqlite dev never requires Docker ---
   # Run: docker compose --profile awx up           (AWX only)
   #      docker compose --profile awx --profile lab-full up  (full lab + AWX)
   # Env: AWX_URL=http://awx:8052 AWX_TOKEN=<awx-oauth-token> AWX_TEMPLATE_ID=9
   # Air-gapped: if AWX_URL not set, backend falls back to agent pushCommands stub — no Docker required.
+  # P1 Task 34: the lab UI is published on LOOPBACK only. It is a lab tool, not
+  # part of the production install, and it is not in the production profile set;
+  # the lab credentials below are lab credentials. Reach it from another host
+  # with an SSH tunnel, or publish it yourself in an override file.
   awx-db:
     image: postgres:16-alpine
     profiles: ["awx"]
@@ -142,7 +426,7 @@ services:
       AWX_ADMIN_USER: ${AWX_ADMIN_USER:-admin}
       AWX_ADMIN_PASSWORD: ${AWX_ADMIN_PASSWORD:-vmr_awx_lab}
       AWX_SECRET_KEY: ${AWX_SECRET_KEY:-awx_secret_key_change_me_32_chars}
-    ports: ["8052:8052"]
+    ports: ["127.0.0.1:${VMR_AWX_HOST_PORT:-8052}:8052"]
     depends_on:
       awx-db: { condition: service_healthy }
       awx-redis: { condition: service_started }

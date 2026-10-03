@@ -7,6 +7,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const DEVICE_ID = 'dev_vloop_test';
@@ -16,7 +17,7 @@ const VULN_VERSION = '1.0';
 const FIXED_VERSION = '2.0';
 
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 
@@ -38,7 +39,7 @@ async function setSoftware(version: string) {
 
 describe('verify/reopen loop (correlation)', () => {
   beforeAll(async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('verify-reopen-loop');
     const tenant: any = await prisma.tenant.findFirst({ where: { name: 'default' } });
     await prisma.device.delete({ where: { id: DEVICE_ID } }).catch(() => {});
     await prisma.vulnerability.deleteMany({ where: { cveId: CVE } }).catch(() => {});
@@ -63,7 +64,7 @@ describe('verify/reopen loop (correlation)', () => {
   });
 
   it('verify flips finding to verified_fixed, then a regressed ingest reopens the SAME row to open', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('verify-reopen-loop');
 
     // 1. vulnerable ingest → correlation discovers an open finding
     let r = await postInventory();

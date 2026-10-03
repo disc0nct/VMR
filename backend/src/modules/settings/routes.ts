@@ -5,10 +5,15 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import multer from 'multer';
-import { fileURLToPath } from 'node:url';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb } from '../../lib/db.js';
+import { withDb, withDurableWrite, hasConfiguredDatabase } from '../../lib/db.js';
+import { VmrError, warn } from '../../lib/errors.js';
+import { runInTransaction } from '../../lib/operation-run.js';
+import { streamedFileDigest } from '../../lib/file-digest.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
+import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '../../lib/agent-mirror.js';
+import { breakerConfigSubstitutions } from '../remediation/breaker-instance.js';
 
 export const settingsRouter = Router();
 
@@ -67,10 +72,15 @@ export async function isMaintenanceWindowsEnforced(): Promise<boolean> {
 }
 
 // All settings reads require auth, writes require SuperAdmin
-settingsRouter.use('/', authRequired);
+settingsRouter.use('/', asyncHandler(authRequired));
 
-settingsRouter.get('/', async (_req: any, res) => {
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
+settingsRouter.get('/', asyncHandler(async (_req: any, res) => {
+  // P1 Task 31: the code travels WITH the refusal. `PUT /settings` below has
+  // always sent `code: 'DB_UNAVAILABLE'`; the read did not, so the console could
+  // only tell a database outage from a proxy's 503 by inferring from the status —
+  // and a console that cannot name the outage renders a complete settings page
+  // out of the hardcoded defaults it was left holding.
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB', code: 'DB_UNAVAILABLE' });
   const rows = await prisma.platformSetting.findMany();
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
@@ -80,33 +90,62 @@ settingsRouter.get('/', async (_req: any, res) => {
   if (!('maintenance_windows' in map)) map['maintenance_windows'] = 'true';
   if (!('posture_auto_audit' in map)) map['posture_auto_audit'] = 'true';
   res.json({ settings: map, keys: SETTING_KEYS, source: 'db' });
-});
+}));
 
 const updateSchema = z.object({
   key: z.enum(['auto_remediation_enabled', 'auto_verify_remediation', 'scan_frequency_hours', 'default_scan_group', 'max_findings_per_scan', 'package_mirror_retain_server', 'trivy_auto_update_engine', 'trivy_auto_update_db', 'maintenance_windows', 'posture_auto_audit', 'kev_two_approvals'] as [string, ...string[]]),
   value: z.string(),
 });
 
-settingsRouter.put('/', requireRole('SuperAdmin'), async (req: any, res) => {
+settingsRouter.put('/', requireRole('SuperAdmin'), asyncHandler(async (req: any, res) => {
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB', code: 'DB_UNAVAILABLE' });
   const { key, value } = parsed.data;
   if ((key === 'auto_remediation_enabled' || key === 'auto_verify_remediation' || key === 'package_mirror_retain_server' || key === 'trivy_auto_update_engine' || key === 'trivy_auto_update_db') && !['true', 'false'].includes(value)) {
-    return res.status(400).json({ error: `${key} must be "true" or "false"` });
+    return res.status(400).json({ error: `${key} must be "true" or "false"`, code: 'VALIDATION' });
   }
-  await prisma.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
-  try {
-    const a: any = await import('../audit/routes.js');
-    await a.appendAudit({ action: 'setting.updated', targetType: 'setting', targetId: key, afterJson: { key, value } });
-  } catch {}
-  res.json({ ok: true, key, value });
-});
+  // P1 Task 8: a platform setting is a security-relevant mutation (it turns
+  // auto-remediation and auto-verify on and off for the whole platform), so the
+  // upsert and its `setting.updated` event are ONE transaction. The previous
+  // `try { appendAudit } catch {}` committed the new value whether or not the
+  // audit landed, and appendAudit answered normally from the memory chain even
+  // when the durable append had failed — so the change was applied and
+  // unattributable. There is no demo mode for settings: the GET already refuses
+  // without a database, so the fallback is the same refusal.
+  //
+  // P1 Task 31: the answer is the STORED ROW, not an echo of the request. The
+  // console now takes local state from this value rather than from what the
+  // operator typed, so a caller that gets back something else is told what the
+  // server is actually running instead of believing its own request.
+  const stored = await withDurableWrite(
+    async (tx: any) => tx.platformSetting.upsert({ where: { key }, update: { value }, create: { key, value } }),
+    (tx: any, row: any) => ({ action: 'setting.updated', targetType: 'setting', targetId: key, afterJson: { key, value: row?.value ?? value } }),
+    async () => { throw new VmrError('DB_UNAVAILABLE', 'Settings require DB'); },
+    { op: 'settings:update' },
+  );
+  res.json({ ok: true, key: stored?.key ?? key, value: stored?.value ?? value });
+}));
 
-settingsRouter.get('/auto-remediation', async (_req: any, res) => {
+// The circuit breaker is part of auto-remediation, so the dials an operator
+// configured and the ones actually in force belong on THIS surface rather than
+// in a log the operator has to know to read. `substitutions` is empty on a
+// correctly configured deployment and names every dial that was set to a value
+// the reader would not accept, with the default that replaced it — the ledger's
+// OP-032, whose SILENCE is closed here while the substitution itself remains.
+//
+// Deliberately NOT added to `auditDegradedState()`. That counter answers
+// "did audit events land somewhere other than the durable chain", and folding a
+// breaker misconfiguration into it would report `degraded: true` for an event
+// trail that is entirely intact — a false signal on the one surface whose whole
+// job is to be trustworthy about the ledger.
+settingsRouter.get('/auto-remediation', asyncHandler(async (_req: any, res) => {
   const enabled = await isAutoRemediationEnabled();
-  res.json({ auto_remediation_enabled: enabled });
-});
+  res.json({
+    auto_remediation_enabled: enabled,
+    breaker_config_substitutions: breakerConfigSubstitutions(),
+  });
+}));
 
 // --- Trivy engine + DB lifecycle (Settings page) ---
 // GET  /settings/trivy           — status: staged/latest versions, db age,
@@ -114,41 +153,28 @@ settingsRouter.get('/auto-remediation', async (_req: any, res) => {
 // PUT  /settings  (key: trivy_auto_update_engine|trivy_auto_update_db)
 // POST /settings/trivy/check     — unified "Check for Updates" (SuperAdmin)
 
-// Resolve the trivy mirror robustly: built dist lives at dist/modules/settings,
-// dev runs from src/modules/settings — try both relative depths, then the
-// process working directory (backend started via run-windows.ps1 / npm start
-// from backend/). First candidate containing trivy-meta.json wins.
-function resolveTrivyDir(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, '../../../../agent/dist/trivy'),
-    path.resolve(here, '../../../agent/dist/trivy'),
-    path.resolve(process.cwd(), '../agent/dist/trivy'),
-    path.resolve(process.cwd(), 'agent/dist/trivy'),
-  ];
-  for (const c of candidates) {
-    try { if (fs.existsSync(path.join(c, 'trivy-meta.json'))) return c; } catch {}
-  }
-  return candidates[0];
-}
-const TRIVY_DIR = resolveTrivyDir();
-
+// The mirror directories are owned by lib/agent-mirror.ts. This module used to
+// carry its own `resolveTrivyDir` probe (a verbatim copy of the one in
+// worker/trivy-release.ts, same four candidates) and a third variant
+// (`packagesDir`, probing for an existing directory), so the settings page
+// could report on a different trivy mirror than the one the worker publishes
+// into and the one /agent/trivy serves. Resolved per call, never a constant.
 function trivyStatusPayload() {
   let stagedVersion: string | null = null;
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(TRIVY_DIR, 'trivy-meta.json'), 'utf8'));
+    const meta = JSON.parse(fs.readFileSync(path.join(mirrorTrivyDir(), 'trivy-meta.json'), 'utf8'));
     stagedVersion = String(meta.version || '') || null;
   } catch {}
   let dbSeed: { sizeBytes: number; modifiedAt: string } | null = null;
   try {
-    const st = fs.statSync(path.join(TRIVY_DIR, 'trivy-db.tar.gz'));
+    const st = fs.statSync(path.join(mirrorTrivyDir(), 'trivy-db.tar.gz'));
     dbSeed = { sizeBytes: st.size, modifiedAt: st.mtime.toISOString() };
   } catch {}
   const binaryFiles = ['trivy-windows-amd64.exe', 'trivy-linux-amd64', 'trivy-linux-arm64'];
   const binaries: Record<string, { sizeBytes: number; sha256: string }> = {};
   for (const f of binaryFiles) {
     try {
-      const p = path.join(TRIVY_DIR, f);
+      const p = path.join(mirrorTrivyDir(), f);
       const st = fs.statSync(p);
       binaries[f] = { sizeBytes: st.size, sha256: crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex') };
     } catch {}
@@ -156,8 +182,12 @@ function trivyStatusPayload() {
   return { stagedVersion, dbSeed, binaries };
 }
 
-settingsRouter.get('/trivy', async (_req: any, res) => {
-  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB' });
+settingsRouter.get('/trivy', asyncHandler(async (_req: any, res) => {
+  // Same typed refusal as the read above and the write below (P1 Task 31): the
+  // console must be able to NAME the outage rather than infer it from a 503, and
+  // this read is the only thing standing between "the server said nothing" and
+  // two auto-update switches drawn as ON.
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB', code: 'DB_UNAVAILABLE' });
   const rows = await prisma.platformSetting.findMany({ where: { key: { in: ['trivy_update_available', 'trivy_last_checked', 'trivy_auto_update_engine', 'trivy_auto_update_db'] } } });
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
@@ -171,9 +201,9 @@ settingsRouter.get('/trivy', async (_req: any, res) => {
     autoUpdateEngine: map.trivy_auto_update_engine ? map.trivy_auto_update_engine !== 'false' : true,
     autoUpdateDb: map.trivy_auto_update_db ? map.trivy_auto_update_db !== 'false' : true,
   });
-});
+}));
 
-settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), async (_req: any, res) => {
+settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), asyncHandler(async (_req: any, res) => {
   // Unified update check: queries upstream for the engine release AND runs
   // the db freshness check (which re-syncs when the db toggle is ON and the
   // seed is stale). Reports both results.
@@ -185,7 +215,7 @@ settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), async (_req: any,
     await a.appendAudit({ action: 'trivy.manual_check', targetType: 'platform', targetId: 'trivy', afterJson: { engine, db } });
   } catch {}
   res.json({ engine, db, ...trivyStatusPayload(), lastChecked: new Date().toISOString() });
-});
+}));
 
 // --- Fleet-data reset (Settings Danger Zone) ---
 // Router is mounted at /api/v1/settings (see main.ts) →
@@ -196,7 +226,7 @@ const resetSchema = z.object({ scope: z.literal('fleet'), confirm: z.literal('RE
 
 // Live counts WITHOUT deleting. Never 404: DB counts primary,
 // in-memory stores fallback (same dynamic-import pattern as inventory/vuln/remediation routes).
-settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
+settingsRouter.get('/reset-preview', asyncHandler(async (_req: any, res: any, next: any) => {
   try {
     const data = await withDb(async () => {
       const [devices, agents, software, findings, tasks, scans] = await Promise.all([
@@ -218,7 +248,7 @@ settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
     });
     res.json(data);
   } catch (e) { next(e); }
-});
+}));
 
 // --- On-demand per-app package staging (v2) ---
 // POST /settings/packages/stage (SuperAdmin, multipart: installer file +
@@ -230,42 +260,88 @@ settingsRouter.get('/reset-preview', async (_req: any, res: any, next: any) => {
 const stageUpload = multer({ storage: multer.diskStorage({ destination: (_req, _file, cb) => { const d = path.join(os.tmpdir(), 'vmr-stage'); try { fs.mkdirSync(d, { recursive: true }); } catch {} cb(null, d); }, filename: (_req, file, cb) => cb(null, `stage-${Date.now()}-${Math.random().toString(36).slice(2,8)}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,60)}`) }), limits: { fileSize: 150 * 1024 * 1024, files: 1 } });
 const STAGE_APP_RE = /^[a-z0-9._-]{1,64}$/;
 
-function packagesDir(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(here, '../../../../agent/dist/packages'),
-    path.resolve(here, '../../../agent/dist/packages'),
-    path.resolve(process.cwd(), '../agent/dist/packages'),
-    path.resolve(process.cwd(), 'agent/dist/packages'),
-  ];
-  for (const c of candidates) {
-    try {
-      const st = fs.statSync(c);
-      if (st.isDirectory()) return c;
-    } catch {}
-  }
-  return candidates[0];
-}
+// The staging target is the ONE packages dir (lib/agent-mirror.ts) — the same
+// one /agent/packages serves from and the same one a suite can redirect. The
+// old local `packagesDir()` probe answered with whichever of four candidates
+// happened to be an existing directory, so staging and serving could disagree.
 
-settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), async (req: any, res) => {
+/**
+ * BE-026 (the fourth named site, the last one): a STAGED INSTALLER is HASHED AS
+ * A STREAM, not read into this process.
+ *
+ * WHAT WAS HERE. `POST /settings/packages/stage` is a multer disk-storage
+ * upload, so the bytes are already a file on disk; the route then did
+ * `installerBytes = fs.readFileSync(file.path)` ONLY so that
+ * `createHash('sha256').update(installerBytes)` could write a digest into
+ * `packages-meta.json`. `multer`'s `limits.fileSize` is 150 MiB, so one
+ * staging request put 150 MiB in the server's address space, and the route
+ * ALREADY streamed the copy (`fs.copyFileSync`) two lines later — the buffering
+ * existed for the digest alone, and the audit row and the response both wanted
+ * the length that `stat` already knows.
+ *
+ * WHAT THIS DOES INSTEAD: one sequential pass in 64 KiB windows, feeding the
+ * hash and counting the bytes. Peak residency is the window, not the file, and
+ * the answer is identical — the digest is over the same bytes that are then
+ * copied to the mirror. Peak cost is one extra read syscall per 64 KiB, which
+ * is what the old code paid too (`readFileSync` then `copyFileSync`).
+ *
+ * NOW A SHARED MODULE, AND THE MEASUREMENT IS WHY. `modules/agent/routes.ts`
+ * carried a `sha256File` that was this same fix for the manifest, so this was
+ * a second copy rather than a third. Both have been replaced by ONE derivation
+ * in `lib/file-digest.ts`, and the reason is not tidiness: each copy had the
+ * defect the other had already fixed.
+ *
+ * THIS SITE'S COPY WAS SYNCHRONOUS. Measured at 150 MiB, its `fs.readSync` loop
+ * blocked the event loop for 112.4 ms with ZERO 1 ms timer ticks firing, against
+ * 236 ticks for the agent's async copy over a comparable file. That is precisely
+ * the stall `BE-026` closed in `modules/agent/routes.ts`, whose own comment
+ * describes "every other request in the process (heartbeats, inventory POSTs,
+ * the console)" waiting on a synchronous multi-megabyte read — so one 150 MiB
+ * staging upload was costing every concurrent heartbeat 112 ms. The sync copy was
+ * FASTER in wall-clock, which is exactly what makes it tempting and exactly why
+ * it is wrong: the win is taken from other requests, not from this one.
+ *
+ * The size this route records now comes from the SAME pass as the digest rather
+ * than from a `stat`, for the same reason the manifest half moved: a size taken
+ * at a different instant than the digest is a size that can disagree with it.
+ */
+
+settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.single('installer'), asyncHandler(async (req: any, res) => {
   const app = String(req.body?.app || '').toLowerCase();
   const version = String(req.body?.version || '').slice(0, 32);
   const file = (req as any).file;
   if (!STAGE_APP_RE.test(app)) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'app must match [a-z0-9._-], max 64 chars', code: 'VALIDATION' }); }
   if (!version.trim()) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'version is required', code: 'VALIDATION' }); }
-  // Support both disk (path) and memory (buffer) uploads
-  let installerBytes: Buffer | null = null;
+  // BE-026: the digest and the size are produced by STREAMING the uploaded
+  // file, so a 150 MiB installer is never resident. The order of these two
+  // branches is the order of the validations that follow, and it is
+  // deliberately UNCHANGED from the whole-buffering shape: the empty-upload
+  // refusal still precedes the extension refusal, so a request that is wrong in
+  // both ways gets the same 400 body it always got.
+  //
+  // The `file.buffer` arm is not a regression - it is a multer MEMORY-storage
+  // upload, and the bytes are already allocated by the time this handler runs,
+  // so hashing them adds nothing. `stageUpload` above is disk storage, so the
+  // streaming arm is the one production takes.
+  let sha256 = '';
+  let sizeBytes = 0;
   try {
-    if (file?.buffer?.length) installerBytes = file.buffer;
-    else if (file?.path) installerBytes = fs.readFileSync(file.path);
+    if (file?.buffer?.length) {
+      sizeBytes = file.buffer.length;
+      sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+    } else if (file?.path) {
+      const d = await streamedFileDigest(file.path);
+      sha256 = d.sha256;
+      sizeBytes = d.size;
+    }
   } catch {}
-  if (!installerBytes?.length) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'installer file required (field: installer)', code: 'VALIDATION' }); }
+  if (!sizeBytes) { try { if (file?.path) fs.unlinkSync(file.path); } catch {} return res.status(400).json({ error: 'installer file required (field: installer)', code: 'VALIDATION' }); }
   const origExt = path.extname(String(file.originalname || '')).toLowerCase();
   if (!/^\.(msi|exe|msix|msixbundle|nupkg|zip)$/.test(origExt)) {
     try { if (file?.path) fs.unlinkSync(file.path); } catch {}
     return res.status(400).json({ error: 'installer must be .msi/.exe/.msix/.msixbundle/.nupkg/.zip', code: 'VALIDATION' });
   }
-  const dir = packagesDir();
+  const dir = mirrorPackagesDir();
   fs.mkdirSync(dir, { recursive: true });
   const fileName = `${app}-${version}${origExt}`;
   // Belt-and-braces: constructed name can never escape (app/version charsets).
@@ -276,13 +352,22 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   // Stream copy (no double-buffer): disk tmp → final dest
   try {
     if (file?.path) fs.copyFileSync(file.path, path.join(dir, fileName));
-    else fs.writeFileSync(path.join(dir, fileName), installerBytes);
+    else fs.writeFileSync(path.join(dir, fileName), file.buffer);
   } catch (e: any) {
     try { if (file?.path) fs.unlinkSync(file.path); } catch {}
-    return res.status(500).json({ error: 'stage write failed: ' + String(e?.message || e).slice(0,120) });
+    // BE-025: the exception text is logged, never returned. `fs.copyFileSync`
+    // puts the full destination path in its message, and this route's
+    // destination is the package mirror directory - so the old
+    // `'stage write failed: ' + String(e).slice(0,120)` handed an authenticated
+    // operator the server's filesystem layout. The message is stable, the trace
+    // ties it to the log line.
+    const trace = crypto.randomBytes(4).toString('hex');
+    warn(`[settings/packages/stage] trace=${trace}`, e, 600);
+    return res.status(500).json({ error: 'The installer could not be staged into the package mirror.', code: 'INTERNAL', trace });
   }
   try { if (file?.path) fs.unlinkSync(file.path); } catch {}
-  const sha256 = crypto.createHash('sha256').update(installerBytes).digest('hex');
+  // `sha256` and `sizeBytes` were computed in the streaming pass above, over
+  // exactly the bytes that were just copied. Nothing is re-read here.
   let meta: any = {};
   const metaPath = path.join(dir, 'packages-meta.json');
   try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch {}
@@ -291,18 +376,136 @@ settingsRouter.post('/packages/stage', requireRole('SuperAdmin'), stageUpload.si
   meta.apps[app] = { version, file: fileName };
   meta.syncedAt = new Date().toISOString();
   fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
-  try {
-    const a: any = await import('../audit/routes.js');
-    await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes: installerBytes.length, sha256 } });
-  } catch {}
-  res.json({ ok: true, app, version, file: fileName, sizeBytes: installerBytes.length, sha256 });
-});
+  // BE-013: NOT swallowed any more. There is no transaction to put this in —
+  // the bytes and `packages-meta.json` are FILESYSTEM state, and a database
+  // transaction cannot share a fate with `fs.writeFileSync`. `withDurableWrite`
+  // here would be a ceremonial transaction holding no state, which is worse than
+  // no transaction because it reads like coverage. So the fail-closed shape is
+  // the message instead: the bytes ARE staged (they are what remediation pushes
+  // to the fleet), and the operator is told the RECORD of who staged them could
+  // not be made durable, so they retry. The retry is idempotent — same app and
+  // version resolve to the same file name and the same digest — so a 503 here
+  // converges instead of double-staging.
+  const a: any = await import('../audit/routes.js');
+  await a.appendAudit({ action: 'package.staged', targetType: 'package', targetId: `${app}@${version}`, actorId: req.user?.id, afterJson: { app, version, file: fileName, sizeBytes, sha256 } });
+  res.json({ ok: true, app, version, file: fileName, sizeBytes, sha256 });
+}));
+
+// P1 Task 13: the fleet wipe as ONE resumable run.
+//
+// THE DEFECT, MEASURED. The five deletes below used to be five separate
+// statements with no transaction, so a crash between any two left a fleet in a
+// state no operator has ever seen - remediation tasks gone, devices and findings
+// intact - and the only durable trace was a `system.reset_requested` audit row
+// plus the ABSENCE of the `system.reset` one, which is exactly what a reset that
+// was never started also looks like. The `appendAudit` calls were additionally
+// swallowed by their own `catch {}`, so the one record that would have named the
+// interruption could not fail loudly either.
+//
+// WHAT IS TRUE NOW. All five deletes, the checkpoint after each, and the
+// `system.reset` audit row commit in ONE transaction, and the `succeeded` state
+// of the run commits with them. A crash therefore leaves a fleet that is either
+// wholly wiped or wholly untouched, plus a durable run row that says which. A
+// retry under the same run id continues that run (attempt 2) rather than
+// starting a second wipe.
+//
+// THE RUN ID. `fleet_reset:fleet:<digest of the request>`. A reset is
+// operator-initiated and each deliberate press is a separate operation, so the
+// digest is of the request itself (scope + confirm) - an operator who presses
+// reset twice with the same body continues the FIRST run and its second press
+// reports what that run did, instead of the two presses counting as two wipes.
+const FLEET_RESET_RUN_PREFIX = 'fleet_reset:fleet:';
+/** A run id this route is willing to resume. Anything else is a fresh run. */
+const FLEET_RESET_RUN_ID = /^fleet_reset:fleet:[A-Za-z0-9._-]{1,96}$/;
+
+/**
+ * The run id for one fleet-reset PRESS. Exported so the suite drives the same
+ * derivation the route does.
+ *
+ * WHY IT IS NOT DERIVED FROM THE REQUEST BODY. An ingest's identity is its
+ * payload - the same payload really is the same work - but a fleet wipe is
+ * OPERATOR-INITIATED, and an operator who presses reset twice means two
+ * operations. A body-derived id would make the second press a continuation of
+ * the first, so a fresh, complete wipe would answer `attempt: 2`, which is a
+ * lie about what the operator did and hides the first attempt's outcome.
+ *
+ * So each press is a new run, and RESUMPTION IS EXPLICIT: a body carrying
+ * `resumeOf: <runId>` continues that run instead of starting a second. A crash
+ * therefore leaves a `running`/`abandoned` run AND, if the operator simply
+ * presses again, a second run that re-does the wipe from the top - which is safe
+ * because every delete is idempotent, and which means the interrupted attempt is
+ * still there to be read.
+ */
+export function fleetResetRunId(press: string, resumeOf?: unknown): string {
+  const candidate = typeof resumeOf === 'string' ? resumeOf.trim() : '';
+  if (candidate && FLEET_RESET_RUN_ID.test(candidate)) return candidate;
+  return `${FLEET_RESET_RUN_PREFIX}${press}-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+/**
+ * The five FK-safe deletes, as a resumable run.
+ *
+ * Exported so the suite can drive the SAME work function the route drives: a
+ * test that reproduced the sequence by hand would be testing its own copy, and
+ * the failure-at-step-N property would be a property of the copy.
+ */
+export async function runFleetReset(
+  runId: string,
+  body: unknown,
+  actorId: string | undefined,
+): Promise<{ runId: string; state: string; attempt: number; resumed: boolean; transactional: boolean; deleted: { devices: number; findings: number; tasks: number; scans: number } }> {
+  const result = await runInTransaction(
+    { runId, kind: 'fleet_reset', targetId: 'fleet' },
+    async (ctx) => {
+      // Best-effort FK-safe order: tasks -> findings -> scans -> software ->
+      // agents -> devices. Each stage publishes its own checkpoint INSIDE this
+      // transaction, so the committed `step` names the last stage that actually
+      // committed rather than one that merely ran.
+      const deleted: { devices: number; findings: number; tasks: number; scans: number } = { devices: 0, findings: 0, tasks: 0, scans: 0 };
+      const tasks = await ctx.tx.remediationTask.deleteMany({});
+      deleted.tasks = tasks.count;
+      await ctx.checkpoint('tasks-deleted', { tasks: tasks.count });
+      const findings = await ctx.tx.finding.deleteMany({});
+      deleted.findings = findings.count;
+      await ctx.checkpoint('findings-deleted', { findings: findings.count });
+      const scans = await ctx.tx.scan.deleteMany({});
+      deleted.scans = scans.count;
+      await ctx.checkpoint('scans-deleted', { scans: scans.count });
+      await ctx.tx.software.deleteMany({});
+      await ctx.checkpoint('software-deleted');
+      await ctx.tx.agent.deleteMany({});
+      await ctx.checkpoint('agents-deleted');
+      const devices = await ctx.tx.device.deleteMany({});
+      deleted.devices = devices.count;
+      await ctx.checkpoint('devices-deleted', { devices: devices.count });
+      // The success audit commits WITH the wipe. The old code appended it after
+      // the deletes in a `catch {}`, so a failure there was invisible and the
+      // wipe stood unrecorded.
+      const { appendAuditDurable } = await import('../audit/routes.js');
+      await appendAuditDurable(ctx.tx, { action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId, afterJson: { scope: 'fleet', deleted, runId } });
+      await ctx.checkpoint('audit-appended');
+      // The run's post-commit effects ride the outbox, so they are published
+      // only if - and because - the transaction above committed.
+      await ctx.enqueue('fleet-reset-complete', { deleted, runId });
+      return deleted;
+    },
+    { timeoutMs: 300_000, op: 'fleet-reset' },
+  );
+  return {
+    runId: result.runId,
+    state: result.state,
+    attempt: result.attempt,
+    resumed: result.resumed,
+    transactional: result.transactional,
+    deleted: (result.value ?? { devices: 0, findings: 0, tasks: 0, scans: 0 }) as any,
+  };
+}
 
 // Deletes ONLY fleet runtime data (devices + their agents, software, findings,
 // remediation tasks, scans). PRESERVES users, policies, vulnerabilities/intel,
 // audit events, platform settings, tenants. Audit is append-only and survives:
 // a system.reset entry is appended AFTER deletion.
-settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: any, next: any) => {
+settingsRouter.post('/reset', requireRole('SuperAdmin'), asyncHandler(async (req: any, res: any, next: any) => {
   try {
     const parsed = resetSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
@@ -334,23 +537,33 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: a
       }
       return res.status(401).json({ error: 'Fresh login required for fleet reset', code: 'AUTH_REQUIRED' });
     }
-    try {
-      const aPre: any = await import('../audit/routes.js');
-      await aPre.appendAudit({ action: 'system.reset_requested', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', confirm: 'RESET' } });
-    } catch {}
+    // BE-013: NOT swallowed. This is the INTENT record, and it is written before
+    // any delete runs, so refusing it refuses the WIPE — which is the fail-closed
+    // direction. Previously a failed append left a fleet reset that destroyed
+    // every device, finding, task and scan with nothing in the chain naming who
+    // asked for it, while the `system.reset` completion row (which IS inside the
+    // run's transaction) still reported a clean, attributable-looking wipe. The
+    // durable run below is unaffected: it still commits its own `system.reset`
+    // with the deletes.
+    const aPre: any = await import('../audit/routes.js');
+    await aPre.appendAudit({ action: 'system.reset_requested', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', confirm: 'RESET' } });
     let deleted: { devices: number; findings: number; tasks: number; scans: number };
-    if (await isDbAvailable()) {
-      try {
-        // Best-effort FK-safe order: tasks → findings → scans → software → agents → devices
-        const tasks = await prisma.remediationTask.deleteMany({});
-        const findings = await prisma.finding.deleteMany({});
-        const scans = await prisma.scan.deleteMany({});
-        await prisma.software.deleteMany({});
-        await prisma.agent.deleteMany({});
-        const devices = await prisma.device.deleteMany({});
-        deleted = { devices: devices.count, findings: findings.count, tasks: tasks.count, scans: scans.count };
-      } catch (e) { return next(e); }
-    } else {
+    // P1 Task 13: the run is what the response reports, and it is durable. The
+    // demo arm is unchanged in what it DOES and different only in what it
+    // PROMISES: there is nowhere durable to record a resumable run, so the
+    // memory path is taken with `allowMemoryRun` and its answer carries
+    // `durable: false` and a run owned by 'memory'. An operator can therefore
+    // never read a memory-mode reset as a fleet reset that is recorded and
+    // resumable - which is the fabricated-outcome shape this task exists to
+    // remove, in the one place it would be easiest to reintroduce.
+    if (hasConfiguredDatabase() && (await isDbAvailable())) {
+      const runId = fleetResetRunId(Date.now().toString(36), (parsed.data as any)?.resumeOf);
+      const outcome = await runFleetReset(runId, parsed.data, req.user?.id);
+      deleted = outcome.deleted;
+      res.json({ deleted, run: { id: outcome.runId, state: outcome.state, attempt: outcome.attempt, resumed: outcome.resumed }, durable: true });
+      return;
+    }
+    {
       // Fallback memory mode: remove the same entities from the in-memory stores
       // (intel `vulns` and `policies` are intentionally left untouched).
       try {
@@ -366,10 +579,14 @@ settingsRouter.post('/reset', requireRole('SuperAdmin'), async (req: any, res: a
         deleted = { devices: devicesN, findings: findingsN, tasks: tasksN, scans: scansN };
       } catch (e) { return next(e); }
     }
-    try {
-      const a: any = await import('../audit/routes.js');
-      await a.appendAudit({ action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', deleted } });
-    } catch {}
-    res.json({ deleted });
+    // DEMO MODE ONLY (reached only when `hasConfiguredDatabase()` is false, which
+    // is the condition `appendAudit` itself branches on). There is no durable
+    // chain to append to, so this cannot fail and the old `catch {}` was
+    // unreachable code rather than a swallowed loss. Left explicit so a reader
+    // does not have to re-derive that: on this arm the memory chain IS the chain,
+    // and the response already says `durable: false`.
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'system.reset', targetType: 'system', targetId: 'fleet', actorId: req.user?.id, afterJson: { scope: 'fleet', deleted, durable: false } });
+    res.json({ deleted, run: null, durable: false });
   } catch (e) { next(e); }
-});
+}));

@@ -1,7 +1,8 @@
 import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
-import { prisma, isDbAvailable } from "../lib/prisma.js";
+import { prisma } from "../lib/prisma.js";
+import { requireDb } from '../../tests/require-db.js';
 import { app } from "../main.js";
 import { prevCronOccurrence } from "./scan-scheduler.js";
 import { sweepBacklogAutoRem } from "./auto-dispatch.js";
@@ -37,7 +38,7 @@ describe('agentBinaryFile flavor router (round-5 Win7 bricking incident)', () =>
 // backlog sweep, double-dispatch guard in the core, dow-list parsing, and
 // evidence-package validation on auto paths.
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const tok = (role: string, tenantId: string) => `Bearer ${jwt.sign({ sub: `qa-${role.toLowerCase()}`, email: `${role.toLowerCase()}@${tenantId}.local`, role, tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
+const tok = (role: string, tenantId: string) => `Bearer ${jwt.sign({ sub: `qa-${role.toLowerCase()}`, email: `${role.toLowerCase()}@${tenantId}.local`, role, tenantId , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const sa = () => tok('SuperAdmin', 't_default');
 const uid = () => Math.random().toString(36).slice(2, 8);
 let tenantA = '';
@@ -91,7 +92,7 @@ describe('prevCronOccurrence dow lists/ranges (LOW-13)', () => {
 
 describe('backlog sweep hardening (HIGH-2/3/4)', () => {
   it('a REJECTED auto task suppresses re-creation beyond 24h (human decision is permanent for the sweep)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantA = t!.id;
     const d = await device(tenantA);
     try {
@@ -108,7 +109,7 @@ describe('backlog sweep hardening (HIGH-2/3/4)', () => {
   }, 25000);
 
   it('trivy row whose pkg identity equals its scan TARGET is never swept into a doomed pkg_update', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantA = t!.id;
     const d = await device(tenantA);
     try {
@@ -123,7 +124,7 @@ describe('backlog sweep hardening (HIGH-2/3/4)', () => {
   }, 25000);
 
   it('starvation rotation: permanently-pre-skipped top-risk rows do not block lower candidates', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantA = t!.id;
     const d = await device(tenantA);
     try {
@@ -147,7 +148,7 @@ describe('dispatch core reentrancy + bulk-create tenant + auto validation', () =
     return id;
   }
   it('re-dispatch of a dispatched task is idempotent-safe: allowed, and the FIRST rollback snapshot is preserved (agent dedups by task id)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const d = await device(t!.id);
     try {
@@ -166,7 +167,7 @@ describe('dispatch core reentrancy + bulk-create tenant + auto validation', () =
   }, 25000);
 
   it('bulk-create refuses findings whose device belongs to ANOTHER tenant (HIGH-1)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     let tb = await prisma.tenant.findFirst({ where: { name: 'qa-tenant-b' } });
     if (!tb) tb = await prisma.tenant.create({ data: { name: 'qa-tenant-b' } as any });
     const victim = await device(tb.id);
@@ -186,7 +187,7 @@ describe('dispatch core reentrancy + bulk-create tenant + auto validation', () =
   }, 25000);
 
   it('auto trigger refuses shell-hostile evidence package names instead of queueing doomed tasks (MEDIUM-10)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantA = t!.id;
     const d = await device(tenantA);
     try {
@@ -199,7 +200,7 @@ describe('dispatch core reentrancy + bulk-create tenant + auto validation', () =
   }, 25000);
 
   it('q=% search returns ZERO rows (not the whole table) with an explanatory notice', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     const r = await request(app).get('/api/v1/findings?limit=5&q=%25').set('Authorization', sa());
     expect(r.status).toBe(200);
     expect(r.body.findings).toEqual([]);
@@ -211,7 +212,7 @@ describe('dispatch core reentrancy + bulk-create tenant + auto validation', () =
   }, 20000);
 
   it('false_positive triage surfaces SAME-PACKAGE open siblings beyond an arbitrary 200-row window', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/qa-hardening.test.ts');
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantA = t!.id;
     const d = await device(t!.id);
     try {

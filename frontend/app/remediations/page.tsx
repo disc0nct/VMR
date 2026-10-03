@@ -1,12 +1,14 @@
 "use client";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
+import type { ReactNode } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
-import { humanStatus, statusChipColor } from "../../components/format";
+import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
-import { useRole } from "../../components/rbac";
+import { capabilityFor, type Capability, useRole } from "../../components/rbac";
+import { reasonText } from "../../lib/unavailable-action";
 import {
   Alert,
   AlertDialog,
@@ -43,10 +45,56 @@ import {
   FaUndo,
 } from "react-icons/fa";
 import type { IconType } from "react-icons";
-import { fetchApi, fetchRaw } from "../../components/api";
+import { fetchApi, fetchRaw, requireArrayField } from "../../components/api";
 import { isFallbackCandidate, fallbackSignalOf } from "../../components/remediation-fallback";
+import {
+  QueryParamsReader,
+  createGenerationGuard,
+  parseQueryState,
+  queryEnum,
+} from "../../lib/filter-query";
+import { dispatchOutcome, resultStatusChip } from "../../lib/remediation-contract";
+import { safeAgentOutput, outputScopeNote, proofSummary } from "../../lib/remediation-output";
+import { ResultAttestationChip, ResultProofSummary } from "../../components/remediation-proof";
 
+/**
+ * The RemediationTASK status filter, in the server's own queue order.
+ *
+ * THIS IS NOT THE FINDING VOCABULARY and must not be confused with it: it is
+ * `RemediationTask.status`, which has a different lifecycle (it carries
+ * `rolled_back` and `cancelled`, which no Finding can be). The Finding
+ * vocabulary lives in `lib/finding-status.ts` and is derived from
+ * `backend/src/lib/statuses.ts`; do not merge the two lists.
+ *
+ * Unlike the finding vocabulary, this one has NO single definition anywhere to
+ * derive from: there is no `lib/task-statuses.ts` on the server, and the only
+ * other statement of it is the `RemediationTask["status"]` type union in
+ * `shared/types.ts` - which is already STALE, because it lists neither
+ * `verify_failed` nor `rejected` and both are statuses this page filters on and
+ * the server produces. Until a runtime list exists to import, this stays a
+ * local list, and the honest fix is a `shared/` declaration plus a parity test
+ * rather than another copy. Recorded as a concern, not fixed here.
+ */
 const STATUSES = ["All", "pending_approval", "scheduled", "in_progress", "success", "verified", "failed", "verify_failed", "rolled_back", "rejected", "cancelled"] as const;
+
+/**
+ * The columns the queue TABLE can draw a sort on - and therefore the only
+ * `?sort=` values the URL parser honours.
+ *
+ * The server whitelist is wider (`created|updated|status|action|device`) and the
+ * rows fetch below forwards whatever the descriptor holds, so a hand-written
+ * link may ask for `updated` or `device`. The console will not CLAIM an order it
+ * cannot show: a `?sort=` with no matching column would light up no header while
+ * the queue silently changed order. So the URL is parsed against the three the
+ * header actually renders, and any other key is a plain default-order request.
+ */
+const SORTABLE_COLUMNS: readonly string[] = ["status", "action", "created"];
+
+/** Identity compare for two RAC sort descriptors (both may be undefined). */
+function sameSortDescriptor(a: SortDescriptor | undefined, b: SortDescriptor | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.column === b.column && a.direction === b.direction;
+}
 
 // Status-tab icons: monochrome (no color utilities — inherit tab text color).
 // Solid Font Awesome to match the Findings status row; "All" keeps the same
@@ -65,9 +113,75 @@ const STATUS_ICONS: Record<string, LucideIcon | IconType> = {
   cancelled: FaBan,
 };
 
+type QueueBtnVariant = "primary" | "secondary" | "danger" | "ghost";
+
+/**
+ * The refused shape of ONE queue action: a real disabled control — honest,
+ * because it really is disabled — plus exactly ONE separately named focusable
+ * target carrying the DERIVED sentence.
+ *
+ * The same two rules as `lib/unavailable-action.tsx`, and for the same reason:
+ * a `title` attribute on a disabled `<button>` is never shown to a keyboard
+ * (the control takes no focus and fires no pointer event), so it explains
+ * nothing at the moment it is needed. A row of these is nine DIFFERENT
+ * sentences, each naming its own action and its own table minimum.
+ *
+ * A plain render helper, not a component, deliberately: the hooks host invokes
+ * the page and ONE declared seam, so a component boundary here would hide the
+ * control and its explanation from every structural assertion.
+ */
+function refusedAction(
+  cap: Capability,
+  label: string,
+  control: ReactNode,
+  variant: QueueBtnVariant = "ghost",
+  iconOnly = true,
+) {
+  return (
+    <Tooltip>
+      <Tooltip.Trigger>
+        <span className="opacity-50" tabIndex={0}>
+          <Button variant={variant} isIconOnly={iconOnly} disabled aria-label={label}>{control}</Button>
+        </span>
+      </Tooltip.Trigger>
+      <Tooltip.Content>{reasonText(label, cap)}</Tooltip.Content>
+    </Tooltip>
+  );
+}
+
 export default function RemediationsPage() {
-  const { can, is, role } = useRole();
-  const canAct = can("approve"); // Operator+ approves/dispatches/verifies/rolls back
+  const { is, role } = useRole();
+  /* FE-040. `canAct = can("approve")` stood in for NINE controls whose server
+     minimums are three different values, and the comment above it named a
+     fourth. Both halves were wrong, in opposite directions:
+
+       too WIDE   Cancel task, Resolve fallback and the entire bulk bar are
+                  Operator+ on the server (an in-route `bulkRoleOrder < 3`),
+                  and `approve` is Analyst+, so an Analyst was offered all
+                  three as live controls and earned a 403 from each. The
+                  server's own comment on `cancelTaskById` says the console
+                  hides that button from an Analyst; it did not.
+       too NARROW every refusal drawn here said "Requires Operator role",
+                  including for Approve/Reject/Dispatch/Verify/Rollback/Retry,
+                  whose real minimum is Analyst — so the sentence told a
+                  read-only operator to ask for a role one tier above the one
+                  that would have worked.
+
+     The page now asks the table ONE QUESTION PER ACTION. The minimum comes
+     from `minRoleFor(action)` and the sentence from `capabilityFor`, so
+     neither can drift from PERM_MAP any more than the settings page's can.
+     `reasonText` composes the head from the CONTROL's own name, so a row of
+     refused controls reads as nine different sentences rather than one. */
+  const cap = (action: string, does?: string) => capabilityFor(role, action, does);
+  const capApprove = cap("approve", "authorises this queued task so the agent may run it on the host");
+  const capReject = cap("reject_remediation", "closes this queued task without running it, and records your reason");
+  const capDispatch = cap("dispatch", "sends this task to the host's agent, which applies the change");
+  const capCancel = cap("cancel_remediation", "stops this task before it reaches the host, and reopens its finding");
+  const capVerify = cap("verify_remediation", "re-checks the host against the finding and records the evidence that it is fixed");
+  const capRollback = cap("rollback", "orders this host to reinstall the version it was patched away from");
+  const capRetry = cap("retry_remediation", "clones this failed task into a fresh one you can dispatch again");
+  const capFallback = cap("resolve_fallback", "pins the failed package into an offline bundle you can dispatch yourself");
+  const capBulk = cap("bulk_remediation", "runs this action over every selected task in one request");
   // Global auto-remediation switch (same setting the Policies page owns —
   // mirrored here because this is where operators live). SuperAdmin-only.
   const [autoRem, setAutoRem] = useState(false);
@@ -82,18 +196,37 @@ export default function RemediationsPage() {
   // (GET /remediations/counts — no rows, exact past any queue size).
   const [serverTotal, setServerTotal] = useState(0);
   const [statusCounts, setStatusCounts] = useState<Record<string, number>>({});
+  // Exact UNFILTERED task total from GET /remediations/counts (`total`).
+  // The "All" tab used to badge `tasks.length`, which is the current page
+  // window (<= pageSize) while every other tab badged a server-exact count -
+  // so "All (15)" sat next to "Failed (812)" on a healthy queue. The endpoint
+  // already computes it (backend routes.ts:634 sums the groupBy); the console
+  // was throwing it away.
+  const [countsTotal, setCountsTotal] = useState<number | null>(null);
   const [devices, setDevices] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<string>("All");
   // Deep link from dashboard kanban columns: /remediations?status=pending_approval.
-  // Legacy dispatched/executing links merge into the combined tab.
-  useEffect(() => {
-    try {
-      const s = new URLSearchParams(window.location.search).get("status");
-      if (s === "dispatched" || s === "executing") setStatusFilter("in_progress");
-      else if (s && (STATUSES as readonly string[]).includes(s)) setStatusFilter(s);
-    } catch {}
+  // Legacy dispatched/executing links merge into the combined tab. The shared
+  // reader (lib/filter-query.ts) reports mount AND same-route query changes,
+  // and the shared parse REPLACES the tab: navigating to a bare /remediations
+  // clears the status filter instead of leaving the previous route's tab on.
+  // `sort`/`dir` belong in the same set - the queue order is SERVER-owned
+  // (?sort=&dir= on the rows fetch), so it is query state, and a parser that
+  // left it out was exactly the FE-022 shape: a visible order the URL could not
+  // set and could not clear.
+  const applyParams = useCallback((p: URLSearchParams) => {
+    const next = parseQueryState(p, {
+      status: queryEnum(["All", "dispatched", "executing", ...STATUSES], "All"),
+      sort: queryEnum<string>(SORTABLE_COLUMNS, ""),
+      dir: queryEnum(["asc", "desc"], "asc"),
+    });
+    setStatusFilter(next.status === "dispatched" || next.status === "executing" ? "in_progress" : next.status);
+    const nextSort: SortDescriptor | undefined = next.sort
+      ? { column: next.sort, direction: next.dir === "asc" ? "ascending" : "descending" }
+      : undefined;
+    setSortDescriptor((prev) => (sameSortDescriptor(prev, nextSort) ? prev : nextSort));
   }, []);
   // Auto-rem daily digest (Tier 3): one rollup card per day instead of
   // per-event toasts. Acked per calendar day via localStorage.
@@ -197,16 +330,29 @@ export default function RemediationsPage() {
 
   // P2: generation guard — the 10s poller can overlap a slow fetch, and a
   // stale tick resolving last would paint old rows over fresh ones. Only the
-  // latest generation writes state.
-  const loadSeq = useRef(0);
+  // latest generation writes state. Shared with /findings and /eol
+  // (lib/filter-query.ts) so the three routes cannot drift apart. Lazy
+  // useState, not useRef: one guard per page instance, stable identity.
+  const [guard] = useState(createGenerationGuard);
   // P3: the /findings fetch below only builds the CVE map — pulling the whole
   // list every 10s is wasteful. Manual refreshes and every 6th tick (60s)
   // refresh it; the queue/devices stay on the 10s cadence.
   const findingsTick = useRef(0);
+  // A status-tab change is a different QUEUE, not a refresh of this one. The
+  // previous tab's rows are cleared for the same reason the findings page
+  // clears its accumulation on a filter change: a read that fails after the tab
+  // moved would otherwise keep the old tab's tasks on screen under a "showing
+  // cached rows" banner, which reads as this tab's answer.
+  const statusFilterRef = useRef(statusFilter);
   const load = useCallback(async (manual = false) => {
-    const my = ++loadSeq.current;
-    const alive = () => my === loadSeq.current;
+    const my = guard.claim();
+    const alive = () => guard.alive(my);
     setLoadError("");
+    if (statusFilterRef.current !== statusFilter) {
+      statusFilterRef.current = statusFilter;
+      setTasks([]);
+      setServerTotal(0);
+    }
     // Manual refreshes get visible feedback (button spinner); the 10s
     // auto-refresh and initial mount pass through silently.
     if (manual) setRefreshing(true);
@@ -219,27 +365,45 @@ export default function RemediationsPage() {
         remParams.set("sort", sortDescriptor.column);
         remParams.set("dir", sortDescriptor.direction === "ascending" ? "asc" : "desc");
       }
+      const rowsPath = `/remediations?${remParams}`;
       const tick = ++findingsTick.current;
       const wantFindings = manual || tick % 6 === 1;
       const [t, d, f] = await Promise.all([
-        fetchApi(`/remediations?${remParams}`),
+        fetchApi(rowsPath),
         fetchApi(`/devices`),
         wantFindings ? fetchApi(`/findings`) : Promise.resolve({ findings: null as any }),
       ]);
       if (!alive()) return;
-      setTasks(t.tasks || []);
+      // A MISSING task list is a FAILED READ, not an empty queue: `t.tasks || []`
+      // rendered "No remediation tasks yet" - a clean, healthy platform - for a
+      // body the transport never really delivered.
+      const rows = requireArrayField(t, "tasks", rowsPath);
+      // `total` drives the pager. A missing one is UNKNOWN, and the old
+      // `(t.tasks || []).length` fallback answered it with the PAGE WINDOW, so
+      // an 812-task queue paged as "Showing 1-15 of 15" - the FE-023 shape
+      // ("All" badging the page window) moved onto the pager.
+      if (typeof t.total !== "number" || !Number.isFinite(t.total) || t.total < 0) {
+        throw new Error(`${rowsPath} did not carry a numeric total`);
+      }
+      setTasks(rows);
       // Badge counts: exact totals endpoint, fetched SEPARATELY so its
       // failure (old backend without /counts) keeps stale badges instead of
       // breaking the whole page load above.
       try {
         const cj = await fetchApi(`/remediations/counts`);
         if (cj && typeof cj.counts === "object") setStatusCounts(cj.counts);
+        // `total` is the sum over every status - the honest "All" badge.
+        // Null when an older backend omits it; the badge then falls back to the
+        // sum of the per-status counts rather than to the page window.
+        if (cj && typeof cj.total === "number" && Number.isFinite(cj.total)) setCountsTotal(cj.total);
       } catch { /* stale badges beat a broken page */ }
-      const tot = typeof t.total === "number" && Number.isFinite(t.total) ? t.total : (t.tasks || []).length;
-      setServerTotal(tot);
+      setServerTotal(t.total);
       // Clamp a stale page (tab switch shrank the queue) like the scans page.
-      const tp = Math.max(1, Math.ceil(tot / pageSize));
+      const tp = Math.max(1, Math.ceil(t.total / pageSize));
       setPage(p => Math.min(Math.max(1, p), tp));
+      // `d.devices` is a display-only join here (it maps deviceId -> hostname for
+      // the table), so an unreadable body falls back to raw ids rather than
+      // failing the queue: on THIS page a hostname is a nicety, not a claim.
       setDevices(d.devices || []);
       if (f.findings) setFindings(f.findings);
     } catch { if (alive()) setLoadError("Failed to load remediations. Check the API and retry."); }
@@ -251,7 +415,7 @@ export default function RemediationsPage() {
     setAutoRemLoading(false);
     setLoading(false);
     setRefreshing(false);
-  }, [statusFilter, page, pageSize, sortDescriptor]);
+  }, [statusFilter, page, pageSize, sortDescriptor, guard]);
 
   useEffect(() => {
     load();
@@ -339,6 +503,9 @@ export default function RemediationsPage() {
     ...statusCounts,
     in_progress: (statusCounts.dispatched || 0) + (statusCounts.executing || 0),
   };
+  // "All" must be the same KIND of number as every other tab: exact, from the
+  // server. `tasks.length` is the current page window.
+  const allCount = countsTotal ?? Object.values(statusCounts).reduce((a, b) => a + (Number(b) || 0), 0);
 
   // No window keydown Esc closers: every overlay below is a HeroUI
   // Modal/AlertDialog with onOpenChange — RAC already dismisses on Esc. A
@@ -378,10 +545,11 @@ export default function RemediationsPage() {
       } else if (verb === "rollback") {
         flash("Rollback started — the task returns to the queue.");
       } else if (verb === "schedule") {
-        // Honest precheck: the server flags dispatches that rode the legacy
-        // disk default (no recent agent report) — say so, don't look verified.
-        const unverified = (j as any)?.precheck?.unverified === true;
-        flash(`Dispatch started.${unverified ? " Note: host disk space is unverified (no recent agent report) — dispatched on default; check the host if the task stalls." : ""}`);
+        // The server says what the dispatch DID: dispatched / simulated /
+        // resultKind. A signed dry run answers 200 with nothing launched and a
+        // dry run it could not evaluate answers 503 DRY_RUN_UNAVAILABLE —
+        // neither is a live dispatch and neither may say "Dispatch started".
+        flash(dispatchOutcome(j, res.status).message);
       } else {
         flash(`${verb[0].toUpperCase()}${verb.slice(1)} done.`);
       }
@@ -585,6 +753,9 @@ export default function RemediationsPage() {
         subtitle="Operator queue - approve, dispatch, verify, roll back. Agents execute signed commands."
       />
       <PopupToast message={autoRemMsg} />
+      <Suspense fallback={null}>
+        <QueryParamsReader onParams={applyParams} />
+      </Suspense>
       {digest && !digestHidden && (
         <div className="mx-4 lg:mx-6 mt-3">
           <Alert status={digest.breaker?.tripped || digest.needsAttention?.length > 0 ? "warning" : "success"}>
@@ -634,7 +805,15 @@ export default function RemediationsPage() {
             </div>
           }
         >
-          <div className="min-w-0 max-w-full">
+          <div
+            className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain"
+            role="group"
+            aria-label="Status filter"
+            // A scrollable region that is not focusable is unreachable by
+            // keyboard: only the tabs inside it take focus, and a tab scrolled
+            // out of view cannot be scrolled TO without a focusable ancestor.
+            tabIndex={0}
+          >
             <Tabs
               selectedKey={statusFilter}
               onSelectionChange={(k) => setStatusFilter(String(k))}
@@ -642,13 +821,17 @@ export default function RemediationsPage() {
               <Tabs.ListContainer>
                 <Tabs.List aria-label="Status filter">
                   {STATUSES.map(s => {
-                    const n = s === "All" ? tasks.length : (counts[s] || 0);
+                    const n = s === "All" ? allCount : (counts[s] || 0);
                     const Icon = STATUS_ICONS[s];
                     return (
                       // Tighten horizontal padding via inline style: the
                       // .tabs__tab BEM rule sets px-4 unlayered, so a px-*
-                      // utility would lose the cascade. 11 tabs must fit the
-                      // card width or Cancelled scrolls out of view.
+                      // utility would lose the cascade. The eleven tabs are NOT
+                      // expected to fit the card width - the scroll region around
+                      // the list is what keeps the tail (Verify failed, Rolled
+                      // back, Rejected, Cancelled) reachable, and the old comment
+                      // here treated "Cancelled must fit" as the requirement,
+                      // which is a requirement no width can satisfy.
                       <Tabs.Tab key={s} id={s} className="mono text-2xs whitespace-nowrap" style={{ paddingInline: 10 }}>
                         <span className="flex items-center gap-1">
                           {Icon ? <Icon size={12} className="shrink-0" aria-hidden="true" /> : null}
@@ -685,7 +868,14 @@ export default function RemediationsPage() {
             {selected.size > 0 && (
               <div className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[var(--border-default)] bg-[var(--bg-app)]">
                 <span className="mono text-2xs text-text-primary font-medium">{selected.size} selected</span>
-                {canAct ? (
+                {/* FE-040: one question for the BULK endpoint, which is
+                    `POST /remediations/bulk` and is Operator+ — so the whole
+                    bar moved from `can("approve")` (Analyst+) to
+                    `bulk_remediation`. An Analyst used to get four live
+                    buttons here and a 403 from each. The refusal is the
+                    DERIVED sentence rather than the two words it used to be,
+                    and it names the bar rather than a role. */}
+                {capBulk.allowed ? (
                   <>
                     {(statusFilter === "All" || statusFilter === "pending_approval") && (
                       <Button variant="primary" className="button--approve" loading={bulkBusy} onClick={() => bulkAct("approve")}><Check size={14} className="shrink-0" />Approve</Button>
@@ -706,7 +896,16 @@ export default function RemediationsPage() {
                     )}
                   </>
                 ) : (
-                  <span className="mono text-2xs text-text-muted">Bulk actions need Operator role</span>
+                  <Tooltip>
+                    <Tooltip.Trigger>
+                      <span className="inline-flex" tabIndex={0}>
+                        <Button variant="secondary" disabled aria-label="Bulk actions">
+                          <Trash2 size={14} className="shrink-0" />Bulk actions
+                        </Button>
+                      </span>
+                    </Tooltip.Trigger>
+                    <Tooltip.Content>{reasonText("Bulk actions", capBulk)}</Tooltip.Content>
+                  </Tooltip>
                 )}
                 <Button variant="secondary" onPress={() => setSelected(new Set())}><X size={14} className="shrink-0" />Clear selection</Button>
               </div>
@@ -796,38 +995,20 @@ export default function RemediationsPage() {
                       const ts = t.updatedAt || t.createdAt ? new Date(t.updatedAt || t.createdAt).getTime() : 0;
                       const silentSecs = mounted && ts && !Number.isNaN(ts) ? Math.floor((Date.now() - ts) / 1000) : 0;
                       const silentOver60 = (t.status === "dispatched" || t.status === "executing") && silentSecs > 60;
-                      // Attestation states: verified (success + verified) vs
-                      // pending-verify (success, attested, awaiting verify) vs
-                      // unverified (success with attestation none/empty — grey,
-                      // never a success look). resultJson.attestation is one of
-                      // 'agent' | 'server' | 'none' (or absent).
-                      const att = typeof rj?.attestation === "string" ? rj.attestation : "";
-                      const attested = att === "agent" || att === "server";
-                      const taskVerified = t.status === "verified" || t.status === "verified_fixed";
-                      const successPending = t.status === "success" && attested;
-                      const successNoAtt = t.status === "success" && !attested;
-                      let chipColor = statusChipColor(t.status);
-                      let chipLabel = statusLabel;
-                      let chipTip: string | null = null;
-                      if (taskVerified) {
-                        chipColor = "success";
-                      } else if (successPending) {
-                        chipColor = "warning";
-                        chipLabel = "Pending verify";
-                        chipTip = "Command succeeded — awaiting verification";
-                      } else if (successNoAtt) {
-                        chipColor = "default";
-                        chipLabel = "Unverified";
-                        chipTip = "No attestation recorded — the result was never verified";
-                      }
-                      const statusChip = chipTip ? (
-                        <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Chip color={chipColor} variant="soft" size="sm" className="font-mono text-2xs">{chipLabel}</Chip></span></Tooltip.Trigger>
-                          <Tooltip.Content>{chipTip}</Tooltip.Content>
-                        </Tooltip>
-                      ) : (
-                        <Chip color={chipColor} variant="soft" size="sm" className="font-mono text-2xs">{chipLabel}</Chip>
-                      );
+                      // Attestation states are derived in lib/remediation-contract
+                      // from the SHARED vocabulary (shared/remediation-contract.ts),
+                      // never restated here: the P0 wave changed the server's
+                      // vocabulary and a local copy silently rendered every
+                      // device-signed success as "Unverified".
+                      const chip = resultStatusChip({ status: t.status, statusLabel, resultJson: rj });
+                      // AG-024: the console renders only the REDACTED, bounded
+                      // part of an agent's output, and says which of the two
+                      // caused the shortening. Derived in lib/remediation-output
+                      // so the redaction vocabulary is the shared one rather
+                      // than a sixth copy.
+                      const safeOut = safeAgentOutput(rj);
+                      const proofs = proofSummary(rj);
+                      const statusChip = <ResultAttestationChip chip={chip} />;
                       // Needs-attention flag (digest join or task-level reason):
                       // warning chip with the reason on hover; null when absent.
                       const attentionReason = attentionOf(t);
@@ -887,165 +1068,139 @@ export default function RemediationsPage() {
                           <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
                           <Table.Cell className="sticky right-0 bg-surface">
                             <div className="flex gap-1 flex-wrap">
-                              {!canAct ? (
-                                t.status === "pending_approval" ? (
-                                  <>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to approve</Tooltip.Content>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Reject"><X size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to reject</Tooltip.Content>
-                                    </Tooltip>
-                                  </>
-                                ) : t.status === "scheduled" ? (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Dispatch now"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
-                                  </Tooltip>
-                                ) : t.status === "dispatched" || t.status === "executing" ? (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Cancel task"><Ban size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role to cancel</Tooltip.Content>
-                                  </Tooltip>
-                                ) : t.status === "success" ? (
-                                  <>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="primary" isIconOnly disabled aria-label="Verify"><BadgeCheck size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to verify</Tooltip.Content>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
-                                    </Tooltip>
-                                  </>
-                                ) : (t.status === "verified" || t.status === "failed") ? (
-                                  <>
-                                    <Tooltip>
-                                      <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Rollback"><Undo2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                      <Tooltip.Content>Requires Operator role to roll back</Tooltip.Content>
-                                    </Tooltip>
-                                    {t.status === "failed" && isFallbackCandidate(t) ? (
-                                      <Tooltip>
-                                        <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="secondary" size="sm" disabled aria-label="Resolve fallback">Resolve fallback</Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>Requires Operator role to resolve fallback</Tooltip.Content>
-                                      </Tooltip>
-                                    ) : null}
-                                  </>
-                                ) : silentOver60 ? (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Retry dispatch"><Send size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role to dispatch</Tooltip.Content>
-                                  </Tooltip>
-                                ) : (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="opacity-50" tabIndex={0}><Button variant="ghost" isIconOnly disabled aria-label="Approve"><Check size={14} className="shrink-0" /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator role</Tooltip.Content>
-                                  </Tooltip>
-                                )
-                              ) : t.status === "pending_approval" ? (
+                              {/* FE-040: no single gate for the row. Each
+                                  control below asks the table ITSELF, so a
+                                  role that may dispatch but not cancel gets a
+                                  live Dispatch and a refused Cancel, rather
+                                  than both or neither. */}
+                              {t.status === "pending_approval" ? (
                                 <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="primary" isIconOnly aria-label="Approve" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}><Check size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Approve</Tooltip.Content>
-                                  </Tooltip>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="secondary" isIconOnly aria-label="Reject" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}><X size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Reject</Tooltip.Content>
-                                  </Tooltip>
+                                  {capApprove.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="primary" isIconOnly aria-label="Approve" loading={busyId === t.id + "approve"} onClick={() => act(t.id, "approve")}><Check size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Approve</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capApprove, "Approve", <Check size={14} className="shrink-0" />, "primary")}
+                                  {capReject.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="secondary" isIconOnly aria-label="Reject" loading={busyId === t.id + "reject"} onClick={() => openReject(t)}><X size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Reject</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capReject, "Reject", <X size={14} className="shrink-0" />, "secondary")}
                                 </>
                               ) : t.status === "scheduled" ? (
                                 <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="primary" isIconOnly aria-label="Dispatch now" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Dispatch now</Tooltip.Content>
-                                  </Tooltip>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Cancel — prevents dispatch (queued work will not start)</Tooltip.Content>
-                                  </Tooltip>
+                                  {capDispatch.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="primary" isIconOnly aria-label="Dispatch now" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Dispatch now</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capDispatch, "Dispatch now", <Send size={14} className="shrink-0" />, "primary")}
+                                  {capCancel.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Cancel — prevents dispatch (queued work will not start)</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capCancel, "Cancel task", <Ban size={14} className="shrink-0" />)}
                                 </>
                               ) : t.status === "dispatched" || t.status === "executing" ? (
                                 silentOver60 ? (
                                   <span className="flex items-center gap-1.5">
                                     <span className="mono text-2xs text-vermilion self-center">agent silent &gt;60s</span>
-                                    <Tooltip>
-                                      <Tooltip.Trigger>
-                                        <Button variant="secondary" isIconOnly aria-label="Retry dispatch" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
-                                      </Tooltip.Trigger>
-                                      <Tooltip.Content>Re-dispatch immediately</Tooltip.Content>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <Tooltip.Trigger>
-                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
-                                      </Tooltip.Trigger>
-                                      <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
-                                    </Tooltip>
+                                    {capDispatch.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="secondary" isIconOnly aria-label="Retry dispatch" loading={busyId === t.id + "schedule"} onClick={() => act(t.id, "schedule", { windowId: "immediate" })}><Send size={14} className="shrink-0" /></Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Re-dispatch immediately</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capDispatch, "Retry dispatch", <Send size={14} className="shrink-0" />, "secondary")}
+                                    {capCancel.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capCancel, "Cancel task", <Ban size={14} className="shrink-0" />)}
                                   </span>
                                 ) : (
                                   <span className="flex items-center gap-1.5">
                                     <span className="mono text-2xs text-text-muted self-center">waiting for agent (≤60s)</span>
-                                    <Tooltip>
-                                      <Tooltip.Trigger>
-                                        <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
-                                      </Tooltip.Trigger>
-                                      <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
-                                    </Tooltip>
+                                    {capCancel.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="ghost" isIconOnly aria-label="Cancel task" loading={busyId === t.id + "cancel"} onClick={() => openCancel(t)}><Ban size={14} className="shrink-0" /></Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Cancel — stops (re)delivery; work already handed to an online agent may still run (result discarded)</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capCancel, "Cancel task", <Ban size={14} className="shrink-0" />)}
                                   </span>
                                 )
                               ) : t.status === "success" ? (
                                 <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="primary" isIconOnly aria-label="Verify" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}><BadgeCheck size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Verify</Tooltip.Content>
-                                  </Tooltip>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Rollback</Tooltip.Content>
-                                  </Tooltip>
-                                </>
-                              ) : t.status === "verified" ? (
-                                <Tooltip>
-                                  <Tooltip.Trigger>
-                                    <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
-                                  </Tooltip.Trigger>
-                                  <Tooltip.Content>Rollback</Tooltip.Content>
-                                </Tooltip>
-                              ) : t.status === "failed" ? (
-                                <>
-                                  <Tooltip>
-                                    <Tooltip.Trigger>
-                                      <Button variant="secondary" isIconOnly aria-label="Retry" loading={busyId === t.id + "retry"} onClick={() => act(t.id, "retry")}><RotateCcw size={14} className="shrink-0" /></Button>
-                                    </Tooltip.Trigger>
-                                    <Tooltip.Content>Retry as a fresh task (failed tasks stay terminal)</Tooltip.Content>
-                                  </Tooltip>
-                                  {isFallbackCandidate(t) ? (
+                                  {capVerify.allowed ? (
                                     <Tooltip>
                                       <Tooltip.Trigger>
-                                        <Button variant="secondary" size="sm" aria-label="Resolve fallback" loading={fallbackBusyId === t.id} onPress={() => resolveFallback(t)}>Resolve fallback</Button>
+                                        <Button variant="primary" isIconOnly aria-label="Verify" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}><BadgeCheck size={14} className="shrink-0" /></Button>
                                       </Tooltip.Trigger>
-                                      <Tooltip.Content>Resolve an offline package bundle for this locate/version failure (third-party bytes - needs tenant opt-in)</Tooltip.Content>
+                                      <Tooltip.Content>Verify</Tooltip.Content>
                                     </Tooltip>
-                                  ) : null}
+                                  ) : refusedAction(capVerify, "Verify", <BadgeCheck size={14} className="shrink-0" />, "primary")}
+                                  {capRollback.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Rollback</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capRollback, "Rollback", <Undo2 size={14} className="shrink-0" />)}
+                                </>
+                              ) : t.status === "verified" ? (
+                                capRollback.allowed ? (
                                   <Tooltip>
                                     <Tooltip.Trigger>
                                       <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
                                     </Tooltip.Trigger>
                                     <Tooltip.Content>Rollback</Tooltip.Content>
                                   </Tooltip>
+                                ) : refusedAction(capRollback, "Rollback", <Undo2 size={14} className="shrink-0" />)
+                              ) : t.status === "failed" ? (
+                                <>
+                                  {capRetry.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="secondary" isIconOnly aria-label="Retry" loading={busyId === t.id + "retry"} onClick={() => act(t.id, "retry")}><RotateCcw size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Retry as a fresh task (failed tasks stay terminal)</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capRetry, "Retry", <RotateCcw size={14} className="shrink-0" />, "secondary")}
+                                  {isFallbackCandidate(t) ? (
+                                    capFallback.allowed ? (
+                                      <Tooltip>
+                                        <Tooltip.Trigger>
+                                          <Button variant="secondary" size="sm" aria-label="Resolve fallback" loading={fallbackBusyId === t.id} onPress={() => resolveFallback(t)}>Resolve fallback</Button>
+                                        </Tooltip.Trigger>
+                                        <Tooltip.Content>Resolve an offline package bundle for this locate/version failure (third-party bytes - needs tenant opt-in)</Tooltip.Content>
+                                      </Tooltip>
+                                    ) : refusedAction(capFallback, "Resolve fallback", "Resolve fallback", "secondary", false)
+                                  ) : null}
+                                  {capRollback.allowed ? (
+                                    <Tooltip>
+                                      <Tooltip.Trigger>
+                                        <Button variant="ghost" isIconOnly aria-label="Rollback" loading={busyId === t.id + "rollback"} onClick={() => openRollback(t)}><Undo2 size={14} className="shrink-0" /></Button>
+                                      </Tooltip.Trigger>
+                                      <Tooltip.Content>Rollback</Tooltip.Content>
+                                    </Tooltip>
+                                  ) : refusedAction(capRollback, "Rollback", <Undo2 size={14} className="shrink-0" />)}
                                 </>
                               ) : (
                                 <span className="mono text-2xs text-text-muted">—</span>
@@ -1145,12 +1300,21 @@ export default function RemediationsPage() {
                                     </span>
                                     {rj.receivedAt && <span className="text-text-muted"> • reported {new Date(rj.receivedAt).toLocaleString()}</span>}
                                   </div>
+                                  {/* AG-024: redacted through the SHARED
+                                      vocabulary, then bounded, then SAYING so.
+                                      The old `String(rj.stdout).slice(0, 1500)`
+                                      rendered a credential the agent's own list
+                                      did not catch, and rendered a prefix as
+                                      though it were the whole output. The
+                                      derivation is lib/remediation-output and
+                                      its test drives the real functions. */}
                                   {rj.stdout && (
                                     <div>
                                       <div className="mono text-2xs text-text-muted mb-1">Output from the agent on the host:</div>
                                       <ScrollShadow className="max-h-32 border border-[var(--border-default)] rounded p-2 bg-[var(--bg-surface)]">
-                                        <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary">{String(rj.stdout).slice(0, 1500)}</pre>
+                                        <pre className="whitespace-pre-wrap break-all text-2xs mono text-text-secondary">{safeOut.text}</pre>
                                       </ScrollShadow>
+                                      <div className="mono text-2xs text-text-muted mt-1">{outputScopeNote(safeOut)}</div>
                                     </div>
                                   )}
                                   {ver && (
@@ -1159,8 +1323,17 @@ export default function RemediationsPage() {
                                     </div>
                                   )}
                                   <div className="mono text-2xs text-text-muted">
-                                    Before/after state fingerprints (tamper-evident): {String(rj.preHash || "—").slice(0, 20)}… → {String(rj.postHash || "—").slice(0, 20)}…
+                                    {/* One derivation, and the absent case is a
+                                        real "-" rather than the old "-" plus an
+                                        ellipsis, which read as a truncated
+                                        value rather than an absent one. */}
+                                    Before/after state fingerprints (tamper-evident): {proofs.pre} → {proofs.post}
                                   </div>
+                                  {/* N03: the P0 result proof. Without this line an
+                                      auditor cannot tell a device-signed,
+                                      proof-verified receipt from an operator
+                                      post — both of which write into resultJson. */}
+                                  <ResultProofSummary resultJson={rj} />
                                 </div>
                               </Table.Cell>
                             </Table.Row>
@@ -1324,11 +1497,15 @@ export default function RemediationsPage() {
           <span>{paged.length} of {filtered.length} shown (page {safePage}/{totalPages}) • auto-refresh 10s</span>
         </div>
       </Content>
-      {msg && (
-        <div className={`fixed bottom-4 right-4 z-50 max-w-sm px-4 py-2.5 rounded-lg border shadow-xl mono text-xs ${/fail|error/i.test(msg) ? "bg-vermilion text-white border-vermilion" : "bg-surface border-[var(--border-default)] text-text-primary"}`}>
-          {msg}
-        </div>
-      )}
+      {/* Queue action feedback (Approve/Dispatch/Verify/Rollback) goes through
+          the shared PopupToast, which this page already imported and already
+          used for auto-remediation. The bespoke div this replaces had no
+          role="status" and no aria-live, so a screen-reader user got no
+          announcement at all of whether the action they pressed succeeded -
+          and its danger/success colour came from a `/fail|error/i` regex
+          over the message, which the shared helper keeps only as a fallback
+          and which is not, on its own, a live region. */}
+      <PopupToast message={msg} onClose={() => setMsg("")} />
     </Shell>
   );
 }

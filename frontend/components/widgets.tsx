@@ -4,6 +4,7 @@ import { ResponsiveContainer, XAxis, YAxis, Tooltip as RechartsTooltip, Area, Ar
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { EvidenceDiff as EvidenceDiffShared } from "./evidence-diff";
+import { evidenceDiffProps } from "../lib/evidence-view";
 import { useRole } from "./rbac";
 import { Button, Card, Chip, Skeleton, Tooltip } from "@heroui/react";
 import { EmptyState, ErrorState } from "./ui";
@@ -355,8 +356,26 @@ export function EvidenceDiff({ evidence, preHash, postHash, preJson, postJson, a
   // Delegate to the shared humanized component (components/evidence-diff.tsx)
   // so the dashboard and device pages render one consistent, plain-English view
   // instead of this widget's old raw-JSON/"REAL INVALID" duplicate.
-  const ev = evidence || {};
-  return <EvidenceDiffShared evidence={evidence} preHash={preHash} postHash={postHash} preJson={preJson} postJson={postJson} attestationSig={attestationSig} hashValid={hashValid} taskId={ev.taskId} hostname={hostname || ev.hostname} />;
+  //
+  // FE-001: the record→props mapping comes from `lib/evidence-view.ts`, the
+  // SAME derivation the findings modal and the device page use. This widget
+  // used to hold a third partial copy, which is how a response shape ends up
+  // asserted three ways. Explicit props still win over the record, so a
+  // caller that already computed a field keeps it.
+  const derived = evidenceDiffProps(evidence, { hostname });
+  return (
+    <EvidenceDiffShared
+      evidence={evidence}
+      prePath={preHash ?? derived.prePath}
+      postPath={postHash ?? derived.postPath}
+      preJson={preJson ?? derived.preJson}
+      postJson={postJson ?? derived.postJson}
+      attestationSig={attestationSig ?? derived.attestationSig}
+      hashValid={hashValid ?? derived.hashValid}
+      taskId={derived.taskId}
+      hostname={derived.hostname}
+    />
+  );
 }
 
 export function SeverityMix({ findings, total: totalProp, severity, loading }: { findings?: any[]; total?: number; severity?: { critical: number; high: number; medium: number; low: number }; loading?: boolean }) {

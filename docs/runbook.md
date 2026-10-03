@@ -148,13 +148,13 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 
 - **Health:** `GET /health` (cacheKind) + `GET /api/v1/health`.
 - **Logs:** `pino` + `pino-http` + `morgan combined`.
-- **Backup (Windows):** `powershell -File .\backend\scripts\backup-windows.ps1` (stops servers, zips `prisma/dev.db` + `data/pki/` + `data/evidence/` + `backend/.env` + `frontend/.env` to `backend/backups/`, keeps 7, `-WhatIf` supported).
-- **Restore (Windows):** `.\backend\scripts\restore-windows.ps1 -BackupZip backend\backups\vmr-backup-<ts>.zip -DryRun` (preview, changes nothing) then `-Force` (refuses if ports 3000/3001 are busy); afterwards `npx prisma generate --schema=prisma/schema.sqlite.prisma`, `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma` (seed skipped), then `npx tsx scripts/chain-check.ts` (must report 0 mismatches).
+- **Backup (Windows):** `powershell -File .\backend\scripts\backup-windows.ps1` (stops servers, zips `prisma/dev.db` + `data/pki/` + `data/evidence/` + `backend/.env` + `frontend/.env` to `backend/backups/`, keeps exactly 7 COMPLETE timestamp groups, `-WhatIf` prints a non-writing plan and works while the stack is running). `manifest.json` pins every archived file by sha256 + byte length; `run-windows.ps1` uses the same routine for its pre-migration copy (`-PreMigration`) and `-PruneDir <dir>` prunes without taking a new backup.
+- **Restore (Windows):** `.\backend\scripts\restore-windows.ps1 -BackupZip backend\backups\vmr-backup-<ts>.zip -DryRun` (preview, changes nothing) then `-Force` (refuses if ports 3000/3001 are busy). The restore is fail-closed and atomic: it refuses unsafe/unknown paths, an incomplete snapshot, and any file that does not match its manifest pin; it runs the audit-chain gate (`npx tsx scripts/chain-check.ts`) on the STAGED database before touching live data; then it swaps live files with an automatic rollback. A backup taken before 2026-09-26 has no per-file pins and is refused — take a fresh backup. Afterwards `npx prisma generate --schema=prisma/schema.sqlite.prisma`, `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma` (seed skipped), then `npx tsx scripts/chain-check.ts` (must exit 0; `run-windows.ps1` refuses to start on a nonzero result).
 
 ## 7. Support & Validation
 
 - **Validation:** `python scripts/office/validate.py docs/rapport-pfe/*.docx` (XSD si docx) + `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts` (10/10) + `pandoc` pdf.
-- **Bureautique:** `npm run build` doit compiler (12 routes + proxy intact).
+- **Bureautique:** `npm run build` doit compiler (15 routes + proxy intact).
 
 ## 8. Round-3 hardening - operational deltas (2026-09-14)
 
@@ -268,8 +268,13 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
   `default` tenant - single-tenant ops unchanged. SuperAdmin can target/read across tenants via
   the API `?tenantId=`/`body.tenantId`; other roles see only their own. New policy reads MUST
   go through `policyScoped/policiesScoped` (raw global `policy.findMany` reintroduces the leak).
-- **Destructive reset test** now runs on every suite (isolated test.db snapshot/restore).
-  `VMR_TEST_DESTRUCTIVE=1` forces the live dev.db proof instead — and there the wipe is
-  PERMANENT (no snapshot): stop the stack first, back up `prisma/dev.db`, expect a re-seed +
-  agent re-enroll afterwards.
+- **Destructive reset test** runs on every suite, against whatever per-run throwaway database that
+  lane provisioned (`VMR_TEST_DB`, default `test.db`) — `backend/tests/destructive-db.ts` derives
+  the target from `provision-isolated-db.mjs`, snapshots it plus every SQLite sidecar, and restores
+  the bytes after the wipe. **There is no way to point it at `prisma/dev.db`.** A `dev.db` target is
+  REFUSED with `DESTRUCTIVE_DATABASE_REFUSED`, and so is any target that is not the derived per-run
+  database — it is refused rather than skipped, because a skip there is exactly how the wipe went
+  missing from a green run. For a live-fleet proof, stop the stack, copy dev.db to a scratch path,
+  and drive the API against that copy. `VMR_TEST_DESTRUCTIVE=1` is GONE as a bypass: it authorised a
+  permanent, unsnapshotted wipe of the live database, which is the BE-037 hazard.
 

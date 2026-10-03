@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { managerGateVerdict, checkPkgManagerCapable } from "./routes.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Pre-dispatch package-manager capability gate (the pkg_update mirror of the
@@ -47,7 +48,7 @@ describe("managerGateVerdict (pure)", () => {
 
 describe("checkPkgManagerCapable (DB-backed)", () => {
   it("allows dispatch for hosts that never reported managers", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('manager-gate');
     const r = await checkPkgManagerCapable({ id: "nope", action: "pkg_update", deviceId: "dev_does_not_exist_xyz", paramsJson: "{}" });
     expect(r.ok).toBe(true);
   });

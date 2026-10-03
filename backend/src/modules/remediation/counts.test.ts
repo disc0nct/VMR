@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 // GET /remediations/counts: exact per-status totals (no 500-row cap) with the
 // same request-tenant scoping as the list route. Tab badges must stay exact
@@ -10,12 +11,12 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
 function bearer(role = 'Operator', tenantId = 't_default') {
-  return `Bearer ${jwt.sign({ sub: 'test-counts-' + uid(), email: `counts-${uid()}@test.local`, role, tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
+  return `Bearer ${jwt.sign({ sub: `test-${role.toLowerCase()}`, email: `counts-${uid()}@test.local`, role, tenantId , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
 
 describe('remediation counts endpoint', () => {
   it('returns exact per-status counts + total, tenant-scoped', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('counts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant!.id;
     const tag = uid();
@@ -49,7 +50,7 @@ describe('remediation counts endpoint', () => {
   }, 30000);
 
   it('scopes counts by ?deviceId like the list route (was: fleet-global)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('counts');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant!.id;
     const tag = uid();

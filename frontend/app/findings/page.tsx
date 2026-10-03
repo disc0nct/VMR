@@ -1,14 +1,16 @@
 "use client";
 import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment, useLayoutEffect } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { EvidenceDiff } from "../../components/evidence-diff";
+import { FindingEvidenceModal } from "../../components/finding-evidence-modal";
+import { hasEvidenceRecord } from "../../lib/evidence-view";
 import { PopupToast } from "../../components/toast";
 import { humanAction, humanStatus, isKbQuery, kbHintMessage, formatDeviceLifecycle, shouldShowVerifiedOpenNote, findingChipColor } from "../../components/format";
 import { useRole } from "../../components/rbac";
+import { capabilityFor } from "../../components/rbac";
 import {
   Alert,
   Button,
@@ -44,19 +46,90 @@ import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
 import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, LayoutGrid, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
 import { FaCheckCircle, FaExclamationTriangle, FaTimesCircle, FaHourglassHalf, FaQuestionCircle, FaShieldAlt, FaBan } from "react-icons/fa";
-import { fetchApi } from "../../components/api";
+import type { IconType } from "react-icons";
+import { fetchApi, requireArrayField } from "../../components/api";
 import { submitRemediationTask } from "../../components/remediation-actions";
 import { RemediateKbModal } from "../../components/remediate-kb-modal";
 import { deriveFindingPackage, pkgCell } from "../../lib/finding-package";
+import {
+  QueryParamsReader,
+  applyRiskWindow,
+  createGenerationGuard,
+  effectiveRiskWindow,
+  parseQueryState,
+  queryEnum,
+  queryFlag,
+  queryNum,
+  queryStr,
+  useDraftQuery,
+} from "../../lib/filter-query";
+import { isOperatorClosedStatus, MIN_JUSTIFICATION_CHARS, triageBlocker, triageSubmitDisabled } from "../../lib/findings-triage";
+import { unavailableAction } from "../../lib/unavailable-action";
+import {
+  FINDING_STATUS_ALL,
+  FINDING_STATUS_TABS,
+  findingStatusRequestParam,
+  findingStatusSelectionFrom,
+  isOperatorClosedFindingStatus,
+  isSettledFindingStatus,
+} from "../../lib/finding-status";
+import {
+  canCreateRemediationForFinding,
+  remediationTaskSource,
+  type RemediationTaskSource,
+} from "../../lib/remediation-eligibility";
 
 
 type Filters = {
   kev: boolean;
   riskMin: number;
   group: string;
-  q: string;
-  status: string; // All | open | triaged | in_progress | dismissed | false_positive | risk_accepted | verified | failed
+  /** A tab id from FINDING_STATUS_TABS, or FINDING_STATUS_ALL. Derived - see
+   *  `lib/finding-status.ts`; this is NOT a place to spell out a status. */
+  status: string;
 };
+
+/**
+ * The status tab icons, keyed by the derived tab ids.
+ *
+ * Presentation only - which glyph reads best for "remediation approved" is a
+ * judgement, not a vocabulary fact, and the KEYS are the derived ids rather
+ * than a hand-typed list. A new server status renders with no icon until
+ * somebody picks one, which is visible and harmless; the strip's id set is
+ * pinned to the server's by `app/status-tabs.test.tsx`, so nothing can be
+ * MISSING, and an un-iconed tab cannot be mistaken for an un-filtered one.
+ */
+const STATUS_TAB_ICONS: Record<string, IconType> = {
+  open: FaHourglassHalf,
+  triaged: FaQuestionCircle,
+  remediation_approved: FaShieldAlt,
+  in_progress: FaHourglassHalf,
+  verified_fixed: FaCheckCircle,
+  failed: FaBan,
+  dismissed: FaTimesCircle,
+  false_positive: FaExclamationTriangle,
+  risk_accepted: FaShieldAlt,
+};
+
+/**
+ * The columns the findings TABLE can draw a sort on - and therefore the only
+ * `?sort=` values the URL parser honours.
+ *
+ * The SERVER whitelist is wider (`risk|sla|cve|status|firstSeen`) and
+ * `buildParams` still forwards all of it, so a hand-written link may legitimately
+ * ask for `firstSeen`. The console will not CLAIM an order it cannot show: a
+ * `?sort=` with no matching column would leave the footer announcing a sort with
+ * no header highlighted, which is the FE-022 shape wearing a label. So the URL is
+ * parsed against the four the header actually renders, and a request for any other
+ * key stays a plain default-order request.
+ */
+const SORTABLE_COLUMNS: readonly string[] = ["cve", "risk", "sla", "status"];
+
+/** Identity compare for two RAC sort descriptors (both may be undefined). */
+function sameSortDescriptor(a: SortDescriptor | undefined, b: SortDescriptor | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.column === b.column && a.direction === b.direction;
+}
 
 function pkgOf(f: any): string {
   // Canonical chain (mirror of backend/src/lib/finding-package.ts): software >
@@ -81,7 +154,11 @@ const WEAK_MATCH_TIP = "CVE matched by alias, not by exact package evidence — 
 function WeakMatchChip() {
   return (
     <Tooltip>
-      <Tooltip.Trigger><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">Weak match</Chip></span></Tooltip.Trigger>
+      {/* FE-010: this trigger wraps a NON-interactive chip, which is what
+          HeroUI's Tooltip.Trigger is for - but HeroUI gives it role="button"
+          and a tabIndex, so it reaches the tab order and has to say what it
+          is. Unnamed, it was a blank stop in the queue. */}
+      <Tooltip.Trigger aria-label="Weak match: this CVE matched by alias, not by exact package evidence"><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="font-mono text-2xs">Weak match</Chip></span></Tooltip.Trigger>
       <Tooltip.Content>{WEAK_MATCH_TIP}</Tooltip.Content>
     </Tooltip>
   );
@@ -134,7 +211,11 @@ function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
         count: members.length,
         maxRisk: Math.max(...risks),
         kev: members.some((m: any) => !!m.vulnerability?.kev),
-        openCount: members.filter((m: any) => !["verified", "verified_fixed", "dismissed", "false_positive", "risk_accepted"].includes(String(m.status || ""))).length,
+        // DERIVED: `FINDING_SETTLED` is the server's own "this finding is done"
+        // set. It was spelled out here as a sixth copy of a list the server
+        // derives once, which is exactly how the evidence-verdict drift and the
+        // attestation vocabulary happened.
+        openCount: members.filter((m: any) => !isSettledFindingStatus(m.status)).length,
       },
       finding: null,
       children: members.map((m: any) => ({ id: String(m.id), group: null, finding: m, children: [] as RowNode[] })),
@@ -143,14 +224,10 @@ function buildTree(list: any[], nameById: Record<string, string>): RowNode[] {
   return out;
 }
 
-// Module-level (stable identity): applies ?deviceId&severity&kev&status&q on
-// mount AND on same-route query changes. Must live outside the page component
-// — a nested component would remount every render and stomp user edits.
-function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
-  const sp = useSearchParams();
-  useEffect(() => { onParams(sp); }, [sp, onParams]);
-  return null;
-}
+// The route's query set is applied by the shared QueryParamsReader
+// (lib/filter-query.ts) on mount AND on same-route query changes. It lives at
+// module level in the shared module because a component defined inside the page
+// would remount every render and stomp user edits.
 
 // Page-window helper lives in the shared Pager (components/pager.tsx) —
 // this page previously duplicated it line-for-line (fix #13). Re-exported
@@ -158,14 +235,19 @@ function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
 export { pageWindow } from "../../components/pager";
 
 export default function FindingsPage() {
-  const { can } = useRole();
+  const { can, role } = useRole();
   const [findings, setFindings] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [groups, setGroups] = useState<string[]>([]);
   const [devices, setDevices] = useState<any[]>([]);
-  const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", q: "", status: "All" });
+  const [filters, setFilters] = useState<Filters>({ kev: false, riskMin: 0, group: "", status: FINDING_STATUS_ALL });
+  // Search text is TWO values: `draft` tracks the input per keystroke and
+  // `submitted` is what a request is allowed to use. Commits are debounced
+  // (SEARCH_DEBOUNCE_MS) and carry a generation, so a burst of keystrokes
+  // produces exactly one request carrying the final text.
+  const search = useDraftQuery();
   // Search scroll lock: typing in any search bar must not move the page
   // scrollbar. The lock is captured BEFORE the state change (in onChange
   // handlers) and restored pre-paint on every search-driven render; it
@@ -231,7 +313,23 @@ export default function FindingsPage() {
   }
   // True filtered count from the server (pre-pagination). Replaces the old
   // `findings.length` pager math, which was capped at the API's 500-row slice.
-  const [serverTotal, setServerTotal] = useState(0);
+  // `null` = UNKNOWN: the last read either failed or did not carry a `total`, so
+  // no count is being claimed. It is deliberately not 0 - a false zero is
+  // indistinguishable from a clean queue, and the previous filter's number
+  // printed beside the new filter's rows is the FE-022 shape in a number.
+  const [serverTotal, setServerTotal] = useState<number | null>(0);
+  // Internal page math needs a number; nothing PAINTS this one. It is only ever
+  // read when rows are on screen, which means a read succeeded and the count is
+  // known.
+  const knownTotal = serverTotal ?? 0;
+  // The SAME four numbers as `stats`, computed over the ACTIVE filters
+  // (`scopedStats` on GET /findings). Two KINDS, never mixed in one run of
+  // text: `stats` is a STOCK over every finding on record and does not move
+  // when a filter narrows the table; `scopedStats` is a FLOW and is the only
+  // one that may answer "how many of THESE". null = the server did not send it
+  // (an older backend), in which case the page says nothing rather than
+  // recomputing a number it cannot stand behind — see the header below.
+  const [scopedStats, setScopedStats] = useState<{ total: number; kevCount: number; critical: number; overdue: number } | null>(null);
   // True once the server has no more rows for the current filters — only
   // then is the collapsed-row total (and page count) exact.
   const [exhausted, setExhausted] = useState(false);
@@ -249,7 +347,11 @@ export default function FindingsPage() {
   const exhaustedRef = useRef(false);
   const truncatedRef = useRef(false);
   const filterKeyRef = useRef("");
-  const reqIdRef = useRef(0);
+  // Response generation guard (lib/filter-query.ts): a slow response from a
+  // superseded generation is dropped instead of painting over newer rows.
+  // Lazy useState, not useRef: the guard is created once per page instance and
+  // must keep a stable identity across renders (it is in ensurePage's deps).
+  const [guard] = useState(createGenerationGuard);
   const findingsRef = useRef<any[]>([]);
   // Evidence-modal request id (adjacent linkedTasks `alive` pattern): rapid
   // row-hopping must never paint a stale finding's evidence.
@@ -257,6 +359,9 @@ export default function FindingsPage() {
   // Server-side sorting (?sort=risk|sla|cve|status|firstSeen&dir=). Undefined
   // = the default KEV-first order. RAC cycles asc->desc->asc on repeat clicks;
   // the third click (arriving as ascending while descending is shown) clears.
+  // The order is part of the ROUTE's query set (buildParams sends it, the
+  // footer states it), so `applyParams` reads it back and resets it when the URL
+  // omits it - see SORTABLE_COLUMNS and the applySortFromUrl block.
   const [sortDescriptor, setSortDescriptor] = useState<SortDescriptor | undefined>(undefined);
   const [prevSort, setPrevSort] = useState<{ column: string; direction: string } | null>(null);
   function handleSortChange(d: SortDescriptor) {
@@ -309,7 +414,25 @@ export default function FindingsPage() {
   const [fetchError, setFetchError] = useState("");
 
   const canTriage = can("triage");
-  const canRemediate = can("approve"); // Operator+ creates remediation tasks (approved in Remediations queue)
+  /* MERGED (FE-038 x FE-010). Two facts about the same line:
+   *
+   *   1. FE-038: this is the ROLE half ONLY. Whether a given ROW may be
+   *      remediated is the predicate's question (`eligibilityFor` below), and
+   *      the old `canRemediate` was used as the whole answer, so every row in
+   *      the queue offered an enabled Remediate regardless of its status —
+   *      including `verified_fixed` and `in_progress`, which the server refuses
+   *      by name (`FINDING_NOT_REMEDIABLE`). It is kept for the two surfaces
+   *      that genuinely have no single finding in hand (the BULK toolbar and
+   *      the KB modal), never for a row.
+   *
+   *   2. FE-010: the key is `dispatch`, not `approve`. The refusal sentence is
+   *      derived from the same key the gate is (`refusalSentence` in
+   *      components/rbac.tsx), and the button creates a task and hands it to
+   *      the agent, which is what `dispatch` names. `PERM_MAP.dispatch` and
+   *      `PERM_MAP.approve` hold the IDENTICAL role array, so not one role's
+   *      permissions change; only the words moved, and the old words were wrong
+   *      (they said "Operator+" for a gate that has been Analyst+ for a while). */
+  const canRemediate = can("dispatch");
   const [remMsg, setRemMsg] = useState("");
   // Single-flight remediate (dashboard remPendingId / remediations busyId
   // pattern): double-clicks must not queue duplicate tasks.
@@ -336,42 +459,35 @@ export default function FindingsPage() {
 
   // Identity of the current result set: any change restarts accumulation
   // from server offset 0 (filter/sort/pageSize all reorder the queue).
+  // The search text enters through `search.submitted`, NOT the per-keystroke
+  // draft, so typing never changes this key.
   const filterKey = useMemo(() => JSON.stringify({
-    f: filters, d: deviceFilter, s: severityFilter, df: dateFrom, dt: dateTo,
+    f: filters, q: search.submitted, d: deviceFilter, s: severityFilter, df: dateFrom, dt: dateTo,
     ps: pageSize, sort: sortDescriptor,
-  }), [filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
+  }), [filters, search.submitted, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor]);
+
+  // ONE effective risk/severity window for every request. The stricter lower
+  // bound wins (the severity band never overwrites the risk slider, and the
+  // slider never widens the band) and an unsatisfiable pair is reported so the
+  // page can say "this filter cannot match" instead of answering with rows
+  // that ignore one of the two filters.
+  const riskWindow = effectiveRiskWindow(filters.riskMin, severityFilter);
 
   // Query params shared by every fill fetch (server applies ALL filters +
   // sort; only limit/offset vary per fetch).
   function buildParams(limit: number, offset: number) {
     const params = new URLSearchParams();
     if (filters.kev) params.set("kev", "true");
-    if (filters.riskMin > 0) params.set("risk_min", String(filters.riskMin));
+    applyRiskWindow(params, riskWindow);
     if (filters.group) params.set("group", filters.group);
-    if (filters.q.trim()) params.set("q", filters.q.trim());
-    // device + severity + first-seen go server-side now
+    const q = search.submitted.trim();
+    if (q) params.set("q", q);
     if (deviceFilter) params.set("deviceId", deviceFilter);
-    const sevBands: Record<string, [number, number | null]> = {
-      Critical: [90, null],
-      High: [70, 89.999],
-      Medium: [40, 69.999],
-      Low: [0, 39.999],
-    };
-    if (severityFilter !== "All" && sevBands[severityFilter]) {
-      const [lo, hi] = sevBands[severityFilter];
-      params.set("risk_min", String(lo));
-      if (hi !== null) params.set("risk_max", String(hi));
-    }
     if (dateFrom) params.set("firstSeen_from", dateFrom);
     if (dateTo) params.set("firstSeen_to", dateTo);
-    const stNorm = filters.status.toLowerCase();
-    if (filters.status !== "All") {
-      // Verified tab covers both `verified` and `verified_fixed` — the server
-      // expands status=verified into an IN-clause over both, so it goes over
-      // the wire like every other tab.
-      params.set("status", stNorm === "verified" ? "verified" : filters.status);
-    }
-    if (["dismissed", "false_positive", "risk_accepted"].includes(stNorm)) params.set("includeDismissed", "true");
+    const statusParam = findingStatusRequestParam(filters.status);
+    if (statusParam) params.set("status", statusParam);
+    if (isOperatorClosedFindingStatus(filters.status)) params.set("includeDismissed", "true");
     // sorting (server-side; default KEV-first when unset)
     if (sortDescriptor) {
       const col = String(sortDescriptor.column);
@@ -395,9 +511,12 @@ export default function FindingsPage() {
   const FILL_FETCH_CAP = 16; // worst case (7.7k one package) exhausts in a call
   const ACCUM_CAP = 2000; // max rows held in memory per filter set (see `truncated`)
   const ensurePage = useCallback(async (uiPage: number, reset: boolean, manual = false) => {
-    const myReq = ++reqIdRef.current;
-    const alive = () => reqIdRef.current === myReq;
-    if (reset || filterKeyRef.current !== filterKey) {
+    const myReq = guard.claim();
+    const alive = () => guard.alive(myReq);
+    // A genuine RESULT-SET change (not a manual refresh, not a page click) is
+    // the case where what is on screen stops being an answer to the request.
+    const filterChanged = filterKeyRef.current !== filterKey;
+    if (reset || filterChanged) {
       filterKeyRef.current = filterKey;
       nextOffsetRef.current = 0;
       exhaustedRef.current = false;
@@ -406,6 +525,37 @@ export default function FindingsPage() {
       setExhausted(false);
       setTruncated(false);
       setKbHint(null);
+      // The scoped numbers describe the PREVIOUS filter set until the new
+      // response lands; clearing them stops the header from answering
+      // "how many of these" with the last filter's count.
+      setScopedStats(null);
+      if (filterChanged) {
+        // The rows on screen answer the PREVIOUS filter set. Keeping them makes
+        // the failure banner ("Refresh failed - showing cached rows") describe a
+        // queue that was never this request's answer - a control that changed
+        // the request and left the derived state lying. A manual refresh keeps
+        // its rows on purpose: there the cache IS the answer to this request.
+        setFindings([]);
+        setServerTotal(null);
+      }
+    }
+    if (!riskWindow.satisfiable) {
+      // The risk floor sits above the severity ceiling: no row can match, and
+      // asking the server would answer with the severity band alone (ignoring
+      // the floor) or with an empty list that reads like a real "no findings".
+      // Issue no request; the filter bar states the contradiction instead.
+      findingsRef.current = [];
+      setFindings([]);
+      // An unsatisfiable filter is a real zero, not an unknown: no row can match
+      // it, and the page says so in the filter bar.
+      setServerTotal(0);
+      setScopedStats(null);
+      setExhausted(true);
+      setTruncated(false);
+      setLoading(false);
+      setRefreshing(false);
+      setFetchError("");
+      return;
     }
     if (manual) setRefreshing(true);
     setLoading(true);
@@ -418,9 +568,21 @@ export default function FindingsPage() {
       while (!exhaustedRef.current && fetches < FILL_FETCH_CAP &&
           covered() < uiPage * pageSize) {
         const params = buildParams(FILL_LIMIT, nextOffsetRef.current);
-        const j = await fetchApi(`/findings?${params.toString()}`);
+        const path = `/findings?${params.toString()}`;
+        const j = await fetchApi(path);
         if (!alive()) return; // superseded by a newer reset/page — drop it
-        const rows: any[] = j.findings || [];
+        // A MISSING `findings` list is a FAILED READ, not an empty queue. The
+        // old `j.findings || []` answered "No findings" — a clean, healthy
+        // fleet — for a body the transport never really delivered, which is the
+        // one thing an empty queue is not allowed to mean.
+        const rows: any[] = requireArrayField(j, "findings", path);
+        // `total` drives the pager AND the footer's "N findings" line. A missing
+        // one is UNKNOWN, not zero and not "the previous filter's value":
+        // leaving the old number in place printed one filter's count beside
+        // another filter's rows.
+        if (typeof j.total !== "number" || !Number.isFinite(j.total) || j.total < 0) {
+          throw new Error(`${path} did not carry a numeric total`);
+        }
         findingsRef.current = [...findingsRef.current, ...rows];
         if (findingsRef.current.length >= ACCUM_CAP) {
           findingsRef.current = findingsRef.current.slice(0, ACCUM_CAP);
@@ -428,8 +590,9 @@ export default function FindingsPage() {
           exhaustedRef.current = true; // stop paging: further rows are dropped, not shown
         }
         nextOffsetRef.current += rows.length;
-        if (typeof j.total === "number") setServerTotal(j.total);
+        setServerTotal(j.total);
         if (j.stats) setStats(j.stats);
+        if (j.scopedStats) setScopedStats(j.scopedStats);
         // KB reverse-search hint rides every slice identically — keep the latest.
         if (j.kbHint && typeof j.kbHint.kb === "string") {
           setKbHint({ kb: j.kbHint.kb, cves: Array.isArray(j.kbHint.cves) ? j.kbHint.cves.map((c: any) => String(c)) : [] });
@@ -448,48 +611,106 @@ export default function FindingsPage() {
     // NOTE: buildParams intentionally reads render-scope filter state; the
     // useCallback dep list pins it to the same filterKey identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey, filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor, view]);
+  }, [filterKey, filters, deviceFilter, severityFilter, dateFrom, dateTo, pageSize, sortDescriptor, view, riskWindow.min, riskWindow.max, riskWindow.satisfiable, guard]);
+
+  // The route's query set has been parsed at least once. Until then no request
+  // is issued (see the filter effect below).
+  const [urlApplied, setUrlApplied] = useState(false);
+  const pagerPrimed = useRef(false);
 
   useEffect(() => {
     // Any result-set change restarts from UI page 1 with a fresh accumulation.
     // (view is deliberately NOT a dep — switching views keeps page + cache.)
+    // Gated on urlApplied: the reader is a CHILD, so its effect commits after
+    // this one. Without the gate a deep link (/findings?status=open) fired one
+    // unfiltered request for the default filter set before the URL was ever
+    // parsed — a full-table fetch whose rows were thrown away a tick later.
+    if (!urlApplied) return;
     setPage(1);
     setExpandedGroups(new Set());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     void ensurePage(1, true);
-  }, [filterKey]);
+  }, [filterKey, urlApplied]);
 
   useEffect(() => {
     // Pager navigation fills forward through the accumulation (Next clicks
     // fetch incrementally; already-loaded pages render instantly). A view
     // switch re-ensures too (flat may need more raw findings loaded).
-    // ensurePage identity changes are owned by the filter effect above.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // ensurePage identity changes are owned by the filter effect above, whose
+    // first run covers the initial page 1 - so this one primes on mount instead
+    // of issuing a second, identical request for the same filter set.
+    if (!urlApplied) return;
+    if (!pagerPrimed.current) { pagerPrimed.current = true; return; }
     void ensurePage(page, false);
-  }, [page, view]);
+  }, [page, view, urlApplied]);
 
   // Deep link support (dashboard charts, device pages, remediations CVE links):
   // /findings?deviceId=x&severity=High&kev=true&status=open&q=CVE-... .
-  // useSearchParams under Suspense so SAME-route query changes (client-side
-  // navigation / back-forward / manual URL edit) also apply — a mount-only
-  // location.search read misses those. Wrapped in useCallback identity via refs.
+  // The shared reader reports every useSearchParams transition, and the parse
+  // below REPLACES the whole filter set: a param the URL no longer carries is
+  // reset to its default, so navigating to a bare /findings cannot leave a
+  // status/severity/device/search filter applied.
   const applyParams = useCallback((p: URLSearchParams) => {
-    const did = p.get("deviceId");
-    if (did) setDeviceFilter(did);
-    const sev = p.get("severity");
-    if (sev && ["Critical", "High", "Medium", "Low"].includes(sev)) setSeverityFilter(sev);
-    const st = p.get("status");
-    if (st) setFilters((s) => ({ ...s, status: st }));
-    const q = p.get("q");
-    if (q) setFilters((s) => ({ ...s, q }));
-    if (p.get("kev") === "true") setFilters((s) => ({ ...s, kev: true }));
-  }, []);
-  // (QueryReader below, module-level, applies URL params incl. same-route navs.)
+    const next = parseQueryState(p, {
+      kev: queryFlag(),
+      riskMin: queryNum(0, 100, 0),
+      group: queryStr(),
+      // Whitelist AND canonicalise in one step: `findingStatusSelectionFrom`
+      // turns the verified alias class into the one tab that covers it and
+      // drops junk, so `selectedKey` can never name a tab that is not rendered
+      // (a raw parse left the strip showing NOTHING selected while the table
+      // was filtered). See lib/finding-status.ts.
+      status: (raw) => findingStatusSelectionFrom(raw),
+      deviceId: queryStr(),
+      severity: queryEnum(["All", "Critical", "High", "Medium", "Low"], "All"),
+      q: queryStr(),
+      dateFrom: queryStr(),
+      dateTo: queryStr(),
+      // `sort`/`dir` are part of the route's OWN request query set, so a
+      // COMPLETE parser reads them back - and, like every other key, RESETS
+      // them when the URL omits them. Before this, a column-header click
+      // survived every later navigation: the URL said nothing about the order
+      // while the footer kept announcing one, and a bookmarked
+      // `?sort=sla&dir=asc` was silently dropped on arrival. That is FE-022 in a
+      // label: a control the operator can set by URL that the page ignores.
+      sort: queryEnum<string>(SORTABLE_COLUMNS, ""),
+      dir: queryEnum(["asc", "desc"], "asc"),
+    });
+    setFilters({ kev: next.kev, riskMin: next.riskMin, group: next.group, status: next.status });
+    setDeviceFilter(next.deviceId);
+    setSeverityFilter(next.severity);
+    setDateFrom(next.dateFrom);
+    setDateTo(next.dateTo);
+    // The URL is the order's source of truth, and the order is one of the
+    // things this page shows. Functional updates so an unchanged sort keeps its
+    // identity (a fresh descriptor object on every reader pass would re-render
+    // the table for nothing).
+    const nextSort: SortDescriptor | undefined = next.sort
+      ? { column: next.sort, direction: next.dir === "asc" ? "ascending" : "descending" }
+      : undefined;
+    setSortDescriptor((prev) => (sameSortDescriptor(prev, nextSort) ? prev : nextSort));
+    setPrevSort((prev) => {
+      const nextPrev = nextSort ? { column: String(nextSort.column), direction: String(nextSort.direction) } : null;
+      if (prev === null && nextPrev === null) return prev;
+      if (prev && nextPrev && prev.column === nextPrev.column && prev.direction === nextPrev.direction) return prev;
+      return nextPrev;
+    });
+    // A query that came from the URL applies immediately - there is no burst to
+    // debounce, and the user did not type it. `search.reset` is stable, so the
+    // reader's effect identity does not change on every render.
+    search.reset(next.q);
+    setUrlApplied(true);
+  }, [search.reset]);
+  // (QueryParamsReader below, module-level, applies URL params incl. same-route navs.)
 
   const reloadDevices = useCallback(() => {
     fetchApi("/devices")
       .then(d => {
-        const devs: any[] = d.devices || [];
+        // The device dropdown and the group list ARE filter controls. A body
+        // without `devices` used to leave both silently empty, so "All devices"
+        // offered no options and the operator had no way to tell a broken read
+        // from a fleet with one device. A missing key is a failure, not an
+        // empty fleet; the catch below turns it into the page's error state.
+        const devs: any[] = requireArrayField(d, "devices", "/devices");
         setDevices(devs);
         const gs = [...new Set(devs.map((x: any) => x.group).filter(Boolean))] as string[];
         setGroups(gs);
@@ -511,6 +732,186 @@ export default function FindingsPage() {
     return m;
   }, [devices]);
 
+  // The ONE host label for a finding row, in the order this page has always
+  // used it: the joined device row, then the fleet map, then the id tail. It
+  // was restated at three call sites; the row action's aria-labels need the
+  // same string, and an action named "Remediate" on a 400-row queue tells a
+  // screen-reader user nothing about WHICH row they are on.
+  const hostOf = (f: any): string =>
+    f?.device?.hostname || deviceNameById[String(f?.deviceId)] || (f?.deviceId ? String(f.deviceId).slice(-8) : "");
+
+  // What a row action acts ON. The host alone is not enough: a host routinely
+  // carries dozens of open findings, so two rows on HOST-1 would still announce
+  // the same "Triage HOST-1". The CVE is what makes one row's control
+  // distinguishable from the next, and a queue is read one control at a time.
+  const actionSubject = (f: any): string => {
+    const cve = f?.vulnerability?.cveId;
+    return cve ? `${cve} on ${hostOf(f)}` : hostOf(f);
+  };
+
+  /* ── FE-010: the OTHER kind of refusal, and the one this helper keeps
+     separate from the role refusal above. The reader's role is irrelevant here
+     — the SUBJECT is the cause — so there is no role clause at all. It still
+     has to name the action, because the sentence beside a greyed-out "OS
+     upgrade" icon is the only thing that says WHY the greyed-out icon is there
+     at all. Written once, because it was written three times (dashboard, row,
+     drawer) and the three had drifted apart. */
+  const noPatchFor = (f: any): string =>
+    `OS upgrade: no patch exists for ${f?.vulnerability?.cveId || "this CVE"} — this host runs ${f?.device?.os || "an OS"} build ${f?.device?.osBuild || "?"}, which is end of life, so Windows Update cannot deliver the fix. Replace the OS or apply a compensating control.`;
+
+  /* ── FE-010: the role-shaped refusals this page still owns directly. Only
+     the Remediate actions go through the eligibility predicate; Triage, Reopen
+     and Bulk-dismiss have no finding-state half, so they stay on `capabilityFor`
+     with a per-subject consequence clause. The SENTENCE is still composed in
+     exactly one place (`refusalSentence` in components/rbac.tsx) — these pass a
+     CLAUSE, never a hand-written sentence. */
+  const triageRefusal = (subject: string) =>
+    capabilityFor(role, "triage", `records your triage decision on ${subject}, which is what starts its remediation clock and its SLA`);
+  const reopenRefusal = (subject: string) =>
+    capabilityFor(role, "reopen", `clears the dismissal on ${subject} and returns it to the open queue, where it counts against its SLA again`);
+  const dismissRefusal = (n: number) =>
+    capabilityFor(role, "dismiss_finding", `closes ${n} selected finding${n === 1 ? "" : "s"} and writes ${n === 1 ? "the dismissal" : "each dismissal"} with your justification to the audit trail`);
+
+  // ── Remediation eligibility ────────────────────────────────────────────
+  //
+  // The queue asks ONE predicate for every row action, so a row, the detail
+  // drawer and the dashboard cannot answer "may this be remediated?" three
+  // different ways (lib/remediation-eligibility.ts).
+  //
+  // The queue itself holds NO task list, so it passes no source and the
+  // predicate reports the live-task question as `unknown` — which is the truth
+  // and is deliberately NOT a clearance: `GET /findings` carries no task state
+  // at all, so "no open task" is not a fact this page could read. The server
+  // answers it authoritatively and names the task in its refusal.
+  //
+  // The DRAWER is different, and honestly so: `GET /findings/:id` returns
+  // `linkedTasks` from an UNBOUNCED read of that one finding's tasks — no
+  // limit, no offset — so the list it returns is the finding's whole task
+  // history, and `total === length` is a fact rather than an assumption. That
+  // is the one place on this page where the open-task rule can actually be
+  // evaluated, and it is built from what the server sent. The memo itself lives
+  // next to the `linkedTasks` state it reads, below.
+  //
+  // MERGED (FE-038 x FE-010): `does` is the per-row consequence — which build,
+  // which host — folded into the ONE composed sentence by the predicate, so the
+  // role half of every refusal below is DERIVED and still names this row.
+  const eligibilityFor = (f: any, source: RemediationTaskSource | null = null, does?: string) =>
+    canCreateRemediationForFinding(f, role, source, does);
+  /** The consequence clause for a row: the build it would install, here. */
+  const kbConsequence = (f: any) =>
+    `queues a Windows update to install build ${f?.evidenceJson?.os?.fixedBuild} on ${hostOf(f)}, fixing ${f?.vulnerability?.cveId || "this finding"}`;
+  /** The consequence clause for a row: the task it would queue, here. */
+  const packageConsequence = (f: any) =>
+    `dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostOf(f)} so its agent applies the fix for ${f?.vulnerability?.cveId || "this finding"}`;
+  /** Whichever of the two applies to this row. */
+  const consequenceFor = (f: any) => (f?.evidenceJson?.os ? kbConsequence(f) : packageConsequence(f));
+
+  /**
+   * The drawer's Remediate control for the SELECTED finding.
+   *
+   * Same predicate as the row, and the ONE place on this page that can also ask
+   * the live-task question: `linkedTaskSource` is built from the per-finding
+   * read (unbounded, so complete) rather than from the queue's own paginated
+   * list. That is why a finding with a task already waiting for approval is
+   * refused HERE with the task named, while the same finding's queue row — which
+   * has no task list to read — offers the control and lets the server refuse.
+   * Both are honest; only one of them had the evidence.
+   */
+  const selectedDrawerRemediationAction = () => {
+    const f = selected;
+    if (!f) return null;
+    const osRow = !!f?.evidenceJson?.os;
+    const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
+    if (osRow && !osPatchable) {
+      return unavailableAction({
+        label: "OS upgrade for",
+        subject: actionSubject(f),
+        reason: noPatchFor(f),
+        icon: <ArrowUpCircle size={14} className="shrink-0" />,
+      });
+    }
+    const elig = eligibilityFor(f, linkedTaskSource, consequenceFor(f));
+    if (!elig.allowed) {
+      return unavailableAction({
+        label: osRow ? "Remediate knowledge base for" : "Remediate",
+        subject: actionSubject(f),
+        reason: elig.reason,
+        icon: osRow ? <ArrowUpCircle size={14} className="shrink-0" /> : <Wrench size={14} className="shrink-0" />,
+      });
+    }
+    if (osRow) {
+      return (
+        <Tooltip>
+          <Button variant="secondary" size="sm" onPress={() => { setKbPrompt(f); }}><Package size={14} className="shrink-0" />Remediate KB…</Button>
+          <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${f?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${f?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
+        </Tooltip>
+      );
+    }
+    return (
+      <Button variant="secondary" size="sm" onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
+        <Wrench size={14} className="shrink-0" />Remediate
+      </Button>
+    );
+  };
+
+  /**
+   * The row's Remediate cell, in one renderer.
+   *
+   * It used to be an inline four-way ternary whose gate was `canRemediate` for
+   * the whole thing, which is why an `in_progress` or `verified_fixed` row in a
+   * 400-row queue carried a live Remediate button: the gate only ever asked
+   * whether the READER was allowed, never whether the ROW could be worked.
+   *
+   * Order inside the cell, and it is not arbitrary: an end-of-life OS is
+   * unpatchable by any Windows update, which is a fact about the CVE's fix and
+   * the most useful thing to tell an operator, so it is stated before the
+   * eligibility gate rather than after it. Everything else asks the predicate.
+   */
+  const remediationRowAction = (f: any) => {
+    const subject = actionSubject(f);
+    const osRow = !!f?.evidenceJson?.os;
+    const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
+    if (osRow && !osPatchable) {
+      return unavailableAction({
+        label: "OS upgrade for",
+        subject,
+        reason: noPatchFor(f),
+        variant: "ghost",
+        iconOnly: true,
+        icon: <ArrowUpCircle size={14} />,
+      });
+    }
+    const elig = eligibilityFor(f, null, consequenceFor(f));
+    if (!elig.allowed) {
+      return unavailableAction({
+        label: osRow ? "Remediate knowledge base for" : "Remediate",
+        subject,
+        reason: elig.reason,
+        variant: "ghost",
+        iconOnly: true,
+        icon: osRow ? <ArrowUpCircle size={14} /> : <Wrench size={14} />,
+      });
+    }
+    if (osRow) {
+      return (
+        <Tooltip>
+          <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate knowledge base for ${subject}`} onPress={() => { setKbPrompt(f); }}>
+            <Package size={14} />
+          </Button>
+          <Tooltip.Content>{`Installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostOf(f)}, fixing ${f?.vulnerability?.cveId || "this finding"}.`}</Tooltip.Content>
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip>
+        <Button isIconOnly variant="ghost" size="sm" aria-label={`Remediate ${subject}`} onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
+          <Wrench size={14} />
+        </Button>
+        <Tooltip.Content>{`Dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostOf(f)} so its agent applies the fix for ${f?.vulnerability?.cveId || "this finding"}.`}</Tooltip.Content>
+      </Tooltip>
+    );
+  };
+
   // Grouping runs over the WHOLE accumulation (not one server page), so a
   // package split across fetch boundaries still collapses into one group.
   // Flat view skips grouping entirely (tree still built — countCollapsedRows
@@ -520,10 +921,12 @@ export default function FindingsPage() {
   // UI pages are windows over DISPLAYED rows: collapsed rows in grouped view
   // (a group = one row), raw findings in flat view. serverTotal counts
   // FINDINGS, so in grouped view it is only an upper bound until exhausted —
-  // then the pager clamps to the exact rows.
-  const serverPages = Math.max(1, Math.ceil(serverTotal / pageSize));
+  // then the pager clamps to the exact rows. `knownTotal` is `serverTotal` with
+  // its unknown case resolved to 0: it only sizes the page window, and the
+  // window is only reachable once a read landed rows (and a count).
+  const serverPages = Math.max(1, Math.ceil(knownTotal / pageSize));
   const groupedTotalPages = exhausted ? Math.max(1, Math.ceil(tree.length / pageSize)) : serverPages;
-  const flatLoadedTotal = exhausted ? findings.length : serverTotal;
+  const flatLoadedTotal = exhausted ? findings.length : knownTotal;
   const flatTotalPages = Math.max(1, Math.ceil(flatLoadedTotal / pageSize));
   const totalPages = view === "flat" ? flatTotalPages : groupedTotalPages;
   const safePage = Math.min(Math.max(1, page), totalPages);
@@ -538,7 +941,7 @@ export default function FindingsPage() {
   const rowStart = dataLen === 0 ? 0 : sliceStart + 1;
   const rowEnd = sliceStart + shownCount;
   // Exact total for the pager once fully loaded (else findings approx).
-  const pagerTotal = view === "flat" ? flatLoadedTotal : (exhausted ? tree.length : serverTotal);
+  const pagerTotal = view === "flat" ? flatLoadedTotal : (exhausted ? tree.length : knownTotal);
   // Member findings of the DISPLAYED rows (drives the selection bridge).
   const displayedFindings = view === "flat"
     ? flatPageFindings
@@ -601,8 +1004,13 @@ export default function FindingsPage() {
       const j = await fetchApi(`/reports/evidence/${f.deviceId}/${f.id}/diff`);
       if (!aliveEv()) return; // superseded by a newer open — drop it
       const ev = j.evidence || null;
-      const hasContent = ev && (ev.preJson || ev.pre || ev.postJson || ev.post || ev.prePath || ev.postPath || ev.preHash || ev.postHash);
-      if (hasContent) setEvData(ev);
+      // FE-001: "is there a record" is the shared predicate, not an inline
+      // content-only expression. The old expression counted only pre/post
+      // content, so a stored record that carried a VERDICT and provenance
+      // but no comparable payload was reported as "no evidence recorded
+      // yet" — telling the operator to re-run a remediation that had
+      // already run and already verified.
+      if (hasEvidenceRecord(ev)) setEvData(ev);
       else setEvMsg("No evidence recorded yet for this finding — run a remediation and verify to generate a before/after attestation.");
     } catch (e: any) {
       if (!aliveEv()) return;
@@ -618,6 +1026,32 @@ export default function FindingsPage() {
   // instead of breaking.
   const [linkedTasks, setLinkedTasks] = useState<any[] | null>(null);
   const [linkedLoading, setLinkedLoading] = useState(false);
+  // The selected finding's id, as a plain value.
+  const selectedId: string | null = selected?.id ? String(selected.id) : null;
+  // The drawer's task source. `total` is this list's OWN length because the
+  // server read every task for this one finding with no limit — so the coverage
+  // check the predicate applies is satisfied by a fact, not by an assumption.
+  // `null` while the read is in flight or failed, which the predicate reports
+  // as `openTask: "unknown"` rather than as a clearance.
+  //
+  // Deliberately NOT wrapped in `useMemo`. It is a map over ONE finding's task
+  // history (a handful of rows) and it is read once, inside the drawer's
+  // render; a manual memo here drew a `react-hooks/preserve-manual-memoization`
+  // ERROR from the React Compiler lint ("existing memoization could not be
+  // preserved") because the value is a conditional. The compiler memoizes it
+  // on its own, so the manual wrapper was cost without benefit.
+  const linkedTaskSource = remediationTaskSource(
+    linkedTasks === null || !selectedId
+      ? null
+      : {
+          // Rows carry {id,status,action,updatedAt}; the predicate matches on
+          // findingId, which this per-finding read already scopes for us, so it
+          // is stamped from the request that fetched them rather than restated
+          // from each row.
+          tasks: linkedTasks.map((t: any) => ({ id: t?.id, status: t?.status, findingId: selectedId })),
+          total: linkedTasks.length,
+        },
+  );
   useEffect(() => {
     if (!selected?.id) { setLinkedTasks(null); return; }
     const embedded = (selected as any).linkedTasks;
@@ -692,16 +1126,12 @@ export default function FindingsPage() {
 
   async function handleTriage() {
     if (!triageTarget) return;
-    if ((triageStatus === "dismissed" || triageStatus === "risk_accepted") && triageReason.trim().length < 5) {
-      setTriageMsg(triageStatus === "dismissed" ? "Please give a reason of at least 5 characters to dismiss this finding." : "Please give a justification of at least 5 characters to accept this risk.");
-      return;
-    }
-    if ((triageStatus === "dismissed" || triageStatus === "risk_accepted") && !can("approve")) {
-      setTriageMsg("Dismissing findings requires the Operator role or higher.");
-      return;
-    }
-    if (!canTriage) {
-      setTriageMsg("Changing a finding's status requires the Analyst role or higher.");
+    // One guard, one source (lib/findings-triage): the justification rule and
+    // the RBAC gate used to be inline here AND inline in the modal's disabled
+    // expression, with a spec that tested a private copy of neither.
+    const blocker = triageBlocker(role, triageStatus, triageReason);
+    if (blocker) {
+      setTriageMsg(blocker);
       return;
     }
     setTriageLoading(true);
@@ -712,7 +1142,7 @@ export default function FindingsPage() {
         json: { status: triageStatus, dismissedReason: triageReason },
       });
       const sibs = Array.isArray(j.siblings) ? j.siblings : [];
-      if (sibs.length && ["dismissed", "false_positive", "risk_accepted"].includes(triageStatus)) {
+      if (sibs.length && isOperatorClosedStatus(triageStatus)) {
         setTriageSiblings(sibs);
         setTriageMsg(`Finding marked. This package has ${sibs.length} more open finding${sibs.length === 1 ? "" : "s"} on this device - apply the same decision to all?`);
         void ensurePage(page, true);
@@ -750,7 +1180,34 @@ export default function FindingsPage() {
     }
   }
 
-  const overdueCount = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date()).length;
+  // The header carries numbers in TWO KINDS, and it must never print them as
+  // one:
+  //   - `stats` is a STOCK: the server's count over every finding on record.
+  //     Scoping a stock to a shorter window would UNDERSTATE the risk an operator
+  //     is accountable for, so it does not move when a filter narrows the table.
+  //   - `scopedStats` is a FLOW: the same four numbers over the ACTIVE filters.
+  //     It is the only one of the two that may answer "how many of THESE", and it
+  //     appears only while something is actually filtered.
+  //
+  // The trailing "N overdue now" this replaces was neither. It was recomputed on
+  // the client from whatever rows the fill loop happened to hold - a filtered,
+  // paged and ACCUM_CAP-capped window - and printed inside the same run of text
+  // as the global totals, so it read as a fleet number. Select a settled status
+  // and the clause vanished entirely, which an operator cannot tell from a fleet
+  // with nothing overdue. That is FE-022's defect in stock form: a number that
+  // moves with a control while the numbers beside it do not.
+  const isScoped = !!(
+    filters.kev || filters.riskMin > 0 || filters.group ||
+    filters.status !== FINDING_STATUS_ALL || deviceFilter ||
+    severityFilter !== "All" || dateFrom || dateTo ||
+    search.submitted.trim() || sortDescriptor
+  );
+  const statsLine = stats
+    ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue`
+    : "loading";
+  const scopedLine = isScoped && scopedStats
+    ? ` · matching these filters: ${scopedStats.total} finding${scopedStats.total === 1 ? "" : "s"} · ${scopedStats.kevCount} KEV · ${scopedStats.critical} critical · ${scopedStats.overdue} overdue`
+    : "";
 
   const selSlaDue = selected?.slaDue ? new Date(selected.slaDue) : null;
   const selOverdue = selSlaDue ? selSlaDue.getTime() < Date.now() : false;
@@ -791,12 +1248,24 @@ export default function FindingsPage() {
     <Shell active="/findings">
       <PageHeader
         title="Findings"
-        subtitle={`Global queue — ${stats ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue` : "loading"} ${overdueCount ? `· ${overdueCount} overdue now` : ""}`}
+        subtitle={`Global queue — ${statsLine}${scopedLine}`}
       />
       <Content>
         <Suspense fallback={null}>
-          <QueryReader onParams={applyParams} />
+          <QueryParamsReader onParams={applyParams} />
         </Suspense>
+        {/* An unsatisfiable risk/severity pair is a filter mistake, not an
+            empty queue. Say so instead of rendering "no findings". */}
+        {!riskWindow.satisfiable && (
+          <div
+            role="status"
+            data-testid="findings-impossible-risk"
+            className="mb-3 border border-vermilion/40 rounded p-2.5 bg-vermilion/10 mono text-2xs text-vermilion"
+          >
+            Impossible filter: risk min {riskWindow.min} and severity {severityFilter} (max {Math.floor(riskWindow.max ?? 0)}) cannot both
+            match - no request was sent. Lower the risk minimum or widen the severity.
+          </div>
+        )}
         {/* Filters bar */}
         <Card>
           <Card.Header className="flex flex-row flex-wrap items-center justify-between gap-3 px-4 pt-3 pb-2">
@@ -811,8 +1280,8 @@ export default function FindingsPage() {
             {/* Search CVE */}
             <div className="flex-1 min-w-[180px]">
               <SearchField
-                value={filters.q}
-                onChange={(v) => { lockScroll(); setFilters(s => ({ ...s, q: v })); }}
+                value={search.draft}
+                onChange={(v) => { lockScroll(); search.setDraft(v); }}
                 name="q"
               >
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Search CVE</Label>
@@ -984,81 +1453,59 @@ export default function FindingsPage() {
                 </DatePicker>
               </div>
             </div>
-            {/* Status tabs */}
+            {/* Status tabs - the strip is DERIVED from the one server vocabulary
+                (lib/finding-status.ts), so a status the server can return is a
+                status this page can filter by. Two of the ten were previously
+                missing here AND on the device page, which meant an operator
+                could not isolate an `in_progress` or `false_positive` finding at
+                all: the rows were there under "All" and under no tab at all.
+                Same FE-C006 shape as the device page: nine `whitespace-nowrap`
+                tabs cannot shrink, so without a scroll region the tail (Failed,
+                Dismissed, False positive, Risk accepted) is silently pushed off
+                the card at tablet/mobile widths. `min-w-0` on the column plus the
+                focusable `overflow-x-auto` region keeps every tab reachable -
+                focusing or arrowing to a tab scrolls it into view - instead of
+                pushing the whole filter bar past the card edge. */}
             <div className="flex min-w-0 max-w-full flex-col gap-1">
               <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
+              <div
+                className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain"
+                role="group"
+                aria-label="Status filter"
+                // A scrollable region that is not focusable is unreachable by
+                // keyboard: only the tabs inside it take focus, and a tab scrolled
+                // out of view cannot be scrolled TO without a focusable ancestor.
+                tabIndex={0}
+              >
               <Tabs
-                selectedKey={filters.status === "All" ? "All" : filters.status.toLowerCase()}
+                selectedKey={filters.status === FINDING_STATUS_ALL ? FINDING_STATUS_ALL : filters.status.toLowerCase()}
                 onSelectionChange={(k) => setFilters(s => ({ ...s, status: String(k) }))}
               >
                 <Tabs.ListContainer>
                   <Tabs.List aria-label="Status">
-                    <Tabs.Tab key="All" id="All" className="capitalize mono text-xs whitespace-nowrap">
+                    <Tabs.Tab key={FINDING_STATUS_ALL} id={FINDING_STATUS_ALL} className="capitalize mono text-xs whitespace-nowrap">
                       <span className="flex items-center gap-1">
                         <LayoutGrid size={12} className="shrink-0" aria-hidden="true" />
-                        {humanStatus("All")}
+                        {humanStatus(FINDING_STATUS_ALL)}
                       </span>
                       <Tabs.Indicator />
                     </Tabs.Tab>
-                    <Tabs.Tab key="open" id="open" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaHourglassHalf className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("open")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="triaged" id="triaged" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaQuestionCircle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("triaged")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="in_progress" id="in_progress" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaHourglassHalf className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("in_progress")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="dismissed" id="dismissed" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaTimesCircle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("dismissed")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="false_positive" id="false_positive" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaExclamationTriangle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("false_positive")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="risk_accepted" id="risk_accepted" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaShieldAlt className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("risk_accepted")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="verified" id="verified" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaCheckCircle className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("verified")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
-                    <Tabs.Tab key="failed" id="failed" className="capitalize mono text-xs whitespace-nowrap">
-                      <span className="flex items-center gap-1">
-                        <FaBan className="shrink-0 mr-1 text-base" aria-hidden="true" />
-                        {humanStatus("failed")}
-                      </span>
-                      <Tabs.Indicator />
-                    </Tabs.Tab>
+                    {FINDING_STATUS_TABS.map(tab => {
+                      const Icon = STATUS_TAB_ICONS[tab];
+                      return (
+                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                          <span className="flex items-center gap-1">
+                            {Icon ? <Icon className="shrink-0 mr-1 text-base" aria-hidden="true" /> : null}
+                            {humanStatus(tab)}
+                          </span>
+                          <Tabs.Indicator />
+                        </Tabs.Tab>
+                      );
+                    })}
                   </Tabs.List>
                 </Tabs.ListContainer>
               </Tabs>
+              </div>
             </div>
             {/* Risk slider — ml-auto pins slider + KEV toggle to the right edge */}
             <div className="ml-auto min-w-[160px]">
@@ -1078,6 +1525,13 @@ export default function FindingsPage() {
                 </Slider.Track>
               </Slider>
               <div className="flex justify-between mono text-2xs text-text-muted"><span>0</span><span>100</span></div>
+              {/* The window actually sent to the server. The severity band and
+                  the risk slider intersect here, so the analyst sees which
+                  range the request really asks for. */}
+              <div
+                data-testid="findings-effective-risk"
+                className={riskWindow.satisfiable ? "mono text-2xs text-text-muted" : "mono text-2xs text-vermilion"}
+              >{riskWindow.label}</div>
             </div>
             {/* KEV toggle — wrapper matches the Status tabs row height so the
                 switch centers on the same optical line */}
@@ -1121,13 +1575,13 @@ export default function FindingsPage() {
               {/* KB reverse-search hint: q=KBnnnn returned 0 rows but the
                   payload says whether the KB links to known CVEs — a bare
                   empty state would hide that. */}
-              {kbHint && isKbQuery(filters.q) && (
+              {kbHint && isKbQuery(search.submitted) && (
                 <div className="mb-3 border border-border-default rounded p-2.5 bg-[var(--bg-code)]">
                   <div className="mono text-xs text-text-secondary">{kbHintMessage(kbHint.kb, kbHint.cves)}</div>
                   {kbHint.cves.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-2">
                       {kbHint.cves.slice(0, 12).map((cve) => (
-                        <Button key={cve} variant="ghost" size="sm" className="mono text-2xs" onPress={() => setFilters(s => ({ ...s, q: cve }))}>{cve}</Button>
+                        <Button key={cve} variant="ghost" size="sm" className="mono text-2xs" onPress={() => search.reset(cve)}>{cve}</Button>
                       ))}
                     </div>
                   )}
@@ -1136,7 +1590,7 @@ export default function FindingsPage() {
               <EmptyState
                 icon="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
                 title="No findings"
-                description={kbHint && isKbQuery(filters.q) ? "No findings match the current filters — see the KB hint above." : "No findings match current filters. Try adjusting KEV, risk, group, or search."}
+                description={kbHint && isKbQuery(search.submitted) ? "No findings match the current filters - see the KB hint above." : "No findings match current filters. Try adjusting KEV, risk, group, or search."}
               />
             </>
           ) : (
@@ -1151,32 +1605,40 @@ export default function FindingsPage() {
                 <>
                   <span className="mono text-2xs text-text-primary font-medium">{checked.size} selected</span>
                   <ButtonGroup>
-                    {/* tabIndex={0} on disabled-action wrappers (fix #17): a
-                        disabled RAC button leaves the tab order, so without a
-                        focusable trigger keyboard users can never open the
-                        tooltip explaining WHY the action is unavailable. The
-                        buttons themselves stay isDisabled. Same pattern on
-                        every disabled row/drawer action below + remediations. */}
                     {can("approve") ? (
                       <>
+                        {/* BULK is deliberately NOT pre-filtered by the
+                            eligibility predicate, and the reason is the one
+                            this whole task is about: `checked` is a set of ids
+                            that can span server pages, so the rows this page
+                            holds are not a source that CONTAINS the
+                            selection. Filtering it would compute eligibility
+                            over a subset and present the answer as if it were
+                            about the selection - the defect a sibling lane hit
+                            exporting KEV from `GET /findings` capped at 500.
+                            The server is the authority per row:
+                            `/remediations/bulk-create` applies the same
+                            canonical closed-status rule per finding and
+                            returns each refusal in `skipped[]`, which
+                            `bulkRemediate` already prints with its reason. */}
                         <Button variant="secondary" size="sm" isPending={bulkBusy} onPress={bulkRemediate}><Wrench size={14} className="shrink-0" />Remediate</Button>
                         <Button variant="secondary" size="sm" onPress={() => { setBulkReason(""); setBulkDismissOpen(true); }}><EyeOff size={14} className="shrink-0" />Dismiss</Button>
                       </>
                     ) : (
-                      <Tooltip>
-                        <Tooltip.Trigger aria-label="Bulk dismiss"><span className="inline-flex opacity-50" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><EyeOff size={14} className="shrink-0" />Dismiss</Button></span></Tooltip.Trigger>
-                        <Tooltip.Content>Requires Operator role to dismiss</Tooltip.Content>
-                      </Tooltip>
+                      /* FE-010: an unavailable bulk action is a real disabled
+                         button plus ONE separately named focusable control that
+                         says why. It used to be a role="button" Tooltip.Trigger
+                         wrapping a span tabIndex={0} wrapping the button — three
+                         focus stops for one action, and an outer "button" with
+                         no handler on it. */
+                      unavailableAction({ label: "Bulk dismiss", reason: dismissRefusal(checked.size), icon: <EyeOff size={14} className="shrink-0" /> })
                     )}
                     {canTriage ? (
                       <Button variant="ghost" size="sm" isPending={bulkBusy} onPress={() => bulkTriage("reopen")}>
                         {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Reopen</span> : <><RotateCcw size={14} className="shrink-0" />Reopen</>}
                       </Button>
                     ) : (
-                      <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex opacity-50" tabIndex={0}><Button variant="ghost" size="sm" isDisabled><RotateCcw size={14} className="shrink-0" />Reopen</Button></span></Tooltip.Trigger>
-                        <Tooltip.Content>Requires Analyst role to reopen</Tooltip.Content>
-                      </Tooltip>
+                      unavailableAction({ label: "Reopen", reason: reopenRefusal(`${checked.size} selected finding${checked.size === 1 ? "" : "s"}`), variant: "ghost", icon: <RotateCcw size={14} className="shrink-0" /> })
                     )}
                   </ButtonGroup>
                   <Button variant="ghost" size="sm" className="h-auto px-1 underline" onPress={() => setChecked(new Set())}><X size={14} className="shrink-0" />Clear</Button>
@@ -1385,7 +1847,7 @@ export default function FindingsPage() {
                                 {!f.vulnerability?.kev && !isWeakMatch(f) ? <span className="mono text-2xs text-text-muted">—</span> : null}
                               </span>
                             </Table.Cell>
-                            <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{f.device?.hostname || deviceNameById[String(f.deviceId)] || f.deviceId?.slice(-8)}</span></Table.Cell>
+                            <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{hostOf(f)}</span></Table.Cell>
                             <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
                               {slaDue ? (
@@ -1398,56 +1860,30 @@ export default function FindingsPage() {
                             </Table.Cell>
                             <Table.Cell><Chip color={findingChipColor(f.status)} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
                             <Table.Cell className="sticky right-0">
+                              {/* FE-010: the real Button goes STRAIGHT under
+                                  Tooltip - HeroUI's documented contract for an
+                                  interactive trigger - so an enabled action is
+                                  one control with ONE focus stop. Every
+                                  aria-label names the host too: the queue is a
+                                  table of identical icons, and a bare action
+                                  name 400 times over is not an announcement.
+                                  The unavailable variants keep a real disabled
+                                  button plus ONE named why-not control
+                                  (lib/unavailable-action.tsx). */}
                               <div className="flex items-center gap-1">
                                 {canTriage ? (
                                   <Tooltip>
-                                    <Tooltip.Trigger aria-label="Triage finding"><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Triage" onPress={() => { setTriageSiblings([]); setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                    <Button isIconOnly variant="ghost" size="sm" aria-label={`Triage ${actionSubject(f)}`} onPress={() => { setTriageSiblings([]); setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
                                       <Tag size={14} />
-                                    </Button></span></Tooltip.Trigger>
+                                    </Button>
                                     <Tooltip.Content>Triage</Tooltip.Content>
                                   </Tooltip>
                                 ) : (
-                                  <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Triage"><Tag size={14} /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Analyst+</Tooltip.Content>
-                                  </Tooltip>
+                                  unavailableAction({ label: "Triage", subject: actionSubject(f), reason: triageRefusal(actionSubject(f)), variant: "ghost", iconOnly: true, icon: <Tag size={14} /> })
                                 )}
-                                  {f?.evidenceJson?.os ? (
-                                    f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                                      canRemediate ? (
-                                        <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => { setKbPrompt(f); }}>
-                                          <Package size={14} />
-                                        </Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>Remediate KB…</Tooltip.Content>
-                                      </Tooltip>
-                                      ) : (
-                                        <Tooltip>
-                                          <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
-                                          <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                                        </Tooltip>
-                                      )
-                                    ) : (
-                                      <Tooltip>
-                                        <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade"><ArrowUpCircle size={14} /></Button></span></Tooltip.Trigger>
-                                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
-                                      </Tooltip>
-                                    )
-                                   ) : canRemediate ? (
-                                   <Tooltip>
-                                     <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => handleRemediate(f)} isPending={remBusyId === f.id} isDisabled={remBusyId !== null}>
-                                       <Wrench size={14} />
-                                     </Button></span></Tooltip.Trigger>
-                                     <Tooltip.Content>Remediate</Tooltip.Content>
-                                   </Tooltip>
-                                 ) : (
-                                   <Tooltip>
-                                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate"><Wrench size={14} /></Button></span></Tooltip.Trigger>
-                                    <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                                  </Tooltip>
-                                 )}
+                                  {remediationRowAction(f)}
                                  <Tooltip>
-                                   <Tooltip.Trigger><span className="inline-flex"><Button isIconOnly variant="ghost" size="sm" aria-label="Evidence" onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button></span></Tooltip.Trigger>
+                                   <Button isIconOnly variant="ghost" size="sm" aria-label={`Evidence for ${actionSubject(f)}`} onPress={() => openEvidence(f)} className="text-accent"><FileText size={14} /></Button>
                                    <Tooltip.Content>Evidence</Tooltip.Content>
                                  </Tooltip>
                               </div>
@@ -1633,38 +2069,9 @@ export default function FindingsPage() {
                 {canTriage ? (
                   <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : (
-                  <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="primary" size="sm" isDisabled><Tag size={14} className="shrink-0" />Triage</Button></span></Tooltip.Trigger>
-                    <Tooltip.Content>Requires Analyst+</Tooltip.Content>
-                  </Tooltip>
+                  unavailableAction({ label: "Triage", reason: triageRefusal(selected ? actionSubject(selected) : "the selected finding"), variant: "primary", icon: <Tag size={14} className="shrink-0" /> })
                 )}
-                  {selected?.evidenceJson?.os ? (
-                    selected?.evidenceJson?.os?.fixedBuild && selected?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                      canRemediate ? (
-                        <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex"><Button variant="secondary" size="sm" onPress={() => { if (selected) { setKbPrompt(selected); } }}><Package size={14} className="shrink-0" />Remediate KB…</Button></span></Tooltip.Trigger>
-                          <Tooltip.Content>{`Remediate this OS CVE via a Windows update (KB) — installed build ${selected?.evidenceJson?.os?.fullBuild || "?"}, fixed in ${selected?.evidenceJson?.os?.fixedBuild || "?"}`}</Tooltip.Content>
-                        </Tooltip>
-                      ) : (
-                        <Tooltip>
-                          <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS upgrade</Button></span></Tooltip.Trigger>
-                          <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                        </Tooltip>
-                      )
-                    ) : (
-                      <Tooltip>
-                        <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><ArrowUpCircle size={14} className="shrink-0" />OS Upgrade</Button></span></Tooltip.Trigger>
-                        <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
-                      </Tooltip>
-                    )
-                  ) : canRemediate ? (
-                    <Button variant="secondary" size="sm" onPress={() => selected && handleRemediate(selected)} isPending={!!selected && remBusyId === selected.id} isDisabled={remBusyId !== null}><Wrench size={14} className="shrink-0" />Remediate</Button>
-                 ) : (
-                   <Tooltip>
-                    <Tooltip.Trigger><span className="inline-flex" tabIndex={0}><Button variant="secondary" size="sm" isDisabled><Wrench size={14} className="shrink-0" />Remediate</Button></span></Tooltip.Trigger>
-                    <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                  </Tooltip>
-                 )}
+                                  {selectedDrawerRemediationAction()}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-xs text-accent hover:underline px-2 py-1.5">Open device</Link>}
                 {/* Detector findings track OS end of life, not a patchable CVE —
                     route the operator to the Lifecycle page for an exception. */}
@@ -1713,7 +2120,7 @@ export default function FindingsPage() {
                       placeholder={triageStatus === "dismissed" ? "false positive per vendor - required" : "compensating control / acceptance rationale - required"}
                       className="mono text-xs"
                     />
-                    <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/5 min</div>
+                    <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/{MIN_JUSTIFICATION_CHARS} min</div>
                   </TextField>
                 )}
                 {triageMsg && (
@@ -1740,7 +2147,7 @@ export default function FindingsPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" size="sm" onPress={() => { setTriageSiblings([]); setTriageTarget(null); }}>Cancel</Button>
-                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={["dismissed", "risk_accepted"].includes(triageStatus) && triageReason.trim().length < 5} onPress={triageSiblings.length > 0 ? applyTriageToSiblings : handleTriage}>
+                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={triageSubmitDisabled(triageStatus, triageReason)} onPress={triageSiblings.length > 0 ? applyTriageToSiblings : handleTriage}>
                   {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />{triageSiblings.length > 0 ? "Applying" : "Confirm"}</span> : <><Check size={14} className="shrink-0" />{triageSiblings.length > 0 ? "Apply to siblings" : "Confirm"}</>}
                 </Button>
               </Modal.Footer>
@@ -1782,99 +2189,18 @@ export default function FindingsPage() {
 
         {/* Footer */}
         <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal.toLocaleString()} findings (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}{truncated ? ` · showing first ${ACCUM_CAP.toLocaleString()} — refine filters to see the rest` : ""}</span>
+          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal === null ? "count unavailable — the last read did not report one" : `${serverTotal.toLocaleString()} findings`} (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}{truncated ? ` · showing first ${ACCUM_CAP.toLocaleString()} — refine filters to see the rest` : ""}</span>
         </div>
 
         {/* Evidence modal — per-finding before/after attestation payload */}
-        <Modal.Backdrop isOpen={!!evTarget} onOpenChange={(open) => { if (!open) setEvTarget(null); }}>
-          <Modal.Container>
-            <Modal.Dialog aria-label="Finding evidence" className="sm:max-w-2xl">
-              <Modal.CloseTrigger />
-              <Modal.Header>
-                <div>
-                  <div className="font-semibold">Evidence — {evTarget?.vulnerability?.cveId ?? ""}</div>
-                  <div className="text-xs text-text-muted">{deviceNameById[evTarget?.deviceId] || evTarget?.hostname || ""} · {humanStatus(evTarget?.status)}</div>
-                </div>
-              </Modal.Header>
-              <Modal.Body>
-                {evLoading && <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>}
-                {!evLoading && evMsg && <div className="mono text-xs text-text-muted">{evMsg}</div>}
-                {/* Detection evidence: WHY this finding exists (build vs fix,
-                    EOL, KEV due, aliases) — proves the finding is real even
-                    when no remediation attestation has been recorded yet. */}
-                {!evLoading && (() => {
-                  const v = evTarget?.vulnerability || {};
-                  const ev = (() => { try { return typeof evTarget?.evidenceJson === "string" ? JSON.parse(evTarget.evidenceJson) : (evTarget?.evidenceJson || {}); } catch { return {}; } })();
-                  const swName = ev?.software?.name || ev?.priorEvidence?.pkg || ev?.priorEvidence?.name || ev?.pkg || ev?.package || null;
-                  // Installed/fixed span the trivy shape ({pkg,installed,fixed}),
-                  // the alias-correlation shape ({software:{name,version,installed,
-                  // fixed},fixedVersion}) and the generic {version,fixedVersion} rows.
-                  const swInstalled = ev?.software?.installed || ev?.software?.version || ev?.installed || ev?.version || null;
-                  const swFixed = ev?.software?.fixed || ev?.software?.fixedVersion || ev?.fixed || ev?.fixedVersion || v?.fixedVersion || null;
-                  const osCpe = ev?.os?.cpe || null;
-                  const fullBuild = ev?.os?.fullBuild || null;
-                  const fixedBuild = ev?.os?.fixedBuild || null;
-                  // EOL lifecycle notes from the detector ({lifecycle:{state,
-                  // eolDate,daysSinceEol}} — lifecycle-sync.ts detectEol).
-                  // Parity with the drawer OS-evidence lifecycle row: device
-                  // relation first (lifecycleState/daysSinceEol ride the
-                  // findings payload), detector evidenceJson.lifecycle fallback.
-                  const lc = ev?.lifecycle && typeof ev.lifecycle === "object" ? ev.lifecycle : null;
-                  const lifecycleText = formatDeviceLifecycle({
-                    state: (evTarget as any)?.device?.lifecycleState ?? lc?.state,
-                    daysSinceEol: (evTarget as any)?.device?.daysSinceEol ?? lc?.daysSinceEol,
-                    eolDate: lc?.eolDate,
-                  });
-                  const kevDue = v?.kevDueDate || null;
-                  const matchedAlias = ev?.matchedAlias === true;
-                  const scannerSev = ev?.trivy?.severity || ev?.severity || null;
-                  // Scanner method: open trivy rows carry {scanner:'trivy',...};
-                  // scanner-resolved rows carry {method:'scanner-absent',
-                  // priorEvidence} (inventory routes scanner-absence resolver).
-                  const scanner = typeof ev?.scanner === "string" ? ev.scanner : null;
-                  const scanMethod = typeof ev?.method === "string" ? ev.method : null;
-                  const prior = ev?.priorEvidence && typeof ev.priorEvidence === "object" ? ev.priorEvidence : null;
-                  const priorPkg = prior ? (prior?.software?.name || prior?.pkg || prior?.package || null) : null;
-                  const priorVer = prior ? (prior?.software?.version || prior?.installed || prior?.version || null) : null;
-                  const rows: Array<[string, React.ReactNode]> = [];
-                  if (osCpe) rows.push(["OS", <span key="os" className="mono text-xs font-medium text-text-primary">{osCpe}</span>]);
-                  if (fullBuild) rows.push(["Installed build", <span key="fb" className="mono text-xs">{fullBuild}</span>]);
-                  if (fixedBuild) rows.push(["Fixed in", <span key="fx" className="mono text-xs">{fixedBuild && fixedBuild !== "*" ? fixedBuild : "no patch published (end of life)"}</span>]);
-                  if (swName) rows.push(["Package", <span key="pkg" className="mono text-xs">{swName}</span>]);
-                  if (swInstalled) rows.push(["Installed", <span key="ins" className="mono text-xs">{String(swInstalled)}</span>]);
-                  if (swFixed) rows.push(["Fixed", <span key="fix" className="mono text-xs">{String(swFixed)}</span>]);
-                  if (lifecycleText && lifecycleText !== "unknown") rows.push(["Lifecycle", <span key="eol" className="mono text-xs text-text-primary">{lifecycleText}</span>]);
-                  if (kevDue) rows.push(["KEV due", <span key="kev" className="mono text-xs text-danger">{new Date(kevDue).toLocaleDateString()}</span>]);
-                  if (scanner || scanMethod) rows.push(["Scanner", <span key="scan" className="mono text-xs">{[scanner, scanMethod].filter(Boolean).join(" · ")}{priorPkg ? ` (prior: ${priorPkg}${priorVer ? ` ${priorVer}` : ""})` : ""}</span>]);
-                  if (scannerSev) rows.push(["Scanner severity", <span key="ssev" className="mono text-xs">{String(scannerSev)} (scanner scale — platform risk above may differ)</span>]);
-                  if (matchedAlias) rows.push(["Match", <span key="wm" className="mono text-xs text-warning">weak match — confirm before remediating</span>]);
-                  if (!rows.length) return null;
-                  return (
-                    <div className="mb-3 border border-border-default rounded p-2.5 space-y-1">
-                      <div className="text-2xs font-mono uppercase tracking-wide text-text-muted">Detection evidence</div>
-                      {rows.map(([k, val]) => (
-                        <div key={k} className="flex items-center justify-between gap-3 text-xs">
-                          <span className="text-text-muted">{k}</span>
-                          {val}
-                        </div>
-                      ))}
-                    </div>
-                  );
-                })()}
-                {!evLoading && evData && (
-                  <EvidenceDiff
-                    preJson={evData?.preJson || evData?.pre}
-                    postJson={evData?.postJson || evData?.post}
-                    attestationSig={evData?.attestationSig || evData?.attestation}
-                  />
-                )}
-              </Modal.Body>
-              <Modal.Footer>
-                <Button variant="secondary" size="sm" onPress={() => setEvTarget(null)}>Close</Button>
-              </Modal.Footer>
-            </Modal.Dialog>
-          </Modal.Container>
-        </Modal.Backdrop>
+        <FindingEvidenceModal
+          target={evTarget}
+          data={evData}
+          loading={evLoading}
+          message={evMsg}
+          deviceLabel={evTarget ? deviceNameById[evTarget.deviceId] || "" : ""}
+          onClose={() => setEvTarget(null)}
+        />
 
         {/* Row-action toast (drawer has its own inline message) */}
         <PopupToast message={remMsg} onClose={() => setRemMsg("")} />

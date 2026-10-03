@@ -3,6 +3,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 // Virtual "in progress" filter: ?status=in_progress matches dispatched AND
 // executing (the queue UI merged the two tabs — identical treatment
@@ -11,12 +12,12 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
 function bearer() {
-  return `Bearer ${jwt.sign({ sub: 'test-inprog-' + uid(), email: `inprog-${uid()}@test.local`, role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+  return `Bearer ${jwt.sign({ sub: 'test-inprog-op', email: `inprog-${uid()}@test.local`, role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
 
 describe('remediation in_progress virtual status', () => {
   it('matches dispatched+executing, excludes scheduled; legacy values still exact', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('status-filter');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const tid = tenant!.id;
     const tag = uid();

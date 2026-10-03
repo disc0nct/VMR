@@ -4,13 +4,17 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isAllowedMsuUrl, isDirectMsuFileUrl, buildDispatcher, scrapeCatalogCdnUrl } from './msu-egress.js';
+import { msuDir as storeMsuDir } from './msu-store.js';
 import { loadMsuCatalog, saveMsuCatalogAtomic } from '../modules/agent/routes.js';
 import { loadMsuUrlMap, recordMsuUrl, forgetMsuUrl, MsuUrlSource } from './msu-urls.js';
+import { warn } from './errors.js';
 
-// backend/src/lib/msu-fetch.ts -> ../../../agent/dist == <repo>/agent/dist
-// (dev: backend/src/lib -> backend root is ../..; repo root is one more up).
-const DIST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../agent/dist');
-const MSU_DIR = path.join(DIST_DIR, 'msu');
+// The .msu store root is resolved per call (lib/msu-store.ts) so the
+// VMR_TEST_MSU_ROOT test seam can point a suite at its own mirror without any
+// module-level caching of the production agent/dist path.
+function msuDir(): string {
+  return storeMsuDir();
+}
 
 export const MAX_CONCURRENT_FETCHES = 2;
 export const FETCH_TIMEOUT_MS = 30 * 60_000;
@@ -44,10 +48,10 @@ export function getFetchStatus(kb: string): FetchJobSnapshot {
 
 function diskFreeBytes(): number {
   try {
-    fs.mkdirSync(MSU_DIR, { recursive: true });
+    fs.mkdirSync(msuDir(), { recursive: true });
     // Real free-space via statfs (Node 19+). Falls back to reservation ledger only.
     try {
-      const st: any = (fs as any).statfsSync ? (fs as any).statfsSync(MSU_DIR) : null;
+      const st: any = (fs as any).statfsSync ? (fs as any).statfsSync(msuDir()) : null;
       if (st && typeof st.bavail === 'number' && typeof st.bsize === 'number') {
         const free = Number(st.bavail) * Number(st.bsize);
         if (Number.isFinite(free) && free > 0) return free;
@@ -66,7 +70,7 @@ function diskFreeBytes(): number {
 }
 
 export function getDiskStats(): { free: number; reserved: number; msuDir: string } {
-  return { free: diskFreeBytes(), reserved: reservedBytes, msuDir: MSU_DIR };
+  return { free: diskFreeBytes(), reserved: reservedBytes, msuDir: msuDir() };
 }
 
 export function sanitizeMsuFilename(kb: string, hint?: string): string {
@@ -89,6 +93,30 @@ export function sanitizeMsuFilename(kb: string, hint?: string): string {
 //   Revocation is therefore explicitly NOT checked — documented tradeoff for
 //   deterministic air-gap-safe verification. Digest + pinned-chain +
 //   timestamp anchoring is what carries the trust.
+/**
+ * BE-025: the ONE typed way to say "these uploaded bytes are not acceptable".
+ *
+ * The `/msu-upload` route used to classify its catch with
+ * `if (/verif/i.test(String(e.message)))` — a SUBSTRING MATCH against the text
+ * of an unknown exception. That is a verdict derived from a string rather than
+ * from a type, and it is wrong in both directions: an `fs.renameSync` failure
+ * whose path happens to contain "verif" (a mirror directory literally named
+ * `verification-kb`) was answered 422 "signature check failed", and a genuine
+ * verification failure whose wording ever changed fell through to 400 with 500
+ * characters of `execFile` stderr. The class carries the distinction instead,
+ * so the route maps a TYPE to a status and never reads the message to decide.
+ *
+ * The message is deliberately free of absolute paths: it names the BASENAME,
+ * which the operator supplied.
+ */
+export class MsuUploadRejected extends Error {
+  readonly rejected = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'MsuUploadRejected';
+  }
+}
+
 export function verifyMsuSignature(
   file: string,
   opts: { verifier?: string; caFile?: string; timeoutMs?: number } = {}
@@ -100,9 +128,14 @@ export function verifyMsuSignature(
       (err, _stdout, stderr) => {
         if (err) {
           const missing = (err as any)?.code === 'ENOENT';
-          reject(new Error(missing
+          // Bounded, and the verifier's own stderr is NOT forwarded: it echoes
+          // the file it was handed and the CA path, and it is already on the
+          // server's own stderr. The basename is enough for the operator to
+          // know which upload was refused; the full text is logged, not returned.
+          warn('msu/verify', err, 400);
+          reject(new MsuUploadRejected(missing
             ? `MSU verifier unavailable (${verifier} not installed) — refusing to index ${path.basename(file)}`
-            : `Authenticode verification FAILED for ${path.basename(file)}: ${String(stderr || err.message).slice(0, 500)}`));
+            : `Authenticode verification FAILED for ${path.basename(file)}`));
           return;
         }
         resolve();
@@ -111,6 +144,28 @@ export function verifyMsuSignature(
 }
 
 export interface IngestEvents { onDone?: (snap: FetchJobSnapshot) => void; }
+
+/**
+ * Progress/state channel for a job owner that outlives the HTTP request
+ * (P2 Task 4 / BE-034). `startFetchJob` used to expose its state only through
+ * the module-local `jobs` Map, so a durable owner had nothing to persist and a
+ * second process could not see the transfer at all.
+ */
+export interface FetchStatePatch {
+  status?: FetchStatus;
+  bytes?: number;
+  totalBytes?: number | null;
+  percent?: number | null;
+  /** Absolute path of the in-flight `.part` file, so the owner can clean it. */
+  partFile?: string | null;
+}
+
+// Progress is THROTTLED, not emitted per chunk: a 1.5 GB MSU arrives as tens of
+// thousands of chunks, and a durable owner persists on every patch, so an
+// unthrottled callback turns "bytes arrived" into "one file write per chunk".
+// The write count is bounded by bytes/1MiB and by percent changes, not by the
+// chunk count the network happens to pick.
+const PROGRESS_EMIT_BYTES = 1_048_576;
 
 async function streamToFileWithHash(url: string, destPart: string, signal: AbortSignal, onBytes: (n: number, total: number | null) => void): Promise<string> {
   // Redirects re-validated hop-by-hop (R2): redirect:'manual' EVERYWHERE —
@@ -182,7 +237,7 @@ export async function ingestMsu(opts: {
   kb: string; tmpFile: string; sha256: string; cleanupTmp?: boolean; filename?: string;
 }): Promise<{ file: string; sha256: string }> {
   const digits = String(opts.kb).replace(/^kb/i, '').replace(/\D/g, '');
-  if (!digits) throw new Error('KB number required');
+  if (!digits) throw new MsuUploadRejected('KB number required');
   try {
     await verifyMsuSignature(opts.tmpFile);
   } catch (e) {
@@ -197,8 +252,8 @@ export async function ingestMsu(opts: {
   const stem = opts.filename
     ?? path.basename(opts.tmpFile).replace(/\.\d+\.part$/, '').replace(/\.part$/, '');
   const finalName = sanitizeMsuFilename(digits, stem);
-  fs.mkdirSync(MSU_DIR, { recursive: true });
-  fs.renameSync(opts.tmpFile, path.join(MSU_DIR, finalName));
+  fs.mkdirSync(msuDir(), { recursive: true });
+  fs.renameSync(opts.tmpFile, path.join(msuDir(), finalName));
   const catalog = loadMsuCatalog();
   catalog[digits] = { file: finalName, sha256: opts.sha256 };
   saveMsuCatalogAtomic(catalog);
@@ -210,7 +265,23 @@ export async function ingestMsu(opts: {
 // NOTE: lifecycle completion hooks ride in `events` (not spread flat) —
 // this matches the Task-5 route call `startFetchJob(kb, { cveId,
 // downloadUrl, events: { onDone } })`.
-export interface StartFetchOpts { cveId?: string; downloadUrl?: string; events?: IngestEvents; }
+export interface StartFetchOpts {
+  cveId?: string;
+  downloadUrl?: string;
+  events?: IngestEvents;
+  /** P2 Task 4: durable owner's progress/state channel. Never awaited. */
+  onState?: (patch: FetchStatePatch) => void;
+}
+
+/**
+ * Downloads running in this process. The ONE authority for the two-fetch
+ * concurrency limit: a durable queue reads it to decide admission instead of
+ * keeping a second counter, so a job queue and a direct `startFetchJob` caller
+ * can never together exceed `MAX_CONCURRENT_FETCHES`.
+ */
+export function activeFetchCount(): number {
+  return running;
+}
 
 export function startFetchJob(kb: string, opts: StartFetchOpts = {}): Promise<FetchJobSnapshot> {
   const digits = String(kb).replace(/^kb/i, '').replace(/\D/g, '');
@@ -268,13 +339,24 @@ async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapsho
     const attempt = async (u: string, s: MsuUrlSource): Promise<FetchJobSnapshot> => {
       job.status = 'downloading';
       const finalName = sanitizeMsuFilename(job.kb);
-      const destPart = path.join(MSU_DIR, `${finalName}.${Date.now()}.part`);
-      fs.mkdirSync(MSU_DIR, { recursive: true });
+      const destPart = path.join(msuDir(), `${finalName}.${Date.now()}.part`);
+      fs.mkdirSync(msuDir(), { recursive: true });
+      // The owner needs the .part path BEFORE the first byte lands, or a
+      // transfer that dies mid-body leaves an orphan nothing knows about.
+      opts.onState?.({ status: 'downloading', bytes: 0, totalBytes: null, percent: null, partFile: destPart });
+      let lastEmitBytes = 0;
+      let lastEmitPercent = -1;
       const sha256 = await streamToFileWithHash(u, destPart, job.controller.signal, (bytes, total) => {
         job.bytes = bytes; job.totalBytes = total;
         job.percent = total ? Math.floor((bytes / total) * 100) : null;
+        const pct = job.percent ?? -1;
+        if (bytes - lastEmitBytes >= PROGRESS_EMIT_BYTES || pct !== lastEmitPercent) {
+          lastEmitBytes = bytes; lastEmitPercent = pct;
+          opts.onState?.({ bytes, totalBytes: total, percent: job.percent, partFile: destPart });
+        }
       });
       job.status = 'verifying'; job.percent = null;
+      opts.onState?.({ status: 'verifying', percent: null, partFile: destPart });
       const { file } = await ingestMsu({ kb: job.kb, tmpFile: destPart, sha256, filename: finalName });
       recordMsuUrl(job.kb, u, s); // teach: every verified ingest improves the next Fetch
       return { kb: job.kb, status: 'ready', percent: 100, bytes: job.bytes, totalBytes: job.totalBytes, error: null, file, sha256 };
@@ -301,9 +383,9 @@ async function runFetch(job: Job, opts: StartFetchOpts): Promise<FetchJobSnapsho
 export function sweepMsuTempFiles(): string[] {
   const removed: string[] = [];
   try {
-    fs.mkdirSync(MSU_DIR, { recursive: true });
-    for (const f of fs.readdirSync(MSU_DIR)) {
-      if (f.endsWith('.part')) { try { fs.unlinkSync(path.join(MSU_DIR, f)); removed.push(f); } catch { /* keep going */ } }
+    fs.mkdirSync(msuDir(), { recursive: true });
+    for (const f of fs.readdirSync(msuDir())) {
+      if (f.endsWith('.part')) { try { fs.unlinkSync(path.join(msuDir(), f)); removed.push(f); } catch { /* keep going */ } }
     }
   } catch { /* MSU dir unreadable — GET /msu/:kb already degrades; don't crash boot */ }
   return removed;

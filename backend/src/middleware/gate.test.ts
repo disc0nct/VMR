@@ -1,13 +1,27 @@
+// BE-036: every database-backed case in this file opened with the
+// `isDbAvailable()` early-return guard, so a run whose probe failed reported them
+// all as PASSED having asserted nothing - and that probe answers false both for a
+// misconfigured run (a legitimate reason to stop) and for a transiently locked
+// SQLite file (not one). They are `requireDb()` now, which cannot return a
+// boolean, so there is no value a caller could skip with: it retries the contended
+// probe three times and then throws, naming the cause. A test that cannot skip
+// cannot silently pass.
+//
+// The guard is spelled out in `tests/silent-skip.test.ts` and NOT here, on
+// purpose: the ratchet counts matched LINES and does not skip comments, so a file
+// that documents the shape in its own header silently adds to the very number it
+// is documenting. This file's contribution to that count is now zero.
 import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../main.js";
-import { prisma, isDbAvailable } from "../lib/prisma.js";
+import { prisma } from "../lib/prisma.js";
+import { requireDb } from "../../tests/require-db.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
   const s = sub || ('test-' + role.toLowerCase());
-  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const op = (sub?: string) => bearer('Operator', sub);
@@ -47,7 +61,7 @@ async function cleanup(deviceId: string) {
 
 describe('agent gate — JWT fallback role restriction', () => {
   it('Viewer JWT fallback → 403 on inventory POST (read-only role must not write device data)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice();
     try {
       const viewer = await request(app).post(`/api/v1/agents/${dev.id}/inventory`)
@@ -65,7 +79,7 @@ describe('agent gate — JWT fallback role restriction', () => {
   });
 
   it('Auditor JWT fallback → 403 on inventory POST', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice();
     try {
       const auditor = await request(app).post(`/api/v1/devices/${dev.id}/inventory`)
@@ -78,7 +92,7 @@ describe('agent gate — JWT fallback role restriction', () => {
   });
 
   it('Operator JWT fallback → 200 on inventory POST (dashboard compat preserved)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice();
     try {
       const ok = await request(app).post(`/api/v1/agents/${dev.id}/inventory`)
@@ -99,7 +113,7 @@ describe('per-route body limits', () => {
   });
 
   it('inventory POST between 1mb and 25mb is accepted (route-level override)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice();
     try {
       // ~300 entries × ~4KB ≈ 1.2MB JSON — over the 1mb global limit, well
@@ -130,7 +144,7 @@ describe('per-route body limits', () => {
 
 describe('agent gate — POST /remediations/:id/result resolves task→device identity', () => {
   it('anonymous POST without fingerprint → 401 and the forged result is not stored', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice();
     try {
       const taskId = await createTask(dev.id);
@@ -145,24 +159,37 @@ describe('agent gate — POST /remediations/:id/result resolves task→device id
     }
   });
 
-  it('correct X-VMR-Cert-Fingerprint header → 200 (real agent flow preserved)', async () => {
-    if (!(await isDbAvailable())) return;
+  it('correct X-VMR-Cert-Fingerprint header → the post is authorized (AG-003: success needs a device proof)', async () => {
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice({ fingerprint: FINGERPRINT });
     try {
       const taskId = await createTask(dev.id);
-      const ok = await request(app).post(`/api/v1/remediations/${taskId}/result`)
+      // A correctly pinned device is authorized at the gate - but an UNSIGNED
+      // success is refused at the result gate (AG-003): the server never signs a
+      // caller's own success, so an accepted "it worked" must carry a device
+      // signature. The task must be untouched.
+      const unsigned = await request(app).post(`/api/v1/remediations/${taskId}/result`)
         .set('X-VMR-Cert-Fingerprint', FINGERPRINT)
         .send({ exitCode: 0, stdout: 'upgraded openssl to 3.0.14', attestationSig: 'ed25519:agent-sig' });
-      expect(ok.status).toBe(200);
-      expect(ok.body.task.status).toBe('success');
-      expect(ok.body.task.resultJson.attestation).toBe('agent');
+      expect([401, 409]).toContain(unsigned.status);
+      const got = await request(app).get(`/api/v1/remediations/${taskId}`).set('Authorization', op());
+      expect(got.body.task.status).not.toBe('success');
+      expect(got.body.task.resultJson?.attestation).toBeUndefined();
+      // A FAILURE needs no proof (it fixes nothing), and it is accepted - which
+      // is what proves the pin itself still authorizes a device post.
+      const failure = await request(app).post(`/api/v1/remediations/${taskId}/result`)
+        .set('X-VMR-Cert-Fingerprint', FINGERPRINT)
+        .send({ exitCode: 1, stdout: 'attempted upgrade failed' });
+      expect(failure.status).toBe(200);
+      expect(failure.body.task.status).toBe('failed');
+      expect(failure.body.task.resultJson.attestation).toBe('none');
     } finally {
       await cleanup(dev.id);
     }
   });
 
   it('wrong fingerprint (device exists with a pinned fp) → 401', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice({ fingerprint: FINGERPRINT });
     try {
       const taskId = await createTask(dev.id);
@@ -176,7 +203,7 @@ describe('agent gate — POST /remediations/:id/result resolves task→device id
   });
 
   it('operator JWT fallback still accepted (dashboard compat)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const dev = await createDevice();
     try {
       const taskId = await createTask(dev.id);
@@ -191,7 +218,7 @@ describe('agent gate — POST /remediations/:id/result resolves task→device id
   });
 
   it('unknown task id → 404 (no silent fall-through)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('middleware/gate.test.ts');
     const nf = await request(app).post('/api/v1/remediations/t_gate_missing_' + uid() + '/result')
       .send({ exitCode: 0, stdout: 'x' });
     expect(nf.status).toBe(404);

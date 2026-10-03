@@ -1,0 +1,110 @@
+# P1 Task 33 — the deployment contract gate.
+#
+# Separate workflow (not a step in ci.yml) so the deployment contract can be
+# re-run and gated on its own without touching the shared pipeline. It runs the
+# executable gates:
+#
+#   node --test scripts/production-deployment-contract.test.mjs
+#     — compose interpolation, the on-prem installer executed for real in a
+#       sandbox, the shipped env examples and the runbooks, all checked against
+#       the real backend preflight in a child process.
+#   node --test scripts/documentation-contract.test.mjs
+#     — P2 Task 31: the documented claims. Runs its platform-independent half
+#       here (git's own ignore resolver, the documented repository paths, the
+#       documented CLI commands, this repository's CI workflows, the decision
+#       records' executable pins); the Windows-only half (the real launcher
+#       refusing a production boot, the PowerShell parameter blocks) runs in the
+#       windows e2e-contract job, which fails on a skip.
+#   pwsh scripts/tls-deployment-smoke.ps1
+#     — disposable TLS: a minted certificate, a certificate-validating HTTPS
+#       handshake, and a real production `src/main.ts` boot that must exit
+#       non-zero BEFORE it listens.
+#
+# Docker is not required by either gate; the container half is proven by
+# resolving docker-compose.yml with Compose's own interpolation rules.
+name: deployment-contract
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      # The preflight is TypeScript, so the Prisma client must exist for the
+      # module graph (tsc/tsx) to resolve.
+      - working-directory: backend
+        run: npm run prisma:generate:sqlite
+      - name: deployment contract (compose + installer + examples + docs)
+        run: node --test scripts/production-deployment-contract.test.mjs
+      # Three gates that existed and were executed by NOTHING. All three are
+      # deployment-shaped, which is why this workflow is their natural home, and
+      # all three are cheap: no Docker, no port, no database.
+      #
+      # `compose-exposure` is the security-relevant one and was the worst: 13
+      # behavioural assertions that no infrastructure port is reachable from
+      # off-host in ANY profile, that no data service ships a default credential,
+      # and that an installed production stack authenticates with a generated
+      # secret. It is a node:test file, so the root vitest config excludes it by
+      # NAME (scripts/!(*.contract).test.mjs) - and it was not named in any
+      # workflow either, so it ran nowhere at all. A test file is not coverage.
+      - name: compose exposure (no off-host ports, no default credentials)
+        run: |
+          out=$(node --test scripts/compose-exposure.test.mjs 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          tests=$(echo "$out" | sed -n 's/^. pass \([0-9][0-9]*\).*/\1/p' | tail -1)
+          skipped=$(echo "$out" | sed -n 's/^. skipped \([0-9][0-9]*\).*/\1/p' | tail -1)
+          echo "compose-exposure: pass=$tests skipped=$skipped"
+          # Same rule as the steps below it: a suite that discovered no tests, or
+          # that skipped itself, would otherwise report success and prove nothing.
+          if [ "${tests:-0}" -lt 13 ]; then echo "COMPOSE EXPOSURE DISCOVERED NO/TOO FEW TESTS: ${tests:-0}"; exit 1; fi
+          if [ "${skipped:-0}" -ne 0 ]; then echo "COMPOSE EXPOSURE INCONCLUSIVE: ${skipped} skipped"; exit 1; fi
+      # `compose-bootstrap` is a VITEST suite (18 tests) that parses
+      # docker-compose.yml with js-yaml and then EXECUTES each declared
+      # healthcheck against real listeners. It is collected by the ROOT vitest
+      # config and by no CI job, because no CI job runs a root vitest - which
+      # until WK-033 was not an oversight but a necessity: a root collection
+      # gathered 2184 files out of nested git worktrees and could die with ENOENT
+      # on a half-removed one. That is fixed; the job is added here.
+      #
+      # Only THIS file is named. A bare `npx vitest run` at the root would
+      # collect the whole monorepo (backend, frontend, agent) on top of these,
+      # which is what the per-workspace jobs are for.
+      - name: compose bootstrap contract (healthchecks executed against real listeners)
+        run: npx vitest run scripts/compose-bootstrap.contract.test.mjs --fileParallelism false
+      # `setup-onprem-idempotency` is a bash suite that EXECUTES setup-onprem.sh
+      # for real in throwaway sandboxes with every privileged command stubbed and
+      # every stubbed invocation logged, then asserts on what the installer DID.
+      # It matches no vitest include pattern and no node --test pattern: a .sh
+      # file is not a test a JS runner collects. This step is the only thing that
+      # executes it, and the exit status is the whole contract - the script exits
+      # non-zero on a failed assertion.
+      - name: on-prem installer rerun safety (bash, executes the installer)
+        run: bash scripts/setup-onprem-idempotency.test.sh
+      # P2 Task 31. Five of this file's tests are DECLARED Windows-only skips on
+      # this runner (they execute run-windows.ps1 and parse PowerShell parameter
+      # blocks); the windows e2e-contract job runs them and FAILS on any skip, so
+      # they are not unaccounted for. What is asserted here is that the
+      # platform-independent half really ran instead of being skipped wholesale.
+      - name: documentation contract (documented claims are true)
+        run: |
+          out=$(node --test scripts/documentation-contract.test.mjs 2>&1) || { echo "$out"; exit 1; }
+          echo "$out"
+          tests=$(echo "$out" | sed -n 's/.*tests \([0-9][0-9]*\).*/\1/p' | tail -1)
+          skipped=$(echo "$out" | sed -n 's/.*skipped \([0-9][0-9]*\).*/\1/p' | tail -1)
+          echo "documentation-contract: tests=$tests skipped=$skipped ran=$((tests-skipped))"
+          if [ "$tests" -lt 13 ]; then echo "DOCUMENTATION CONTRACT DISCOVERED NO/TOO FEW TESTS: $tests"; exit 1; fi
+          if [ $((tests-skipped)) -lt 8 ]; then echo "DOCUMENTATION CONTRACT INCONCLUSIVE: only $((tests-skipped)) of $tests tests ran"; exit 1; fi
+      - name: disposable TLS smoke (certificate coverage, handshake, boot refusal)
+        shell: pwsh
+        run: ./scripts/tls-deployment-smoke.ps1

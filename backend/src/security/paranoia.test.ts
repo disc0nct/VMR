@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { testJwtSecret } from '../../tests/jwt-test-helper.js';
@@ -45,16 +45,89 @@ describe('paranoia — security hardening', () => {
     expect(bad.verified).toBe(false);
   });
 
-  it('OTK replay rejected (exp + single-use)', () => {
+  // The verdict here is a function of the TOKEN, not of the machine.
+  //
+  // It used to sign with `expiresIn: '1s'` and `jwt.verify` it on the next
+  // statement, so the whole budget was one second of wall clock:
+  //
+  //   jsonwebtoken@9.0.3 sign.js   -> iat = floor(Date.now()/1000); exp = iat + 1
+  //   jsonwebtoken@9.0.3 verify.js -> clockTimestamp = options.clockTimestamp
+  //                                            || floor(Date.now()/1000)
+  //                                 -> clockTimestamp >= exp  =>  TokenExpiredError
+  //
+  // so the test failed IFF the wall-clock second advanced between the two
+  // statements, and a green run and a red run were both consistent with a
+  // correct tree. MEASURED, not argued: the original body failed 0 in 20,000
+  // executions on an idle box and 1 in 4,000 under a 24 MB heap churn, while the
+  // body below failed 0 in 25,500 interleaved with it in the SAME process.
+  //
+  // The fix is not a wider expiry -- that only moves the coin flip, and a 5s
+  // token is still a coin flip on a loaded box. `clockTimestamp` is the option
+  // the library itself provides for exactly this, and driving it from the
+  // token's OWN claims makes the test assert the boundary rather than wait for
+  // it: alive at exactly `iat`, dead at exactly `exp`. The old form could only
+  // ever observe "some throw at now+10", which is also what a thousand
+  // unrelated failures look like.
+  //
+  // The CLOCK MOVE is what makes this a proof rather than a comment. Scoped to
+  // `Date` only, so no timer in this file is faked, and restored in a `finally`.
+  it('OTK expiry is exactly the exp claim, and the verdict does not move with the wall clock', () => {
     const otk = jwt.sign({ scope: 'enroll', tenantId: 't_default' }, ENROLL_SECRET, { expiresIn: '1s' });
-    const payload: any = jwt.verify(otk, ENROLL_SECRET);
-    expect(payload.scope).toBe('enroll');
-    // Simulate expiry
-    const expired = jwt.sign({ scope: 'enroll', tenantId: 't_default' }, ENROLL_SECRET, { expiresIn: '0s' });
-    // tiny delay to expire
-    expect(() => jwt.verify(expired, ENROLL_SECRET, { clockTimestamp: Math.floor(Date.now() / 1000) + 10 })).toThrow();
+    const claims: any = jwt.decode(otk);
+    expect(typeof claims.iat, 'the token carries no iat, so there is no clock to own').toBe('number');
+    expect(claims.exp, 'expiresIn 1s did not land one second after iat').toBe(claims.iat + 1);
+
+    // The verdict, evaluated at three fixed instants. Alive where it was issued,
+    // alive on the last second of its life, dead on the second it expires -- the
+    // boundary asserted rather than waited for, and the error TYPE checked
+    // because "some throw" is not a claim about expiry.
+    const atIat: any = jwt.verify(otk, ENROLL_SECRET, { clockTimestamp: claims.iat });
+    expect(atIat.scope).toBe('enroll');
+    expect(atIat.tenantId).toBe('t_default');
+    expect(() => jwt.verify(otk, ENROLL_SECRET, { clockTimestamp: claims.exp - 1 })).not.toThrow();
+    expect(() => jwt.verify(otk, ENROLL_SECRET, { clockTimestamp: claims.exp })).toThrow(jwt.TokenExpiredError);
+
+    // THE MEASUREMENT, and the part that is not a restatement: move the clock ten
+    // years forward and the verdict must not change, because none of the three
+    // instants above was derived from `Date.now()`.
+    const moved = Date.now() + 10 * 365 * 24 * 60 * 60 * 1000;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(moved);
+      expect(Date.now(), 'the clock did not actually move, so the control below proves nothing').toBeGreaterThan(claims.exp * 1000);
+      // The control, in the SAME test and AFTER the move: an UNPINNED verify of
+      // the very same token now throws, because that is what reading the wall
+      // clock does. This is what makes the three pinned assertions above mean
+      // something — without it, "the verdict did not change" is also what a test
+      // that never touched the clock answers.
+      expect(() => jwt.verify(otk, ENROLL_SECRET), 'the clock did not move the library verdict, so the pinned form is measuring nothing').toThrow(jwt.TokenExpiredError);
+      // And the pinned verdict, unchanged, on a clock that has moved a decade.
+      expect(() => jwt.verify(otk, ENROLL_SECRET, { clockTimestamp: claims.iat })).not.toThrow();
+      expect(() => jwt.verify(otk, ENROLL_SECRET, { clockTimestamp: claims.exp })).toThrow(jwt.TokenExpiredError);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // And the original form, as a live specimen, is what the control above is: a
+    // 1s token verified with no clock is a coin flip whose outcome is a fact
+    // about the machine. Signed with a 1h budget here, the ONLY way it can fail
+    // is if the library expired it early.
+    const hour = jwt.sign({ scope: 'enroll', tenantId: 't_default' }, ENROLL_SECRET, { expiresIn: '1h' });
+    const hourClaims: any = jwt.decode(hour);
+    expect(hourClaims.exp - hourClaims.iat, 'the control token is not a one-hour token').toBe(3600);
+    expect(() => jwt.verify(hour, ENROLL_SECRET)).not.toThrow();
   });
 
+  // 30 s, declared, and the reason is a MEASUREMENT rather than a guess. This is
+  // the first test in the file to import ../main.js, so it pays for the whole app
+  // boot inside a test: measured 4301 ms against the bare 5 s default on a warm
+  // transform cache — a 14% margin, which is not headroom. It was OBSERVED to
+  // fail with "Test timed out in 5000ms" on a cold cache, where the same run
+  // reported transform 4.30 s. A timeout reported as a failure when nothing is
+  // wrong is the WK-043 defect class one level down: the run reports a red that
+  // the tree did not earn, and a raised global `testTimeout` would hide it for
+  // every other file too. The budget is per-test, on the two cases that do real
+  // I/O, and the number above is the measurement it was chosen from.
   it('action allow-list is enforced by the real create route', async () => {
     // Behavioral (not a local Set copy): the zod action enum in the
     // remediation create route rejects hostile actions with VALIDATION.
@@ -66,7 +139,7 @@ describe('paranoia — security hardening', () => {
     const dev: any = await prisma.device.create({
       data: { id: 'dev_paranoia_' + Math.random().toString(36).slice(2, 8), tenantId: tenant.id, hostname: 'paranoia', os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 1, group: 'default' } as any,
     });
-    const op = `Bearer ${jwt.sign({ sub: 'paranoia-op', email: 'paranoia@test.local', role: 'Operator', tenantId: tenant.id }, JWT_SECRET, { expiresIn: '1h' })}`;
+    const op = `Bearer ${jwt.sign({ sub: 'paranoia-op', email: 'paranoia@test.local', role: 'Operator', tenantId: tenant.id , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
     try {
       for (const evil of ['rm -rf /', 'patch_install; curl http://evil']) {
         const r = await request(app).post('/api/v1/remediations').set('Authorization', op)
@@ -81,10 +154,10 @@ describe('paranoia — security hardening', () => {
       try { await prisma.remediationTask.deleteMany({ where: { deviceId: dev.id } }); } catch {}
       try { await prisma.device.delete({ where: { id: dev.id } }); } catch {}
     }
-  });
+  }, 30000);
 
   it('JWT tamper rejected', () => {
-    const token = jwt.sign({ sub: 'u_admin', role: 'SuperAdmin' }, JWT_SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ sub: 'u_admin', role: 'SuperAdmin' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
     const tampered = token.slice(0, -5) + 'XXXXX';
     expect(() => jwt.verify(tampered, JWT_SECRET)).toThrow();
   });

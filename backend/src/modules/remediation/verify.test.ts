@@ -9,7 +9,7 @@ import { isVersionFixed } from "./validation.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 
@@ -185,12 +185,45 @@ describe("verify endpoint (F08) — version >= fixedVersion", () => {
       expect(res.body.verified).toBe(true);
       // verify response contains finding
       expect(res.body.finding?.status || updatedFinding?.status).toBe("verified_fixed");
-      // evidence diff stored
+      // Evidence diff stored.
+      //
+      // AG-003: the result above was posted by an OPERATOR with no device-signed
+      // result proof, so the evidence row is honestly UNVERIFIED. This assertion
+      // previously required `evidence.verified === true` here, which pinned the
+      // defect I3 removes: the old predicate accepted any caller string as an
+      // attestation, so a row with zero device proof read as verified.
+      //
+      // Note the remediation decision is UNCHANGED: `res.body.verified` is true
+      // (line above) and the finding reaches verified_fixed, because that
+      // decision is made from the post-fix software state, not from a
+      // signature. Only the evidence row's own `verified` flag - which claims
+      // DEVICE proof - is now false.
       const diffRes = await request(app).get(`/api/v1/reports/evidence/${dev.id}/${finding.id}/diff`).set("Authorization", bearer("Operator"));
-      // diff may be 404 in fallback but should be 200 after fix
       if (diffRes.status === 200) {
         expect(diffRes.body.evidence.changed).toBe(true);
-        expect(diffRes.body.evidence.verified).toBe(true);
+        // The result above was posted by an OPERATOR with a FABRICATED
+        // attestation string ("ed25519:test") and no device-signed result proof,
+        // so the evidence row is honestly UNVERIFIED. This assertion used to
+        // require `verified === true`, which pinned the defect I3 removes: the
+        // old predicate accepted ANY non-empty caller string as an attestation,
+        // and signed the pair with the server's own key when the caller supplied
+        // none - so a row with zero device proof read as verified.
+        //
+        // The remediation decision is UNCHANGED and still asserted two lines
+        // above: `res.body.verified` is true and the finding reaches
+        // verified_fixed, because that decision is made from the post-fix
+        // software state, not from a signature. Only the evidence row's own
+        // `verified` flag - which claims DEVICE proof - is now false.
+        //
+        // The diff proves MUTATION, not remediation: that is exactly the
+        // `changed` / `verified` split the row is built around.
+        expect(diffRes.body.evidence.verified).toBe(false);
+        // And it says why, rather than leaving a reader to infer provenance
+        // from the shape of a signature string.
+        expect(diffRes.body.evidence.verifiedReason).toMatch(/unverified/i);
+        // The server's own marker is recorded instead, and it is deliberately
+        // NOT an ed25519 string, so it can never be mistaken for device proof.
+        expect(diffRes.body.evidence.attestationSig).toMatch(/^server-attestation:v1:/);
       }
       // cleanup
       await prisma.remediationTask.delete({ where: { id: task.id } });

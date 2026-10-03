@@ -5,11 +5,12 @@ import { app } from '../main.js';
 import { prisma, isDbAvailable } from './prisma.js';
 import { applyEolUplift, eolSlaCap, computeRiskScore } from './risk.js';
 import { refreshDeviceLifecycle } from './lifecycle-sync.js';
+import { requireDb } from '../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 
@@ -27,8 +28,17 @@ function parseEv(v: any): any {
 }
 
 async function sweep() {
-  const dbOk = await isDbAvailable();
-  if (!dbOk) return;
+  // `requireDb`, NOT the two-line `const dbOk = await isDbAvailable(); if (!dbOk)
+  // return;` - which is a THIRD spelling of the same guard, and the reason this
+  // site was invisible to the ratchet: the detector matches the guard where the
+  // probe is inlined in the condition, so binding it to a variable first moves the
+  // shape outside what the instrument walks.
+  //
+  // A silent return from `sweep()` means the FIXTURE'S CLEANUP did not happen and
+  // the tests went on to run against the previous run's rows. `isDbAvailable()`
+  // is also false for a mere "database is locked", so a contended box quietly
+  // disabled this file's cleanup rather than reporting that it could not clean.
+  await requireDb('lib/lifecycle-sync.test.ts: sweep()');
   try {
     await prisma.finding.deleteMany({ where: { deviceId: DEVICE_ID } });
     await prisma.device.deleteMany({ where: { id: DEVICE_ID } });

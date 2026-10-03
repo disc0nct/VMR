@@ -82,6 +82,17 @@ func collectInventoryNative() map[string]interface{} {
 		collectors["pendingReboot"] = pendingRebootCollector()
 		// Capability facts for the pkg_update gate (see the linux branch).
 		collectors["managers"] = managerCapabilities()
+		// AG-027: the pip capability DETAIL, as its own key.
+		//
+		// `managers.pip` is a boolean the server gate reads, and a refused
+		// remediation is diagnosed from the output an operator can see. A bare
+		// `false` says nothing about WHICH route failed - a host with `py` but
+		// no `pip` binary and a host with no Python at all both read as
+		// `pip:false`, and they are different operator problems. This key is
+		// ADDITIVE next to `managers` (a sibling key, not a member of the
+		// map[string]bool) precisely so the shape the gate reads is untouched;
+		// the backend strips unknown collector keys on ingest, never a 400.
+		collectors["pipCapability"] = pipCapabilityReport()
 	}
 	result["collectors"] = collectors
 	return result
@@ -438,21 +449,58 @@ func apkPackages() []map[string]string {
 	return parseApkInfoV(string(out))
 }
 
+// rpmAllQueryFormat is the `rpm -qa --queryformat` string the INVENTORY collector asks for.
+//
+// It is COMPOSED from `rpmQueryFormat` (versiondialect.go) rather than restated, because the
+// three EVR columns are one derivation and this is the second place that needs them: a literal
+// here would be a second answer for the same question, and the two would drift the moment
+// someone added a field to one of them. The only difference from the single-package query is the
+// leading `%{NAME}` and the trailing newline, because `rpm -qa` reports every package and the row
+// has to say which one.
+//
+// Why the full EVR rather than `%{VERSION}`: without EPOCHNUM and RELEASE the stored version is
+// a strict PREFIX of what an advisory names, and a prefix compares as "older" under every
+// comparator - measured at 9 of 10 real package/advisory pairs answering FAIL, including every
+// case where the update had genuinely succeeded. That is AG-035.
+func rpmAllQueryFormat() string { return "%{NAME}\t" + rpmQueryFormat + "\n" }
+
+// parseRpmQueryOutput turns `rpm -qa --queryformat <rpmAllQueryFormat()>` output into package rows.
+//
+// Pure, so the real output shape is unit-testable: `rpm -qa` cannot be executed in a test. A
+// line without all four fields is SKIPPED rather than stored half-formed, because a two-field row
+// is exactly the prefix defect and a three-field one is the same bug with a new spelling.
+func parseRpmQueryOutput(out string) []map[string]string {
+	var pkgs []map[string]string
+	for _, line := range strings.Split(out, "\n") {
+		parts := strings.SplitN(line, "\t", 4)
+		if len(parts) != 4 {
+			continue
+		}
+		// A row with no NAME is not a package. `rpm -qa` never emits one, so this is either
+		// corruption or a format change, and storing it would create a package row with no
+		// identity - which then participates in every finding correlation as an unmatchable
+		// ghost. Skipping is the fail-closed answer.
+		if strings.TrimSpace(parts[0]) == "" {
+			continue
+		}
+		v := composeRpmVersion(parts[1], parts[2], parts[3])
+		if v == "" {
+			continue // an unbuildable row is not a package, and ":" is worse than nothing
+		}
+		pkgs = append(pkgs, map[string]string{"name": parts[0], "version": v, "vendor": "rpm"})
+	}
+	return pkgs
+}
+
 func linuxPackages() []map[string]string {
 	var pkgs []map[string]string
 	// Debian/Ubuntu: parse /var/lib/dpkg/status (fast, no subprocess)
 	if data, err := os.ReadFile("/var/lib/dpkg/status"); err == nil {
 		pkgs = append(pkgs, parseDpkgStatus(string(data))...)
 	} else {
-		// RHEL/CentOS: rpm -qa (only when dpkg status is absent)
-		out, err := runQuery("rpm", "-qa", "--queryformat", "%{NAME}\t%{VERSION}\n")
-		if err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				parts := strings.SplitN(line, "\t", 2)
-				if len(parts) == 2 {
-					pkgs = append(pkgs, map[string]string{"name": parts[0], "version": parts[1], "vendor": "rpm"})
-				}
-			}
+		// RHEL/CentOS/Fedora: rpm -qa (only when dpkg status is absent)
+		if out, err := runQuery("rpm", "-qa", "--queryformat", rpmAllQueryFormat()); err == nil {
+			pkgs = append(pkgs, parseRpmQueryOutput(string(out))...)
 		}
 	}
 	// Arch/Alpine additive inventory (fail-soft: absent tools yield nil).
@@ -1487,45 +1535,251 @@ func pendingRebootCollector() map[string]interface{} {
 // returns {<manager>: bool}; absence of the whole block = "unknown" and the
 // gate treats unknown as deployable (old agents). Fail-soft: a broken probe
 // reports false for its own manager, never an error.
-func managerCapabilities() map[string]bool {
-	caps := map[string]bool{}
-	probe := func(name string, bins ...string) {
-		for _, b := range bins {
-			if _, err := exec.LookPath(b); err == nil {
-				caps[name] = true
-				return
-			}
-		}
-		caps[name] = false
-	}
+
+// ManagerEcosystem names the action family a capability key can satisfy. It
+// mirrors the server's `ManagerEcosystem` in
+// backend/src/modules/remediation/routes.ts, which is what the gate groups by.
+type ManagerEcosystem string
+
+const (
+	ecosystemSystem ManagerEcosystem = "system"
+	ecosystemPip    ManagerEcosystem = "pip"
+	ecosystemNpm    ManagerEcosystem = "npm"
+)
+
+// ManagerPlatform names the platforms whose agent publishes a key. It mirrors
+// the server's `ManagerPlatform`, and it is derived the way the server derives
+// it, so "windows" means the same thing in both files.
+type ManagerPlatform string
+
+const (
+	platformWindows ManagerPlatform = "windows"
+	platformPosix   ManagerPlatform = "posix"
+)
+
+// agentManagerPlatform is the platform whose capabilities this process
+// publishes. The server asks the same question of a host's `os` string with
+// `includes('win')`; here the agent answers about ITSELF, so runtime.GOOS is
+// the honest input and there is no string to be lied to.
+func agentManagerPlatform() ManagerPlatform {
 	if runtime.GOOS == "windows" {
-		probe("winget", "winget")
-		probe("choco", "choco")
-		probe("dism", "dism")
-		probe("powershell", "powershell")
-		// Interpreters double as ecosystem managers for pip/npm actions.
-		// python covers python/python3/py (Store, launcher, legacy);
-		// pip is probed separately so the server gate sees the real
-		// `pip freeze` capability even when only `py -m pip` exists.
-		probe("python", "python", "python3", "py")
-		probe("pip", "pip3", "pip")
-		probe("node", "node", "nodejs")
-		probe("npm", "npm", "npm.cmd")
-	} else {
-		probe("apt", "apt", "apt-get")
-		probe("dpkg", "dpkg", "dpkg-query")
-		probe("yum", "yum")
-		probe("dnf", "dnf")
-		probe("rpm", "rpm")
-		probe("zypper", "zypper")
-		probe("pacman", "pacman")
-		probe("apk", "apk")
-		probe("pip", "pip3", "pip")
-		probe("npm", "npm")
-		probe("python", "python3", "python")
-		probe("node", "node", "nodejs")
+		return platformWindows
+	}
+	return platformPosix
+}
+
+// ManagerCapabilityDecl is ONE DECLARED row of the capability vocabulary, and
+// it is the only list in this file that names a capability key.
+//
+// WHY IT EXISTS. The row this closes (AG-027) is "capability discovery,
+// executor fallback candidates, and server gate vocabulary are independently
+// maintained", and the fix is the same shape the decision record for AG-015
+// reached: the server DECLARES its table
+// (MANAGER_CAPABILITY_VOCABULARY in
+// backend/src/modules/remediation/routes.ts) and this DECLARES the agent's, and
+// a Go contract test set-compares the two declarations. Before this, the agent
+// had no declaration at all: `managerCapabilities()` was a runtime probe loop
+// whose keys existed only as the string literals inside the loop, so a guard
+// would have had to compare the server's table against a constant invented in
+// order to be tested — a test of a list that exists only for the test.
+//
+// THE CONTRACT IS ONE-DIRECTIONAL, and that is the decision, not an accident:
+//
+//	server authoritative for the GATE, agent authoritative for the FACT,
+//	every key the server REQUIRES must be a key the agent PUBLISHES.
+//
+// The server decides what the remediation engine is willing to drive, so it may
+// require a key the agent reports false on this host; the agent measures what
+// the host actually has, so it may publish a key the gate has no use for (it
+// publishes dism, powershell, python and node for exactly that reason, and the
+// server carries the refusal reason for each as DATA in `gateExcluded`).
+// Only the first asymmetry strands work: a gate that requires a key the agent
+// never publishes refuses every dispatch of that action, fleet-wide, on every
+// host that reports at all. That is what happened to pip_update. A two-way
+// equality would report the harmless direction as loudly as the harmful one,
+// and a guard that cries wolf about facts is a guard that gets deleted.
+//
+// `Probe` is the exec.LookPath candidate list. EMPTY means the fact is DERIVED
+// by `Derived` and the key is deliberately not a PATH lookup — `pip` is the one,
+// because PATH proves a binary exists and not that the interpreter carries a
+// pip module, and that false positive is the defect this row is about.
+type ManagerCapabilityDecl struct {
+	Key       string
+	Ecosystem ManagerEcosystem
+	Platforms []ManagerPlatform
+	Probe     []string
+	Derived   func() bool
+}
+
+// publishesOn reports whether this row is part of the vocabulary this process
+// publishes. A key declared for the other platform is not silently dropped: it
+// simply is not in this host's report, which is what the server's `platforms`
+// column says.
+func (d ManagerCapabilityDecl) publishesOn(p ManagerPlatform) bool {
+	for _, q := range d.Platforms {
+		if q == p {
+			return true
+		}
+	}
+	return false
+}
+
+// fact resolves the row to the boolean the server reads. A row with neither a
+// probe list nor a derived source cannot answer, and is reported as absent
+// rather than as present: an unanswerable capability must never be a `true`.
+func (d ManagerCapabilityDecl) fact() bool {
+	if d.Derived != nil {
+		return d.Derived()
+	}
+	for _, b := range d.Probe {
+		if _, err := exec.LookPath(b); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// managerCapabilityVocabulary is the DECLARED capability vocabulary, one row
+// per key, and managerCapabilities() below is a LOOP over it rather than a
+// second spelling of it. That is the whole of the change: before, the keys were
+// the string literals inside two hand-written probe lists and the vocabulary
+// existed nowhere as data.
+//
+// THE PROBE LISTS ARE THE EXECUTOR'S OWN. `pip` is derived from
+// pipCandidates() — the list handlePipUpdate walks — so discovery and execution
+// cannot disagree about what a pip host is. The pre-fix line probed only
+// `pip3`/`pip`, so a host whose only route to pip was `python -m pip` or the
+// Windows `py` launcher reported `pip:false`, the server gate requires exactly
+// that key, and a valid pip_update was refused for a capability the executor
+// could actually exercise.
+var managerCapabilityVocabulary = []ManagerCapabilityDecl{
+	// Windows system managers. DISM and PowerShell are declared even though the
+	// gate refuses to count them: the agent really does probe and report them,
+	// and the server's `gateExcluded` column is the reason it refuses. If the
+	// agent stopped publishing a key the server explains refusing, that
+	// explanation becomes unreachable prose.
+	{Key: "winget", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformWindows}, Probe: []string{"winget"}},
+	{Key: "choco", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformWindows}, Probe: []string{"choco"}},
+	{Key: "dism", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformWindows}, Probe: []string{"dism"}},
+	{Key: "powershell", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformWindows}, Probe: []string{"powershell"}},
+	{Key: "python", Ecosystem: ecosystemPip, Platforms: []ManagerPlatform{platformWindows},
+		Probe: []string{"python", "python3", "py"}},
+	{Key: "node", Ecosystem: ecosystemNpm, Platforms: []ManagerPlatform{platformWindows, platformPosix},
+		Probe: []string{"node", "nodejs"}},
+	{Key: "npm", Ecosystem: ecosystemNpm, Platforms: []ManagerPlatform{platformWindows},
+		Probe: []string{"npm", "npm.cmd"}},
+
+	// Posix system managers.
+	{Key: "apt", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"apt", "apt-get"}},
+	{Key: "dpkg", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"dpkg", "dpkg-query"}},
+	{Key: "yum", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"yum"}},
+	{Key: "dnf", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"dnf"}},
+	{Key: "rpm", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"rpm"}},
+	{Key: "zypper", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"zypper"}},
+	{Key: "pacman", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"pacman"}},
+	{Key: "apk", Ecosystem: ecosystemSystem, Platforms: []ManagerPlatform{platformPosix}, Probe: []string{"apk"}},
+
+	// The posix interpretations. `python` leads on Windows (the Store and the
+	// launcher are `python.exe`/`py.exe`) and `python3` leads here, and `npm` is
+	// the bare binary: `npm.cmd` is a Windows extension and asking a posix host
+	// for it would be a second, wrong answer rather than a fallback. The lists
+	// are kept EXACTLY as the two hand-written branches had them, because
+	// declaring the vocabulary must not also change what the probes ask for.
+	{Key: "python", Ecosystem: ecosystemPip, Platforms: []ManagerPlatform{platformPosix},
+		Probe: []string{"python3", "python"}},
+	{Key: "npm", Ecosystem: ecosystemNpm, Platforms: []ManagerPlatform{platformPosix},
+		Probe: []string{"npm"}},
+
+	// The one DERIVED fact, and the one the server gate requires for every
+	// pip_update on every platform. Both platforms are listed because
+	// `python -m pip` is the normal route on posix and the `py` launcher is the
+	// normal route on Windows.
+	{Key: "pip", Ecosystem: ecosystemPip, Platforms: []ManagerPlatform{platformWindows, platformPosix},
+		Derived: func() bool { return pipCapability().usable }},
+}
+
+// managerCapabilities is the FACT: what this host actually has, keyed by the
+// vocabulary above. The server's gate reads this map and the contract test
+// compares this file's declaration with the server's; there is no third list.
+func managerCapabilities() map[string]bool {
+	platform := agentManagerPlatform()
+	caps := map[string]bool{}
+	for _, decl := range managerCapabilityVocabulary {
+		if !decl.publishesOn(platform) {
+			continue
+		}
+		caps[decl.Key] = decl.fact()
 	}
 	return caps
+}
+
+// pipCapabilityReport renders the pip capability fact for the inventory payload.
+// The `candidates` list is derived from pipCandidates() so a reader can see
+// exactly which routes were considered - the three "I have python but it was
+// refused" tickets all reduce to a candidate that was never tried.
+func pipCapabilityReport() map[string]interface{} {
+	f := pipCapability()
+	return map[string]interface{}{
+		"usable":     f.usable,
+		"executable": f.executable,
+		"module":     f.module,
+		"resolved":   f.executable != "" || f.tried > 0,
+		"candidates": pipCandidates(),
+	}
+}
+
+// PipCapability is the pip availability FACT, derived from the same candidate
+// list the executor uses rather than a second list of its own.
+//
+// `usable` is the boolean the server gate reads. `executable` names the
+// candidate that answered and `module` records whether it is a standalone pip
+// binary or an interpreter reached through `-m pip`, because "pip is present"
+// and "pip is reachable as a module" are different facts and an operator
+// debugging a refused remediation needs to know which one failed.
+//
+// The probe is a real `<candidate> -m pip --version` (or `pip --version`) rather
+// than a PATH lookup: PATH proves a binary exists, not that the interpreter
+// carries a pip module, and a python without pip is the exact false positive
+// this fact has to avoid. A candidate that starts but reports no pip is skipped
+// and the walk continues, matching handlePipUpdate's own fallback.
+type PipCapability struct {
+	usable     bool
+	executable string
+	module     bool
+	tried      int
+}
+
+// pipCapabilityTimeout bounds the `pip --version` probe. A hung interpreter
+// must not stall an inventory push.
+const pipCapabilityTimeout = 15 * time.Second
+
+func pipCapability() PipCapability {
+	fact := PipCapability{}
+	for _, cand := range pipCandidates() {
+		if _, err := exec.LookPath(cand); err != nil {
+			continue
+		}
+		fact.tried++
+		bin, argv := pipVersionArgv(cand)
+		out, code := runCmdNoCoerce(pipCapabilityTimeout, bin, argv...)
+		if code != 0 || !strings.Contains(strings.ToLower(out), "pip") {
+			continue
+		}
+		fact.usable = true
+		fact.executable = cand
+		fact.module = !isPipBinaryCandidate(cand)
+		return fact
+	}
+	return fact
+}
+
+// pipVersionArgv builds the capability probe for one candidate, using the SAME
+// `-m pip` distinction the install and show paths use.
+func pipVersionArgv(cand string) (string, []string) {
+	if isPipBinaryCandidate(cand) {
+		return cand, []string{"--version"}
+	}
+	return cand, []string{"-m", "pip", "--version"}
 }
 
 // --- PowerShell hashtable evidence fix ---

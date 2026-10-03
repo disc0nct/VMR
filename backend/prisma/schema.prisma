@@ -26,6 +26,14 @@ model User {
   role         String // SuperAdmin, TenantAdmin, Analyst, Operator, Auditor, Viewer
   mfaEnabled   Boolean      @default(false)
   mfaSecret    String?
+  // Session revocation (P1 Task 3 / BE-005). Every login JWT carries the
+  // sessionVersion it was minted at; authRequired reloads the user and
+  // requires a match, so a delete/disable/demote/password change kills live
+  // sessions immediately instead of at the 8h token expiry. enabled=false is
+  // the account-level switch (the DISABLED__ passwordHash prefix stays for
+  // back-compat with the login path).
+  sessionVersion Int        @default(1)
+  enabled        Boolean    @default(true)
   createdAt    DateTime     @default(now())
   auditEvents  AuditEvent[]
 
@@ -61,6 +69,7 @@ model Device {
   scans                Scan[]
   agent                Agent?
   remediationTasks     RemediationTask[]
+  resultKeys           DeviceResultKey[]
   // Latest posture audit snapshot (denormalized for list views; full
   // history lives in PostureAudit/PostureFinding).
   postureScore         Int? // 0-100, higher = more hardened
@@ -78,6 +87,105 @@ model Device {
 
   @@index([tenantId, lastSeen])
   @@index([tenantId, group])
+}
+
+// Device-held result identity. Only the public key and enrollment proof are
+// persisted; the device private key never crosses the server trust boundary.
+model DeviceResultKey {
+  deviceId       String    @id
+  device         Device    @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  keyId          String
+  publicKeyB64   String
+  fingerprint    String    @unique
+  proofAlgorithm String    @default("Ed25519")
+  proof          String
+  createdAt      DateTime  @default(now())
+  rotatedAt      DateTime?
+  revokedAt      DateTime?
+
+  @@index([deviceId, revokedAt])
+}
+
+// One append-only row per command delivery attempt. The wire nonce is never
+// persisted; nonceHash is its lowercase SHA-256 digest.
+model CommandNonce {
+  id                  String    @id @default(cuid())
+  taskId              String
+  deviceId            String
+  tenantId            String?
+  action              String
+  nonceHash           String    @unique // SHA-256 binding for the transient wire nonce
+  envelopeHash        String    // SHA-256 of the transient canonical wire envelope
+  envelopeJson        String    // Canonical redacted projection: no wire nonce; ready rows are not dispatchable
+  dryRun              Boolean   @default(false)
+  attempt             Int       @default(1)
+  state               String    @default("reserved")
+  claimToken          String
+  issuedAt            DateTime  @default(now())
+  expiresAt           DateTime
+  envelopePersistedAt DateTime?
+  consumedAt          DateTime?
+  lastError           String?
+  dryRunEvidenceJson  String?   // Optional redacted evidence; plaintext wire nonce is forbidden
+  createdAt           DateTime  @default(now())
+
+  @@index([taskId, deviceId, action])
+  @@unique([taskId, deviceId, action, attempt], map: "CommandNonce_task_device_action_attempt_key")
+  @@index([expiresAt, consumedAt])
+}
+
+// A device-attested result is one-shot per command nonce. The unique hash is
+// the replay boundary; the row is never treated as an unsigned success claim.
+model CommandResultReceipt {
+  id             String   @id @default(cuid())
+  nonceHash      String   @unique
+  taskId         String
+  deviceId       String
+  tenantId       String?
+  action         String
+  resultKind     String
+  simulated      Boolean  @default(false)
+  kernelState    String?
+  exitCode       Int
+  rawExitCode    Int?
+  rebootRequired Boolean  @default(false)
+  stdoutHash     String?
+  stderrHash     String?
+  preHash        String?
+  postHash       String?
+  attestation    String
+  signature      String
+  completedAt    DateTime
+  receivedAt     DateTime @default(now())
+  verifiedAt     DateTime?
+  resultJson     String?
+
+  @@index([taskId, deviceId, receivedAt])
+  @@index([resultKind, receivedAt])
+}
+
+// P1 Task 4 / BE-007: the durable one-time consumption record for an
+// enrollment token. One row per minted token, keyed by the UNIQUE hash of the
+// token's `jti` - the bearer token itself is never persisted, so a database
+// read cannot mint a device. `consumedAt` + `deviceId` are stamped in the SAME
+// transaction that creates the device/agent rows, so a row that exists is a row
+// whose identity committed, and a replay of the same jti is a unique-index
+// violation rather than a second device. `expiresAt` is the token's own exp, so
+// the claim set is prunable and an expired claim is a replay, not a fresh use.
+// `tenantId`/`deviceId` are plain columns (no FK) exactly like
+// CommandNonce.tenantId: enrollment resolves the tenant from the token, and a
+// dangling claim must never be able to block tenant deletion.
+model EnrollmentClaim {
+  id         String    @id @default(cuid())
+  jtiHash    String    @unique // SHA-256 of the token jti (or of the signed token when it carries no jti)
+  tenantId   String?
+  deviceId   String?
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([tenantId])
+  @@index([expiresAt, consumedAt])
 }
 
 // PostureAudit: one configuration-posture audit run (Lynis on Linux/macOS,
@@ -209,6 +317,11 @@ model Finding {
   evidenceKind    String?
   evidencePkg     String?
   evidenceKb      String?
+  // P1 Task 6 / BE-007: the inverse of RemediationTask.finding. Declared so the
+  // task->finding edge is a real relational constraint (and a prisma-typed
+  // navigable edge) instead of an unconstrained scalar that could name any
+  // finding on any device in any tenant.
+  remediationTasks RemediationTask[]
 
   // One finding per (device, vulnerability): scanner batches and parallel
   // inventory POSTs can race the app-level findFirst checks — the unique
@@ -256,7 +369,13 @@ model RemediationTask {
   tenantId     String
   deviceId     String
   device       Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  // P1 Task 6: the task may only name a finding that EXISTS. Device/tenant
+  // agreement between the two rows is a server-side invariant (the create
+  // route, and every later promotion's compare-and-set), because a column
+  // cannot express "same device as this task". SetNull - deleting a finding
+  // detaches the task instead of destroying remediation history.
   findingId    String?
+  finding      Finding? @relation(fields: [findingId], references: [id], onDelete: SetNull)
   action       String // patch_install, pkg_update, software_remove, service_disable, registry_set, firewall_rule, config_hardening, script_run_sandboxed, rollback, precheck, postcheck
   paramsJson   Json
   payloadHash  String
@@ -289,8 +408,97 @@ model Patch {
   pkg             String
   fixedVersion    String
   source          String? // MSRC, RHSA
+  // P2 Task 20: the MSRC mapping identity. The PostgreSQL twin of the sqlite
+  // column of the same name and the same @unique; the argument for why it is
+  // NULLABLE (and why that nullability is the mechanism, not a compromise) is
+  // on the sqlite schema, which is where the derivation is documented in full.
+  msrcMappingKey   String?       @unique
 
   @@index([os, pkg])
+}
+
+// P2 Task 20: the durable claim on ONE MSRC mapping lookup, plus the terminal
+// marker for a CVE that can never be looked up. The PostgreSQL twin of
+// MsrcClaim in schema.sqlite.prisma, where every field carries the same meaning
+// and the same natural key (`cveId` = one unit of external SUG work, shared by
+// every process). The one field that differs BY DESIGN is `mappingsJson`: native
+// Json here, TEXT on sqlite, so every writer goes through
+// stringifyJsonField/parseJsonField and neither provider can be handed a
+// double-encoded value.
+model MsrcClaim {
+  id              String    @id @default(cuid())
+  cveId           String    @unique
+  vulnerabilityId String?
+  // pending | running | checked | quarantined
+  state           String    @default("pending")
+  owner           String?
+  leaseExpiresAt  DateTime?
+  attempts        Int       @default(0)
+  nextAttemptAt   DateTime?
+  reason          String?
+  mappingsJson    Json?
+  checkedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([state, nextAttemptAt])
+  @@index([state, leaseExpiresAt])
+}
+
+// P1 Task 13: the durable record of a MULTI-STEP operation. Provider-native
+// PostgreSQL twin of the sqlite model of the same name; the column set, the
+// constraints and the index names are identical, and the ONLY differences are the
+// two dialect spellings the rest of this directory already uses
+// (DATETIME -> TIMESTAMP(3), inline PRIMARY KEY -> named CONSTRAINT) plus the
+// ONE BY-DESIGN duality difference that is the point of the two schemas existing:
+// OperationOutbox.payloadJson is native JsonB here and TEXT on sqlite.
+//
+// The reasoning - the four measured interruptions, why `state` is the whole point,
+// why only `succeeded` may be read as complete, why `tenantId`/`targetId` carry no
+// FK so a run survives the deletion it describes, and why a run is never
+// satisfiable from the in-memory arm - is written out in full in the SQLite
+// schema's comment and in prisma/migrations/20260925070000_operation_runs/
+// migration.sql. It applies identically here.
+model OperationRun {
+  id         String    @id
+  kind       String
+  targetId   String
+  tenantId   String?
+  state      String    @default("running")
+  attempt    Int       @default(1)
+  contentHash String?
+  step       String?
+  errorCode  String?
+  errorText  String?
+  owner      String?
+  leaseExpiresAt DateTime?
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  updatedAt  DateTime  @updatedAt
+  outbox     OperationOutbox[]
+
+  @@index([kind, targetId])
+  @@index([state, leaseExpiresAt])
+  @@index([state, updatedAt])
+}
+
+model OperationOutbox {
+  id      String @id @default(cuid())
+  runId   String
+  run     OperationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  kind    String
+  payloadJson Json?
+  state     String    @default("pending")
+  attempts  Int       @default(0)
+  reason    String?
+  nextAttemptAt DateTime?
+  deliveredAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([runId, kind])
+  @@index([state, nextAttemptAt])
+  @@index([state, createdAt])
 }
 
 model AuditEvent {
@@ -443,4 +651,45 @@ model PostureRemediation {
 
   @@index([deviceId, checkId])
   @@index([status])
+}
+
+// P1 Task 16 / BE-027: the durable, provider-stamped record of the duplicate
+// (deviceId, vulnerabilityId) finding repair. One row per provider migration
+// that consumed a repair preflight, written BY that migration's own SQL in its
+// own dialect - the same row a PostgreSQL deployment writes and the same row a
+// Windows/SQLite deployment writes, so "did the repair actually run before we
+// relied on the unique index" is answerable from the database instead of from a
+// log somebody may have rotated away.
+//
+// Declared at the END of this schema deliberately. Other provider-parity tests
+// bound a slice by `model <X> {` .. `model <Y> {` to inspect one model in
+// isolation, so inserting a new model between two existing ones silently widens
+// their slice and fails an unrelated assertion. Appending is the only placement
+// that leaves every existing schema-introspection contract untouched.
+//
+// `duplicateGroups`/`resolvedRows` are the MEASURED counts at apply time, and
+// `unresolved` records whether the preflight aborted. The migration's SQL
+// refuses to run at all while any duplicate group survives, so a committed row
+// with unresolved=true or duplicateGroups>0 is a contradiction, not a state -
+// the CHECK gate that produces this row is the same one that rejected the
+// apply. It is kept anyway: "this ran and this is what it saw" is the artefact
+// an operator reads when a later deploy reports an unresolved duplicate.
+//
+// `reportJson` is a String on BOTH dialects on purpose (like
+// PostureRemediation.paramsJson and EolException.approvalsJson): the value is
+// written by migration SQL, never filtered with a JSON operator, and a native
+// Json column would make the two providers' INSERT statements diverge for no
+// behavioural gain.
+model SchemaRepairAudit {
+  id             String   @id @default(cuid())
+  migration      String   @unique // the provider migration that consumed the repair
+  provider       String // sqlite | postgresql
+  preflight      String // resolved | absent - whether a repair-script marker was present
+  reportJson     String
+  duplicateGroups Int      @default(0)
+  resolvedRows   Int      @default(0)
+  unresolved     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([provider])
 }

@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeAll, afterEach, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { isSqliteUrl } from '../../lib/db.js';
@@ -9,6 +12,7 @@ import { hashPayloadShort } from '../../lib/hash.js';
 import { taskIndexFields } from '../../lib/finding-index.js';
 import { getPlaybookForTask, offlineBundleParamsError, offlineBundleUrlShapeError } from './routes.js';
 import { DOOMED_CODES } from '../../worker/auto-dispatch.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Review-fix lock tests (offline-package fallback hardening):
@@ -22,8 +26,8 @@ import { DOOMED_CODES } from '../../worker/auto-dispatch.js';
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
-const op = () => `Bearer ${jwt.sign({ sub: 'test-off-' + uid(), email: 'off@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
-const sa = () => `Bearer ${jwt.sign({ sub: 'test-offsa-' + uid(), email: 'offsa@test.local', role: 'SuperAdmin', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-off-op', email: 'off@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
+const sa = () => `Bearer ${jwt.sign({ sub: 'test-offsa-sa', email: 'offsa@test.local', role: 'SuperAdmin', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 // Pinned test origin: offlineBundleParamsError pins bundle URLs to
 // configuredPublicUrl() only (Host and ?serverUrl are attacker-controlled).
@@ -43,6 +47,17 @@ beforeAll(() => {
   process.env.SERVER_URL = BUNDLE_ORIGIN;
 });
 const shaFor = (ch: string) => ch.repeat(64);
+// WK-012: `POST /remediations` now verifies the pinned bytes are still in the
+// content-addressed store, so a fixture that asserts a 201 has to actually stage
+// them. `offlinePkgBaseDir()` is derived from `import.meta.url`, never cwd.
+const bundleBaseDir = (): string => path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'data', 'offline-pkg');
+const stageBundle = (sha: string, body = 'offline-review-fixes fixture bytes'): string => {
+  const dir = path.join(bundleBaseDir(), sha);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.deb'), body);
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ sha256: sha, size: body.length, storedAt: new Date().toISOString() }));
+  return sha;
+};
 const bundleParams = (sha: string, extra: any = {}) => ({
   pkg: 'offpkg' + uid().toLowerCase(),
   kind: 'deb',
@@ -160,7 +175,7 @@ describe('offline bundle URL pin helpers (B5)', () => {
 
 describe('S8+B5: POST /remediations offline creation validation', () => {
   it("rejects targetVersion 'latest' and missing targetVersion", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { dev } = await mkDevice(uid());
     try {
       const sha = shaFor('f');
@@ -181,10 +196,11 @@ describe('S8+B5: POST /remediations offline creation validation', () => {
   });
 
   it('rejects non-bundle urls and unknown kinds; accepts apk/arch + pinned bundle', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { dev } = await mkDevice(uid());
     try {
       const sha = shaFor('0');
+      stageBundle(sha);
       const open = await request(app).post(`/api/v1/remediations${QS}`).set('Authorization', op()).send({
         deviceId: dev.id, action: 'offline_pkg_install',
         params: { pkg: 'offlib', kind: 'deb', sha256: sha, url: 'https://example.invalid/pool/offlib_1.0_amd64.deb', targetVersion: '1.0' },
@@ -202,19 +218,21 @@ describe('S8+B5: POST /remediations offline creation validation', () => {
         });
         expect(ok.status).toBe(201);
       }
+      const debSha = stageBundle(shaFor('1'));
       const deb = await request(app).post(`/api/v1/remediations${QS}`).set('Authorization', op()).send({
-        deviceId: dev.id, action: 'offline_pkg_install', params: bundleParams(shaFor('1')),
+        deviceId: dev.id, action: 'offline_pkg_install', params: bundleParams(debSha),
       });
       expect(deb.status).toBe(201);
     } finally {
       await cleanup(dev.id);
+      for (const s of [shaFor('0'), shaFor('1')]) { try { fs.rmSync(path.join(bundleBaseDir(), s), { recursive: true, force: true }); } catch {} }
     }
   });
 });
 
 describe('B5: dispatch refuses non-bundle urls, dispatches pinned bundles', () => {
   it('400 VALIDATION for a foreign url even with fallback opt-in', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const pol: any = await mkOptInPolicy(tenant.id);
     try {
@@ -235,7 +253,7 @@ describe('B5: dispatch refuses non-bundle urls, dispatches pinned bundles', () =
   });
 
   it('pinned bundle + opt-in dispatches through the normal flow', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const pol: any = await mkOptInPolicy(tenant.id);
     try {
@@ -252,7 +270,7 @@ describe('B5: dispatch refuses non-bundle urls, dispatches pinned bundles', () =
 
 describe('NIT: offline dpkg/rpm dep-breakage flags needsAttention', () => {
   it('success with dependency-problems stdout is flagged; clean stdout is not', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const pol: any = await mkOptInPolicy(tenant.id);
     try {
@@ -285,7 +303,7 @@ describe('NIT: offline dpkg/rpm dep-breakage flags needsAttention', () => {
 
 describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded', () => {
   it('302 answers 502 with no off-allowlist follow; both fetches use manual+timeout', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const seen: any[] = [];
     const g: any = globalThis as any;
@@ -336,7 +354,7 @@ describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded',
   });
 
   it('302 from every mirror answers 502 from the resolver (no follow)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const g: any = globalThis as any;
     if (!g.__offrfOrigFetch) g.__offrfOrigFetch = g.fetch;
@@ -364,7 +382,7 @@ describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded',
   });
 
   it('finding-less offline task verifies via agent attestation (not no-finding)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const sha = shaFor('a');
     const params = bundleParams(sha, { pkg: 'offver', targetVersion: '1.2.3' });
@@ -388,7 +406,7 @@ describe('B4+S9: fallback-resolve never follows redirects, fetches are bounded',
   });
 
   it('finding-less offline task with older attested version stays failed', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-review-fixes');
     const { tenant, dev } = await mkDevice(uid());
     const sha = shaFor('b');
     const params = bundleParams(sha, { pkg: 'offver', targetVersion: '1.2.3' });

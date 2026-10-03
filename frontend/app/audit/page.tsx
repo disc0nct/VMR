@@ -1,19 +1,42 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, EmptyState } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { useRole } from "../../components/rbac";
-import { humanAuditAction, fmtDateTime, timeAgo, shortHash, shouldShowAuditWindowNote } from "../../components/format";
+import { humanAuditAction, fmtDateTime, timeAgo, shortHash } from "../../components/format";
 import { Button as HeroButton, Calendar, Chip, DateField, DatePicker, Label, ScrollShadow, SearchField, Skeleton, Table, Tabs, Tooltip } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { RotateCcw } from "lucide-react";
 import { FaCheckCircle, FaUserPlus, FaSearch, FaCubes } from "react-icons/fa";
 import { parseDate } from "@internationalized/date";
 import { fetchApi } from "../../components/api";
+import {
+  AUDIT_PAGE_SIZES,
+  auditFilterActive,
+  auditPageRange,
+  auditQueryString,
+  auditTotalPages,
+  buildAuditPageQuery,
+  shouldShowAuditWindowNote,
+} from "../../lib/audit-pagination";
+import { createGenerationGuard, useDraftQuery } from "../../lib/filter-query";
 
-const PAGE_SIZES = [10, 20, 50, 100];
+/** The rows this page currently shows are ONE server page, never a window. */
+type AuditPageResponse = {
+  events: any[];
+  total: number;
+  limit: number;
+  offset: number;
+  asOf: string | null;
+  searchFields?: string[] | null;
+  chainValid: boolean | null;
+  chainValidOf?: string | null;
+  chainScope?: string | null;
+  chainAnchor?: { rowId: string; prevHash: string | null } | null;
+};
+
 
 function humanKeyLabel(key: string): string {
   const spaced = String(key)
@@ -148,14 +171,20 @@ export default function AuditPage() {
   // Viewer (and signed-out) roles lack view_audit — send them back to /.
   // Wait for the auth context to load first so authorized users aren't bounced.
   const pageDenied = !!loaded && can("view_audit") === false;
-  const [events, setEvents] = useState<any[]>([]);
+  // The server's answer for the current page. ONE page of the whole ledger -
+  // never a window this page filtered itself (P2 Task 9 / FE-014).
+  const [data, setData] = useState<AuditPageResponse | null>(null);
   // null = unknown: the backend sometimes omits chainValid — never default-true.
   const [chainValid, setChainValid] = useState<boolean | null>(null);
-  // Scope of that verdict: the list endpoint verifies the returned WINDOW
-  // only (chainScope: "window") — the full-chain verdict comes from /verify.
+  // Scope of that verdict: the list endpoint verifies the PAGE it returned
+  // only (chainScope: "window", chainValidOf: "page") — the full-chain verdict
+  // comes from /verify.
   const [chainScope, setChainScope] = useState<string | null>(null);
+  const [chainValidOf, setChainValidOf] = useState<string | null>(null);
+  const [chainAnchor, setChainAnchor] = useState<{ rowId: string; prevHash: string | null } | null>(null);
+  const [searchFields, setSearchFields] = useState<string[] | null>(null);
   // Full-chain verification (recomputes the ENTIRE hash chain server-side,
-  // not just the visible 500-row window). Separate state: it can take a while
+  // not just the visible page). Separate state: it can take a while
   // on a long chain, and its result replaces the badge when it lands.
   const [fullVerify, setFullVerify] = useState<{ running: boolean; checkedAt?: string; events?: number; valid?: boolean; error?: string }>({ running: false });
   async function verifyFullChain() {
@@ -169,7 +198,12 @@ export default function AuditPage() {
     }
   }
   const [filter, setFilter] = useState<string>("");
-  const [query, setQuery] = useState<string>("");
+  // Draft -> committed search, debounced: the search box is bound to
+  // `draft.draft`, the request is driven by `draft.submitted`. Every keystroke
+  // used to re-filter locally; now every keystroke would be a request, so the
+  // ONE shared debounce contract (lib/filter-query) is reused rather than
+  // writing a second one here.
+  const draft = useDraftQuery();
   const [dateFrom, setDateFrom] = useState<string>("");
   const [dateTo, setDateTo] = useState<string>("");
   const [loading, setLoading] = useState(true);
@@ -184,29 +218,73 @@ export default function AuditPage() {
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
 
-  async function load() {
+  /**
+   * The walk's pin, in a REF and not in state.
+   *
+   * `?offset` is a position in a newest-first ordering over an append-only
+   * table, so an append between two page reads moves every position down by
+   * one and page 1's last row comes back at the top of page 2. The server
+   * answers each page with the instant the walk is pinned to; echoing it back
+   * on the next page keeps the position addressing the same event.
+   *
+   * It is an INPUT to the next request and an OUTPUT of this one, so listing it
+   * as an effect dependency would close a loop: the response would change it,
+   * the effect would re-run, and every page change would cost two requests. The
+   * six values in the dependency list are the operator's own controls - the
+   * only things allowed to start a request. `restartWalk` clears the pin,
+   * because a different filter is a different question and must not inherit
+   * the previous answer's window.
+   */
+  const [pin, setPin] = useState<string | null>(null);
+  const guardRef = useRef(createGenerationGuard());
+  const guard = guardRef.current;
+
+  async function load(asOf: string | null) {
+    const generation = guard.claim();
     setLoading(true);
     setLoadError(false);
-    // limit=500 = backend max: the audit list is server-paginated now; fetch the
-    // largest window and keep filtering/paging client-side as before.
-    // fetchApi always sends auth (header + cookie) — public GET still works
-    // anon server-side when PUBLIC_READ is on.
-    // r.ok check: a 401/500 body must not resolve "successfully" and mask the
-    // error as "No audit events" — fetchApi throws so the catch sets the error state.
-    const path = filter ? `/audit?${new URLSearchParams({ action: filter, limit: "500" })}` : `/audit?limit=500`;
+    const query = buildAuditPageQuery({
+      page, pageSize, q: draft.submitted, action: filter, from: dateFrom, to: dateTo, asOf,
+    });
     try {
-      const d = await fetchApi(path);
-      setEvents(d.events || []);
+      // fetchApi always sends auth (header + cookie) — public GET still works
+      // anon server-side when PUBLIC_READ is on. It throws on a 401/500 body,
+      // so a failure can never resolve "successfully" and mask itself as an
+      // empty log.
+      const d: any = await fetchApi(`/audit?${auditQueryString(query)}`);
+      // A superseded response must not overwrite a newer page.
+      if (!guard.alive(generation)) return;
+      setData({
+        events: Array.isArray(d.events) ? d.events : [],
+        total: typeof d.total === "number" && Number.isFinite(d.total) ? d.total : 0,
+        limit: typeof d.limit === "number" ? d.limit : query.limit,
+        offset: typeof d.offset === "number" ? d.offset : query.offset,
+        asOf: typeof d.asOf === "string" ? d.asOf : null,
+        searchFields: Array.isArray(d.searchFields) ? d.searchFields : null,
+        chainValid: typeof d.chainValid === "boolean" ? d.chainValid : null,
+        chainValidOf: typeof d.chainValidOf === "string" ? d.chainValidOf : null,
+        chainScope: typeof d.chainScope === "string" ? d.chainScope : null,
+        chainAnchor: d.chainAnchor && typeof d.chainAnchor.rowId === "string" ? d.chainAnchor : null,
+      });
       setChainValid(typeof d.chainValid === "boolean" ? d.chainValid : null);
       setChainScope(typeof d.chainScope === "string" ? d.chainScope : null);
+      setChainValidOf(typeof d.chainValidOf === "string" ? d.chainValidOf : null);
+      setChainAnchor(d.chainAnchor && typeof d.chainAnchor.rowId === "string" ? d.chainAnchor : null);
+      setSearchFields(Array.isArray(d.searchFields) ? d.searchFields : null);
+      if (typeof d.asOf === "string") setPin(d.asOf);
     } catch {
+      if (!guard.alive(generation)) return;
       setLoadError(true);
     } finally {
-      setLoading(false);
+      if (guard.alive(generation)) setLoading(false);
     }
   }
 
-  useEffect(() => { load(); }, [filter]);
+  // `pin` is read from the closure of the render these dependencies produced,
+  // and is excluded on purpose: it is the previous response's answer, not an
+  // operator control. See the note on its declaration.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { load(pin); }, [filter, draft.submitted, dateFrom, dateTo, page, pageSize]);
   useEffect(() => {
     if (!pageDenied) return;
     try { sessionStorage.setItem("vmr_notice", "Audit trail requires view permission — you were sent back to the dashboard."); } catch {}
@@ -214,34 +292,27 @@ export default function AuditPage() {
     return () => clearTimeout(t);
   }, [pageDenied, router]);
 
-  function changeFilter(v: string) {
-    setFilter(v);
+  /** A filter change ends the walk: new pin, first page, collapsed rows. */
+  function restartWalk() {
+    setPin(null);
     setPage(1);
     setExpanded(null);
   }
 
-  // Client-side text search (action / target / actor contains) + date-from/to.
-  const q = query.trim().toLowerCase();
-  const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : NaN;
-  const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : NaN;
-  const searched = events.filter((e: any) => {
-    if (q) {
-      const afterH = e.afterJson ?? e.after ?? null;
-      const beforeH = e.beforeJson ?? e.before ?? null;
-      const afterCve = afterH && typeof afterH === "object" ? String((afterH as any).cve || "") : "";
-      const afterHost = afterH && typeof afterH === "object" ? String((afterH as any).hostname || (afterH as any).deviceId || "") : "";
-      const beforeCve = beforeH && typeof beforeH === "object" ? String((beforeH as any).cve || "") : "";
-      const hay = `${e.action || ""} ${humanAuditAction(e.action || "")} ${e.targetType || ""}/${e.targetId || ""} ${humanTarget(e)} ${e.actorId || ""} ${afterCve} ${afterHost} ${beforeCve}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    if (!Number.isNaN(fromMs) || !Number.isNaN(toMs)) {
-      const t = new Date(e.createdAt).getTime();
-      if (Number.isNaN(t)) return false;
-      if (!Number.isNaN(fromMs) && t < fromMs) return false;
-      if (!Number.isNaN(toMs) && t > toMs) return false;
-    }
-    return true;
+  function changeFilter(v: string) {
+    setFilter(v);
+    restartWalk();
+  }
+
+  const events = data?.events ?? [];
+  const serverTotal = data?.total ?? 0;
+  const query = buildAuditPageQuery({
+    page, pageSize, q: draft.submitted, action: filter, from: dateFrom, to: dateTo,
   });
+  const filtersActive = auditFilterActive(query);
+  const totalPages = auditTotalPages(serverTotal, pageSize);
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const range = auditPageRange(query.offset, events.length, serverTotal);
 
   const auditSortGetters: Record<string, (e: any) => unknown> = {
     timestamp: (e: any) => e.createdAt,
@@ -249,17 +320,34 @@ export default function AuditPage() {
   };
   const auditSortGetter = sortDescriptor ? auditSortGetters[String(sortDescriptor.column)] : undefined;
   const auditSortDir = sortDescriptor?.direction;
+  // Sorting is a WITHIN-PAGE operation now. The server owns the order of the
+  // ledger and the page position; a local sort can only reorder the rows this
+  // page holds, which the note under the filter row says out loud.
   const sorted = auditSortGetter && auditSortDir
-    ? [...searched].sort((a, b) => {
+    ? [...events].sort((a, b) => {
         const c = compareCells(auditSortGetter(a), auditSortGetter(b));
         return auditSortDir === "descending" ? -c : c;
       })
-    : searched;
+    : events;
+  const visible = sorted;
 
-  const total = sorted.length;
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const safePage = Math.min(Math.max(1, page), totalPages);
-  const visible = sorted.slice((safePage - 1) * pageSize, safePage * pageSize);
+  // What the chain verdict on this page actually covers. The server states its
+  // own scope (`chainValidOf`), and a bare CHAIN VALID badge next to a 4,210
+  // event ledger is exactly the misread this makes impossible: the note is
+  // shown for ANY page verdict, filtered or not, and names the row the window
+  // is anchored at.
+  const windowVerdict = shouldShowAuditWindowNote(chainScope, chainValidOf, chainValid);
+  const noVerdictScope = chainValidOf === "none" && chainScope && chainScope !== "window";
+  const windowNote = windowVerdict
+    ? `Window-scoped check — ${chainValid ? "CHAIN VALID" : "CHAIN BROKEN"} covers the ${range.last} event(s) on this page, not the whole ledger${chainAnchor ? ` (the window starts at row ${shortHash(chainAnchor.rowId, 8)})` : ""}. Use “Verify full chain” for the full log.`
+    : "";
+  const noVerdictNote = noVerdictScope
+    ? chainScope === "filtered"
+      ? "No chain verdict on a filtered page — a filtered set is not a chain, so its rows cannot seal each other. Use “Verify full chain” for the whole log."
+      : chainScope === "empty-window"
+        ? "No chain verdict on an empty page — there is nothing in the window to verify. Use “Verify full chain” for the whole log."
+        : "No chain verdict on this page — the rows shown are one tenant's slice of the ledger, not the chain. Use “Verify full chain” for the whole log."
+    : "";
 
   const chainBadge = loading
     ? <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">VERIFYING…</Chip>
@@ -312,8 +400,8 @@ export default function AuditPage() {
         </div>
         <div className="vmr-filter-row flex gap-2 flex-wrap items-end">
           <SearchField
-            value={query}
-            onChange={(v) => { setQuery(v); setPage(1); setExpanded(null); }}
+            value={draft.draft}
+            onChange={(v) => { draft.setDraft(v); restartWalk(); }}
             name="audit-search"
             className="w-64"
           >
@@ -328,7 +416,7 @@ export default function AuditPage() {
             <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">From</Label>
             <DatePicker aria-label="From" className="w-full"
               value={dateFrom ? parseDate(dateFrom) : null}
-              onChange={(v) => { setDateFrom(v ? v.toString() : ""); setPage(1); }}>
+              onChange={(v) => { setDateFrom(v ? v.toString() : ""); restartWalk(); }}>
               <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
                 <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
                 <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
@@ -345,7 +433,7 @@ export default function AuditPage() {
             <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">To</Label>
             <DatePicker aria-label="To" className="w-full"
               value={dateTo ? parseDate(dateTo) : null}
-              onChange={(v) => { setDateTo(v ? v.toString() : ""); setPage(1); }}>
+              onChange={(v) => { setDateTo(v ? v.toString() : ""); restartWalk(); }}>
               <DateField.Group fullWidth className="rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5">
                 <DateField.Input>{(segment) => <DateField.Segment segment={segment} />}</DateField.Input>
                 <DateField.Suffix><DatePicker.Trigger><DatePicker.TriggerIndicator /></DatePicker.Trigger></DateField.Suffix>
@@ -358,16 +446,33 @@ export default function AuditPage() {
               </DatePicker.Popover>
             </DatePicker>
           </div>
-          {(query || dateFrom || dateTo) && <HeroButton variant="ghost" size="sm" onClick={() => { setQuery(""); setDateFrom(""); setDateTo(""); setPage(1); }}>Clear</HeroButton>}
+          {(draft.draft || dateFrom || dateTo) && <HeroButton variant="ghost" size="sm" onClick={() => { draft.reset(""); setDateFrom(""); setDateTo(""); restartWalk(); }}>Clear</HeroButton>}
         </div>
-        {/* Window-scope clarifier: a filtered query's CHAIN VALID covers the
-            shown window only, not the full chain — prevents tampering misreads. */}
-        {shouldShowAuditWindowNote(chainScope, Boolean(filter || q || dateFrom || dateTo), chainValid) && (
+        {/* The scope of this page's CHAIN verdict, stated for EVERY page
+            verdict - the old note only appeared when a filter happened to be
+            active, which is why an unfiltered page showed a bare CHAIN VALID
+            badge that reads as a verdict on the whole ledger. */}
+        {windowNote && (
           <div className="mono text-2xs text-text-muted border border-[var(--border-default)] rounded px-2.5 py-1.5 bg-[var(--bg-code)]">
-            Window-scoped check — {chainValid ? "CHAIN VALID" : "CHAIN BROKEN"} covers the {searched.length} shown event{searched.length === 1 ? "" : "s"} in this filtered window, not the full chain. Use “Verify full chain” for the whole log.
+            {windowNote}
           </div>
         )}
-
+        {noVerdictNote && (
+          <div className="mono text-2xs text-text-muted border border-[var(--border-default)] rounded px-2.5 py-1.5 bg-[var(--bg-code)]">
+            {noVerdictNote}
+          </div>
+        )}
+        {/* Where this page sits in the server's ledger, and what the filters
+            did. The old page showed the WINDOW's length as a total and said
+            nothing about which events had never been fetched. */}
+        <div className="mono text-2xs text-text-muted">
+          {range.label}
+          {range.remaining > 0 && ` — ${range.remaining.toLocaleString("en-US")} more on later pages.`}
+          {filtersActive ? " Filters run on the server over the whole log." : " No filters: every event the server holds is in this walk."}
+          {searchFields?.length ? ` Search covers ${searchFields.join(", ")}.` : ""}
+          {sortDescriptor && " Column sort applies to this page only."}
+          {safePage > 1 && pin && ` This walk is pinned to the ledger as of ${new Date(pin).toLocaleString()}; events appended since are not shown — change a filter or reload to start a new walk.`}
+        </div>
         <Card padding="p-0" title="Events" actions={<div className="flex items-center gap-2 flex-wrap">{chainBadge}
           <HeroButton
             variant="outline"
@@ -384,8 +489,16 @@ export default function AuditPage() {
           {fullVerify.error && <span className="mono text-2xs text-text-muted">verify failed: {fullVerify.error}</span>}
         </div>}>
           {loading ? <div className="p-4 space-y-2">{[...Array(5)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>
-          : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={load}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
-          : searched.length === 0 ? <EmptyState title="No audit events" description={events.length === 0 ? "Actions will appear here as they occur — enrollment, triage, approvals, and more." : "No events match the current search / date filters."} />
+          : loadError ? <EmptyState title="Could not load audit events" description="The request failed — this is a load error, not an empty log." action={<Button variant="primary" onClick={() => load(pin)}><RotateCcw size={14} className="shrink-0" />Retry</Button>} />
+          : events.length === 0 ? <EmptyState title="No audit events" description={
+            data === null
+              ? "Actions will appear here as they occur — enrollment, triage, approvals, and more."
+              : query.q
+                ? `No event matches “${query.q}” in ${searchFields?.length ? searchFields.join(", ") : "action, target type, target id or actor"}. The server searched the whole log for this filter, not a loaded window — but it does not read the event payload text, so an event that recorded that value only inside its before/after JSON will not match here. Export /api/v1/audit to search payloads.`
+                : filtersActive
+                  ? "No event matches the current action / date filter. The server filtered the whole ledger, so this is the log's answer for that scope — not a page that failed to load."
+                  : "This page of the ledger is empty. Use “Verify full chain” or export /api/v1/audit for the complete log."
+          } />
           : (
             <ScrollShadow className="max-h-[70vh]">
             <Table>
@@ -423,29 +536,36 @@ export default function AuditPage() {
                       const rows = [
                         <Table.Row key={e.id} id={String(e.id)} className="cursor-pointer hover:bg-surface-hover" onAction={() => setExpanded(isOpen ? null : String(e.id))}>
                           <Table.Cell className="text-text-muted whitespace-nowrap text-2xs">
+                            {/* FE-010: HeroUI's Tooltip.Trigger renders its own
+                                div role="button" with a tabIndex whether or not
+                                anyone named it, so an UNNAMED trigger here was a
+                                blank stop in the tab order six times per audit
+                                row. These wrap a non-interactive span, which is
+                                the documented use for a trigger — they just have
+                                to say which cell they explain. */}
                             <Tooltip>
-                              <Tooltip.Trigger><span>{fmtDateTime(e.createdAt)}</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label={`Event time ${fmtDateTime(e.createdAt)} — the relative time is in the tooltip`}><span>{fmtDateTime(e.createdAt)}</span></Tooltip.Trigger>
                               <Tooltip.Content>{e.createdAt ? timeAgo(e.createdAt) : "—"}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
                           <Table.Cell>
                             <Chip color={String(e.action || "").includes("approved") ? "success" : String(e.action || "").includes("failed") ? "danger" : "default"} variant="soft" size="sm" className="font-mono text-2xs">
                               <Tooltip>
-                                <Tooltip.Trigger><span>{humanAuditAction(e.action || "")}</span></Tooltip.Trigger>
+                                <Tooltip.Trigger aria-label={`Action ${humanAuditAction(e.action || "")} — the raw event name is in the tooltip`}><span>{humanAuditAction(e.action || "")}</span></Tooltip.Trigger>
                                 <Tooltip.Content>{e.action}</Tooltip.Content>
                               </Tooltip>
                             </Chip>
                           </Table.Cell>
                           <Table.Cell className="text-text-secondary">
                             <Tooltip>
-                              <Tooltip.Trigger><span>{humanTarget(e)}</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label={`Target ${humanTarget(e)} — its type and id are in the tooltip`}><span>{humanTarget(e)}</span></Tooltip.Trigger>
                               <Tooltip.Content>{`${e.targetType || ""}/${e.targetId || ""}`}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
                           <Table.Cell className="text-text-muted text-2xs whitespace-nowrap">{e.actorId ? (String(e.actorId).includes("@") || String(e.actorId) === "system" ? e.actorId : shortHash(String(e.actorId), 8)) : "system"}</Table.Cell>
                           <Table.Cell className="mono text-2xs text-text-muted">
                             <Tooltip>
-                              <Tooltip.Trigger><span className="block truncate max-w-[140px]">{shortHash(e.hashChain)}</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label={`Chain hash ${shortHash(e.hashChain)} — the full hash is in the tooltip`}><span className="block truncate max-w-[140px]">{shortHash(e.hashChain)}</span></Tooltip.Trigger>
                               <Tooltip.Content>{e.hashChain || ""}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
@@ -466,7 +586,7 @@ export default function AuditPage() {
                                       <ScrollShadow className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 max-h-[240px] space-y-0.5">
                                         {humanPayload(before).map((line, i) => (
                                           <Tooltip key={i}>
-                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Trigger aria-label={`Previous state: ${line}`}><div className="truncate">{line}</div></Tooltip.Trigger>
                                             <Tooltip.Content>{line}</Tooltip.Content>
                                           </Tooltip>
                                         ))}
@@ -481,7 +601,7 @@ export default function AuditPage() {
                                       <ScrollShadow className="mono text-2xs bg-[var(--bg-surface)] border border-[var(--border-default)] rounded p-2 max-h-[240px] space-y-0.5">
                                         {humanPayload(after).map((line, i) => (
                                           <Tooltip key={i}>
-                                            <Tooltip.Trigger><div className="truncate">{line}</div></Tooltip.Trigger>
+                                            <Tooltip.Trigger aria-label={`Resulting state: ${line}`}><div className="truncate">{line}</div></Tooltip.Trigger>
                                             <Tooltip.Content>{line}</Tooltip.Content>
                                           </Tooltip>
                                         ))}
@@ -505,8 +625,11 @@ export default function AuditPage() {
             </ScrollShadow>
           )}
         </Card>
-        {!loading && !loadError && searched.length > 0 && (
-          <Pager page={safePage} totalPages={totalPages} pageSize={pageSize} pageSizes={PAGE_SIZES} total={total}
+        {/* `total` is the SERVER's exact count for this filter and pin, and the
+            page position is a request parameter — so this pager walks the
+            ledger instead of slicing a window it happened to download. */}
+        {!loading && !loadError && events.length > 0 && (
+          <Pager page={safePage} totalPages={totalPages} pageSize={pageSize} pageSizes={[...AUDIT_PAGE_SIZES]} total={serverTotal}
             onPage={(p) => { setPage(p); setExpanded(null); }}
             onPageSize={(s) => { setPageSize(s); setPage(1); setExpanded(null); }} />
         )}

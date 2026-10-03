@@ -95,7 +95,25 @@ function verrevcmp(aIn: string, bIn: string): number {
   let i = 0;
   let j = 0;
   const isDigit = (s: string, k: number) => k < s.length && s[k] >= '0' && s[k] <= '9';
-  const ord = (ch: string | null) => (ch === null ? 0 : ch === '~' ? -1 : ch.charCodeAt(0)); // '~' < end(0) < every other char
+  // dpkg's order() table, in full. The previous form was
+  //   (ch === null ? 0 : ch === '~' ? -1 : ch.charCodeAt(0))
+  // which scored every other character by its RAW code - so '+' (43), '-' (45) and '.' (46) all
+  // sorted BELOW the letters that start at 65, and `1.0+` came out less than `1.0a`. dpkg gives
+  // every non-letter, non-'~', non-end character `c + 256`, i.e. ABOVE every letter, so the two
+  // were INVERTED on those pairs while the Go agent sat on the correct side. That is AG-036, and
+  // it mattered more than a wrong number because this comparator's header claims dpkg-oracle
+  // verification - a guarantee the code did not provide.
+  //
+  // The three branches are the whole of dpkg's table. `~` is the only character that sorts below
+  // end-of-string, which is what makes a pre-release ('1.0~rc1') precede its release; letters
+  // sort by char code, which is case-SENSITIVE in dpkg too; everything else sorts after.
+  const ord = (ch: string | null): number => {
+    if (ch === null) return 0;              // end-of-string
+    if (ch === '~') return -1;             // before end-of-string, and before everything
+    const c = ch.charCodeAt(0);
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) return c;   // A-Z, a-z
+    return c + 256;                         // every other character, after every letter
+  };
   while (i < a.length || j < b.length) {
     while (isDigit(a, i) && a[i] === '0') i++;   // leading zeros: '01' == '1', '-0' == ''
     while (isDigit(b, j) && b[j] === '0') j++;

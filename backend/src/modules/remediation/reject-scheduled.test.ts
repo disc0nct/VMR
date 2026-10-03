@@ -4,10 +4,11 @@ import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { wasNeverDispatched } from './routes.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
-const admin = () => `Bearer ${jwt.sign({ sub: 'test-admin', email: 'sa@test.local', role: 'SuperAdmin', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
+const admin = () => `Bearer ${jwt.sign({ sub: 'test-admin', email: 'sa@test.local', role: 'SuperAdmin', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function setup() {
@@ -51,7 +52,7 @@ describe('Reject/delete from scheduled (never-dispatched only)', () => {
   });
 
   it('allows reject on scheduled-never-dispatched, then terminal', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('reject-scheduled');
     const { dev } = await setup();
     try {
       const id = await mkPending(dev.id);
@@ -68,7 +69,7 @@ describe('Reject/delete from scheduled (never-dispatched only)', () => {
   });
 
   it('allows delete on scheduled-never-dispatched', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('reject-scheduled');
     const { dev } = await setup();
     try {
       const id = await mkPending(dev.id);
@@ -83,7 +84,7 @@ describe('Reject/delete from scheduled (never-dispatched only)', () => {
   });
 
   it('keeps 409 for scheduled-dispatched (windowId/result present) and for dispatched', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('reject-scheduled');
     const { dev } = await setup();
     try {
       const id = await mkPending(dev.id);

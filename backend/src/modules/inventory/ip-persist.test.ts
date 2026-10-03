@@ -3,9 +3,10 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const bearer = (role = 'Operator') => `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const bearer = (role = 'Operator') => `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function setup() {
@@ -36,7 +37,7 @@ async function agentIp(deviceId: string) {
 // stored IP back to "unknown" (live fleet rows were NULLed in the field).
 describe('agent IP persistence across ingests', () => {
   it('ingest WITHOUT ipAddress preserves the stored IP (never blanks it)', { timeout: 120000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('ip-persist');
     const { dev } = await setup();
     try {
       expect(await agentIp(dev.id)).toBe('10.9.9.9');
@@ -51,7 +52,7 @@ describe('agent IP persistence across ingests', () => {
   });
 
   it('ingest WITH ipAddress refreshes the stored IP', { timeout: 120000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('ip-persist');
     const { dev } = await setup();
     try {
       const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set('Authorization', bearer()).send({
@@ -65,7 +66,7 @@ describe('agent IP persistence across ingests', () => {
   });
 
   it('ingest with an EMPTY ipAddress never blanks the stored IP', { timeout: 120000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('ip-persist');
     const { dev } = await setup();
     try {
       const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set('Authorization', bearer()).send({

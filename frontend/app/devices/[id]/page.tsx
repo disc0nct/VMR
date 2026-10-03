@@ -8,16 +8,30 @@ import { Shell, PageHeader, Content } from "../../../components/shell";
 import { Card, Button, ErrorState } from "../../../components/ui";
 import { Pager } from "../../../components/pager";
 import { EvidenceDiff } from "../../../components/evidence-diff";
+import { evidenceDiffProps } from "../../../lib/evidence-view";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
-import { useRole } from "../../../components/rbac";
+import { useRole, capabilityFor } from "../../../components/rbac";
 import { ArrowLeft, ArrowUpCircle, Camera, Check, ChevronDown, ChevronUp, FilePlus2, FileText, Package, Power, Radar, RefreshCw, Undo2, Wrench } from "lucide-react";
 import { fetchApi } from "../../../components/api";
 import { pkgCell } from "../../../lib/finding-package";
 import { submitRemediationTask } from "../../../components/remediation-actions";
 import { RemediateKbModal } from "../../../components/remediate-kb-modal";
+import { resolveRollbackTarget, rollbackTargetLabel } from "../../../lib/device-rollback";
+import { unavailableAction } from "../../../lib/unavailable-action";
+import {
+  FINDING_STATUS_ALL,
+  FINDING_STATUS_TABS,
+  findingStatusRequestParam,
+  isOperatorClosedFindingStatus,
+  isSettledFindingStatus,
+} from "../../../lib/finding-status";
+import {
+  canCreateRemediationForFinding,
+  remediationTaskSource,
+} from "../../../lib/remediation-eligibility";
 
 
 const NO_EVIDENCE_MSG = "No evidence recorded yet — run a remediation and verify to generate before/after attestation";
@@ -37,6 +51,24 @@ function pkgOf(f: any): string {
   return pkgCell(f, f?.device ? { os: f.device.os, osBuild: f.device.osBuild } : undefined);
 }
 
+/* FE-C010 — one focusable control per action, nothing nested.
+   HeroUI v3's `Tooltip.Trigger` renders its own `div role="button"` with a
+   tabIndex (see @heroui/react tooltip.js: `role: "button"` + useFocusable),
+   and its documented contract is a NON-interactive trigger: for an interactive
+   one you put the control straight under <Tooltip>. This page used to do the
+   opposite everywhere - `Tooltip.Trigger > span > Button` - so every disabled
+   action was a role=button div containing a <button>, and the OS-upgrade cell
+   added a third node with its own tabIndex=0 on top. That is a button inside a
+   button: duplicate role=button nodes in the a11y tree, an unnamed outer
+   wrapper, a focus ring drawn on an element the operator never activated, and
+   a doubled Tab stop per action.
+
+   The two rules and the whole rationale now live in ONE place,
+   `lib/unavailable-action.tsx`, so the lifecycle, findings, settings and
+   posture pages cannot drift into a second copy of this composition. It is a
+   plain render HELPER, not a component, so the result stays part of the page's
+   own output instead of hiding behind a component boundary. */
+
 export default function DevicePage() {
   // Next 15+: route params are read via useParams() (params prop is async)
   const routeParams = useParams();
@@ -45,6 +77,14 @@ export default function DevicePage() {
   const [data, setData] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
+  // The SERVER's count for this device's task list, kept beside the rows.
+  // `GET /remediations?deviceId=` is paginated (default limit 500) and this page
+  // asks for no limit, so on a host with a long remediation history the rows it
+  // holds are a PAGE of the device's tasks. Eligibility has to know which: a
+  // page cannot tell you a finding has no open task, only that it has none in
+  // these rows. `d.total` is the only number that says — see
+  // lib/remediation-eligibility.ts.
+  const [tasksTotal, setTasksTotal] = useState<number | null>(null);
   const [evidence, setEvidence] = useState<any>(null);
   // Per-finding loading: a single shared boolean made EVERY "View evidence"
   // button spin when one was clicked. Track which finding is loading + shown.
@@ -52,9 +92,19 @@ export default function DevicePage() {
   const [evFor, setEvFor] = useState<string>("");
   const [evError, setEvError] = useState("");
   const [msg, setMsg] = useState("");
-  const { can } = useRole();
+  const { can, role } = useRole();
   const canApprove = can("approve");
   const canDeleteDevice = can("delete_device");
+
+  /* FE-010. Six header buttons on this page refused with the two words
+     "Requires Operator+" - a ROLE, not a reason. A screen-reader user tabbing
+     Rescan, Remediate, Roll back, Refresh, Snapshot and Reboot heard six
+     variations of one non-answer and learned nothing about what any of them
+     would have done to the host. Each now carries its own consequence, and
+     the role clause is still derived from PERM_MAP so it cannot name the wrong
+     role when the table changes. `approve` is the key because that is what
+     gates them; the CONSEQUENCE is what varies between them. */
+  const refused = (does: string) => capabilityFor(role, "approve", does);
   const evidenceRef = useRef<HTMLDivElement | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [loadError, setLoadError] = useState("");
@@ -83,7 +133,7 @@ export default function DevicePage() {
   // device, severity, FirstSeen window, status tabs, risk slider). Device is
   // locked to this host; everything else filters server-side like /findings.
   const [dSeverity, setDSeverity] = useState("All");
-  const [dStatus, setDStatus] = useState("All");
+  const [dStatus, setDStatus] = useState(FINDING_STATUS_ALL);
   const [dRiskMin, setDRiskMin] = useState(0);
   const [dKev, setDKev] = useState(false);
   const [dDateFrom, setDDateFrom] = useState("");
@@ -126,6 +176,10 @@ export default function DevicePage() {
   const [kbPrompt, setKbPrompt] = useState<any | null>(null);
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackReason, setRollbackReason] = useState("operator rollback");
+  // Which task the operator is rolling back. Empty means "not chosen yet" -
+  // the old code read that as "the first success row", so an ambiguous host
+  // silently rolled back an arbitrary task. See lib/device-rollback.ts.
+  const [rollbackTaskId, setRollbackTaskId] = useState("");
   const [rebootOpen, setRebootOpen] = useState(false);
   const [rebootDelay, setRebootDelay] = useState("60");
   const [rebootMessage, setRebootMessage] = useState("VMR scheduled reboot");
@@ -144,7 +198,7 @@ export default function DevicePage() {
   // snapshot, reboot, rollback, audit poll) — one shape, one error path.
   function refreshTasks() {
     fetchApi(`/remediations?deviceId=${deviceId}`)
-      .then((d) => setTasks(d.tasks || []))
+      .then((d) => { setTasks(d.tasks || []); setTasksTotal(typeof d.total === "number" ? d.total : null); })
       .catch(() => { setTasksError("Failed to load remediation tasks."); });
   }
 
@@ -219,8 +273,12 @@ export default function DevicePage() {
     }
     if (dDateFrom) p.set("firstSeen_from", dDateFrom);
     if (dDateTo) p.set("firstSeen_to", dDateTo);
-    if (dStatus !== "All") p.set("status", dStatus.toLowerCase() === "verified" ? "verified" : dStatus);
-    if (dStatus.toLowerCase() === "dismissed") p.set("includeDismissed", "true");
+    const dStatusParam = findingStatusRequestParam(dStatus);
+    if (dStatusParam) p.set("status", dStatusParam);
+    // Every operator-closed status needs the hidden rows asked for explicitly.
+    // This used to name only `dismissed`, so the two other closed statuses
+    // answered with a server-side default that EXCLUDES them.
+    if (isOperatorClosedFindingStatus(dStatus)) p.set("includeDismissed", "true");
     if (dSort && ["risk", "sla", "cve", "status", "firstSeen"].includes(dSort.column)) {
       p.set("sort", dSort.column);
       p.set("dir", dSort.dir);
@@ -237,7 +295,7 @@ export default function DevicePage() {
       })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setFindingsError("Failed to load findings for this device."); });
     fetchApi(`/remediations?deviceId=${deviceId}`, { signal: sig })
-      .then((d) => { if (!sig.aborted) setTasks(d.tasks || []); })
+      .then((d) => { if (!sig.aborted) { setTasks(d.tasks || []); setTasksTotal(typeof d.total === "number" ? d.total : null); } })
       .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setTasksError("Failed to load remediation tasks."); });
     // Latest posture audit (404 = none yet - the card shows the honest
     // empty state; 401/other errors land in the same bucket).
@@ -367,11 +425,122 @@ export default function DevicePage() {
   }
 
   // Remediation target: operator picks which finding (dropdown, default first).
-  // Actionable (open, non-OS) findings first; fall back to the full list minus
-  // OS findings (a pkg_update task can never fix an OS build).
-  const remOptions = findings.filter((f: any) => !["dismissed", "verified", "verified_fixed"].includes(f.status) && !(f?.evidenceJson?.os));
+  // Actionable (not settled, non-OS) findings first; fall back to the full list
+  // minus OS findings (a pkg_update task can never fix an OS build).
+  //
+  // DERIVED, and the old hand-typed array was WRONG, not merely duplicated: it
+  // excluded only `dismissed`, `verified` and `verified_fixed`, so a finding an
+  // operator had marked `false_positive` or had `risk_accepted` was still
+  // offered here as a patching target. The server will not move a closed
+  // finding, so the task that follows can only fail - and the operator is the
+  // one who has to explain it. `isSettledFindingStatus` is the server's own
+  // `FINDING_SETTLED`, which covers all three operator-closed statuses.
+  //
+  // The FALLBACK still admits a settled finding when no actionable one exists,
+  // and that is now visible rather than silent: the Remediate button beside it
+  // is gated by the same predicate the other pages use, so picking one shows a
+  // disabled control with the server's own reason instead of a 409.
+  const remOptions = findings.filter((f: any) => !isSettledFindingStatus(f.status) && !(f?.evidenceJson?.os));
   const remList = remOptions.length ? remOptions : findings.filter((f: any) => !(f?.evidenceJson?.os));
   const remTarget = remList.find((f: any) => f.id === remFindingId) || remList[0];
+
+  // The device's task list, with the coverage the predicate needs. `null` when
+  // the response carried no `total` (or the read failed), which the predicate
+  // reports as `openTask: "unknown"` — NOT as "this finding has no open task".
+  const taskSource = remediationTaskSource(
+    tasksTotal === null ? null : { tasks, total: tasksTotal },
+  );
+  // MERGED (FE-038 x FE-010): `does` is the per-control consequence clause —
+  // the only fact the shared ACTION_DOES table cannot know. The predicate folds
+  // it into the ONE composed sentence, so the role half of every Remediate
+  // refusal on this page is still DERIVED and still names this host, while the
+  // gate also knows the finding's own state and the device's live task state.
+  const kbConsequence = (f: any) =>
+    `installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${f?.hostname || d?.hostname || "this host"}, fixing ${f?.vulnerability?.cveId || "this finding"}`;
+  const packageConsequence = (f: any) =>
+    `dispatches a remediation task to ${f?.hostname || d?.hostname || "this host"} so its agent applies the fix for ${f?.vulnerability?.cveId || "this finding"}`;
+  const consequenceFor = (f: any) => (f?.evidenceJson?.os ? kbConsequence(f) : packageConsequence(f));
+  // MERGED: the device row's refusals carried NO `subject`, so their accessible
+  // name was the bare string "Remediate KB…" / "Remediate" while the sentence
+  // beside them named a build, a host and a CVE — a refusal that shares no word
+  // with its own control's name explains nothing, which is the same defect
+  // FE-010 fixes everywhere else. The dashboard and the queue already pass the
+  // subject (`actionSubject`); this page now answers to the same convention, so
+  // one reader-facing rule holds across all three Remediate surfaces.
+  const rowSubject = (f: any) => {
+    const cve = f?.vulnerability?.cveId;
+    const host = String(f?.hostname || d?.hostname || "this host");
+    return cve ? `${cve} on ${host}` : host;
+  };
+  const eligibilityFor = (f: any, does?: string) =>
+    canCreateRemediationForFinding(f, role, taskSource, does);
+  // The page-level button acts on whatever the dropdown holds, so its
+  // consequence is the one the dropdown's target implies — and it names the
+  // SELECTED finding, because this control carries no `subject` of its own and
+  // `unavailable-action.tsx` requires the subject in the explanation as well as
+  // in the control's name. It says "this host" rather than reading `d`, which is
+  // not declared until below.
+  const remEligibility = remTarget
+    ? eligibilityFor(
+        remTarget,
+        remTarget?.evidenceJson?.os
+          ? `installs Windows build ${remTarget?.evidenceJson?.os?.fixedBuild} on this host, fixing ${remTarget?.vulnerability?.cveId || "the selected finding"}`
+          : `creates a remediation task for ${remTarget?.vulnerability?.cveId || "the selected finding"} and dispatches it to this host's agent`,
+      )
+    : null;
+
+  /**
+   * One row's Remediate cell.
+   *
+   * The gate used to be `canApprove` for the whole cell, so this page's row
+   * action offered a live Remediate on a `dismissed` / `risk_accepted` /
+   * `verified_fixed` / `in_progress` finding while the dropdown four lines up
+   * (which DOES filter settled findings) hid them — one page, two answers to
+   * the same question, which is the shape of every restated expression in this
+   * repo's history. It now asks the one predicate, and takes its task state
+   * from the device's own list, which is the only task scope on any console
+   * page small enough for the coverage check to usually succeed.
+   */
+  const deviceRowRemediation = (f: any) => {
+    const subject = rowSubject(f);
+    const osRow = !!f?.evidenceJson?.os;
+    const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
+    if (osRow && !osPatchable) {
+      return unavailableAction({
+        label: "OS Upgrade",
+        subject,
+        reason: `OS Upgrade: no patch exists for ${f?.vulnerability?.cveId || "this CVE"} — this host runs ${f?.device?.os || d?.os || "an OS"} build ${f?.device?.osBuild || d?.osBuild || "?"}, which is end of life, so Windows Update cannot deliver the fix. Replace the OS or apply a compensating control.`,
+        variant: "ghost",
+        iconOnly: true,
+        icon: <ArrowUpCircle size={14} className="shrink-0" />,
+      });
+    }
+    const elig = eligibilityFor(f, consequenceFor(f));
+    if (!elig.allowed) {
+      return unavailableAction({
+        label: osRow ? "Remediate KB…" : "Remediate",
+        subject,
+        reason: elig.reason,
+        variant: "ghost",
+        iconOnly: true,
+        icon: osRow ? <Package size={14} className="shrink-0" /> : <Wrench size={14} className="shrink-0" />,
+      });
+    }
+    if (osRow) {
+      return (
+        <Tooltip>
+          <Button variant="ghost" size="sm" aria-label="Remediate KB…" onClick={() => setKbPrompt(f)} title="Remediate KB…"><Package size={14} className="shrink-0" /></Button>
+          <Tooltip.Content>Remediate KB…</Tooltip.Content>
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip>
+        <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
+        <Tooltip.Content>Remediate this finding</Tooltip.Content>
+      </Tooltip>
+    );
+  };
 
   // F2 operator refresh: re-ask the agent for fresh facts (inventory incl.
   // manager capabilities) without waiting for the 6h cycle or crafting a
@@ -390,10 +559,12 @@ export default function DevicePage() {
   }
 
   async function handleRemediate(target?: any) {    const f = target || remTarget;
+    if (actionBusy) return;
     if (!f) {
       setStatusMsg("No findings to remediate");
       return;
     }
+    setActionBusy("remediate");
     try {
       // Single routing contract shared with dashboard + findings queue
       // (components/remediation-actions.ts) — KB/OS/lang handling lives there.
@@ -402,30 +573,50 @@ export default function DevicePage() {
     } catch (e: any) {
       setStatusMsg(e?.status ? `Remediate failed: ${String(e.message || e.status).slice(0, 80)}` : `Remediate error: ${String(e?.message || e).slice(0, 80)}`);
     }
+    setActionBusy(null);
   }
 
+  // Rollback target: the operator's explicit choice, or blocked. The old
+  // `tasks.find(success) || tasks[0]` picked an arbitrary row on a host with
+  // more than one remediation.
+  const rollback = resolveRollbackTarget(tasks, rollbackTaskId);
+
+  // Single-flight: Remediate / Snapshot / Reboot each mint a FRESH
+  // Idempotency-Key per call and the server does not dedupe, so a double-click
+  // created two pending_approval tasks - two approval cycles and two patch
+  // attempts on the host. The Findings page and the dashboard already guard
+  // this; the device page did not.
+  const [actionBusy, setActionBusy] = useState<string | null>(null);
+
   async function confirmRollback() {
-    const target = tasks.find((t: any) => t.status === "success") || tasks[0];
-    if (!target) {
-      setStatusMsg("No remediation to rollback");
+    if (actionBusy) return;
+    const { task, blocked } = rollback;
+    if (!task) {
+      setStatusMsg(blocked || "No remediation to rollback");
       setRollbackOpen(false);
       return;
     }
     const reason = rollbackReason.trim() || "operator rollback";
     setRollbackOpen(false);
+    setActionBusy("rollback");
     try {
-      const j = await fetchApi(`/remediations/${target.id}/rollback`, {
+      // Name the task in the confirmation, so the audit trail of the click and
+      // the POST agree on which task moved.
+      const j = await fetchApi(`/remediations/${task.id}/rollback`, {
         method: "POST",
         json: { reason },
       });
-      setStatusMsg(`Rollback dispatched: ${j.rollbackTask?.id || j.task?.id}`);
+      setStatusMsg(`Rollback dispatched for ${rollbackTargetLabel(task)} → ${j.rollbackTask?.id || j.task?.id}`);
       refreshTasks();
     } catch (e: any) {
       setStatusMsg(e?.status ? `Rollback failed: ${String(e.message || e.status).slice(0, 80)}` : `Rollback error: ${String(e?.message || e).slice(0, 80)}`);
     }
+    setActionBusy(null);
   }
 
   async function handleSnapshot() {
+    if (actionBusy) return;
+    setActionBusy("snapshot");
     try {
       const j = await fetchApi("/remediations", {
         method: "POST",
@@ -436,12 +627,15 @@ export default function DevicePage() {
     } catch (e: any) {
       setStatusMsg(e?.status ? `Snapshot failed: ${String(e.message || e.status).slice(0, 80)}` : "Network error — couldn't reach the API (is backend on :3001?)");
     }
+    setActionBusy(null);
     setTimeout(() => setStatusMsg(""), 6000);
   }
 
   async function confirmReboot() {
+    if (actionBusy) return;
     const delay = Math.max(0, Math.min(3600, Number(rebootDelay) || 0));
     setRebootOpen(false);
+    setActionBusy("reboot");
     try {
       const j = await fetchApi("/remediations", {
         method: "POST",
@@ -452,6 +646,7 @@ export default function DevicePage() {
     } catch {
       setStatusMsg("Network error — couldn't reach the API (is backend on :3001?)");
     }
+    setActionBusy(null);
     setTimeout(() => setStatusMsg(""), 6000);
   }
 
@@ -529,14 +724,7 @@ export default function DevicePage() {
                 <Radar size={14} className="shrink-0" />Rescan now
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="secondary" disabled><Radar size={14} className="shrink-0" />Rescan now</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Rescan now", reason: refused("asks this host's agent to run a vulnerability scan now, and applies the result to the findings queue"), icon: <Radar size={14} className="shrink-0" /> })
             )}
             {canApprove && remList.length > 0 && (
               <Select
@@ -561,75 +749,76 @@ export default function DevicePage() {
                 </Select.Popover>
               </Select>
             )}
-            {canApprove ? (
-              <Button variant="primary" onClick={() => handleRemediate()} disabled={!remTarget}>
+            {/* The page-level Remediate targets whatever the dropdown holds, so
+                its gate is the predicate applied to THAT finding — the same
+                one the row action beside it uses, and the same one the
+                dashboard and the queue use. It used to ask only `canApprove`,
+                so a host whose every finding was `verified_fixed` or
+                `in_progress` still handed the operator an enabled Remediate
+                and a 409. The dropdown's fallback list still admits such a
+                finding when no actionable one exists, and now the button says
+                why instead of pretending.
+                Three distinct reasons, because they are three different
+                operator situations: no finding at all, a role that may not
+                write, and a finding the server will refuse. */}
+            {remEligibility && remEligibility.allowed ? (
+              <Button variant="primary" onClick={() => handleRemediate()} disabled={!remTarget || !!actionBusy}>
                 <Wrench size={14} className="shrink-0" />Remediate
               </Button>
+            ) : !remTarget ? (
+              unavailableAction({
+                label: "Remediate",
+                // Names the ACTION it is refusing, which a subject-shaped reason
+                // must: the sentence sits on a control announced as "Remediate",
+                // and a refusal sharing no word with its own control's name
+                // explains nothing (`unavailable-action.tsx`).
+                reason: "Remediate: no finding on this host can take a package task — every finding here is an OS one, and a package update cannot fix an OS build. Use the KB remediation flow for those.",
+                variant: "primary",
+                icon: <Wrench size={14} className="shrink-0" />,
+              })
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="primary" disabled><Wrench size={14} className="shrink-0" />Remediate</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({
+                label: "Remediate",
+                // MERGED (FE-038 x FE-010): the GATE is the eligibility
+                // predicate over the SELECTED finding, not the role — this page
+                // used to answer "may this be remediated?" from `canApprove`
+                // alone, so a host whose every finding was `verified_fixed` or
+                // `in_progress` still handed the operator an enabled Remediate
+                // and a 409. The SENTENCE is still derived: the predicate
+                // composes it through `refusalSentence` from PERM_MAP plus the
+                // per-control consequence clause passed at the call site below.
+                reason: remEligibility!.reason,
+                variant: "primary",
+                icon: <Wrench size={14} className="shrink-0" />,
+              })
             )}
             {canApprove ? (
-              <Button variant="ghost" onClick={() => setRollbackOpen(true)} disabled={!tasks.length}>
+              <Button variant="ghost" onClick={() => { setRollbackTaskId(""); setRollbackOpen(true); }} disabled={!rollback.options.length || !!actionBusy}>
                 <Undo2 size={14} className="shrink-0" />Rollback
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="ghost" disabled><Undo2 size={14} className="shrink-0" />Rollback</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Rollback", reason: refused("orders this host to reinstall the package version it was patched away from"), variant: "ghost", icon: <Undo2 size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
               <Button variant="ghost" onClick={handleRefreshInventory}>
                 <RefreshCw size={14} className="shrink-0" />Refresh
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="ghost" disabled><RefreshCw size={14} className="shrink-0" />Refresh</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Refresh", reason: refused("asks the agent for a fresh package inventory and replaces what the console shows"), variant: "ghost", icon: <RefreshCw size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
-              <Button variant="secondary" onClick={handleSnapshot}>
+              <Button variant="secondary" onClick={handleSnapshot} disabled={!!actionBusy}>
                 <Camera size={14} className="shrink-0" />Snapshot
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="secondary" disabled><Camera size={14} className="shrink-0" />Snapshot</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Snapshot", reason: refused("captures the installed package list as evidence that can be attached to a finding"), icon: <Camera size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
-              <Button variant="ghost" onClick={() => setRebootOpen(true)}>
+              <Button variant="ghost" onClick={() => setRebootOpen(true)} disabled={!!actionBusy}>
                 <Power size={14} className="shrink-0" />Reboot
               </Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="ghost" disabled><Power size={14} className="shrink-0" />Reboot</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Reboot", reason: refused("restarts this host so a pending remediation takes effect, which drops every session on it"), variant: "ghost", icon: <Power size={14} className="shrink-0" /> })
             )}
           </div>
         }
@@ -692,8 +881,11 @@ export default function DevicePage() {
               <Chip color="default" variant="soft" size="sm">{d.group || "default"}</Chip>
               <Chip color={online ? "success" : "danger"} variant="soft" size="sm">{onlineLabel}</Chip>
               {isStaleInventory && (
+                // The Chip is not interactive, so Tooltip.Trigger IS the right
+                // contract here (HeroUI's non-interactive trigger) - it just
+                // needed a stable accessible name, which it never had.
                 <Tooltip>
-                  <Tooltip.Trigger>
+                  <Tooltip.Trigger aria-label={`Inventory is stale - ${staleMsg}`}>
                     <span className="inline-flex"><Chip color="warning" variant="soft" size="sm">{staleMsg}</Chip></span>
                   </Tooltip.Trigger>
                   <Tooltip.Content>Inventory is older than 120s (heartbeat) or 5 min (last seen) - use Rescan now</Tooltip.Content>
@@ -769,14 +961,7 @@ export default function DevicePage() {
             {canApprove ? (
               <Button variant="secondary" onClick={() => setExcModalOpen(true)}><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
             ) : (
-              <Tooltip>
-                <Tooltip.Trigger>
-                  <span className="inline-flex">
-                    <Button variant="secondary" disabled><FilePlus2 size={14} className="shrink-0" />Request exception</Button>
-                  </span>
-                </Tooltip.Trigger>
-                <Tooltip.Content>Requires Operator+ to request an EOL exception</Tooltip.Content>
-              </Tooltip>
+              unavailableAction({ label: "Request exception", reason: refused("records a time-boxed exception to this host's end-of-life date, so the fleet report stops counting it as an unapproved risk"), icon: <FilePlus2 size={14} className="shrink-0" /> })
             )}
             {/* Link moved to the card corner (actions) — see above. */}
           </div>
@@ -792,9 +977,17 @@ export default function DevicePage() {
           actions={
             <div className="flex items-center gap-2">
               <Link href="/posture" className="mono text-xs text-accent hover:underline">Open Posture page →</Link>
-              <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
-                <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
-              </Button>
+              {/* Same gate as app/posture/page.tsx (`canAct`). Requesting an
+                  audit is a write (POST /posture/devices/:id/audit-request) and
+                  every sibling action on this page is gated — a Viewer saw an
+                  enabled button here and ate "Posture audit failed: 403". */}
+              {canApprove ? (
+                <Button variant="secondary" disabled={postureBusy} onClick={runPostureAudit}>
+                  <Radar size={14} className="shrink-0" />{postureBusy ? "Requested..." : "Run audit now"}
+                </Button>
+              ) : (
+                unavailableAction({ label: "Run audit now", reason: refused("asks the agent to run a Lynis/Apotrope posture audit and files the result against this host"), icon: <Radar size={14} className="shrink-0" /> })
+              )}
             </div>
           }
         >
@@ -1038,23 +1231,48 @@ export default function DevicePage() {
                   </DatePicker>
                 </div>
               </div>
-              <div className="flex flex-col gap-1">
+              {/* FE-C006: `whitespace-nowrap` tabs cannot shrink, so without an
+                  overflow region the tail is silently clipped off the card at
+                  tablet/mobile widths. `min-w-0` on the column plus an
+                  `overflow-x-auto` region keeps every status reachable - focusing a
+                  tab scrolls it into view - instead of pushing the whole filter bar
+                  past the card edge.
+
+                  The tab ids are DERIVED from the one server vocabulary
+                  (lib/finding-status.ts). The hand-written list here was SIX of the
+                  ten statuses, so on this page a finding that was `in_progress`,
+                  `remediation_approved`, `false_positive` or `risk_accepted` could
+                  not be isolated at all: the row was visible under "All" and under
+                  no tab whatsoever, which is how an analyst ends up reporting "the
+                  device page is missing my false positives" when the filter strip
+                  simply never had one. */}
+              <div className="flex min-w-0 max-w-full flex-col gap-1">
                 <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted">Status</span>
-                <Tabs
-                  selectedKey={dStatus === "All" ? "All" : dStatus.toLowerCase()}
-                  onSelectionChange={(k) => setDStatus(String(k))}
+                <div
+                  className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain"
+                  role="group"
+                  aria-label="Status filter"
+                  // A scrollable region that is not focusable is unreachable by
+                  // keyboard: only the tabs inside it take focus, and a tab scrolled
+                  // out of view cannot be scrolled TO without a focusable ancestor.
+                  tabIndex={0}
                 >
-                  <Tabs.ListContainer>
-                    <Tabs.List aria-label="Status">
-                      {["All", "open", "triaged", "dismissed", "verified", "failed"].map(tab => (
-                        <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
-                          {humanStatus(tab)}
-                          <Tabs.Indicator />
-                        </Tabs.Tab>
-                      ))}
-                    </Tabs.List>
-                  </Tabs.ListContainer>
-                </Tabs>
+                  <Tabs
+                    selectedKey={dStatus === FINDING_STATUS_ALL ? FINDING_STATUS_ALL : dStatus.toLowerCase()}
+                    onSelectionChange={(k) => setDStatus(String(k))}
+                  >
+                    <Tabs.ListContainer>
+                      <Tabs.List aria-label="Status">
+                        {[FINDING_STATUS_ALL, ...FINDING_STATUS_TABS].map(tab => (
+                          <Tabs.Tab key={tab} id={tab} className="capitalize mono text-xs whitespace-nowrap">
+                            {humanStatus(tab)}
+                            <Tabs.Indicator />
+                          </Tabs.Tab>
+                        ))}
+                      </Tabs.List>
+                    </Tabs.ListContainer>
+                  </Tabs>
+                </div>
               </div>
               <div className="ml-auto min-w-[160px]">
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk min: {dRiskMin}</Label>
@@ -1194,44 +1412,16 @@ export default function DevicePage() {
                             <span className="mono text-xs">{f.slaDue ? new Date(f.slaDue).toLocaleDateString() : "—"}</span>
                           </Table.Cell>
                           <Table.Cell>
+                            {/* FE-C010: the enabled row actions put the real Button
+                                straight under <Tooltip> (HeroUI's documented contract
+                                for an interactive trigger) instead of nesting it in a
+                                role="button" Tooltip.Trigger. The unavailable one keeps
+                                a genuine disabled Button and adds exactly ONE named
+                                focusable control that explains it. */}
                             <div className="flex items-center gap-1">
-                              {canApprove ? (
-                                f?.evidenceJson?.os ? (
-                                  f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                                    <Tooltip>
-                                      <Tooltip.Trigger aria-label="Remediate KB…"><span className="inline-flex">
-                                        <Button variant="ghost" size="sm" aria-label="Remediate KB…" onClick={() => setKbPrompt(f)} title="Remediate KB…"><Package size={14} className="shrink-0" /></Button>
-                                      </span></Tooltip.Trigger>
-                                      <Tooltip.Content>Remediate KB…</Tooltip.Content>
-                                    </Tooltip>
-                                  ) : (
-                                    <Tooltip>
-                                      <Tooltip.Trigger aria-label="OS Upgrade"><span className="inline-flex" tabIndex={0}>
-                                        <Button variant="ghost" size="sm" aria-label="OS Upgrade" disabled title="OS Upgrade"><ArrowUpCircle size={14} className="shrink-0" /></Button>
-                                      </span></Tooltip.Trigger>
-                                      <Tooltip.Content>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</Tooltip.Content>
-                                    </Tooltip>
-                                  )
-                                ) : (
-                                  <Tooltip>
-                                    <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                      <Button variant="ghost" size="sm" aria-label="Remediate" onClick={() => { setRemFindingId(f.id); handleRemediate(f); }} title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
-                                    </span></Tooltip.Trigger>
-                                    <Tooltip.Content>Remediate this finding</Tooltip.Content>
-                                  </Tooltip>
-                                )
-                              ) : (
-                                <Tooltip>
-                                  <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                    <Button variant="ghost" size="sm" aria-label="Remediate" disabled title="Remediate"><Wrench size={14} className="shrink-0" /></Button>
-                                  </span></Tooltip.Trigger>
-                                  <Tooltip.Content>Requires Operator+</Tooltip.Content>
-                                </Tooltip>
-                              )}
+                              {deviceRowRemediation(f)}
                               <Tooltip>
-                                <Tooltip.Trigger aria-label="Evidence"><span className="inline-flex">
-                                  <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>
-                                </span></Tooltip.Trigger>
+                                <Button variant="ghost" size="sm" aria-label="Evidence" onClick={() => fetchEvidence(f)} loading={evLoadingId === f.id} className="text-accent" title="Evidence"><FileText size={14} className="shrink-0" /></Button>
                                 <Tooltip.Content>Evidence</Tooltip.Content>
                               </Tooltip>
                             </div>
@@ -1338,7 +1528,7 @@ export default function DevicePage() {
                         <Table.Cell><span className="mono text-2xs">{t.id.slice(-10)}</span></Table.Cell>
                         <Table.Cell>
                           <Tooltip>
-                            <Tooltip.Trigger><span>{humanAction(t.action)}</span></Tooltip.Trigger>
+                            <Tooltip.Trigger aria-label={`${humanAction(t.action)} (raw action: ${t.action})`}><span>{humanAction(t.action)}</span></Tooltip.Trigger>
                             <Tooltip.Content>{t.action}</Tooltip.Content>
                           </Tooltip>
                         </Table.Cell>
@@ -1350,7 +1540,7 @@ export default function DevicePage() {
                               that has been offline since before it was scheduled. */}
                           {t.status === "scheduled" && !d?.online && d?.lastHeartbeat && t.createdAt && new Date(d.lastHeartbeat).getTime() < new Date(t.createdAt).getTime() && (
                             <Tooltip>
-                              <Tooltip.Trigger><span className="ml-1 text-2xs text-text-muted underline decoration-dotted">delivery pending</span></Tooltip.Trigger>
+                              <Tooltip.Trigger aria-label="Delivery pending - agent offline"><span className="ml-1 text-2xs text-text-muted underline decoration-dotted">delivery pending</span></Tooltip.Trigger>
                               <Tooltip.Content>Agent offline since {new Date(d.lastHeartbeat).toLocaleString()} — the task dispatches when the agent checks in</Tooltip.Content>
                             </Tooltip>
                           )}
@@ -1371,14 +1561,7 @@ export default function DevicePage() {
           <h3 className="text-sm font-semibold mb-2">Evidence{evFor ? <span className="text-text-muted font-normal"> — {evFor}</span> : null}</h3>
           {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
           {evError && <div className="mono text-xs text-text-secondary border border-[var(--border-default)] bg-[var(--bg-code)] rounded px-2 py-1.5 mb-2">{evError}</div>}
-          <EvidenceDiff
-            prePath={evidence?.preHash || evidence?.prePath}
-            postPath={evidence?.postHash || evidence?.postPath}
-            preJson={evidence?.preJson || evidence?.pre}
-            postJson={evidence?.postJson || evidence?.post}
-            attestationSig={evidence?.attestationSig || evidence?.attestation}
-            hashValid={evidence?.verified ?? evidence?.hashValid}
-          />
+          <EvidenceDiff {...evidenceDiffProps(evidence, { hostname: d?.hostname })} />
           {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
         </div>
       </Content>
@@ -1391,7 +1574,43 @@ export default function DevicePage() {
               <Modal.Heading>Rollback remediation</Modal.Heading>
             </Modal.Header>
             <Modal.Body>
-              <div>
+              <div className="space-y-3">
+                {/* The task that will be rolled back, NAMED. This modal used to
+                    carry no task identity at all while the POST targeted
+                    `tasks.find(success) || tasks[0]` - a rollback is a
+                    state-changing audited action, not a guess. */}
+                {rollback.options.length ? (
+                  rollback.ambiguous ? (
+                    <div>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Task to roll back *</Label>
+                      <Select
+                        aria-label="Task to roll back"
+                        selectedKey={rollbackTaskId || null}
+                        onSelectionChange={(k: any) => setRollbackTaskId(String(k ?? ""))}
+                      >
+                        <Select.Popover>
+                          <ListBox>
+                            {rollback.options.map((o) => (
+                              <ListBox.Item key={o.id} id={o.id} textValue={o.label}>
+                                {o.label}
+                                <ListBox.ItemIndicator />
+                              </ListBox.Item>
+                            ))}
+                          </ListBox>
+                        </Select.Popover>
+                      </Select>
+                    </div>
+                  ) : (
+                    <div className="text-xs text-text-secondary">
+                      <span className="font-mono uppercase text-2xs text-text-muted mr-1">Task</span>
+                      <span className="mono">{rollbackTargetLabel(rollback.task)}</span>
+                    </div>
+                  )
+                ) : null}
+                {rollback.blocked && (
+                  <p className="text-2xs mono text-danger">{rollback.blocked}</p>
+                )}
+                <div>
                 <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason (audited) *</Label>
                 <TextField value={rollbackReason} onChange={setRollbackReason} className="w-full">
                   <Input
@@ -1399,11 +1618,12 @@ export default function DevicePage() {
                     className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
                   />
                 </TextField>
+                </div>
               </div>
             </Modal.Body>
             <Modal.Footer>
               <Button variant="secondary" onClick={() => setRollbackOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim()}><Check size={14} className="shrink-0" />Confirm</Button>
+              <Button variant="primary" onClick={confirmRollback} disabled={!rollbackReason.trim() || !!rollback.blocked || !!actionBusy}><Check size={14} className="shrink-0" />Confirm</Button>
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>
@@ -1442,7 +1662,7 @@ export default function DevicePage() {
             </Modal.Body>
             <Modal.Footer>
               <Button variant="secondary" onClick={() => setRebootOpen(false)}>Cancel</Button>
-              <Button variant="primary" onClick={confirmReboot}><Power size={14} className="shrink-0" />Reboot host</Button>
+              <Button variant="primary" onClick={confirmReboot} disabled={!!actionBusy}><Power size={14} className="shrink-0" />Reboot host</Button>
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>

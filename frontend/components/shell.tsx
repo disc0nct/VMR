@@ -10,30 +10,77 @@ import { ThemeToggle } from "./theme-toggle";
 import { useAuth } from "./auth";
 import { useRole } from "./rbac";
 
-// Visibility contract (enforced identically for the link list AND the
-// forbidden-page redirect below — both read the same gate fields):
-// - Viewer: everything except Users / Settings / Policies / Integrations / Lifecycle.
-// - Users: SuperAdmin only (expressed as action="create_user", which only
-//   SuperAdmin holds — no hand-rolled role check).
-// - Auditor: Dashboard + Audit + Reports only (backend lifecycle reads are
-//   Analyst+ and 403 Auditor/Viewer, so Lifecycle stays OPS-only here too).
-// - Analyst / Operator / TenantAdmin: everything except Users.
-const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
-type NavItem = { href: string; label: string; icon: string; count: null; action?: string; roles?: string[] };
-const NAV: NavItem[] = [
-  { href: "/", label: "Dashboard", icon: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6", count: null },
-  { href: "/findings", label: "Findings", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null, roles: [...OPS, "Viewer"] },
-  { href: "/remediations", label: "Remediations", icon: "M9 12l2 2 4-4m6 2a9 9 0 11-18 0 18 18 0 0118 0z", count: null, roles: [...OPS, "Viewer"] },
-  { href: "/posture", label: "Posture", icon: "M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z", count: null, roles: [...OPS, "Viewer"] },
-  { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null, roles: [...OPS, "Viewer"] },
-  { href: "/scans", label: "Scans", icon: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z", count: null, roles: [...OPS, "Viewer"] },
-  { href: "/eol", label: "Lifecycle", icon: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z", count: null, roles: OPS },
-  { href: "/policies", label: "Policies", icon: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z", count: null, roles: OPS },
+// Visibility contract. ONE predicate decides it — `canViewPage(n.action)`
+// from components/rbac.tsx — and BOTH the link list and the forbidden-page
+// redirect below call that same predicate on the same `action` field, so the
+// nav can never show a page the redirect would bounce or hide one it would
+// let through.
+//
+// This used to be ten hand-written `roles: [...]` arrays on the entries
+// below, two of them written out as the identical four-role array
+// ["SuperAdmin","TenantAdmin","Analyst","Operator"] (and a third copy of that
+// array inside app/posture/page.tsx). A per-link role array is the shape that
+// cannot answer the question it stands in for — "which backend read gate is
+// this page's data behind" — so those arrays were a hand-maintained mirror of
+// the backend's per-route gates, and nothing compared the two: a PERM_MAP
+// change moved the Users entry and left the other ten where they were. Every
+// gate now lives in PERM_MAP (`view_lifecycle`, `view_audit`,
+// `view_policies`, `view_integrations`, `view_settings`, `create_user`), each
+// row naming the route it stands for.
+//
+// The per-role outcome is UNCHANGED by that move, and shell-nav-gates.test.tsx
+// pins the exact visible set for all six roles so "unchanged" is evidence:
+//
+//   role         sees everything except
+//   SuperAdmin   —
+//   TenantAdmin  Users
+//   Analyst      Users
+//   Operator     Users
+//   Auditor      Users, Lifecycle, Policies, Integrations, Settings
+//   Viewer       Audit, Lifecycle, Policies, Integrations, Settings, Users
+//
+// Of the six rows above, only two are backend read gates: Users (main.ts
+// mounts it `requireRole('SuperAdmin')`) and Lifecycle (every lifecycle-DATA
+// GET is `requireRole(...Analyst)`; the MSU kb-fetch polls are narrower, see
+// rbac.tsx). Audit is narrowed by the Audit PAGE itself, which redirects a
+// role without `view_audit` — so the nav agreeing with it is two views of one
+// table row, not a second rule. Policies, Integrations and Settings are a
+// stated CONSOLE POLICY: the server serves all three to any authenticated role
+// and the console still withholds them from a read-only one, because each is a
+// configuration console whose every control is a write. PERM_MAP says that in
+// those rows, in a place a reader can compare against the route, rather than
+// in a comment above a role array nobody could check.
+export type NavItem = {
+  href: string;
+  label: string;
+  icon: string;
+  count: null;
+  /**
+   * The PERM_MAP action gating this page, or `null` for "the backend gates
+   * this page's reads to any authenticated role".
+   *
+   * REQUIRED, not optional: an absent gate used to mean "everyone", which is
+   * how ten entries ended up encoding the same fact two different ways.
+   * Spelling `null` out on every ungated page means a new nav entry has to
+   * STATE which of the two it is, and an `action` that is not in PERM_MAP
+   * fails closed at runtime rather than quietly widening.
+   */
+  action: string | null;
+};
+export const NAV: NavItem[] = [
+  { href: "/", label: "Dashboard", icon: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6", count: null, action: null },
+  { href: "/findings", label: "Findings", icon: "M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null, action: null },
+  { href: "/remediations", label: "Remediations", icon: "M9 12l2 2 4-4m6 2a9 9 0 11-18 0 18 18 0 0118 0z", count: null, action: null },
+  { href: "/posture", label: "Posture", icon: "M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z", count: null, action: null },
+  { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null, action: null },
+  { href: "/scans", label: "Scans", icon: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z", count: null, action: null },
+  { href: "/eol", label: "Lifecycle", icon: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z", count: null, action: "view_lifecycle" },
+  { href: "/policies", label: "Policies", icon: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z", count: null, action: "view_policies" },
   { href: "/users", label: "Users", icon: "M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z", count: null, action: "create_user" },
-  { href: "/audit", label: "Audit", icon: "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4", count: null, roles: [...OPS, "Auditor"] },
-  { href: "/reports", label: "Reports", icon: "M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null },
-  { href: "/integrations", label: "Integrations", icon: "M13 10V3L4 14h7v7l9-11h-7z", count: null, roles: OPS },
-  { href: "/settings", label: "Settings", icon: "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.065-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z", count: null, roles: OPS },
+  { href: "/audit", label: "Audit", icon: "M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4", count: null, action: "view_audit" },
+  { href: "/reports", label: "Reports", icon: "M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z", count: null, action: null },
+  { href: "/integrations", label: "Integrations", icon: "M13 10V3L4 14h7v7l9-11h-7z", count: null, action: "view_integrations" },
+  { href: "/settings", label: "Settings", icon: "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.065-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z", count: null, action: "view_settings" },
 ];
 
 /**
@@ -81,7 +128,7 @@ function UserChip({ signingOut }: { signingOut: boolean }) {
 
 export function Shell({ children, active }: { children: React.ReactNode; active: string }) {
   const { user, loaded, logout } = useAuth();
-  const { can, is } = useRole();
+  const { canPage } = useRole();
   const router = useRouter();
   const pathname = usePathname();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -124,24 +171,13 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 
   // Same gate the old nav list used, as booleans (for the redirect below).
   const activeItem = NAV.find(n => n.href === active);
-  const activeAllowed =
-    !activeItem ||
-    (activeItem.action ? can(activeItem.action) : true) &&
-    (activeItem.roles?.length ? is(...activeItem.roles) : true);
+  const activeAllowed = !activeItem || canPage(activeItem.action);
 
-  // HeroUI nav: same RoleGate visibility contract as before, evaluated here
-  // (ListBox children must be Items — gates can't wrap them).
+  // HeroUI nav: the SAME canViewPage gate the redirect above reads, evaluated
+  // here (ListBox children must be Items — a gate component can't wrap them).
   // Settings lives pinned at the sidebar bottom; everything else scrolls.
-  const visibleNav = NAV.filter(n =>
-    n.href !== "/settings" &&
-    (n.action ? can(n.action) : true) &&
-    (n.roles?.length ? is(...n.roles) : true)
-  );
-  const settingsNav = NAV.filter(n =>
-    n.href === "/settings" &&
-    (n.action ? can(n.action) : true) &&
-    (n.roles?.length ? is(...n.roles) : true)
-  );
+  const visibleNav = NAV.filter(n => n.href !== "/settings" && canPage(n.action));
+  const settingsNav = NAV.filter(n => n.href === "/settings" && canPage(n.action));
 
   function goNav(href: string) {
     setSidebarOpen(false);
@@ -187,8 +223,9 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
 
         {/* Nav — HeroUI ListBox (single-select mirrors the active route;
             onAction navigates via the Next router, so navigation stays
-            client-side). Visibility uses the shared can()/is() gates, i.e.
-            the exact RoleGate contract the link list used before. */}
+            client-side). Visibility is canViewPage(n.action) — the shared
+            PERM_MAP gate, the same one the forbidden-page redirect above
+            reads, so the link list and the redirect cannot disagree. */}
         <nav className="flex-1 px-2 py-3 overflow-y-auto relative">
           <ListBox
             aria-label="Primary navigation"

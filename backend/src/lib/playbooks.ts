@@ -4,8 +4,14 @@
  * Spec L145-150: playbooks YAML (`/playbooks/*.yaml`, signed) with
  * `- trigger: kev_added / condition: risk > 90 / actions: [...]`.
  * Repo reality: ansible/playbooks/*.yml are F06 AWX-executed remediation
- * playbooks (no vmr trigger headers yet); the AWX bridge
- * (integration/dispatcher.ts dispatchToAWX) is the execution path.
+ * playbooks (no vmr trigger headers yet). The AWX EXECUTION PATH is the single
+ * `remediation/awx.ts` `triggerAwxJob` launch, whose every result is judged by
+ * `remediation/awx-receipt.ts` `classifyAwxLaunch` before any caller reports a
+ * dispatch (`POST /remediations/:id/dispatch`, `POST /policies/:id/trigger`,
+ * `POST /integrations/awx/dispatch`). It used to name a SECOND launch path here
+ * instead — `integration/dispatcher.ts dispatchToAWX` — which had no caller,
+ * minted an `awx-error-<timestamp>` job id for launches that never happened, and
+ * was deleted in BE-047. A new launch belongs in `awx.ts`, classified, not here.
  *
  * This module is the trigger/dry-run half, deliberately dependency-free
  * (no YAML package vendored — backend/package.json has none and the root

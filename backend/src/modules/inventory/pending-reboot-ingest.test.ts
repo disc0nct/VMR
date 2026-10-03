@@ -3,6 +3,7 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * Integration proof for the Linux pending-reboot + hotfix-coverage payload
@@ -11,7 +12,7 @@ import { prisma, isDbAvailable } from "../../lib/prisma.js";
  * with task-derived 3010 evidence — on BOTH device list and detail payloads.
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const bearer = (role = 'SuperAdmin') => `Bearer ${jwt.sign({ sub: 'prb-test', email: 'prb@test.local', role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const bearer = (role = 'SuperAdmin') => `Bearer ${jwt.sign({ sub: 'prb-test', email: 'prb@test.local', role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 let created: string[] = [];
@@ -31,7 +32,7 @@ afterAll(async () => {
 
 describe("inventory pendingReboot collector -> device payloads", () => {
   it("persists the collector signal and surfaces it on list + detail", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('pending-reboot-ingest');
     const dev = await request(app).post("/api/v1/devices").set("Authorization", bearer()).send({ hostname: "prb-" + uid(), os: "Linux", osVersion: "22.04", arch: "x64" });
     expect([200, 201]).toContain(dev.status);
     const id = dev.body.device.id;
@@ -69,7 +70,7 @@ describe("inventory pendingReboot collector -> device payloads", () => {
 
 describe("hotfix coverage payload (windows host, thin KB inventory)", () => {
   it("flags a windows host with many OS findings but zero KB rows", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('pending-reboot-ingest');
     const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     const dev = await request(app).post("/api/v1/devices").set("Authorization", bearer()).send({ hostname: "hfx-" + uid(), os: "Windows", osVersion: "6.1.7601", arch: "x64" });
     const id = dev.body.device.id;

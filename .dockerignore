@@ -1,0 +1,96 @@
+# .dockerignore — the BUILD CONTEXT is the REPOSITORY ROOT.
+#
+# docker-compose.yml builds every image with `context: .` (OP-010: the only tracked
+# lockfile is the root package-lock.json, so a context narrowed to ./backend or
+# ./frontend cannot see it). A root context means the daemon receives EVERYTHING
+# under the repository root unless this file says otherwise, and before it existed
+# that meant, on a developer box:
+#
+#   * node_modules — 4.74 GB, and a JUNCTION to a shared checkout, so a build could
+#     tar another checkout's dependency tree into the image;
+#   * .git — the entire history;
+#   * every per-run test database (dev.db, test.db, test-<lane>.db) and its WAL;
+#   * tls/vmr.key and backend/data/pki/ca.key — OPERATOR PRIVATE KEY MATERIAL;
+#   * .env and backend/.env — every generated credential for the deployment.
+#
+# The failure mode is silent and slow: the build is minutes-to-an-hours slower, and
+# the secrets end up in a build layer. Nothing reports either. So the exclusions
+# below are asserted by scripts/documentation-contract.test.mjs, which also asserts
+# the opposite direction - that nothing a Dockerfile actually COPYs is excluded
+# here, because a `.dockerignore` that is one rule too greedy breaks the build with
+# "file not found in build context" and a confusing error.
+#
+# WHAT MUST NOT BE EXCLUDED (both Dockerfiles COPY them, resolved against THIS
+# root): package.json, package-lock.json, backend/package.json,
+# frontend/package.json, shared/package.json, backend/prisma, backend/tsconfig.json,
+# backend/tsconfig.scripts.json, backend/src, backend/certs, backend/scripts,
+# backend/docker-entrypoint.sh, and the whole of frontend/.
+# frontend/.env is deliberately KEPT: it carries NEXT_PUBLIC_API_URL, which the
+# console bakes at build time, and the previous per-workspace .dockerignore said so
+# in a comment. Do not add a blanket `**/.env` - it is the root and backend env
+# files that hold secrets, and they are listed by name below.
+#
+# Do not exclude *.png: frontend/app/icon.png and the public assets are build inputs.
+
+# --- the dependency tree and the history -----------------------------------
+node_modules
+**/node_modules
+.git
+.gitignore
+.gitattributes
+.worktrees
+**/.worktrees
+
+# --- generated build output -------------------------------------------------
+**/dist
+**/dist-scripts
+**/.next
+**/out
+**/coverage
+**/*.tsbuildinfo
+
+# --- databases: dev, per-run test, and their sidecars -----------------------
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+# --- key material and credentials ------------------------------------------
+# NAMED, never a blanket `**/.env`. In a .dockerignore a pattern with no `/`
+# matches at ANY depth, so a bare `.env` would also swallow frontend/.env - which
+# this repository has deliberately kept since the per-workspace file said
+# "keep .env (needed for NEXT_PUBLIC_API_URL at build)". The root and backend env
+# files are the ones holding credentials, so they are listed individually and
+# frontend/.env is re-included explicitly. A negation is used rather than relying
+# on a leading `/` to anchor, because anchoring is the part of the matcher whose
+# exact semantics differ between daemon versions and cannot be exercised here.
+/.env
+/.env.local
+/backend/.env
+/backend/.env.local
+!frontend/.env
+tls
+backend/data
+backend/backups
+.vmr-token
+dump.rdb
+**/dump.rdb
+
+# --- operator tooling, lab VM images, local review state -------------------
+agent/dist
+agent/supervisor/bin
+agent/collector/venv
+agent/collector/__pycache__
+lab
+.audit
+.openchamber
+.superpowers
+test-results
+playwright-report
+test-visual-out
+.playwright-mcp
+
+# --- noise -----------------------------------------------------------------
+*.log
+*.log.*
+*.bak

@@ -3,10 +3,11 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const op = () => bearer('Operator');
@@ -51,7 +52,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("OFFLINE device: deletes immediately with cascade", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('del-offline-' + uid(), false);
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(200);
@@ -62,8 +63,8 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await cleanupDevice(dev.id);
   });
 
-  it("ONLINE device: dispatches signed uninstall_agent (202), device removed on success result", async () => {
-    if (!(await isDbAvailable())) return;
+  it("ONLINE device: dispatches signed uninstall_agent (202); an UNPROVEN success does not remove the device", async () => {
+        await requireDb('device-delete');
     const dev = await createDevice('del-online-' + uid(), true);
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(202);
@@ -77,18 +78,27 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     expect((task as any).action).toBe('uninstall_agent');
     expect((task as any).status).toBe('dispatched');
     expect(String((task as any).signature)).toMatch(/^ed25519:/);
-    // agent reports success -> device row removed (cascade)
+    // AG-003: an operator-posted "I uninstalled myself" carries no device proof,
+    // so the irreversible cascade must NOT run - the device row stays and the
+    // refusal is audited. A device-signed result is the only thing that removes
+    // it (see modules/remediation/result-attestation.test.ts).
     const res = await request(app).post(`/api/v1/remediations/${r.body.taskId}/result`).set("Authorization", op()).send({
       exitCode: 0, stdout: 'agent self-uninstall on linux', preHash: 'sha256:x', postHash: 'sha256:y', attestationSig: '',
     });
     expect(res.status).toBe(200);
+    expect(res.body.uninstallVerified).toBe(false);
+    expect(await prisma.device.findUnique({ where: { id: dev.id } })).not.toBeNull();
+    expect(await prisma.auditEvent.count({ where: { action: 'remediation.uninstall_not_verified', targetId: r.body.taskId } })).toBe(1);
+    // The operator can still force the removal explicitly.
+    const f = await request(app).delete(`/api/v1/devices/${dev.id}?force=true`).set("Authorization", op());
+    expect(f.status).toBe(200);
     expect(await prisma.device.findUnique({ where: { id: dev.id } })).toBeNull();
     expect(await prisma.software.findMany({ where: { deviceId: dev.id } })).toEqual([]);
     await cleanupDevice(dev.id);
   });
 
   it("ONLINE device, failed uninstall: device stays for retry/force", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('del-fail-' + uid(), true);
     const r = await request(app).delete(`/api/v1/devices/${dev.id}`).set("Authorization", op());
     expect(r.status).toBe(202);
@@ -107,7 +117,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("heartbeat advertises serverPublicKey so keyless agents self-heal", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('hb-pub-' + uid(), true);
     const r = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
     expect(r.status).toBe(200);
@@ -116,28 +126,35 @@ describe("DELETE /devices/:id with agent uninstall", () => {
     await cleanupDevice(dev.id);
   });
 
-  it("run_scan commands carry verifiable Ed25519 signatures and are not re-delivered", async () => {
-    if (!(await isDbAvailable())) return;
+  it("run_scan commands are canonical signed envelopes and are not re-delivered", async () => {
+        await requireDb('device-delete');
     const dev = await createDevice('scan-sig-' + uid(), true);
     const trig = await request(app).post("/api/v1/scans/trigger").set("Authorization", op()).send({ deviceId: dev.id });
     expect(trig.status).toBe(201);
     const scanId = trig.body.scans[0].id;
-    const { verifyCommandSig } = await import("../../lib/pki.js");
+    // AG-001: the command is a full CommandEnvelopeV1 (taskId, not the legacy
+    // `id` alias) signed over the canonical bytes, so the agent verifies the
+    // WHOLE command instead of a short mutable hash.
+    const { verifyCommandEnvelope } = await import("../../lib/command-envelope.js");
+    const { serverPublicKeyB64 } = await import("../../lib/pki.js");
     const hb = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
-    const cmd = (hb.body.commands || []).find((c: any) => c.id === scanId);
+    const cmd = (hb.body.commands || []).find((c: any) => c.taskId === scanId);
     expect(cmd).toBeTruthy();
-    expect(cmd.action).toBe("run_scan");
+    expect(cmd).toMatchObject({ version: 1, action: "run_scan", deviceId: dev.id, dryRun: false });
     expect(String(cmd.signature).startsWith("ed25519:")).toBe(true);
     // the old hardcoded 'ed25519:scan' placeholder failed exactly this check
-    expect(verifyCommandSig(cmd.payloadHash, cmd.signature)).toBe(true);
+    expect(verifyCommandEnvelope(cmd, serverPublicKeyB64())).toBe(true);
+    const mutated = structuredClone(cmd);
+    mutated.params = { full: !mutated.params.full };
+    expect(verifyCommandEnvelope(mutated, serverPublicKeyB64())).toBe(false);
     // second heartbeat: scan is 'running' now -> must NOT be re-delivered
     const hb2 = await request(app).post(`/api/v1/agents/${dev.id}/heartbeat`).set("Authorization", op()).send({ status: "online" });
-    expect((hb2.body.commands || []).find((c: any) => c.id === scanId)).toBeUndefined();
+    expect((hb2.body.commands || []).find((c: any) => c.taskId === scanId)).toBeUndefined();
     await cleanupDevice(dev.id);
   });
 
   it("agent KEV flag propagates: trivy kev:true creates KEV vuln + higher-risk finding than non-KEV twin", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('kev-prop-' + uid(), true);
     const tag = uid().toUpperCase().slice(0, 5);
     const cveK = 'CVE-2099-K' + tag, cveN = 'CVE-2099-N' + tag;
@@ -160,7 +177,7 @@ describe("DELETE /devices/:id with agent uninstall", () => {
   });
 
   it("trivy full description is stored whole (not title-sliced) and upgrades shorter text", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('device-delete');
     const dev = await createDevice('desc-' + uid(), true);
     const cve = 'CVE-2099-D' + uid().toUpperCase().slice(0, 5);
     const longDesc = 'Full NVD-style description. ' + 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. '.repeat(20); // ~1100 chars

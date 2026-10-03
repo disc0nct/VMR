@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb } from '../../lib/db.js';
+import { withDb, withDbWrite, withDurableWrite } from '../../lib/db.js';
 import { signCommand } from '../../lib/pki.js';
 import { capArray } from '../../lib/cap.js';
 import { hashPayloadShort } from '../../lib/hash.js';
+import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 export const scanRouter = Router();
 
 // Fallback when DB not available — real data in Prisma
@@ -12,7 +14,7 @@ let scans: any[] = [
   { id: 's_002', deviceId: 'dev_003', status: 'running', startedAt: new Date().toISOString(), reportHash: null },
 ];
 
-scanRouter.get('/', async (req, res) => {
+scanRouter.get('/', asyncHandler(async (req, res) => {
   const deviceId = req.query.deviceId as string | undefined;
   // --- Pagination (mirrors the remediations route): ?limit (default 500, max
   // 1000, min 1) + ?offset (>= 0). `total` is the filtered count BEFORE
@@ -23,12 +25,13 @@ scanRouter.get('/', async (req, res) => {
   const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
   const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
-  // Hoisted so the DB and fallback closures share one tenant resolution.
-  // Unresolvable tenant (null) = fail closed: the DB path matches nothing
-  // and the fallback serves nothing (memory rows predate tenant stamping and
-  // cannot be attributed safely).
-  const { currentTenantId } = await import('../../lib/tenant.js');
-  const tenantId = await currentTenantId(req);
+  // P1 Task 5: typed scope, resolved BEFORE the query. Unresolvable was already
+  // fail-closed here (empty in-page predicate); the gate makes the answer
+  // honest — an empty page reads as "you have no scans", which is a different
+  // claim from "I cannot tell which tenant you are".
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   const data = await withDb(async () => {
     // Tenant scoping via the scan's device (Scan has no tenantId column):
     // without this any authenticated Viewer could enumerate every tenant's
@@ -52,9 +55,9 @@ scanRouter.get('/', async (req, res) => {
     return { scans: filtered.slice(offset, offset + limit), total, limit, offset, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
-scanRouter.post('/trigger', async (req, res) => {
+scanRouter.post('/trigger', asyncHandler(async (req, res) => {
   const { deviceId, deviceIds, full, confirmAll } = req.body ?? {};
   if (deviceId !== undefined && (typeof deviceId !== 'string' || !deviceId.trim())) {
     return res.status(400).json({ error: 'deviceId must be a non-empty string', code: 'VALIDATION' });
@@ -85,39 +88,85 @@ scanRouter.post('/trigger', async (req, res) => {
     targets = deviceIds || (deviceId ? [deviceId] : []);
     if (targets.length === 0) return res.status(400).json({ error: 'deviceId or deviceIds required (or confirmAll:true for a fleet-wide scan)', code: 'VALIDATION' });
   }
-  const data = await withDb(async () => {
+  // P1 Task 5: typed scope, refused BEFORE the first device read. The old guard
+  // was `if (!dev || (tid && String(dev.tenantId) !== String(tid)))`, so an
+  // unresolvable `tid` made the ownership term FALSE for every device: a scan
+  // could be triggered on any host on the platform, and the run_scan envelope
+  // was issued with that host's tenant.
+  const scope = await resolveTenantScope(req);
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tid = scope.tenantId;
+  const data = await withDbWrite(async () => {
     // DB mode only: every target must exist AND belong to the caller's tenant
-    // (round-3 TN2), otherwise 404 (fallback memory mode keeps old behavior).
-    const { currentTenantId } = await import('../../lib/tenant.js');
-    const tid = await currentTenantId(req);
+    // (round-3 TN2), otherwise 404 (the demo-mode memory arm keeps old behavior).
     const missing: string[] = [];
     for (const did of targets) {
       const dev: any = await prisma.device.findUnique({ where: { id: did }, select: { id: true, tenantId: true } });
-      if (!dev || (tid && String(dev.tenantId) !== String(tid))) missing.push(did);
+      if (!dev || String(dev.tenantId) !== String(tid)) missing.push(did);
     }
     if (missing.length) return { missing } as any;
     const created: any[] = [];
+    const targetTenants = new Map<string, string | null>();
     for (const did of targets) {
-      const scan: any = await prisma.scan.create({
-        data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
-      });
+      const dev: any = await prisma.device.findUnique({ where: { id: did }, select: { tenantId: true } });
+      targetTenants.set(did, dev?.tenantId ? String(dev.tenantId) : null);
+      // BE-013: the scan row and its `scan.requested` event are ONE transaction.
+      // A scan row the scheduler and the console can both see, with no record of
+      // who asked for it, is an unbacked claim: the previous shape was a
+      // `try { appendAudit } catch {}` immediately after the create. The event's
+      // actorId is resolved BEFORE the transaction so a dynamic import cannot sit
+      // inside it.
+      const requestedBy = (req as any).user?.id ?? null;
+      const scan: any = await withDurableWrite<any>(
+        (tx: any) => tx.scan.create({
+          data: { deviceId: did, status: 'requested', startedAt: new Date(), reportHash: null },
+        }),
+        (_tx: any, row: any) => ({
+          action: 'scan.requested',
+          targetType: 'scan',
+          targetId: row.id,
+          actorId: requestedBy,
+          afterJson: { deviceId: did, full: !!full },
+        }),
+        async () => { throw new (await import('../../lib/errors.js')).VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request'); },
+        { op: 'scan:trigger' },
+      );
       created.push({ ...scan, startedAt: scan.startedAt.toISOString(), finishedAt: null, note: 'Agent will run scan on next heartbeat (60s) and mark completed' });
-      // Scan lifecycle audit (field-test round 3: zero scan.* events existed).
-      try {
-        const a: any = await import('../audit/routes.js');
-        await a.appendAudit({ action: 'scan.requested', targetType: 'scan', targetId: scan.id, actorId: (req as any).user?.id ?? null, afterJson: { deviceId: did, full: !!full } });
-      } catch {}
       // Targeted rescan: push run_scan so agent re-collects collectInventory then doInventory posting full payload (server correlates and returns diff)
-      // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
+      // (P2 Task 22: publishCommand is local-first with an additive NATS fan-out;
+      // `delivered` is the long-poll hand-off, never the transport's opinion.)
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
-        const payload = { action: 'run_scan', deviceId: did, full: !!full };
-        const payloadHash = hashPayloadShort(payload);
-        const signature = signCommand(payloadHash);
-        const { delivered } = await publishCommand(did, [{ id: scan.id, action: 'run_scan', params: { full: !!full }, payloadHash, signature }]);
+        // AG-001: run_scan is a signed mutating command like every other - there
+        // is no unsigned scan exception. A Scan row has no task to claim, so
+        // this is a delivery envelope with a fresh single-use nonce.
+        const { issueCommandEnvelope } = await import('../../lib/command-store.js');
+        const issued = await issueCommandEnvelope({
+          persistence: 'delivery',
+          taskId: scan.id,
+          deviceId: did,
+          tenantId: targetTenants.get(did) ?? null,
+          action: 'run_scan',
+          // AG-002: the outer SIGNED dry-run field. A scan trigger is always
+          // real work, so the value is stated explicitly rather than left to a
+          // default - every producer states it, and a `dryRun` key in params is
+          // never consulted.
+          dryRun: false,
+          params: { full: !!full },
+        });
+        const published = await publishCommand(did, [issued.envelope]);
         // Delivered via long-poll: mark running NOW, else the next heartbeat's
         // collectCommands re-delivers the same scan (duplicate command storm).
-        if (delivered) {
+        //
+        // P2 Task 22: this gate is only sound because `delivered` now means a
+        // local long-poll waiter actually took the command. It used to be
+        // satisfiable by a NATS buffer write, and the consequences here are
+        // durable, not cosmetic: `running` suppresses the `requested`
+        // re-delivery in collectCommands for 30 minutes, and `scan.delivered`
+        // is a hashed audit row. So a false positive here does not merely log a
+        // wrong word - it suppresses the recovery path that would have run the
+        // scan, for half an hour, with the audit trail asserting it was sent.
+        if (published.delivered) {
           await prisma.scan.update({ where: { id: scan.id }, data: { status: 'running' } });
           try {
             const a: any = await import('../audit/routes.js');
@@ -128,24 +177,45 @@ scanRouter.post('/trigger', async (req, res) => {
     }
     return { scans: created, source: 'db', fleet, message: `${created.length} scan(s) requested — agent executes on next heartbeat (collectInventory→doInventory)` };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL). With a configured primary, a throw here
+    // is a 503 DB_UNAVAILABLE from withDbWrite and the memory arm is never
+    // reached: a 201 that names scan rows the platform cannot see, and that
+    // never delivers a command, is a lie about work in progress.
     const created: any[] = [];
     for (const did of targets) {
-      const payload = { action: 'run_scan', deviceId: did, full: !!full };
-      const payloadHash = hashPayloadShort(payload);
-      const signature = signCommand(payloadHash);
-      created.push({ id: 's_' + Math.random().toString(36).slice(2,6), deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, payloadHash, signature, finishedAt: null as any, reportHash: null as any });
+      // AG-001: the DB-less fallback still signs a canonical envelope; the row
+      // keeps only a digest of it because there is no store to persist against.
+      const scanId = 's_' + Math.random().toString(36).slice(2,6);
+      let payloadHash = hashPayloadShort({ action: 'run_scan', deviceId: did, full: !!full });
+      let signature = signCommand(payloadHash);
+      try {
+        const { issueCommandEnvelope } = await import('../../lib/command-store.js');
+        const issued = await issueCommandEnvelope({
+          persistence: 'delivery',
+          taskId: scanId,
+          deviceId: did,
+          tenantId: null,
+          action: 'run_scan',
+          // AG-002: same explicit signed field as the DB path above.
+          dryRun: false,
+          params: { full: !!full },
+        });
+        payloadHash = issued.envelope.payloadHash;
+        signature = issued.envelope.signature;
+      } catch { /* fallback row keeps its seed stamp */ }
+      created.push({ id: scanId, deviceId: did, status: 'running', startedAt: new Date().toISOString(), full: !!full, payloadHash, signature, finishedAt: null as any, reportHash: null as any });
     }
     scans.push(...created);
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray(scans);
     created.forEach((c: any) => { c.status = 'completed'; c.finishedAt = new Date(Date.now()+2000).toISOString(); c.reportHash = hashPayloadShort({ deviceId: c.deviceId, full: c.full }); });
-    return { scans: created, source: 'fallback', fleet, message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
+    return { scans: created, source: 'memory', fleet, message: `Triggered ${created.length} scan(s). Agents will report on next heartbeat.` };
   });
   if ((data as any)?.missing) return res.status(404).json({ error: 'Unknown device(s)', missing: (data as any).missing });
   res.status(201).json(data);
-});
+}));
 
-scanRouter.get('/:id', async (req, res) => {
+scanRouter.get('/:id', asyncHandler(async (req, res) => {
   const { currentTenantId } = await import('../../lib/tenant.js');
   const tenantId = await currentTenantId(req);
   // Fail closed when the tenant is unresolvable: the memory rows predate
@@ -165,4 +235,4 @@ scanRouter.get('/:id', async (req, res) => {
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   res.json(data);
-});
+}));

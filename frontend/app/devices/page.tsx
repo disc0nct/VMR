@@ -26,7 +26,21 @@ function normalizeTier(raw: string): string {
 // same-route query changes — the findings page ?deviceId= pattern. Must live
 // outside the page component — a nested component would remount every render
 // and stomp user edits.
-function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
+// EXPORTED as a test seam, for the same reason `lib/filter-query.ts` exports
+// `QueryParamsReader` and `app/settings/page.tsx` exports `Toggle`: the repo's
+// React-hooks host runs the page under test plus exactly ONE declared seam
+// component, because it cannot mount children. Two separate claims are riding on
+// this one export, and both were argued independently:
+//
+//   1. The filter chips are otherwise unreachable from a test - the page never
+//      learns it was filtered, draws no chip, and an assertion about the chip's
+//      composition would be **vacuously green**.
+//   2. This page has no visible filter control at all, so the "N of M hosts"
+//      count is reachable ONLY through a deep link. Without the seam a test
+//      cannot run this component and therefore **cannot observe the server total
+//      whatsoever** - the alternative would have been deleting the assertion,
+//      which `AGENTS.md` forbids.
+export function QueryReader({ onParams }: { onParams: (p: URLSearchParams) => void }) {
   const sp = useSearchParams();
   useEffect(() => { onParams(sp); }, [sp, onParams]);
   return null;
@@ -311,11 +325,19 @@ export default function DevicesPage() {
                 </SearchField>
               </div>
               {(osFilter || tierFilter || statusFilter) && (
+                /* FE-010, rule 1: an ENABLED control goes STRAIGHT under
+                   <Tooltip>. Each of these three was
+                   `Tooltip.Trigger > Button`, and HeroUI's Trigger renders its
+                   OWN div role="button" with a tabIndex — so every filter chip
+                   was TWO focus stops and announced a button that pressed
+                   Enter on nothing. The name also now says WHICH filter it
+                   clears: three chips reading "linux ✕ / fleet ✕ / online ✕"
+                   are indistinguishable to anyone reading the row aloud. */
                 <div className="flex items-center gap-2 mono text-xs">
                   <span className="text-text-muted">Filtered by:</span>
-                  {osFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
-                  {tierFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
-                  {statusFilter && <Tooltip><Tooltip.Trigger><Button variant="ghost" size="sm" className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setStatusFilter("")}>{statusFilter} ✕</Button></Tooltip.Trigger><Tooltip.Content>Clear status filter (?status=online|offline)</Tooltip.Content></Tooltip>}
+                  {osFilter && <Tooltip><Button variant="ghost" size="sm" aria-label={`Clear the ${osFilter} OS filter`} className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setOsFilter("")}>{osFilter} ✕</Button><Tooltip.Content>Clear OS filter</Tooltip.Content></Tooltip>}
+                  {tierFilter && <Tooltip><Button variant="ghost" size="sm" aria-label={`Clear the ${tierFilter} tier filter`} className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setTierFilter("")}>{tierFilter} ✕</Button><Tooltip.Content>Clear tier filter</Tooltip.Content></Tooltip>}
+                  {statusFilter && <Tooltip><Button variant="ghost" size="sm" aria-label={`Clear the ${statusFilter} status filter`} className="h-6 rounded px-2 py-0.5 bg-[var(--bg-code)] border border-[var(--border-default)] text-text-primary hover:border-vermilion" onClick={() => setStatusFilter("")}>{statusFilter} ✕</Button><Tooltip.Content>Clear status filter (?status=online|offline)</Tooltip.Content></Tooltip>}
                   <span className="text-text-muted">{filtered.length} of {serverTotal ?? devices.length} hosts</span>
                 </div>
               )}
@@ -372,16 +394,26 @@ export default function DevicesPage() {
                         <Table.Cell>
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {d.online ? <Chip color="success" variant="soft" size="sm">Online</Chip> : <Chip color="danger" variant="soft" size="sm">Offline</Chip>}
+                            {/* FE-010: these three are INFORMATIONAL, not
+                                unavailable — nothing is disabled here. The defect
+                                is that HeroUI's Tooltip.Trigger is focusable and
+                                role="button" whether or not it is named, so all
+                                three were blank tab stops: a keyboard user
+                                reached "a button" and was told nothing about
+                                which chip it was or why it was on screen. The
+                                spans are removed too — the Trigger is already
+                                the focus target, so a wrapper inside it was a
+                                second, pointless box. */}
                             {d.provisionHealth && (
-                              <Tooltip><Tooltip.Trigger><Chip color="warning" variant="soft" size="sm">Mgr {d.provisionHealth.kind} failing</Chip></Tooltip.Trigger><Tooltip.Content>Manager provisioning failed {d.provisionHealth.consecutiveFailures}x on this host (manager.provision_failed)</Tooltip.Content></Tooltip>
+                              <Tooltip><Tooltip.Trigger aria-label={`Manager ${d.provisionHealth.kind} is failing to provision on this host`}><Chip color="warning" variant="soft" size="sm">Mgr {d.provisionHealth.kind} failing</Chip></Tooltip.Trigger><Tooltip.Content>Manager provisioning failed {d.provisionHealth.consecutiveFailures}x on this host (manager.provision_failed)</Tooltip.Content></Tooltip>
                             )}
                             {d.pendingReboot?.flag && (
-                              <Tooltip><Tooltip.Trigger><Chip color="warning" variant="soft" size="sm">Reboot pending</Chip></Tooltip.Trigger><Tooltip.Content>A remediation needs a reboot to take effect{d.pendingReboot.since ? ` (since ${new Date(d.pendingReboot.since).toLocaleString()})` : ''} - open the device and use Reboot.</Tooltip.Content></Tooltip>
+                              <Tooltip><Tooltip.Trigger aria-label="Reboot pending: a remediation on this host needs a reboot to take effect"><Chip color="warning" variant="soft" size="sm">Reboot pending</Chip></Tooltip.Trigger><Tooltip.Content>A remediation needs a reboot to take effect{d.pendingReboot.since ? ` (since ${new Date(d.pendingReboot.since).toLocaleString()})` : ''} - open the device and use Reboot.</Tooltip.Content></Tooltip>
                             )}
                             {(() => {
                               const stale = staleMessageFor(d);
                               return stale ? (
-                                <Tooltip><Tooltip.Trigger><span className="inline-flex"><Chip color="warning" variant="soft" size="sm" className="whitespace-nowrap">Stale - rescan</Chip></span></Tooltip.Trigger><Tooltip.Content>{stale}</Tooltip.Content></Tooltip>
+                                <Tooltip><Tooltip.Trigger aria-label="Inventory is stale: this host has not been rescanned recently"><Chip color="warning" variant="soft" size="sm" className="whitespace-nowrap">Stale - rescan</Chip></Tooltip.Trigger><Tooltip.Content>{stale}</Tooltip.Content></Tooltip>
                               ) : null;
                             })()}
                           </div>

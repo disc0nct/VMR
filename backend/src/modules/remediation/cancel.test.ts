@@ -18,8 +18,11 @@ import { taskIndexFields } from '../../lib/finding-index.js';
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
-const op = (tenantId = 't_default') => `Bearer ${jwt.sign({ sub: 'test-cancel-' + uid(), email: `cancel-${uid()}@test.local`, role: 'Operator', tenantId }, JWT_SECRET, { expiresIn: '1h' })}`;
-const viewer = () => `Bearer ${jwt.sign({ sub: 'test-cancel-v' + uid(), email: `cancelv-${uid()}@test.local`, role: 'Viewer', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+// P1 Task 3: fixed, SEEDED principals (tests/setup-test-identities.ts) instead
+// of a throwaway uid() subject — session revocation reloads the User row, so a
+// subject that only exists inside a token can no longer authenticate.
+const op = (tenantId = 't_default') => `Bearer ${jwt.sign({ sub: 'test-cancel-op', email: 'cancel@test.local', role: 'Operator', tenantId, ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
+const viewer = () => `Bearer ${jwt.sign({ sub: 'test-cancel-viewer', email: 'cancelv@test.local', role: 'Viewer', tenantId: 't_default', ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 
 async function mkDevice(tag: string) {
   let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });

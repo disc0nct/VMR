@@ -4,11 +4,12 @@ import { toErrorBody } from '../../lib/errors.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_STATUSES } from '../../lib/statuses.js';
-import { currentTenantId } from '../../lib/tenant.js';
+import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { withDb, withDurableWrite, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
 import { getJwtSecret } from '../../lib/vault.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const vulnRouter = Router();
 
@@ -33,40 +34,72 @@ export let findings: any[] = [
   { id: 'f_004', tenantId: 't_default', deviceId: 'dev_001', vulnerabilityId: 'v_003', vulnerability: vulns[2], status: 'open', riskScore: 58, firstSeen: new Date(Date.now()-86400000*10).toISOString(), lastSeen: new Date().toISOString(), slaDue: new Date(Date.now()+86400000*14).toISOString(), evidenceJson: { config: 'SmartScreen disabled' } },
 ];
 
+/**
+ * Pull CVEs out of an exclusion policy's config, in every spelling this schema has
+ * accumulated: a `cves` array, a single `cve`, a `cveId`, or the config itself
+ * stored as a bare array.
+ *
+ * ONE derivation, because this was written out twice - once per arm - and a
+ * security-relevant extractor that exists in two copies is one that will
+ * eventually disagree about what an exclusion is. That is the same rule the
+ * repository already applies to package identity (`lib/finding-package.ts`),
+ * risk (`lib/finding-risk.ts`) and policy reads (`lib/policy.ts`).
+ */
+function addExclusionsTo(set: Set<string>, cfg: any): void {
+  if (!cfg) return;
+  if (Array.isArray(cfg)) {
+    for (const c of cfg) set.add(String(c).toUpperCase());
+    return;
+  }
+  if (Array.isArray(cfg.cves)) for (const c of cfg.cves) set.add(String(c).toUpperCase());
+  if (cfg.cve) set.add(String(cfg.cve).toUpperCase());
+  if (cfg.cveId) set.add(String(cfg.cveId).toUpperCase());
+}
+
+/**
+ * The exclusion set for a tenant: which CVEs the platform must NOT report.
+ *
+ * THIS USED TO HAND-ROLL `withDb`, and got the decision wrong in the one way that
+ * matters. It asked `isDbAvailable()` - which answers false for BOTH "no
+ * DATABASE_URL" and "`SELECT 1` failed" - and then ran a bare `catch {}` that fell
+ * through to the module-level memory array. So on a CONFIGURED deployment whose
+ * policy read failed, it answered an exclusion set built from memory, with no
+ * error and nothing logged.
+ *
+ * The consequence is the INVERSE of the fabricated-zeros BE-063 just closed, and
+ * it is arguably the worse of the two. An empty or partial exclusion set does not
+ * under-report; it OVER-reports: every CVE an operator deliberately suppressed
+ * comes back as an open finding, and the console shows a fleet with fresh
+ * vulnerabilities that policy says do not exist. A fabricated zero hides a
+ * problem; a fabricated empty exclusion set INVENTS one.
+ *
+ * The memory arm is now the demo arm, which is the only thing it ever was, and the
+ * decision lives in the one place that owns it (`lib/db.ts` `withDb`) instead of
+ * being restated here.
+ */
 async function getExcludedCves(tenantId?: string | null): Promise<Set<string>> {
-  const set = new Set<string>();
-  const dbOk = await isDbAvailable();
-  if (dbOk) {
-    try {
+  return withDb(
+    async () => {
+      const set = new Set<string>();
       // R6-4: exclusions are restrictive - own tenant + default platform rows.
       const { policiesScoped } = await import('../../lib/policy.js');
       const pols: any[] = await policiesScoped('exclusion', tenantId ?? null, 'union');
+      for (const p of pols) addExclusionsTo(set, parseJsonField(p.configJson));
+      return set;
+    },
+    async () => {
+      // DEMO MODE ONLY - no DATABASE_URL. On a configured deployment this arm is
+      // never reached, because `withDb` refuses rather than falling back.
+      const set = new Set<string>();
+      const mod: any = await import('../policy/routes.js');
+      const pols: any[] = mod.policies || [];
       for (const p of pols) {
-        const cfg: any = parseJsonField(p.configJson);
-        if (!cfg) continue;
-        if (Array.isArray(cfg.cves)) for (const c of cfg.cves) set.add(String(c).toUpperCase());
-        if (cfg.cve) set.add(String(cfg.cve).toUpperCase());
-        if (cfg.cveId) set.add(String(cfg.cveId).toUpperCase());
-        // also handle configJson as plain array string for backwards compat
-        if (Array.isArray(cfg) ) for (const c of cfg) set.add(String(c).toUpperCase());
+        if (p.type !== 'exclusion' || !p.enabled) continue;
+        addExclusionsTo(set, p.configJson);
       }
       return set;
-    } catch {}
-  }
-  try {
-    const mod: any = await import('../policy/routes.js');
-    const pols: any[] = mod.policies || [];
-    for (const p of pols) {
-      if (p.type !== 'exclusion' || !p.enabled) continue;
-      const cfg: any = p.configJson;
-      if (!cfg) continue;
-      if (Array.isArray(cfg.cves)) for (const c of cfg.cves) set.add(String(c).toUpperCase());
-      if (cfg.cve) set.add(String(cfg.cve).toUpperCase());
-      if (cfg.cveId) set.add(String(cfg.cveId).toUpperCase());
-      if (Array.isArray(cfg)) for (const c of cfg) set.add(String(c).toUpperCase());
-    }
-  } catch {}
-  return set;
+    },
+  );
 }
 
 function getRoleFromReq(req: any): { role: string | null; actorId: string | null } {
@@ -103,7 +136,7 @@ export function normalizeSeverityBand(raw: unknown): { gte: number; lte?: number
   return SEVERITY_BANDS[key] ?? null;
 }
 
-vulnRouter.get('/', async (req, res) => {
+vulnRouter.get('/', asyncHandler(async (req, res) => {
   const kev = req.query.kev === 'true' ? true : req.query.kev === 'false' ? false : undefined;
   const status = req.query.status as string | undefined;
   const riskMin = req.query.risk_min ? parseInt(req.query.risk_min as string, 10) : req.query.riskMin ? parseInt(req.query.riskMin as string, 10) : undefined;
@@ -235,12 +268,19 @@ vulnRouter.get('/', async (req, res) => {
     // relation sort: { vulnerability: { cveId: null } } -> inject direction
     return [{ vulnerability: { cveId: sortDir } }];
   };
+  // P1 Task 5: the tenant scope is resolved ONCE, as a typed result, BEFORE
+  // any query. `currentTenantId` returned `string | null` and the old
+  // `if (tenantId) where.tenantId = tenantId` therefore read an unidentifiable
+  // caller as "no predicate" — a garbage or absent claim silently returned the
+  // platform's findings. `platform` is the ONLY shape allowed to omit the
+  // predicate, and it requires an explicit SuperAdmin decision.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const result = await withDb(async () => {
     // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B read
-    // tenant-A findings). getExcludedCves below already uses currentTenantId.
-    const tenantId = await currentTenantId(req);
+    // tenant-A findings). getExcludedCves below reads the same scope.
     const where: any = {};
-    if (tenantId) where.tenantId = tenantId;
+    if (scope.kind === 'tenant') where.tenantId = scope.tenantId;
     // status filter: 'All' means no filter; operator-closed findings
     // (dismissed / false_positive / risk_accepted) are hidden unless
     // includeDismissed=true (wrap string filters in {in:[...]} so the two
@@ -279,7 +319,7 @@ vulnRouter.get('/', async (req, res) => {
     const vulnCond: any = {};
     if (kev !== undefined) vulnCond.kev = kev;
     if (!includeDismissed) {
-      const excluded = await getExcludedCves(await currentTenantId(req));
+      const excluded = await getExcludedCves(scope.kind === 'tenant' ? scope.tenantId : null);
       if (excluded.size) vulnCond.cveId = { notIn: [...excluded] };
     }
     if (Object.keys(vulnCond).length) where.vulnerability = vulnCond;
@@ -450,7 +490,7 @@ vulnRouter.get('/', async (req, res) => {
       filtered = filtered.filter(f => f.firstSeen && new Date(f.firstSeen) <= dTo);
     }
     if (!includeDismissed) {
-      const excluded = await getExcludedCves(await currentTenantId(req));
+      const excluded = await getExcludedCves(scope.kind === 'tenant' ? scope.tenantId : null);
       if (excluded.size) {
         filtered = filtered.filter(f => !excluded.has(String(f.vulnerability.cveId).toUpperCase()));
       }
@@ -529,31 +569,37 @@ vulnRouter.get('/', async (req, res) => {
     return kbHintMem ? { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', kbHint: kbHintMem, ...noticeMem } : { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', ...noticeMem };
   });
   res.json(result);
-});
+}));
 
-vulnRouter.get('/:id', async (req, res) => {
+vulnRouter.get('/:id', asyncHandler(async (req, res) => {
   const data = await withDb(async () => {
     const f: any = await prisma.finding.findUnique({ where: { id: req.params.id }, include: { vulnerability: true, device: true } });
     if (!f) return null;
     // Linked remediation tasks for this finding (newest first). Empty array
     // when none — the finding page renders its remediation history from this.
-    let linkedTasks: any[] = [];
-    try {
-      const rows: any[] = await prisma.remediationTask.findMany({
-        where: { findingId: req.params.id },
-        select: { id: true, status: true, action: true, updatedAt: true, resultJson: true },
-        orderBy: { updatedAt: 'desc' },
-      });
-      const { diagnoseTaskFailure } = await import('../../lib/failure-diagnosis.js');
-      linkedTasks = rows.map((t: any) => {
-        const lt: any = { id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt };
-        try {
-          const d = diagnoseTaskFailure({ ...t, resultJson: t.resultJson });
-          if (d) lt.diagnosis = d;
-        } catch {}
-        return lt;
-      });
-    } catch { linkedTasks = []; }
+    //
+    // BE-065: this read sat inside a `catch { linkedTasks = []; }`, so a store
+    // that could not be asked rendered the finding page's remediation history
+    // as EMPTY — "nothing has ever been attempted on this finding" — for a
+    // finding an operator is usually looking at precisely because something was
+    // attempted. It also defeated the `withDb` boundary the route already sits
+    // behind. An empty array is still the answer when there genuinely are no
+    // tasks (the query RESOLVES with []), and the per-row `diagnoseTaskFailure`
+    // hook below stays: that one is a pure local call, not a store read.
+    const rows: any[] = await prisma.remediationTask.findMany({
+      where: { findingId: req.params.id },
+      select: { id: true, status: true, action: true, updatedAt: true, resultJson: true },
+      orderBy: { updatedAt: 'desc' },
+    });
+    const { diagnoseTaskFailure } = await import('../../lib/failure-diagnosis.js');
+    const linkedTasks = rows.map((t: any) => {
+      const lt: any = { id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt };
+      try {
+        const d = diagnoseTaskFailure({ ...t, resultJson: t.resultJson });
+        if (d) lt.diagnosis = d;
+      } catch {}
+      return lt;
+    });
     return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson), linkedTasks }, source: 'db' };
   }, async () => {
     const f = findings.find(x => x.id === req.params.id);
@@ -584,7 +630,7 @@ vulnRouter.get('/:id', async (req, res) => {
     }
   }
   res.json(data);
-});
+}));
 
 const TRIAGE_ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
 
@@ -615,9 +661,13 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   // Tenant guard (round-8 finding 1): triage/dismiss writes are tenant-scoped
   // like every other finding write — a non-SuperAdmin caller moves ONLY rows
   // in their own tenant (404, never 403: no cross-tenant existence
-  // disclosure). Checked BEFORE withDb: withDb swallows arm throws into the
-  // memory fallback, so an in-arm throw would not reliably 404. Errors fail
-  // closed (unknown owner or unresolvable caller tenant → 404).
+  // disclosure). Checked BEFORE withDb. It used to say "withDb swallows arm
+  // throws into the memory fallback, so an in-arm throw would not reliably 404"
+  // — that is no longer true and the guard is now the better of the two: a
+  // store that cannot be read raises DB_UNAVAILABLE (both triage doors
+  // re-throw it, so the request answers a retryable 503), while an UNREADABLE
+  // owner still fails closed at 404 exactly as before. Errors fail closed
+  // (unknown owner or unresolvable caller tenant → 404).
   if (role !== 'SuperAdmin') {
     const owner: string | null = await withDb(async () => {
       const f: any = await prisma.finding.findUnique({ where: { id }, select: { tenantId: true } });
@@ -630,12 +680,19 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       throw { status: 404, error: 'Not found' };
     }
   }
-  const result = await withDb(async () => {
-    const f: any = await prisma.finding.findUnique({ where: { id: id } });
+  // P1 Task 8: the triage write and its `finding.triage` audit event are ONE
+  // transaction. Before, the audit was a best-effort `try {} catch {}` AFTER a
+  // committed update, so a failing append left a dismissal / false positive /
+  // risk acceptance with no record of who made it — an unbacked claim on a
+  // security decision. The append now happens on the same transaction client, so
+  // a failed audit rolls the status change back with it.
+  let prevStatus = '';
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const f: any = await tx.finding.findUnique({ where: { id: id } });
     if (!f) return null;
-    const prevStatus = f.status;
+    prevStatus = f.status;
     const isSqlite = isSqliteUrl();
-    const updated: any = await prisma.finding.update({
+    const updated: any = await tx.finding.update({
       where: { id: id },
       data: {
         status: targetStatus,
@@ -647,10 +704,6 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       } as any,
       include: { vulnerability: true, device: true },
     });
-    try {
-      const auditMod: any = await import('../audit/routes.js');
-      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: updated.id, actorId: actorId || undefined, beforeJson: { status: prevStatus }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
-    } catch {}
     // Operator-closed decisions usually apply to the PACKAGE, not one CVE
     // (round-5 B1: a proven Ubuntu backport FP re-surfaced for every sibling
     // CVE of the same package). Surface the siblings so the UI can offer
@@ -664,7 +717,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
           // Structured evidence package equality on the indexed column
           // (dialect-safe; the JS pass below still demands exact derived-name
           // identity, the LIKE arm only narrows).
-          const samePkg: any[] = await prisma.finding.findMany({
+          const samePkg: any[] = await tx.finding.findMany({
             where: {
               deviceId: updated.deviceId,
               status: { in: ['open', 'triaged'] },
@@ -682,10 +735,22 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       } catch { /* sibling surfacing is advisory */ }
     }
     return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), evidenceJson: parseJsonField(updated.evidenceJson) }, siblings, source: 'db' };
+  }, (_tx: any, value: any) => {
+    if (!value?.finding) return null;
+    return {
+      action: 'finding.triage',
+      targetType: 'finding',
+      targetId: value.finding.id,
+      actorId: actorId || undefined,
+      beforeJson: { status: prevStatus },
+      afterJson: { status: targetStatus, dismissedReason: dismissedReason || null },
+    };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL): the memory store is the whole platform
+    // there, and its chain is a memory chain.
     const f = findings.find(x => x.id === id);
     if (!f) return null;
-    const prevStatus = f.status;
+    const prev = f.status;
     f.status = targetStatus;
     if ([...FINDING_OPERATOR_CLOSED].includes(targetStatus)) {
       (f as any).dismissedReason = dismissedReason;
@@ -695,19 +760,24 @@ export async function triageFindingById(id: string, opts: { role: string | null;
     f.lastSeen = new Date().toISOString();
     try {
       const auditMod: any = await import('../audit/routes.js');
-      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: f.id, actorId: actorId || undefined, beforeJson: { status: prevStatus }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
+      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: f.id, actorId: actorId || undefined, beforeJson: { status: prev }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
     } catch {}
-    return { finding: f, source: 'fallback' };
-  });
+    return { finding: f, source: 'memory' };
+  }, { op: 'vuln:finding-triage' });
   if (!result) throw { status: 404, error: 'Not found' };
   return result;
 }
 
-vulnRouter.post('/bulk', async (req, res) => {
+vulnRouter.post('/bulk', asyncHandler(async (req, res) => {
   // Optimized batch triage: ONE request for up to 100 findings (single HTTP
   // round-trip; per-row indexed updates; serial hash-chained audits).
   const { role, actorId } = getRoleFromReq(req);
-  const tenantId = await currentTenantId(req);
+  // P1 Task 5: refuse BEFORE touching any row. A bulk dismiss is a write, and
+  // "I could not tell which tenant this is" must not be resolved into "any
+  // tenant" by the per-row guard below.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   const b: any = req.body ?? {};
   const ids = b.ids;
   if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
@@ -727,25 +797,154 @@ vulnRouter.post('/bulk', async (req, res) => {
       const r = await triageFindingById(id, { role, actorId, tenantId, status: targetStatus, dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? b.reason : undefined });
       results.push({ id, ok: true, status: (r as any).finding.status });
     } catch (e: any) {
+      // P1 Task 8: a durable-store failure is NOT a per-row verdict. Reporting
+      // it as `{ ok: false }` inside a 200 said "these findings were refused",
+      // which is a decision nobody made, and left the operator believing the
+      // batch was adjudicated. A DB_UNAVAILABLE fails the whole request so the
+      // answer is a retryable failure and the console can say so.
+      if (e?.code === 'DB_UNAVAILABLE') throw e;
       results.push({ id, ok: false, error: e?.error || 'Internal error' });
     }
   }
   const ok = results.filter((r: any) => r.ok).length;
   res.json({ results, ok, failed: results.length - ok });
-});
+}));
 
-vulnRouter.post('/:id/triage', async (req, res) => {
+vulnRouter.post('/:id/triage', asyncHandler(async (req, res) => {
   const { role, actorId } = getRoleFromReq(req);
-  const tenantId = await currentTenantId(req);
+  // P1 Task 5: same typed gate as the bulk door — a triage write with an
+  // unidentifiable tenant is refused, never attempted against every tenant.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   try {
     res.json(await triageFindingById(req.params.id, { role, actorId, tenantId, status: req.body?.status, dismissedReason: req.body?.dismissedReason }));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
-vulnRouter.get('/vulns/list', async (_req, res) => {
+/* ------------------------------------------------------------------ *
+ * GET /vulns/kev-by-device — the EXACT per-host KEV aggregate
+ *
+ * WHY THIS EXISTS. The EOL page's CSV export tallied KEV findings by calling
+ * `GET /findings` with no arguments and counting the rows it got back. That
+ * route is paginated — `DEFAULT_LIMIT = 500`, `MAX_LIMIT = 1000` (GET / below)
+ * — so on any host carrying more than a page of findings the exported
+ * `kevCount` was the count of the PAGE. It is the one column on the row that
+ * says "fix this host first", and it under-reported precisely the hosts an
+ * operator most needs to look at. The client also read `j.findings || []`, so a
+ * body with no `findings` key became an exact-looking "0 KEV findings
+ * everywhere" out of a read that never happened.
+ *
+ * This route counts in SQL with a `groupBy`, so it never pages. It also
+ * refuses to answer 0 when it could not read, and it states whether its own
+ * answer is the whole picture.
+ *
+ * IT IS A STOCK, SO IT TAKES NO PERIOD. Per
+ * docs/decisions/2026-09-25-report-period-contract.md, `findings.kev` is
+ * classified `stock` in PERIOD_METRIC_KINDS: it describes the population as of
+ * the read, and scoping it to a shorter window would UNDERSTATE the risk an
+ * operator is accountable for (the FE-022 defect, in its stock form). So there
+ * is no `?period=` here, `window` is a named `null` rather than an absent
+ * field, and a caller who sends one anyway gets the same bytes — the tests ask
+ * for 7d/30d/90d/all/garbage and require the answers to be identical.
+ *
+ * WHAT COUNTS AS A KEV FINDING HERE. `vulnerability.kev === true` and a status
+ * that is not operator-closed, which is the same live-work set `GET /findings`
+ * returns by default — a dismissed / false-positive / risk-accepted row is a
+ * decision somebody made, not live exposure. (The one visible difference from
+ * `GET /findings` is the exclusion-policy filter, which is applied in JS on
+ * that route from a policy walk; this aggregate is the raw fleet truth and
+ * does not silently drop a CVE because a policy says so. The EOL export's own
+ * column is captioned accordingly.)
+ * ------------------------------------------------------------------ */
+
+/** Device rows returned before the answer is marked a truncation. */
+const KEV_DEVICE_CAP = 5000;
+
+vulnRouter.get('/vulns/kev-by-device', asyncHandler(async (req, res) => {
+  // P1 Task 5: the typed gate, before the first query. An unidentifiable
+  // caller is refused (503 TENANT_SCOPE_UNRESOLVED) rather than resolved into
+  // "any tenant", which is what a raw `if (tenantId) where.tenantId = …`
+  // could not distinguish.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+
+  const where: any = {
+    status: { notIn: [...FINDING_OPERATOR_CLOSED] },
+    vulnerability: { kev: true },
+  };
+  if (scope.kind === 'tenant') where.tenantId = scope.tenantId;
+
+  const asOf = new Date().toISOString();
+  try {
+    // Two independent reads, deliberately. `groupBy` produces the per-device
+    // picture; `count()` is the fleet-wide total. A silently-capped or
+    // silently-filtered group list shows up as a disagreement between them,
+    // which is reported as a truncation rather than shipped as a count.
+    const groups: any[] = await (prisma.finding.groupBy as any)({
+      by: ['deviceId'],
+      where,
+      _count: { _all: true },
+      orderBy: { _count: { deviceId: 'desc' } },
+      take: KEV_DEVICE_CAP + 1,
+    });
+    const exactTotal = await prisma.finding.count({ where });
+
+    // More device groups than the cap: the list below is NOT the whole fleet.
+    const capped = groups.length > KEV_DEVICE_CAP;
+    const rows = groups.slice(0, KEV_DEVICE_CAP);
+    const devices = rows
+      .map((g: any) => ({ deviceId: String(g.deviceId), kevCount: Number(g._count?._all ?? 0) }))
+      .filter((d: { deviceId: string; kevCount: number }) => d.deviceId !== '' && Number.isFinite(d.kevCount));
+    const groupedTotal = devices.reduce((n: number, d: { kevCount: number }) => n + d.kevCount, 0);
+
+    const truncation: { cap: number; reason: string } | null = capped
+      ? { cap: KEV_DEVICE_CAP, reason: `more than ${KEV_DEVICE_CAP} devices carry known-exploited findings; this list is the ${KEV_DEVICE_CAP} with the most, and the fleet total of ${exactTotal} is exact` }
+      : groupedTotal !== exactTotal
+        ? { cap: KEV_DEVICE_CAP, reason: `the per-device counts sum to ${groupedTotal} but the fleet holds ${exactTotal} matching findings, so this list is not the whole picture` }
+        : null;
+
+    return res.json({
+      metric: 'kev-by-device',
+      kind: 'stock',
+      // A NAMED absence of a window, not an unset field: this metric is not
+      // scoped to one, and a client must not caption it with a period.
+      window: null,
+      asOf,
+      devices,
+      deviceCount: devices.length,
+      totalKev: exactTotal,
+      // One fact stated twice, so a caller reading only one of them still
+      // cannot be misled into calling a truncation exact.
+      exact: truncation === null,
+      truncation,
+      source: 'db',
+    });
+  } catch (e: any) {
+    // A read that failed is UNKNOWN. Answering 200 with `devices: []` here is
+    // the worst available outcome: a fabricated "no known-exploited findings
+    // on this fleet", indistinguishable from a clean one. The contract for this
+    // is the same one the report routes use — an honest 503 with a code, which
+    // the console renders as unavailable rather than zero.
+    console.warn('[vuln/kev-by-device] failed', String(e).slice(0, 120));
+    // BE-025: the exception is logged, not returned. `groupBy`/`count` failures
+    // are Prisma errors carrying the model and its column names, and 200
+    // characters of that is a schema disclosure with no diagnostic value to the
+    // operator — the code and this message already say what happened. The
+    // `asOf` stays because it is the field that makes "this was unknown at
+    // time T" checkable against a later successful read.
+    return res.status(503).json({
+      error: 'The per-host known-exploited aggregate could not be computed',
+      code: 'KEV_AGGREGATE_UNAVAILABLE',
+      asOf,
+    });
+  }
+}));
+
+vulnRouter.get('/vulns/list', asyncHandler(async (_req, res) => {
   // Design note (round-8 finding 9, reviewer-confirmed CORRECT): the
   // vulnerability CATALOG is tenant-global by design — CVE rows carry no
   // tenant column (one CVE is the same CVE for every tenant). FINDINGS are
@@ -758,13 +957,13 @@ vulnRouter.get('/vulns/list', async (_req, res) => {
     return { vulnerabilities: vulns, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
 // Correlation endpoint: data-driven matcher (lib/version.js) over ALL vulns —
 // alias token match + semantic version < fixedVersion. No hardcoded CVE rules.
 const MAX_CORRELATE_ENTRIES = 2000;
 const MAX_CORRELATE_STR = 512;
-vulnRouter.post('/correlate', async (req, res) => {
+vulnRouter.post('/correlate', asyncHandler(async (req, res) => {
   const { software } = req.body as { software: Array<{ name: string; version: string; cpe?: string }> };
   if (!Array.isArray(software)) return res.status(400).json({ error: 'software array required' });
   if (software.length > MAX_CORRELATE_ENTRIES) return res.status(413).json({ error: `software array too large (max ${MAX_CORRELATE_ENTRIES})` });
@@ -797,4 +996,4 @@ vulnRouter.post('/correlate', async (req, res) => {
     return { matches: correlate(vulns), source: 'fallback' };
   });
   res.json(result);
-});
+}));

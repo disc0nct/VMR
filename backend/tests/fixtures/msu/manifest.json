@@ -1,0 +1,20 @@
+{
+  "schema": "vmr-test-msu-fixtures/1",
+  "note": "Test-only MSU assets. A clean checkout has no agent/dist/msu and no agent/dist/msu-catalog.json, so the KB-gate, fetch and air-gap-upload suites get their bytes from here: tests/provision-isolated-db.mjs copies each file into a per-run temporary mirror, re-hashes it against this manifest, writes the matching msu-catalog.json (kb -> { file, sha256 }) beside it, and hands the mirror to the app through the VMR_TEST_MSU_ROOT test-only seam. Tests never read or mutate agent/dist/msu. The sha256 values below are the SAME pins the app enforces at ingest and on GET /api/v1/agent/msu/:kb, so a drifted or re-signed fixture fails the gate instead of silently passing.",
+  "files": [
+    {
+      "name": "windows10.0-kb4577586-x64.msu",
+      "kb": "4577586",
+      "bytes": 164069,
+      "sha256": "31fcc225be3388da4a71dd7de31cf9a7b3af39607a3dc79dbf5cd08d25610f84",
+      "provenance": "Genuine Microsoft-signed Windows 10 cumulative update for KB4577586 (x64), redistributed unmodified as a test fixture. The KB-gate guidance suite pins this KB as a catalogued KB."
+    },
+    {
+      "name": "windows10.0-kb5066587-x64-ssu.msu",
+      "kb": "5066587",
+      "bytes": 12341287,
+      "sha256": "4584db0eb51a61243341d88243235646e8a664b26bbd3d4fb7f2724afd105f0e",
+      "provenance": "Genuine Microsoft-signed Windows 10 SSU for KB5066587 (x64), redistributed unmodified as a test fixture. Verifies with the pinned root: osslsigncode verify -CAfile backend/certs/microsoft-root.pem -TSA-CAfile backend/certs/microsoft-root.pem -ignore-crl -ignore-cdp."
+    }
+  ]
+}

@@ -9,8 +9,21 @@
  * - Audit hash-chain verified (chainValid)
  * - Version floors kept (Node 20, Prisma 5.14 etc.)
  *
- * Run: npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --runInBand
+ * Run: npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --fileParallelism false
  * Expected: PASS 10/10
+ *
+ * THE ISOLATED DATABASE IS THE ONLY STORE THIS GATE READS
+ * -------------------------------------------------------
+ * This suite was dual-path: every fixture helper caught its errors, returned `null`, and the
+ * caller fell through to an in-memory copy in `src/modules/vuln/routes.ts`; four `if (dbOk)`
+ * branches asserted nothing at all on any lane whose database was merely unreachable. The
+ * `beforeAll` gate was supposed to stop that, and could not: `isDbAvailable()` is a
+ * CONNECTIVITY probe and sqlite CREATES the file it opens, so a connected, unmigrated database
+ * satisfied it. `beforeAll` now refuses on reachability AND on readiness (every model the
+ * Prisma client declares must have a table — see `gate-db.ts`), the memory arms are gone with
+ * no flag that restores them, and the `if (dbOk)` assertions are unconditional. The air-gapped
+ * demo in `src/lib/prisma.ts` is untouched: a product with no database is supported, a release
+ * gate with no database is a broken lane.
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import request from "supertest";
@@ -19,113 +32,96 @@ import crypto from "node:crypto";
 import { app } from "../../src/main.js";
 import { prisma, isDbAvailable } from "../../src/lib/prisma.js";
 import { computeRiskScore, computeSlaDue } from "../../src/lib/risk.js";
+import { ensureTestUsers } from "../jwt-test-helper.js";
+import { requireGateDatabase } from "./gate-db.js";
+import { expectAuditChainIntact, expectAuditListScope, verifyEndpoint } from '../audit-chain-assertions.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 function bearer(role: string, subSuffix?: string) {
   const sub = subSuffix ? `test-${role.toLowerCase()}-${subSuffix}` : `test-${role.toLowerCase()}`;
   const token = jwt.sign(
-    { sub, email: `${sub}@test.local`, role, tenantId: "t_default" },
+    { sub, email: `${sub}@test.local`, role, tenantId: "t_default" ,
+  ver: 1, },
     JWT_SECRET,
     { expiresIn: "1h" }
   );
   return `Bearer ${token}`;
 }
 function bearerWithSub(role: string, sub: string) {
-  const token = jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId: "t_default" }, JWT_SECRET, {
+  const token = jwt.sign({ sub, email: `${sub}@test.local`, role, tenantId: "t_default" , ver: 1 }, JWT_SECRET, {
     expiresIn: "1h",
   });
   return `Bearer ${token}`;
 }
 
-// dynamic vuln/finding memory helpers (fallback when DB not available)
-async function ensureVulnMemory(cveId: string, data: any) {
-  try {
-    const mod: any = await import("../../src/modules/vuln/routes.js");
-    const vulns: any[] = mod.vulns || [];
-    let v = vulns.find((x: any) => x.cveId === cveId);
-    if (!v) {
-      v = { id: `v_e2e_${cveId.replace(/-/g, "_").toLowerCase()}`, cveId, ...data };
-      vulns.push(v);
-    } else {
-      Object.assign(v, data);
-    }
-    return v;
-  } catch {
-    return null;
-  }
-}
+// ---------------------------------------------------------------------------
+// FIXTURE HELPERS — THE ISOLATED DATABASE IS THE ONLY STORE
+// ---------------------------------------------------------------------------
+// These used to be dual-path. `ensureVulnDb`/`findFindingDb` caught every error, returned
+// `null`, and the caller fell through to `ensureVulnMemory`/`manualCreateFindingMemory`, which
+// pushed into the in-memory demo arrays in `src/modules/vuln/routes.ts`. That is the absence
+// class on a release gate: a helper that cannot do its job reports "no such row", the caller
+// reads that as a fact about the world, and the suite reports 10/10 against state it never
+// read. The two DB helpers ALSO guarded on `isDbAvailable()`, which is a CONNECTIVITY probe
+// that a freshly-created, completely unmigrated sqlite file satisfies — so the switch to
+// memory was not even conditioned on the database being absent.
+//
+// Removed, with the reasons:
+//   * the in-memory arms are gone. There is no flag that restores them, on the same grounds as
+//     `tests/destructive-db.ts`: an escape hatch that turns "the gate did not run" back into a
+//     green run is the same defect wearing a hat, and a green run that skipped its own work is
+//     indistinguishable from a pass.
+//   * the `isDbAvailable()` guards are gone, because `requireGateDatabase()` in `beforeAll` has
+//     already REFUSED anything the database cannot serve — by the time these run, the question
+//     is settled rather than re-asked per call site.
+//   * the catches are gone. A query that throws is the gate failing, and it fails with the
+//     driver's own message instead of a `null` the caller has to interpret.
+//
+// The air-gapped demo is untouched: `src/lib/prisma.ts`'s documented in-memory fallback and the
+// `vulns`/`findings` arrays in `src/modules/vuln/routes.ts` still exist and still serve a
+// product with no database. A *product* with no database is a supported configuration; a
+// *release gate* with no database is a broken lane. Those are different claims.
+
+/** Upsert a reserved CVE-2099-* fixture row. Throws if the database cannot do it. */
 async function ensureVulnDb(cveId: string, data: any) {
-  const dbOk = await isDbAvailable();
-  if (!dbOk) return null;
-  try {
-    let v = await prisma.vulnerability.findUnique({ where: { cveId } });
-    if (!v) {
-      v = await prisma.vulnerability.create({
-        data: { cveId, cvss: data.cvss, kev: !!data.kev, description: data.description || cveId, fixedVersion: data.fixedVersion, aliases: data.aliases } as any,
-      });
-    } else {
-      v = await prisma.vulnerability.update({
-        where: { cveId },
-        data: { cvss: data.cvss, kev: !!data.kev, fixedVersion: data.fixedVersion, aliases: data.aliases } as any,
-      });
-    }
-    return v;
-  } catch (e) {
-    console.warn("[e2e ensureVulnDb]", String(e).slice(0, 120));
-    return null;
+  let v = await prisma.vulnerability.findUnique({ where: { cveId } });
+  if (!v) {
+    v = await prisma.vulnerability.create({
+      data: { cveId, cvss: data.cvss, kev: !!data.kev, description: data.description || cveId, fixedVersion: data.fixedVersion, aliases: data.aliases } as any,
+    });
+  } else {
+    v = await prisma.vulnerability.update({
+      where: { cveId },
+      data: { cvss: data.cvss, kev: !!data.kev, fixedVersion: data.fixedVersion, aliases: data.aliases } as any,
+    });
   }
+  return v;
 }
 async function ensureVuln(cveId: string, data: any) {
-  // try DB first, then memory
-  const dbV = await ensureVulnDb(cveId, data);
-  if (dbV) return dbV;
-  return ensureVulnMemory(cveId, data);
+  return ensureVulnDb(cveId, data);
 }
 
+/**
+ * Read a finding back out of the database. `null` means NO SUCH ROW, which is a fact about the
+ * world the callers assert on — not a masked error. A query that throws propagates.
+ */
 async function findFindingDb(cveId: string, deviceId?: string) {
-  const dbOk = await isDbAvailable();
-  if (!dbOk) return null;
-  try {
-    const where: any = {};
-    if (deviceId) where.deviceId = deviceId;
-    const findings: any[] = await prisma.finding.findMany({ where, include: { vulnerability: true } });
-    return findings.find((f: any) => f.vulnerability.cveId === cveId) || null;
-  } catch {
-    return null;
-  }
-}
-async function manualCreateFindingMemory(deviceId: string, vuln: any, opts: any = {}) {
-  try {
-    const mod: any = await import("../../src/modules/vuln/routes.js");
-    const findings: any[] = mod.findings || [];
-    // dedupe
-    let existing = findings.find((f: any) => f.deviceId === deviceId && f.vulnerability.cveId === vuln.cveId);
-    if (existing) return existing;
-    const risk = opts.riskScore ?? computeRiskScore({ cvss: vuln.cvss, isKev: !!vuln.kev, criticality: opts.criticality || 4 });
-    const slaDue = opts.slaDue || computeSlaDue(risk, !!vuln.kev, vuln.cvss).toISOString();
-    const f = {
-      id: `f_e2e_${Math.random().toString(36).slice(2, 6)}`,
-      tenantId: "t_default",
-      deviceId,
-      vulnerabilityId: vuln.id,
-      vulnerability: vuln,
-      status: "open",
-      riskScore: risk,
-      firstSeen: new Date(Date.now() - 10000).toISOString(),
-      lastSeen: new Date().toISOString(),
-      slaDue,
-      evidenceJson: opts.evidenceJson || { software: { name: opts.softwareName || "openssl", version: opts.softwareVersion || "3.0.2" }, cpe: `${opts.softwareName || "openssl"} ${opts.softwareVersion || "3.0.2"}` },
-      device: { id: deviceId, hostname: opts.hostname || "ubuntu-vuln", group: opts.group || "servers", os: opts.os || "Linux" },
-    };
-    findings.push(f);
-    return f;
-  } catch {
-    return null;
-  }
+  const where: any = {};
+  if (deviceId) where.deviceId = deviceId;
+  const findings: any[] = await prisma.finding.findMany({ where, include: { vulnerability: true } });
+  return findings.find((f: any) => f.vulnerability.cveId === cveId) || null;
 }
 
-// Helpers to call API and fallback to manual if needed
-async function ensureFindingViaInventoryOrManual(deviceId: string, cveId: string, vuln: any, opts: any) {
+/**
+ * Find the finding correlation created, preferring the API (the product under test) and falling
+ * back to a direct read of the same database. Both arms read the ONE store; the fallback is a
+ * different QUERY, not a different store, and the caller still asserts the row exists.
+ *
+ * `null` therefore means "the correlation did not produce a row", and the caller's `toBeTruthy`
+ * is what turns that into a failure. It is no longer possible for this to return a row that
+ * exists only in memory.
+ */
+async function findFindingViaApiOrDb(deviceId: string, cveId: string) {
   // First try to fetch via API
   const res = await request(app).get(`/api/v1/findings?cve=${cveId}`).set("Authorization", bearer("Analyst"));
   // Also try q param
@@ -134,7 +130,7 @@ async function ensureFindingViaInventoryOrManual(deviceId: string, cveId: string
   // Try without device filter
   found = (res.body.findings || []).find((f: any) => f.vulnerability.cveId === cveId);
   if (found && !deviceId) return found;
-  // Fallback: check DB directly
+  // Fallback: read the same database directly
   const dbF = await findFindingDb(cveId, deviceId);
   if (dbF) {
     // Map to expected shape
@@ -148,10 +144,8 @@ async function ensureFindingViaInventoryOrManual(deviceId: string, cveId: string
       evidenceJson: (() => { try { return typeof dbF.evidenceJson === 'string' ? JSON.parse(dbF.evidenceJson) : dbF.evidenceJson; } catch { return dbF.evidenceJson; } })(),
     };
   }
-  // Fallback memory manual creation
   if (found) return found;
-  const memF = await manualCreateFindingMemory(deviceId, vuln, opts);
-  return memF;
+  return null;
 }
 
 describe("T01-T10 E2E — PFE Gap Closure", () => {
@@ -173,9 +167,34 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   const WIN_HOST = `win-vuln-e2e-${Date.now().toString(36).slice(-4)}`;
 
   beforeAll(async () => {
-    // Dual DB/memory fallback masks divergence: fail fast with a clear
-    // message when the isolated test DB is unavailable (memory mode).
-    expect(await isDbAvailable(), 'E2E gate requires DB: isolated test.db unavailable (memory fallback masks divergence) — ensure backend/prisma/test.db exists via global-setup').toBe(true);
+    // -----------------------------------------------------------------------
+    // THE GATE, IN TWO LAYERS. The first layer was the only one, and it was
+    // not a precondition.
+    //
+    // 1. CONNECTIVITY. `isDbAvailable()` (`src/lib/prisma.ts:45`) runs
+    //    `SELECT 1`. SQLite CREATES the file it opens, so a connected,
+    //    completely UNMIGRATED database answers this — and the gate then
+    //    reported its precondition met on a database with no schema. Measured
+    //    in `tests/e2e/gate-db.test.ts`, which opens a fresh empty file and
+    //    shows `SELECT 1` succeeding on it.
+    expect(await isDbAvailable(), 'E2E gate requires DB: isolated test.db unreachable — ensure backend/prisma/test.db exists via global-setup').toBe(true);
+    // 2. READINESS. The connected database must be able to serve the Prisma
+    //    client this suite is about to use: every model it declares must have
+    //    a table. This is the layer that could not fire before. It REFUSES
+    //    (throws `E2E_GATE_DB_REFUSED`, naming every missing table) rather
+    //    than skipping, because a green run that skipped its own work is
+    //    indistinguishable from a pass — see `tests/destructive-db.ts`.
+    await requireGateDatabase(prisma);
+    // -----------------------------------------------------------------------
+    // P1 Task 3: the second-approver principals this suite mints must exist as
+    // User rows — authRequired reloads the subject and compares its session
+    // version, so a token for a subject that only lives in the token is refused.
+    await ensureTestUsers([
+      ['bob-t04', 'Operator'], ['bob-t04b', 'Operator'], ['alice-t04', 'SuperAdmin'],
+      ['bob-win', 'Operator'], ['bob-win2', 'Operator'], ['t06-bob', 'Operator'],
+      ['t08-bob', 'Operator'], ['t08-bob2', 'Operator'], ['alice-kev', 'Operator'],
+      ['bob-kev', 'Operator'], ['rb-bob', 'Operator'],
+    ]);
     // Seed vulnerable vulns (CVE-2099-00463 KEV 9.8, fixed 3.0.14, alias openssl)
     vuln4603 = await ensureVuln("CVE-2099-00463", {
       cvss: 9.8,
@@ -245,31 +264,17 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
         },
       });
 
-    // Fallback manual finding creation if inventory correlation didn't create (fallback mode)
-    // Linux finding
-    const linuxF = await ensureFindingViaInventoryOrManual(linuxDeviceId, "CVE-2099-00463", vuln4603, {
-      criticality: 4,
-      softwareName: "openssl",
-      softwareVersion: "3.0.2",
-      hostname: LINUX_HOST,
-      group: "servers",
-      os: "Linux",
-    });
-    expect(linuxF).toBeTruthy();
+    // Read the correlated finding back. If correlation did not produce one, the
+    // `toBeTruthy()` below is the failure — there is no longer a second store for
+    // this to fall back into and quietly succeed against.
+    const linuxF = await findFindingViaApiOrDb(linuxDeviceId, "CVE-2099-00463");
+    expect(linuxF, `inventory correlation produced no finding for ${linuxDeviceId} / CVE-2099-00463`).toBeTruthy();
     linuxFindingId = linuxF.id;
 
-    const winF = await ensureFindingViaInventoryOrManual(winDeviceId, "CVE-2099-00500", vulnWin, {
-      criticality: 4,
-      softwareName: "Chrome",
-      softwareVersion: "120.0.0.0",
-      hostname: WIN_HOST,
-      group: "workstations",
-      os: "Windows",
-    });
-    // Fallback if winF not found, try alternative CVE 38193
+    const winF = await findFindingViaApiOrDb(winDeviceId, "CVE-2099-00500");
+    // If winF not found, try alternative CVE 38193
     if (!winF) {
-      const altWinVuln = await ensureVuln("CVE-2099-03819", { cvss: 9.8, kev: true, fixedVersion: "KB5034441", aliases: "windows" });
-      const alt = await ensureFindingViaInventoryOrManual(winDeviceId, "CVE-2099-03819", altWinVuln, { criticality: 4, softwareName: "Windows", softwareVersion: "10.0.19045", hostname: WIN_HOST });
+      const alt = await findFindingViaApiOrDb(winDeviceId, "CVE-2099-03819");
       winFindingId = alt?.id || winF?.id;
     } else {
       winFindingId = winF.id;
@@ -278,58 +283,58 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
   }, 120000);
 
   afterAll(async () => {
-    // Best-effort cleanup (DB mode)
-    const dbOk = await isDbAvailable();
-    if (dbOk) {
-      try {
-        if (linuxDeviceId) {
-          await prisma.software.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
-          await prisma.finding.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
-          await prisma.remediationTask.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
-          await prisma.scan.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
-          await prisma.device.delete({ where: { id: linuxDeviceId } }).catch(() => {});
-        }
-        if (winDeviceId) {
-          await prisma.software.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
-          await prisma.finding.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
-          await prisma.remediationTask.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
-          await prisma.scan.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
-          await prisma.device.delete({ where: { id: winDeviceId } }).catch(() => {});
-        }
-        if (rolloutDeviceId) {
-          await prisma.software.deleteMany({ where: { deviceId: rolloutDeviceId } }).catch(() => {});
-          await prisma.finding.deleteMany({ where: { deviceId: rolloutDeviceId } }).catch(() => {});
-          await prisma.remediationTask.deleteMany({ where: { deviceId: rolloutDeviceId } }).catch(() => {});
-          await prisma.device.delete({ where: { id: rolloutDeviceId } }).catch(() => {});
-        }
-        for (const did of extraDeviceIds) {
-          if (!did || did === rolloutDeviceId) continue;
-          await prisma.software.deleteMany({ where: { deviceId: did } }).catch(() => {});
-          await prisma.finding.deleteMany({ where: { deviceId: did } }).catch(() => {});
-          await prisma.remediationTask.deleteMany({ where: { deviceId: did } }).catch(() => {});
-          await prisma.scan.deleteMany({ where: { deviceId: did } }).catch(() => {});
-          await prisma.device.delete({ where: { id: did } }).catch(() => {});
-        }
-        // Reserved CVE-2099-* fixtures: sweep findings (they may have correlated
-        // onto REAL devices via the openssl alias) then the rows themselves �
-        // the catalog must stay scanner-only between runs.
-        const fakeVulns: any[] = await prisma.vulnerability.findMany({
-          where: { cveId: { in: ["CVE-2099-00463", "CVE-2099-00500", "CVE-2099-03819"] } }, select: { id: true },
-        }).catch(() => [] as any[]);
-        if (fakeVulns.length) {
-          const vids = fakeVulns.map((v: any) => v.id);
-          await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vids } } }).catch(() => {});
-          await prisma.vulnerability.deleteMany({ where: { id: { in: vids } } }).catch(() => {});
-        }
-        // Remove test policy if created
-        if (kevPolicyId) {
-          await prisma.policy.delete({ where: { id: kevPolicyId } }).catch(() => {});
-        } else {
-          // try delete by name
-          await prisma.policy.deleteMany({ where: { name: { contains: "KEV 2-approvals e2e" } } }).catch(() => {});
-        }
-      } catch {}
-    }
+    // Best-effort cleanup. The `if (dbOk)` that used to wrap this is gone: the gate already
+    // refused any database this cleanup could not reach, and a cleanup that skips itself on
+    // exactly the runs that need it is not a cleanup. The individual `.catch(() => {})` calls
+    // stay — best-effort teardown must never turn a green run red.
+    try {
+      if (linuxDeviceId) {
+        await prisma.software.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
+        await prisma.finding.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
+        await prisma.remediationTask.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
+        await prisma.scan.deleteMany({ where: { deviceId: linuxDeviceId } }).catch(() => {});
+        await prisma.device.delete({ where: { id: linuxDeviceId } }).catch(() => {});
+      }
+      if (winDeviceId) {
+        await prisma.software.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
+        await prisma.finding.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
+        await prisma.remediationTask.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
+        await prisma.scan.deleteMany({ where: { deviceId: winDeviceId } }).catch(() => {});
+        await prisma.device.delete({ where: { id: winDeviceId } }).catch(() => {});
+      }
+      if (rolloutDeviceId) {
+        await prisma.software.deleteMany({ where: { deviceId: rolloutDeviceId } }).catch(() => {});
+        await prisma.finding.deleteMany({ where: { deviceId: rolloutDeviceId } }).catch(() => {});
+        await prisma.remediationTask.deleteMany({ where: { deviceId: rolloutDeviceId } }).catch(() => {});
+        await prisma.device.delete({ where: { id: rolloutDeviceId } }).catch(() => {});
+      }
+      for (const did of extraDeviceIds) {
+        if (!did || did === rolloutDeviceId) continue;
+        await prisma.software.deleteMany({ where: { deviceId: did } }).catch(() => {});
+        await prisma.finding.deleteMany({ where: { deviceId: did } }).catch(() => {});
+        await prisma.remediationTask.deleteMany({ where: { deviceId: did } }).catch(() => {});
+        await prisma.scan.deleteMany({ where: { deviceId: did } }).catch(() => {});
+        await prisma.device.delete({ where: { id: did } }).catch(() => {});
+      }
+      // Reserved CVE-2099-* fixtures: sweep findings (they may have correlated
+      // onto REAL devices via the openssl alias) then the rows themselves —
+      // the catalog must stay scanner-only between runs.
+      const fakeVulns: any[] = await prisma.vulnerability.findMany({
+        where: { cveId: { in: ["CVE-2099-00463", "CVE-2099-00500", "CVE-2099-03819"] } }, select: { id: true },
+      }).catch(() => [] as any[]);
+      if (fakeVulns.length) {
+        const vids = fakeVulns.map((v: any) => v.id);
+        await prisma.finding.deleteMany({ where: { vulnerabilityId: { in: vids } } }).catch(() => {});
+        await prisma.vulnerability.deleteMany({ where: { id: { in: vids } } }).catch(() => {});
+      }
+      // Remove test policy if created
+      if (kevPolicyId) {
+        await prisma.policy.delete({ where: { id: kevPolicyId } }).catch(() => {});
+      } else {
+        // try delete by name
+        await prisma.policy.deleteMany({ where: { name: { contains: "KEV 2-approvals e2e" } } }).catch(() => {});
+      }
+    } catch {}
     try { await prisma.$disconnect(); } catch {}
   });
 
@@ -479,22 +484,14 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
         collectors: { software: [{ name: "openssl", version: "3.0.14", vendor: "OpenSSL" }] },
       });
 
-    // Verify software version bump
-    const dbOk = await isDbAvailable();
-    if (dbOk) {
-      try {
-        const sw = await prisma.software.findFirst({ where: { deviceId: linuxDeviceId, name: "openssl" } });
-        expect(sw).toBeTruthy();
-        expect(sw?.version).toBe("3.0.14");
-      } catch {}
-    } else {
-      // Fallback check via device endpoint
-      const dev = await request(app).get(`/api/v1/devices/${linuxDeviceId}`).set("Authorization", bearer("Analyst"));
-      if (dev.body.software) {
-        const sw = dev.body.software.find((s: any) => s.name.toLowerCase() === "openssl");
-        if (sw) expect(sw.version).toBe("3.0.14");
-      }
-    }
+    // Verify the version bump in the database. This was
+    // `if (dbOk) { try { … expect(sw?.version).toBe("3.0.14") … } catch {} } else { … }`,
+    // and both halves could assert nothing at all: the `if` skipped the assertions on any
+    // lane whose database was merely unreachable, and the `catch {}` DELETED them on any
+    // query error. The row is the thing under test, so read it, unconditionally.
+    const sw = await prisma.software.findFirst({ where: { deviceId: linuxDeviceId, name: "openssl" } });
+    expect(sw, `T04 expected an openssl row on ${linuxDeviceId}`).toBeTruthy();
+    expect(sw?.version).toBe("3.0.14");
 
     // Verify task success via GET — note: auto-verify (default ON) flips the
     // task to verified once the inventory above confirms openssl 3.0.14,
@@ -505,18 +502,22 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
 
   it("T05 Patch Windows — patch_install + reboot flag (KB marked success)", { timeout: 90000 }, async () => {
     // KB gate contract: patch_install only schedules for KBs with a cached,
-    // hashed MSU in agent/dist/msu-catalog.json (uncatalogued KBs are refused
-    // 409 KB_NOT_CATALOGUED). Seed the catalog entry for this test's KB
-    // (save/restore the real catalog) so the dispatch is deterministic no
-    // matter which suites ran before.
+    // hashed MSU in the MSU catalog (uncatalogued KBs are refused 409
+    // KB_NOT_CATALOGUED). Seed the catalog entry for this test's KB
+    // (save/restore the surrounding catalog) so the dispatch is deterministic
+    // no matter which suites ran before.
+    //
+    // The store root comes from src/lib/msu-store.ts — ONE resolver for
+    // msu/ + msu-catalog.json — so under vitest this writes the per-run mirror
+    // published by tests/provision-isolated-db.mjs (VMR_TEST_MSU_ROOT) instead
+    // of the developer's live agent/dist. A suite must never mutate the live
+    // MSU cache or the shipped catalog.
     const fs = require("node:fs");
     const path = require("node:path");
     const crypto = require("node:crypto");
-    // NOTE: tests/e2e is 3 levels below the repo root (backend/tests/e2e ->
-    // root is 3x up), unlike backend/src/modules/agent which is 4 deep.
-    const distDir = path.resolve(path.dirname(require("node:url").fileURLToPath(import.meta.url)), "../../..", "agent", "dist");
-    const catalogPath = path.join(distDir, "msu-catalog.json");
-    const msuDir = path.join(distDir, "msu");
+    const { msuCatalogPath, msuDir: storeMsuDir } = await import("../../src/lib/msu-store.js");
+    const catalogPath = msuCatalogPath();
+    const msuDir = storeMsuDir();
     const realCatalog = fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, "utf8") : null;
     fs.mkdirSync(msuDir, { recursive: true });
     fs.writeFileSync(path.join(msuDir, "KB4577586-fixture.msu"), "MSU-T05-FIXTURE-BYTES");
@@ -581,11 +582,21 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(okCheck.checks.disk.ok).toBe(true);
     expect(okCheck.checks.connectivity.ok).toBe(true);
 
-    // Also verify audit contains dispatched with hash-chain valid
-    const audit = await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor"));
-    expect(audit.status).toBe(200);
-    expect(audit.body.chainValid).toBe(true);
+    // Also verify audit contains dispatched with hash-chain valid.
+    // The chain claim belongs on the scope-INDEPENDENT endpoint: this file
+    // asserted `body.chainValid === true` on the LIST endpoint, which is null by
+    // design when the page is not a certifiable contiguous slice. See
+    // tests/audit-chain-assertions.ts.
+    await expectAuditChainIntact(
+      await verifyEndpoint(bearer('Auditor')),
+      't01-t10.e2e.test.ts: after a dispatch',
+    );
+    expectAuditListScope(
+      await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor")),
+      't01-t10.e2e.test.ts: list scope after a dispatch',
+    );
     // Look for remediation.dispatched or precheck
+    const audit = await request(app).get("/api/v1/audit").set("Authorization", bearer("Auditor"));
     const events: any[] = audit.body.events || [];
     const dispatched = events.find((e: any) => e.action === "remediation.dispatched" || e.action === "remediation.succeeded" || e.action === "remediation.created");
     expect(dispatched).toBeTruthy();
@@ -615,8 +626,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       expect(diskOk).toBe(true);
     }
     // Cleanup fresh
-    const dbOk = await isDbAvailable();
-    if (dbOk) await prisma.remediationTask.delete({ where: { id: fid } }).catch(() => {});
+    await prisma.remediationTask.delete({ where: { id: fid } }).catch(() => {});
   });
 
   it("T07 Rescan — trigger scan then re-inventory without vuln → finding disappears", async () => {
@@ -645,21 +655,13 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
 
     // Now verify remediation (should mark finding verified_fixed)
     const verifyRes = await request(app).post(`/api/v1/remediations/${linuxTaskId}/verify`).set("Authorization", bearer("Operator")).send({});
-    // In DB mode, verify should succeed and mark finding verified_fixed; in fallback, it may be agent-attestation but we handle
+    // In the database, verify should succeed and mark the finding verified_fixed.
     expect([200, 409].includes(verifyRes.status)).toBe(true);
-    if (verifyRes.status === 200) {
-      // In fallback, manually ensure finding status updated to verified_fixed if not already
-      const dbOk = await isDbAvailable();
-      if (!dbOk) {
-        try {
-          const mod: any = await import("../../src/modules/vuln/routes.js");
-          const f = mod.findings.find((x: any) => x.id === linuxFindingId);
-          if (f && f.status !== "verified_fixed" && f.status !== "verified") {
-            f.status = "verified_fixed";
-          }
-        } catch {}
-      }
-    }
+    // The memory arm that used to sit here — reaching into
+    // `src/modules/vuln/routes.ts`'s in-memory `findings` array to set
+    // `status = "verified_fixed"` when the row was not already there — is GONE. It rewrote the
+    // store the assertions below then read, so on a lane with an unusable database this test
+    // verified the fixture it had just written. The status now has to come from the database.
 
     // After verify, finding should be considered fixed: GET open findings should not contain it
     const afterOpen = await request(app).get(`/api/v1/findings?cve=CVE-2099-00463&status=open`).set("Authorization", bearer("Analyst"));
@@ -682,7 +684,16 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     // Missing evidence is 200 + { evidence: null } (not 404); after verify it must be present
     if (diff.status === 200 && diff.body.evidence) {
       expect(diff.body.evidence.changed).toBe(true);
-      expect(diff.body.evidence.verified).toBe(true);
+      // The result was submitted with a fabricated attestation string
+      // ("ed25519:test"). Evidence counts as verified only when the server
+      // holds a REAL device signature over the hash pair, bound to the task's
+      // action and to a nonce the platform issued (P0 finding I3), so a
+      // caller-claimed string is recorded UNVERIFIED and says why. This
+      // assertion was `toBe(true)`, which pinned the vulnerability: the old
+      // code accepted any non-empty caller string, and signed the pair with the
+      // server's own key when the caller supplied none.
+      expect(diff.body.evidence.verified).toBe(false);
+      expect(diff.body.evidence.verifiedReason).toBeTruthy();
     }
   });
 
@@ -729,13 +740,11 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(audit.body.chainValid).toBe(true);
 
     // Cleanup
-    const dbOk = await isDbAvailable();
-    if (dbOk) await prisma.remediationTask.delete({ where: { id: failTaskId } }).catch(() => {});
+    await prisma.remediationTask.delete({ where: { id: failTaskId } }).catch(() => {});
   });
 
   it("T09 Validation humaine 2-approvals — KEV requires 2 approvals (1st keeps pending_approval, 2nd scheduled)", async () => {
     // Ensure KEV policy requires two approvals
-    const dbOk = await isDbAvailable();
     let policy: any;
     // Try to create or update policy
     const polRes = await request(app)
@@ -788,15 +797,13 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
         },
       });
 
-    let critFinding: any = null;
-    // Try to get finding
-    const findRes = await request(app).get(`/api/v1/findings?deviceId=${critDeviceId}`).set("Authorization", bearer("Analyst"));
-    critFinding = findRes.body.findings?.[0];
-    if (!critFinding) {
-      // Manual fallback
-      critFinding = await manualCreateFindingMemory(critDeviceId, vuln4603, { criticality: 4, hostname: critHost, softwareName: "openssl", softwareVersion: "3.0.2" });
-    }
-    expect(critFinding).toBeTruthy();
+    // Read the correlated KEV finding back. The `manualCreateFindingMemory` arm that used to
+    // sit here is gone — it pushed into the in-memory demo arrays in
+    // `src/modules/vuln/routes.ts`, and the two assertions immediately below then read THAT
+    // row, so on a lane whose database could not serve the finding this test verified a fixture
+    // it had just written itself. The finding has to come from correlation now, or this fails.
+    const critFinding: any = await findFindingViaApiOrDb(critDeviceId, "CVE-2099-00463");
+    expect(critFinding, `inventory correlation produced no KEV finding on ${critDeviceId}`).toBeTruthy();
     // Must be KEV and risk >=90
     expect(critFinding.vulnerability.kev).toBe(true);
     expect(critFinding.riskScore).toBeGreaterThanOrEqual(90);
@@ -811,8 +818,9 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(taskRes.body.task.status).toBe("pending_approval");
 
     // 1st approval with alice — should keep pending_approval (KEV 2-approvals)
-    // For fallback memory mode, we must hint finding is KEV with high risk (approve route infers from body when DB finding not found)
     const aliceToken = bearerWithSub("Operator", "alice-kev");
+    // The approval route infers KEV/risk from the PERSISTED finding; the hint mirrors it so
+    // this assertion is about the two-approval rule and not about which field the route read.
     const kevHint = { kev: true, riskScore: 92, risk: 92, vulnerability: { kev: true }, finding: { vulnerability: { kev: true }, riskScore: 92 } };
     const apr1 = await request(app).post(`/api/v1/remediations/${kevTaskId}/approve`).set("Authorization", aliceToken).send(kevHint);
     expect(apr1.status).toBe(200);
@@ -837,10 +845,7 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
     expect(fetched.body.task.status).toBe("scheduled");
 
     // Cleanup this kev task (keep for audit)
-    if (dbOk) await prisma.remediationTask.delete({ where: { id: kevTaskId } }).catch(() => {});
-    else {
-      // fallback memory: remove? Leave for audit trace
-    }
+    await prisma.remediationTask.delete({ where: { id: kevTaskId } }).catch(() => {});
     // Store critDeviceId for T10 reuse flag
     rolloutDeviceId = critDeviceId;
   });
@@ -855,14 +860,29 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       const devId = devRes.body.device.id;
       rolloutDeviceId = devId;
       extraDeviceIds.push(devId);
-      // Ensure finding
+      // P1 Task 6: the task must name a PERSISTED finding of THIS device, and
+      // RemediationTask.findingId is a real relation — a task cannot be created
+      // against a finding that exists only in memory (or lives on another host).
+      // So make the finding the way the rest of this suite does: post a trivy
+      // inventory for this device, read the row back.
       const v = vuln4603;
-      let f = await manualCreateFindingMemory(devId, v, { criticality: 4 });
-      if (!f) {
-        const fl = await request(app).get(`/api/v1/findings?deviceId=${devId}`).set("Authorization", bearer("Analyst"));
-        f = fl.body.findings[0];
-      }
+      await request(app)
+        .post(`/api/v1/devices/${devId}/inventory`)
+        .set("Authorization", bearer("SuperAdmin"))
+        .send({
+          os: "ubuntu",
+          osVersion: "22.04",
+          arch: "x64",
+          criticality: 4,
+          collectors: {
+            software: [{ name: "openssl", version: "3.0.2", vendor: "OpenSSL" }],
+            trivy: [{ cve: v.cveId, pkg: "openssl", installed: "3.0.2", fixed: v.fixedVersion || "3.0.14", cvss: v.cvss ?? 9.8, severity: "CRITICAL", kev: !!v.kev }],
+          },
+        });
+      const f: any = await findFindingDb(v.cveId, devId);
+      expect(f, `T10 needs a persisted finding on ${devId} for ${v.cveId}`).toBeTruthy();
       const tr = await request(app).post("/api/v1/remediations").set("Authorization", bearer("Operator")).send({ deviceId: devId, findingId: f.id, action: "pkg_update", params: { pkg: "openssl", targetVersion: "3.0.14" } });
+      expect([200, 201].includes(tr.status), `T10 task create failed: ${JSON.stringify(tr.body)}`).toBe(true);
       targetTaskId = tr.body.task.id;
       await request(app).post(`/api/v1/remediations/${targetTaskId}/approve`).set("Authorization", bearer("Operator")).send({});
       const afterApr = await request(app).get(`/api/v1/remediations/${targetTaskId}`).set("Authorization", bearer("Operator"));
@@ -872,7 +892,13 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       await request(app).post(`/api/v1/devices/${devId}/inventory`).set("Authorization", bearer("SuperAdmin")).send({ os:"ubuntu", osVersion:"22.04", collectors:{ software:[{ name:"openssl", version:"3.0.14"}]}});
       fetched = await request(app).get(`/api/v1/remediations/${targetTaskId}`).set("Authorization", bearer("Operator"));
     }
-    expect(fetched.body.task.status).toBe("success");
+    // P1 Task 6: the fresh task above now names a PERSISTED finding, so ingest
+    // auto-verify can actually check the fix and legitimately promotes the task
+    // to `verified` once the upgraded software lands. `verified` is a rollback
+    // source (same ROLLBACK_FROM set finding-status-flow rolls back) and is the
+    // STRONGER success state, so the precondition accepts either terminal
+    // success; every rollback/audit assertion below stays strict.
+    expect(["success", "verified"]).toContain(fetched.body.task.status);
 
     // Perform rollback
     const rb = await request(app).post(`/api/v1/remediations/${targetTaskId}/rollback`).set("Authorization", bearer("Operator")).send({ reason: "e2e rollback test" });
@@ -893,17 +919,13 @@ describe("T01-T10 E2E — PFE Gap Closure", () => {
       .set("Authorization", bearer("SuperAdmin"))
       .send({ os: "ubuntu", osVersion: "22.04", collectors: { software: [{ name: "openssl", version: "3.0.2", vendor: "OpenSSL" }] } });
 
-    const dbOk = await isDbAvailable();
-    if (dbOk) {
-      try {
-        const sw = await prisma.software.findFirst({ where: { deviceId: origDeviceId, name: "openssl" } });
-        expect(sw?.version).toBe("3.0.2");
-      } catch {}
-    } else {
-      const dev = await request(app).get(`/api/v1/devices/${origDeviceId}`).set("Authorization", bearer("Analyst"));
-      const sw = dev.body.software?.find((s: any) => s.name.toLowerCase() === "openssl");
-      if (sw) expect(sw.version).toBe("3.0.2");
-    }
+    // The reversion must be visible as a ROW. This was
+    // `if (dbOk) { try { … } catch {} } else { … }` — on a lane whose database could not serve
+    // the query, or whose query threw, the version assertion was simply not executed, and the
+    // rollback still counted as a pass.
+    const sw = await prisma.software.findFirst({ where: { deviceId: origDeviceId, name: "openssl" } });
+    expect(sw, `T10 expected an openssl row on ${origDeviceId} after the downgrade`).toBeTruthy();
+    expect(sw?.version).toBe("3.0.2");
 
     // Verify rollback task exists via list
     const list = await request(app).get(`/api/v1/remediations?deviceId=${origDeviceId}`).set("Authorization", bearer("Operator"));

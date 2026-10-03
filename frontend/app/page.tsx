@@ -14,6 +14,47 @@ import { fetchApi } from "../components/api";
 import { submitRemediationTask } from "../components/remediation-actions";
 import { RemediateKbModal } from "../components/remediate-kb-modal";
 import { pkgCell } from "../lib/finding-package";
+import { canCreateRemediationForFinding, remediationTaskSource, type RemediationTaskSource } from "../lib/remediation-eligibility";
+import { unavailableAction } from "../lib/unavailable-action";
+
+/* ── FE-010 vocabulary for this page's row actions ────────────────────────────
+ *
+ * One name per row action, and one refusal per row action, so the control's
+ * accessible name and the sentence that explains it cannot describe different
+ * things. The dashboard's two Remediate buttons used to announce "Remediate
+ * KB…", "OS upgrade" and "Remediate" for what is the same click, and refused
+ * with "Requires Operator+" — a ROLE, while the gate beside it is
+ * `can("approve")`, which PERM_MAP puts at ANALYST+. The copy was not merely
+ * uninformative, it was wrong about who the button was for.
+ *
+ * MERGED WITH FE-038 (eligibility): the gate is no longer this page's business
+ * — `remediationActionCell` below asks `canCreateRemediationForFinding`, which
+ * also knows the finding's own state and the live task state. What survives
+ * from this file's vocabulary is the *subject* (which row a control acts on)
+ * and the *consequence clause* each row would carry if the reader were allowed:
+ * the build it would install, the host it would patch. Those are the two facts
+ * the shared ACTION_DOES table cannot know, and they are passed to the
+ * predicate as `does`, so the refusal sentence is still composed in exactly one
+ * place — `refusalSentence` in components/rbac.tsx.
+ */
+function hostName(f: any): string {
+  return f?.hostname || f?.device?.hostname || String(f?.deviceId || "the host");
+}
+function cveOf(f: any): string {
+  return f?.vulnerability?.cveId || "this finding";
+}
+/** What the row action acts on — the queue is 60 rows of the same icon. */
+function actionSubject(f: any): string {
+  return `${cveOf(f)} on ${hostName(f)}`;
+}
+/** The consequence clause for an OS row: the build it would install, here. */
+function kbConsequence(f: any): string {
+  return `installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostName(f)}, fixing ${cveOf(f)}`;
+}
+/** The consequence clause for a package row: the task it would queue, here. */
+function packageConsequence(f: any): string {
+  return `dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostName(f)} so its agent applies the fix for ${cveOf(f)}`;
+}
 
 // Trial toolchain note: @heroui/react 3.2.4 derives Button/Table prop types
 // from react-aria-components via ComponentPropsWithRef; under the repo's
@@ -110,6 +151,14 @@ export default function Dashboard() {
   const [summary, setSummary] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [tasks, setTasks] = useState<any[]>([]);
+  // The SERVER's own count for the task list, kept beside the rows on purpose.
+  // `GET /remediations` is paginated (default limit 500) and this page asks for
+  // no limit, so on a busy queue the rows it holds are a PAGE of the scope.
+  // Eligibility needs to know which of the two it is holding - see
+  // lib/remediation-eligibility.ts - and `d.total` is the only number that
+  // says. Dropping it (as this page did) makes "no open task in these rows"
+  // indistinguishable from "no open task", which is the defect being closed.
+  const [taskTotal, setTaskTotal] = useState<number | null>(null);
   const [devices, setDevices] = useState<any[]>([]);
   const [trends, setTrends] = useState<any>(null);
   const [evidence, setEvidence] = useState<any>(null);
@@ -146,7 +195,7 @@ export default function Dashboard() {
     fetchApi("/reports/summary", opt).then(d => { if (alive()) setSummary(d); }).catch(markFail).finally(finish);
     fetchApi("/reports/trends", opt).then(d => { if (alive()) setTrends(d); }).catch(markFail).finally(finish);
     fetchApi("/findings", opt).then(d => { if (alive()) setFindings(d.findings || []); }).catch(markFail).finally(finish);
-    fetchApi("/remediations", opt).then(d => { if (alive()) setTasks(d.tasks || []); }).catch(markFail).finally(finish);
+    fetchApi("/remediations", opt).then(d => { if (alive()) { setTasks(d.tasks || []); setTaskTotal(typeof d.total === "number" ? d.total : null); } }).catch(markFail).finally(finish);
     fetchApi("/devices", opt).then(d => { if (alive()) setDevices(d.devices || []); }).catch(markFail).finally(finish);
   }, [auth.loaded, auth.user]);
 
@@ -190,6 +239,96 @@ export default function Dashboard() {
     }
     setTimeout(() => setRemMsg(""), 6000);
   }
+
+  // The one gate every Remediate control on this page reads.
+  //
+  // `taskSource` is rebuilt per render from the response shape rather than
+  // stored, so it can never disagree with the rows it describes: a list that
+  // lost its `total` yields `null`, which the predicate reports as
+  // `openTask: "unknown"` - NOT as "no open task". That is the difference
+  // between a clearance the console read and one it assumed.
+  const taskSource: RemediationTaskSource | null = remediationTaskSource(
+    taskTotal === null ? null : { tasks, total: taskTotal },
+  );
+  // MERGED (FE-038 eligibility x FE-010 derived refusals): the gate and the
+  // sentence are now ONE call, not two. `elig` decides WHETHER the control is
+  // dead and WHY; `does` supplies the only fact the shared ACTION_DOES table
+  // cannot know — which build, on which host — and the predicate folds it into
+  // the one composed sentence. So the role half is still DERIVED on this page
+  // (there is no literal refusal string anywhere below), and it names the row.
+  const eligibilityFor = (f: any, does?: string) =>
+    canCreateRemediationForFinding(f, auth.user?.role ?? null, taskSource, does);
+
+  // One renderer for the cell, so the three branches (OS+patchable, OS+EOL,
+  // package) cannot each grow their own gate - which is how the same page
+  // ended up offering Remediate on one shape of row and refusing it on another.
+  const remediationActionCell = (f: any, elig: ReturnType<typeof eligibilityFor>) => {
+    // Side B's vocabulary (hostName/cveOf/actionSubject above) is the ONE
+    // subject answer for this page: Side A had a second, near-identical
+    // `subjectOf` here that fell back to "this host" where the module-level one
+    // says "the host", so two rows could announce different names for the same
+    // host. One answer, from the module-level one.
+    const subject = actionSubject(f);
+    const osRow = !!f?.evidenceJson?.os;
+    const osPatchable = !!(f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*");
+    // An unpatchable OS is not remediable by a Windows update at all - that is
+    // a property of the CVE's fix, not of the finding's state, and it is
+    // stated ahead of the eligibility gate so the operator hears the useful
+    // reason rather than a permission sentence.
+    if (osRow && !osPatchable) {
+      return unavailableAction({
+        label: "OS upgrade for",
+        subject,
+        // Side B's sentence, kept verbatim in substance: it names the ACTION
+        // first (the control is "OS upgrade for …", and a refusal that shares
+        // no word with its own control's name explains nothing), then the CVE,
+        // then the host's build, then what to do instead. Side A's version said
+        // only "this OS is end of life" and named neither the CVE nor the
+        // action, which is the FE-010 defect in a different costume.
+        reason: `OS upgrade: no patch exists for ${cveOf(f)} — this host runs ${f?.device?.os || "an OS"} build ${f?.device?.osBuild || "?"}, which is end of life, so Windows Update cannot deliver the fix. Replace the OS or apply a compensating control.`,
+        variant: "ghost",
+        iconOnly: true,
+        icon: <ArrowUpCircle size={14} className="shrink-0" />,
+      });
+    }
+    if (!elig.allowed) {
+      return unavailableAction({
+        label: osRow ? "Remediate knowledge base for" : "Remediate",
+        subject,
+        reason: elig.reason,
+        variant: "ghost",
+        iconOnly: true,
+        icon: osRow ? <Package size={14} className="shrink-0" /> : <Wrench size={14} className="shrink-0" />,
+      });
+    }
+    if (osRow) {
+      return (
+        <Tooltip delay={0}>
+          <HButton isIconOnly variant="ghost" size="sm" aria-label={`Remediate knowledge base for ${subject}`} onPress={() => setKbPrompt(f)}>
+            <Package size={14} className="shrink-0" />
+          </HButton>
+          <Tooltip.Content>
+            {/* FE-010: an ENABLED action explains itself too. "Remediate KB…" is
+                the same three words on all 60 rows and names nothing; the build
+                and the host are what the operator needs before pressing it. */}
+            <p>{`Installs Windows build ${f?.evidenceJson?.os?.fixedBuild} on ${hostName(f)}, fixing ${cveOf(f)}.`}</p>
+          </Tooltip.Content>
+        </Tooltip>
+      );
+    }
+    return (
+      <Tooltip delay={0}>
+        <HButton isIconOnly variant="ghost" size="sm" aria-label={`Remediate ${subject}`} onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
+          {({ isPending }: any) => (
+            isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
+          )}
+        </HButton>
+        <Tooltip.Content>
+          <p>{`Dispatches a ${humanAction(f?.evidenceKind || "package_update")} task to ${hostName(f)} so its agent applies the fix for ${cveOf(f)}.`}</p>
+        </Tooltip.Content>
+      </Tooltip>
+    );
+  };
 
   // ── layout persistence helpers ────────────────────────────────────────────
   function saveLayout(next: WidgetCfg) { setLayout(next); try { localStorage.setItem("vmr-dash-layout", JSON.stringify(next)); } catch {} }
@@ -269,6 +408,10 @@ export default function Dashboard() {
                               : <Chip color="default" size="sm" variant="soft">{f.riskScore >= 50 ? "MED" : "LOW"}</Chip>;
                           const statusColor = statusChipColor(f.status);
                           const riskClass = f.riskScore >= 90 ? "text-danger" : f.riskScore >= 70 ? "text-warning" : "text-text-muted";
+                          const elig = eligibilityFor(
+                            f,
+                            f?.evidenceJson?.os ? kbConsequence(f) : packageConsequence(f),
+                          );
                           return (
                             <HTable.Row key={f.id}>
                               <HTable.Cell>{sev}</HTable.Cell>
@@ -307,69 +450,24 @@ export default function Dashboard() {
                               <HTable.Cell>
                                 {/* Same row-action contract as the findings queue:
                                     OS rows remediate via KB (or are unpatchable
-                                    EOL), package rows remediate directly. */}
-                                {f?.evidenceJson?.os ? (
-                                  f?.evidenceJson?.os?.fixedBuild && f?.evidenceJson?.os?.fixedBuild !== "*" ? (
-                                    auth.can("approve") ? (
-                                      <Tooltip delay={0}>
-                                        <Tooltip.Trigger aria-label="Remediate KB…"><span className="inline-flex">
-                                          <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate KB…" onPress={() => setKbPrompt(f)}>
-                                            <Package size={14} className="shrink-0" />
-                                          </HButton>
-                                        </span></Tooltip.Trigger>
-                                        <Tooltip.Content>
-                                          <p>Remediate KB…</p>
-                                        </Tooltip.Content>
-                                      </Tooltip>
-                                    ) : (
-                                      <Tooltip delay={0}>
-                                        <Tooltip.Trigger aria-label="Requires Operator+"><span className="inline-flex" tabIndex={0}>
-                                          <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS upgrade">
-                                            <ArrowUpCircle size={14} className="shrink-0" />
-                                          </HButton>
-                                        </span></Tooltip.Trigger>
-                                        <Tooltip.Content>
-                                          <p>Requires Operator+</p>
-                                        </Tooltip.Content>
-                                      </Tooltip>
-                                    )
-                                  ) : (
-                                    <Tooltip delay={0}>
-                                      <Tooltip.Trigger aria-label="OS Upgrade"><span className="inline-flex" tabIndex={0}>
-                                        <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="OS Upgrade">
-                                          <ArrowUpCircle size={14} className="shrink-0" />
-                                        </HButton>
-                                      </span></Tooltip.Trigger>
-                                      <Tooltip.Content>
-                                        <p>No patch available — this OS is end of life; no Windows update fixes this CVE. OS replacement or compensating controls required.</p>
-                                      </Tooltip.Content>
-                                    </Tooltip>
-                                  )
-                                ) : auth.can("approve") ? (
-                                  <Tooltip delay={0}>
-                                    <Tooltip.Trigger aria-label="Remediate"><span className="inline-flex">
-                                      <HButton isIconOnly variant="ghost" size="sm" aria-label="Remediate" onPress={() => { void handleRemediate(f); }} isPending={remPendingId === f.id} isDisabled={remPendingId !== null}>
-                                        {({ isPending }: any) => (
-                                          isPending ? <Spinner color="current" size="sm" /> : <Wrench size={14} className="shrink-0" />
-                                        )}
-                                      </HButton>
-                                    </span></Tooltip.Trigger>
-                                    <Tooltip.Content>
-                                      <p>Remediate</p>
-                                    </Tooltip.Content>
-                                  </Tooltip>
-                                ) : (
-                                  <Tooltip delay={0}>
-                                    <Tooltip.Trigger aria-label="Requires Operator+"><span className="inline-flex" tabIndex={0}>
-                                      <HButton isIconOnly variant="ghost" size="sm" isDisabled aria-label="Remediate">
-                                        <Wrench size={14} className="shrink-0" />
-                                      </HButton>
-                                    </span></Tooltip.Trigger>
-                                    <Tooltip.Content>
-                                      <p>Requires Operator+</p>
-                                    </Tooltip.Content>
-                                  </Tooltip>
-                                )}
+                                    EOL), package rows remediate directly.
+
+                                    The GATE is eligibility, not the role. This
+                                    used to ask `auth.can("approve")` and nothing
+                                    else, so the dashboard offered a live
+                                    one-click Remediate on a `verified_fixed` or
+                                    `in_progress` finding - both of which
+                                    `GET /findings` returns by default (only the
+                                    three operator-closed statuses are hidden) and
+                                    both of which the server refuses by name with
+                                    FINDING_NOT_REMEDIABLE. The predicate reads
+                                    the finding's own status plus the live task
+                                    state, and says which one it is refusing for;
+                                    see lib/remediation-eligibility.ts. The
+                                    REFUSAL SENTENCE that predicate composes is
+                                    the FE-010 one: derived from PERM_MAP plus
+                                    this row's own consequence, never a literal. */}
+                                {remediationActionCell(f, elig)}
                               </HTable.Cell>
                             </HTable.Row>
                           );

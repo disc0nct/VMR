@@ -113,13 +113,18 @@ describe("verified-vs-open note (item 5)", () => {
 });
 
 describe("audit window note (item 6)", () => {
-  it("shows only for window-scoped verdicts on filtered queries", () => {
-    expect(shouldShowAuditWindowNote("window", true, true)).toBe(true);
-    expect(shouldShowAuditWindowNote("window", true, false)).toBe(true);
-    expect(shouldShowAuditWindowNote("window", false, true)).toBe(false); // unfiltered
-    expect(shouldShowAuditWindowNote("full", true, true)).toBe(false); // full-chain verdict
-    expect(shouldShowAuditWindowNote(null, true, true)).toBe(false); // unknown scope
-    expect(shouldShowAuditWindowNote("window", true, null)).toBe(false); // unknown verdict — never claim
+  it("shows for a page-scoped verdict, filtered or not", () => {
+    // The second argument is the scope the endpoint reports (`chainValidOf`),
+    // not "is a filter active". It used to be the latter, which made the note
+    // disappear on an UNFILTERED page - the one case where an operator reads a
+    // bare CHAIN VALID badge as a verdict on the whole ledger.
+    expect(shouldShowAuditWindowNote("window", "page", true)).toBe(true);
+    expect(shouldShowAuditWindowNote("window", "page", false)).toBe(true);
+    expect(shouldShowAuditWindowNote("window", "none", true)).toBe(false); // no page verdict
+    expect(shouldShowAuditWindowNote("full", "page", true)).toBe(false); // full-chain verdict
+    expect(shouldShowAuditWindowNote(null, "page", true)).toBe(false); // unknown scope
+    expect(shouldShowAuditWindowNote("window", "page", null)).toBe(false); // unknown verdict — never claim
+    expect(shouldShowAuditWindowNote("window", null, true)).toBe(false); // unstated scope — never claim
   });
 });
 

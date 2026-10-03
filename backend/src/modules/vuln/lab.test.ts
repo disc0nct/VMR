@@ -1,20 +1,51 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+/**
+ * The lab compose file, located from THIS FILE and never from a probe.
+ *
+ * This used to be a six-candidate `existsSync` scan, including
+ * `path.resolve(__dirname ?? ".", "../../../../lab/...")`. Two things are wrong
+ * with that and both are worth writing down.
+ *
+ * `__dirname` does not exist in an ES module, so `__dirname ?? "."` silently
+ * became "." and that candidate was cwd-relative like the rest - the four-level
+ * guess at depth never ran. Meanwhile the candidate that ACTUALLY found the file
+ * was `"../lab/docker-compose.lab.yml"`, which resolves only because vitest is
+ * invoked from `backend/`. So the probe was not finding the file by knowledge; it
+ * was finding it by accident of the launch directory, and it would have found
+ * nothing at all from anywhere else.
+ *
+ * A multi-candidate probe is a silent record of not knowing where a file is. This
+ * repository has already deleted one for exactly this reason - the four-candidate
+ * `resolveTrivyDir` copies in `worker/trivy-release.ts` and `settings/routes.ts`,
+ * which the rules now record as "a silent second answer for which directory the
+ * trivy mirror is, and does not know it". This is a surviving instance of the
+ * deleted pattern.
+ *
+ * The location is knowable: this file is `backend/src/modules/vuln/`, the compose
+ * is `lab/` at the repository root, and the root vitest config collects this same
+ * file - so the path must not depend on how the process was launched. Four `..`
+ * from the module directory is the repository root, and `import.meta.url` is fixed
+ * per module. One derivation, no candidates, no fallback read that would throw a
+ * second, different error.
+ */
+const LAB_COMPOSE = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "..",
+  "..",
+  "..",
+  "lab",
+  "docker-compose.lab.yml",
+);
+
 function readLabCompose(): string {
-  const cands = [
-    "lab/docker-compose.lab.yml",
-    path.join(process.cwd(), "lab/docker-compose.lab.yml"),
-    path.join(process.cwd(), "..", "lab/docker-compose.lab.yml"),
-    path.resolve("lab/docker-compose.lab.yml"),
-    path.resolve(process.cwd(), "..", "lab/docker-compose.lab.yml"),
-    path.resolve(__dirname ?? ".", "..", "..", "..", "..", "lab/docker-compose.lab.yml"),
-  ];
-  for (const p of cands) {
-    try { if (existsSync(p)) return readFileSync(p, "utf-8"); } catch {}
-  }
-  // fallback direct
-  return readFileSync("lab/docker-compose.lab.yml", "utf-8");
+  // No `existsSync` branch and no bare relative read: if this file is missing the
+  // error must name THIS path, not whatever a cwd-relative guess happened to try.
+  return readFileSync(LAB_COMPOSE, "utf-8");
 }
 describe("lab vuln bridge", () => {
   it("greenbone adapter parses OMP XML and returns CVE-2023-44487", async () => {

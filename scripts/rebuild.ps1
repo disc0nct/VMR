@@ -5,15 +5,27 @@
 # Safe order per side: BUILD first, restart only if the build succeeds.
 # A broken build therefore leaves the old instance running, never a dead port.
 #
-# Usage: powershell -File scripts\rebuild.ps1 [-Backend] [-Frontend]
+# Safe restart per side (P2 Task 30): STOP and PROVE the port is free, start,
+# then prove the READINESS ANSWER CAME FROM THE PROCESS JUST STARTED. A poll
+# that accepts any 200 on the port accepts the previous instance's answer, and a
+# restart that lost the bind reports itself as a success.
+#
+# Usage: powershell -File scripts\rebuild.ps1 [-Backend] [-Frontend] [-BuildOnly]
 #   no flags = both sides (matches run-windows.ps1 full-stack behavior)
 #
 # Backend : npx tsc -p tsconfig.json, restart `npm --prefix backend run start`
 # Frontend: npm run build,             restart `npm --prefix frontend run start`
 # (same commands + window titles as run-windows.ps1; health-checked after)
+#
+# -BuildOnly: build, then STOP/START NOTHING. For callers that own the service
+#   themselves - backend\e2e-test.ps1 boots the single `node dist/main.js` it
+#   tests. Without this switch that script got a rebuild-started backend PLUS a
+#   second process of its own on the same port: the second lost the bind race
+#   and the smoke then tested a process it had not started (OP-013).
 param(
   [switch]$Backend,
-  [switch]$Frontend
+  [switch]$Frontend,
+  [switch]$BuildOnly
 )
 $ErrorActionPreference = "Stop"
 if (-not $Backend -and -not $Frontend) { $Backend = $true; $Frontend = $true }
@@ -23,9 +35,47 @@ Set-Location $repoRoot
 
 function Fail($msg) { Write-Host "REBUILD FAILED: $msg" -ForegroundColor Red; exit 1 }
 
+# --- P2 Task 30: the shared lifecycle postconditions -------------------------
+# Deliberately duplicated rather than dot-sourced from stop-windows.ps1:
+# backend\e2e-test.contract.test.ps1 copies THIS file byte for byte into a
+# disposable fake repo root (and asserts its SHA256 against the shipped file)
+# and then drives -BuildOnly and a real restart there. A dot-sourced helper
+# would not exist in that root, so these functions have to be self-contained.
+# What is shared is the CONTRACT, and scripts\windows-lifecycle.contract.test.ps1
+# asserts that every lifecycle script honours it.
+function Get-PortOwner($port) {
+  try {
+    $c = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+    if ($c.Count -gt 0 -and $c[0].OwningProcess) { return [int]$c[0].OwningProcess }
+  } catch {}
+  return 0
+}
+
+function Test-PortFree($port) {
+  try {
+    if (Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue) { return $false }
+  } catch {}
+  try {
+    $client = New-Object Net.Sockets.TcpClient
+    try {
+      $iar = $client.BeginConnect("127.0.0.1", $port, $null, $null)
+      $connected = $iar.AsyncWaitHandle.WaitOne(400)
+      if ($connected -and $client.Connected) { return $false }
+    } finally { $client.Close() }
+  } catch {}
+  return $true
+}
+
 # Stop one side: node PIDs owning its port + its console window + stale
 # dev-mode watchers for that side (a leftover `tsx watch` / `next dev`
 # would steal the port the moment the production server stops).
+#
+# The fixed `Start-Sleep -Seconds 2` this used to end with is gone. A sleep is a
+# guess, and a guess that loses the race is invisible: the replacement server
+# loses the bind, the OLD one keeps answering /health, and the readiness poll
+# reported a green restart of a service that had died. It now polls the real
+# postcondition and fails the rebuild when a port it could not account for is
+# still held.
 function Stop-Side($title, $port, $devPattern) {
   Write-Host "Stopping $title (port $port)..."
   Get-Process -Name "node" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -38,36 +88,65 @@ function Stop-Side($title, $port, $devPattern) {
   Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object {
     $_.CommandLine -match $devPattern
   } | ForEach-Object { Write-Host "  killing stale dev PID $($_.ProcessId)"; Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-  Start-Sleep -Seconds 2
+
+  # Wait for the port to ACTUALLY come free, then prove it. A port still held when
+  # the wait is over is a hard failure with the holder named - never a
+  # "stopped, carry on" that hands the next bind to a stranger.
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $deadline -and -not (Test-PortFree $port)) { Start-Sleep -Milliseconds 250 }
+  if (-not (Test-PortFree $port)) {
+    $owner = Get-PortOwner $port
+    $who = "a process this script does not own"
+    if ($owner -ne 0) {
+      $proc = Get-Process -Id $owner -ErrorAction SilentlyContinue
+      if ($proc) { $who = "$($proc.ProcessName) (PID $owner)" }
+    }
+    Fail "$title could not release port $port - it is still held by $who. Stop that process (or run .\stop-windows.ps1) before rebuilding: a restart that races the bind reports success while serving the old process."
+  }
+  Write-Host "  port $port released" -ForegroundColor Gray
 }
 
-function Wait-Url($label, $url, $tries, [switch]$HttpOk) {
+# Readiness. $PriorOwner is whoever held the port BEFORE this rebuild started: a
+# listener that predates the rebuild can never be the instance it just started,
+# so it must not be able to satisfy this gate. $HttpOk = an HTML surface with no
+# JSON status field, where HTTP 200 IS the signal.
+function Wait-Url($label, $url, $tries, [switch]$HttpOk, [int]$PriorOwner = 0) {
+  $portNum = ([System.Uri]$url).Port
+  $reason = "nothing ever bound port $portNum"
   for ($i = 0; $i -lt $tries; $i++) {
-    Start-Sleep -Seconds 5
-    try {
-      if ($HttpOk) {
-        # HTML pages (no JSON status field): HTTP 200 IS the health signal.
-        # (A JSON .status check here reads $null forever and fails healthy
-        # boots - that false FAILED is why this switch exists.)
-        $r = Invoke-WebRequest -Uri $url -TimeoutSec 5 -UseBasicParsing
-        if ($r.StatusCode -eq 200) {
-          Write-Host "  $label UP ($url, http 200)" -ForegroundColor Green
-          return $true
+    $owner = Get-PortOwner $portNum
+    if ($owner -ne 0 -and $PriorOwner -ne 0 -and $owner -eq $PriorOwner) {
+      $reason = "port $portNum is still held by the PREVIOUS instance (PID $owner) - the one just started could not bind it"
+    } else {
+      try {
+        if ($HttpOk) {
+          # HTML pages (no JSON status field): HTTP 200 IS the health signal.
+          # (A JSON .status check here reads $null forever and fails healthy
+          # boots - that false FAILED is why this switch exists.)
+          $r = Invoke-WebRequest -Uri $url -TimeoutSec 5 -UseBasicParsing
+          if ($r.StatusCode -eq 200) {
+            Write-Host "  $label UP ($url, http 200, PID $owner)" -ForegroundColor Green
+            return $true
+          }
+          $reason = "$label answered $url with http=$($r.StatusCode)"
+          Write-Host "  $reason (retrying...)" -ForegroundColor Yellow
         } else {
-          Write-Host "  $label responded but http=$($r.StatusCode) (retrying...)" -ForegroundColor Yellow
+          # Check the /health status field (any HTTP incl. 500 used to count as UP).
+          $h = Invoke-RestMethod -Uri $url -TimeoutSec 5
+          if ($h.status -eq "ok") {
+            Write-Host "  $label UP ($url, status=ok, PID $owner)" -ForegroundColor Green
+            return $true
+          }
+          $reason = "$label answered $url with status=$($h.status)"
+          Write-Host "  $reason (retrying...)" -ForegroundColor Yellow
         }
-      } else {
-        # Check the /health status field (any HTTP incl. 500 used to count as UP).
-        $h = Invoke-RestMethod -Uri $url -TimeoutSec 5
-        if ($h.status -eq "ok") {
-          Write-Host "  $label UP ($url, status=ok)" -ForegroundColor Green
-          return $true
-        } else {
-          Write-Host "  $label responded but status=$($h.status) (retrying...)" -ForegroundColor Yellow
-        }
+      } catch {
+        if ($owner -ne 0) { $reason = "$label is bound (PID $owner) but $url is not answering its readiness signal yet" }
       }
-    } catch {}
+    }
+    Start-Sleep -Seconds 5
   }
+  Write-Host "  $label never became ready: $reason" -ForegroundColor Red
   return $false
 }
 
@@ -85,9 +164,18 @@ if ($Backend) {
     if ($LASTEXITCODE -ne 0) { Fail "backend tsc build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  backend build OK" -ForegroundColor Green
-  Stop-Side "VMR Backend" 3001 'tsx.*\s+watch'
-  Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal | Out-Null
-  if (-not (Wait-Url "backend" "http://localhost:3001/health" 18)) { Fail "backend did not come up - check the VMR Backend window" }
+  if ($BuildOnly) {
+    # Build only: the caller owns the process, so nothing is stopped or started
+    # here - no second listener on 3001, no window to leak.
+    Write-Host "  build-only: not stopping or starting the service (the caller owns it)" -ForegroundColor Gray
+  } else {
+    # Who holds :3001 right now, BEFORE the stop. Recorded so the readiness gate
+    # below can refuse to accept that same PID as "the new service".
+    $BackendPriorOwner = Get-PortOwner 3001
+    Stop-Side "VMR Backend" 3001 'tsx.*\s+watch'
+    Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal -PassThru | Out-Null
+    if (-not (Wait-Url "backend" "http://localhost:3001/health" 18 -PriorOwner $BackendPriorOwner)) { Fail "backend did not come up - check the VMR Backend window" }
+  }
 }
 
 if ($Frontend) {
@@ -101,11 +189,17 @@ if ($Frontend) {
     if ($LASTEXITCODE -ne 0) { Fail "frontend next build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  frontend build OK" -ForegroundColor Green
-  Stop-Side "VMR Frontend" 3000 'next dev|next\\dist\\bin\\next.* dev'
-  Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal | Out-Null
-  # /login is HTML: health = HTTP 200 (see Wait-Url -HttpOk). 36 tries (3min)
-  # covers cold Next.js boots on slow disks.
-  if (-not (Wait-Url "frontend" "http://localhost:3000/login" 36 -HttpOk)) { Fail "frontend did not come up - check the VMR Frontend window" }
+  if ($BuildOnly) {
+    Write-Host "  build-only: not stopping or starting the service (the caller owns it)" -ForegroundColor Gray
+  } else {
+    $FrontendPriorOwner = Get-PortOwner 3000
+    Stop-Side "VMR Frontend" 3000 'next dev|next\\dist\\bin\\next.* dev'
+    Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Frontend && npm --prefix frontend run start" -WindowStyle Normal -PassThru | Out-Null
+    # /login is HTML: health = HTTP 200 (see Wait-Url -HttpOk). 36 tries (3min)
+    # covers cold Next.js boots on slow disks.
+    if (-not (Wait-Url "frontend" "http://localhost:3000/login" 36 -HttpOk -PriorOwner $FrontendPriorOwner)) { Fail "frontend did not come up - check the VMR Frontend window" }
+  }
 }
 
-Write-Host "Rebuild complete." -ForegroundColor Green
+if ($BuildOnly) { Write-Host "Build complete (build-only: no service was stopped or started)." -ForegroundColor Green }
+else { Write-Host "Rebuild complete." -ForegroundColor Green }

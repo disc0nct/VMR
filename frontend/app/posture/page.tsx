@@ -13,11 +13,21 @@ import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { fmtDateTime, timeAgo } from "../../components/format";
-import { useRole } from "../../components/rbac";
+import { useCapability } from "../../components/rbac";
 import { fetchApi, fetchRaw } from "../../components/api";
 
 
-const OPS = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator"];
+/**
+ * FE-010 / FE-007: the name a screen reader announces for a row action.
+ *
+ * Every row of the posture tables offered a bare "Remediate" / "Approve" /
+ * "Reject" — the same word on every row of a fleet-wide table, which is
+ * indistinguishable from having no name at all. The subject (the check and the
+ * host) is what tells one row's control from the next, so it goes into the
+ * name rather than being left to the sighted reader's eye.
+ */
+const rowActionLabel = (action: string, subject: string): string =>
+  subject ? `${action} ${subject}` : action;
 
 function gradeChipColor(grade: string): any {
   switch (grade) {
@@ -65,15 +75,50 @@ function serverMsg(j: any, fallback: string): string {
   return fallback;
 }
 
+/* ── Explicit request + action state (FE-C008) ────────────────────────────
+   The page used to keep `loadError: string` + four empty arrays and a
+   `statusMsg: string`, which made three different things indistinguishable:
+   "not asked yet", "asked and empty", and "asked and failed" all rendered the
+   SAME copy, and every action result - a completed audit and a 500 alike -
+   painted one hard-coded `status="accent"` alert. Both are now discriminated
+   values that the render branches on, so the reader can tell them apart. */
+
+type LoadState =
+  /** First paint, nothing has come back yet: show a busy region, NOT empty copy. */
+  | { phase: "loading" }
+  /** A later load (poll / page change / Refresh) with rows already on screen. */
+  | { phase: "refreshing" }
+  | { phase: "ready" }
+  | { phase: "error"; message: string };
+
+/** An action outcome carries its own severity; the render never guesses it. */
+type ActionResult = { status: "success" | "warning" | "danger"; message: string };
+
+const LOAD_FAILED_MSG = "Failed to load posture data. Check the API and retry.";
+
 export default function PosturePage() {
-  const { is } = useRole();
-  const canAct = is(...OPS);
+  // The one gate, and the one sentence, from PERM_MAP. This used to be
+  // `is(...["SuperAdmin","TenantAdmin","Analyst","Operator"])` — a hand-written
+  // second copy of the backend's own WRITE_ROLES list, the same four-role
+  // array the nav carried — plus a hand-written "requires Operator+" beside
+  // every refused control, which named the WRONG minimum for the only two
+  // roles that could ever read it: an Analyst may act here (every POST this
+  // page makes is a plain write-gated POST), so the copy would have told an
+  // Auditor that an Operator is needed when an Analyst is enough. `reason` is
+  // "" while the action is allowed, so the refusal sentence can never be
+  // drawn beside a control the current role may actually use.
+  const postureRemediate = useCapability("posture_remediate");
+  const canAct = postureRemediate.allowed;
   const [devices, setDevices] = useState<any[]>([]);
   const [skippedHosts, setSkippedHosts] = useState<any[]>([]);
   const [findings, setFindings] = useState<any[]>([]);
   const [rems, setRems] = useState<any[]>([]);
-  const [loadError, setLoadError] = useState("");
-  const [statusMsg, setStatusMsg] = useState("");
+  // `loadedOnceRef` is what separates "still waiting for the FIRST answer"
+  // from "refreshing behind rows the operator is already reading" - a plain
+  // state read would be a stale closure inside the poll effect.
+  const loadedOnceRef = useRef(false);
+  const [loadState, setLoadState] = useState<LoadState>({ phase: "loading" });
+  const [actionResult, setActionResult] = useState<ActionResult | null>(null);
   const [q, setQ] = useState("");
   const [qInput, setQInput] = useState("");
   const [sevFilter, setSevFilter] = useState("All");
@@ -140,7 +185,10 @@ export default function PosturePage() {
   useEffect(() => {
     const ctrl = new AbortController();
     const sig = ctrl.signal;
-    setLoadError("");
+    // A refresh must never blank the cards, so the phase depends on whether an
+    // answer has EVER landed - a ref, not a state read, because the poll effect
+    // must not close over a render-time value.
+    setLoadState(loadedOnceRef.current ? { phase: "refreshing" } : { phase: "loading" });
     setRemError("");
     fetchApi(`/posture/findings?page=${fetchPage}&pageSize=${fetchSize}`, { signal: sig })
       .then((d) => {
@@ -154,8 +202,12 @@ export default function PosturePage() {
             } else {
               setServerTotal((d.findings || []).length);
             }
+            loadedOnceRef.current = true;
+            setLoadState({ phase: "ready" });
           })
-      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setLoadError("Failed to load posture data. Check the API and retry."); });
+      // Keep the last-known rows on failure: the danger Alert says the data is
+      // stale, and blanking the cards would throw away the operator's context.
+      .catch((e: any) => { if (sig.aborted || e?.name === "AbortError") return; setLoadState({ phase: "error", message: LOAD_FAILED_MSG }); });
     fetchApi(`/posture/remediations`, { signal: sig })
       .then((d) => { if (sig.aborted) return; setRems(d.remediations || []); setRemError(""); })
       // Keep previous rows on failure - the card stays useful and the
@@ -205,12 +257,15 @@ export default function PosturePage() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStatusMsg(`Audit request failed: ${serverMsg(j, "unknown error")}`);
+        setActionResult({ status: "danger", message: `Audit request failed: ${serverMsg(j, "unknown error")}` });
+      } else if (j.duplicate) {
+        // Accepted, but nothing was queued: a warning, not a success.
+        setActionResult({ status: "warning", message: `An audit is already in progress on ${hostname}.` });
       } else {
-        setStatusMsg(j.duplicate ? `An audit is already in progress on ${hostname}.` : `Audit requested on ${hostname} - scores update when it completes.`);
+        setActionResult({ status: "success", message: `Audit requested on ${hostname} - scores update when it completes.` });
       }
     } catch {
-      setStatusMsg("Audit request failed: network error.");
+      setActionResult({ status: "danger", message: "Audit request failed: network error." });
     } finally {
       setBusy("");
     }
@@ -226,13 +281,13 @@ export default function PosturePage() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStatusMsg(`Remediation proposal failed: ${serverMsg(j, "unknown error")}`);
+        setActionResult({ status: "danger", message: `Remediation proposal failed: ${serverMsg(j, "unknown error")}` });
       } else {
-        setStatusMsg(`Proposed ${checkId} - approve it to dispatch the reviewed change.`);
+        setActionResult({ status: "success", message: `Proposed ${checkId} - approve it to dispatch the reviewed change.` });
         setReloadKey((k) => k + 1);
       }
     } catch {
-      setStatusMsg("Remediation proposal failed: network error.");
+      setActionResult({ status: "danger", message: "Remediation proposal failed: network error." });
     } finally {
       setBusy("");
     }
@@ -248,13 +303,13 @@ export default function PosturePage() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStatusMsg(`Approve failed: ${serverMsg(j, "unknown error")}`);
+        setActionResult({ status: "danger", message: `Approve failed: ${serverMsg(j, "unknown error")}` });
       } else {
-        setStatusMsg("Approved - the change dispatches on the agent's next heartbeat and is verified by the next audit.");
+        setActionResult({ status: "success", message: "Approved - the change dispatches on the agent's next heartbeat and is verified by the next audit." });
         setReloadKey((k) => k + 1);
       }
     } catch {
-      setStatusMsg("Approve failed: network error.");
+      setActionResult({ status: "danger", message: "Approve failed: network error." });
     } finally {
       setBusy("");
     }
@@ -270,13 +325,13 @@ export default function PosturePage() {
       });
       if (!res.ok) {
         const j = await res.json().catch(() => ({}));
-        setStatusMsg(`Reject failed: ${serverMsg(j, "unknown error")}`);
+        setActionResult({ status: "danger", message: `Reject failed: ${serverMsg(j, "unknown error")}` });
       } else {
-        setStatusMsg("Rejected.");
+        setActionResult({ status: "success", message: "Rejected." });
         setReloadKey((k) => k + 1);
       }
     } catch {
-      setStatusMsg("Reject failed: network error.");
+      setActionResult({ status: "danger", message: "Reject failed: network error." });
     } finally {
       setBusy("");
     }
@@ -303,6 +358,18 @@ export default function PosturePage() {
   const safePage = Math.min(Math.max(1, page), totalPages);
   const paged = serverPaged ? filtered : filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
+  // Request state, resolved to the one thing each card body has to decide:
+  // are we still waiting, or do we have an answer (rows or a real empty)?
+  // "Not asked yet", "empty" and "failed" are three different reads, and the
+  // page used to answer all three with the same sentence.
+  const hasAnyRows = devices.length > 0 || skippedHosts.length > 0 || findings.length > 0;
+  const loadError = loadState.phase === "error" ? loadState.message : "";
+  // A refresh with nothing on screen yet is still a first load; a refresh
+  // behind rows is not, and must not blank them.
+  const pendingFirstLoad = loadState.phase === "loading" || (loadState.phase === "refreshing" && !hasAnyRows);
+  const showEmptyHosts = !pendingFirstLoad && devices.length === 0 && skippedHosts.length === 0;
+  const showEmptyRems = !pendingFirstLoad && rems.length === 0;
+
   return (
     <Shell active="/posture">
       <PageHeader
@@ -324,18 +391,28 @@ export default function PosturePage() {
             </Alert.Content>
           </Alert>
         ) : null}
-        {statusMsg ? (
-          <Alert status="accent">
+        {/* Severity comes from the action's own result, never from the prose:
+            a 500 and a completed audit used to paint the SAME accent alert. */}
+        {actionResult ? (
+          <Alert status={actionResult.status} role="status" aria-live="polite">
             <Alert.Indicator />
             <Alert.Content>
-              <Alert.Title className="text-xs font-semibold">{statusMsg}</Alert.Title>
+              <Alert.Title className="text-xs font-semibold">{actionResult.message}</Alert.Title>
             </Alert.Content>
           </Alert>
         ) : null}
+        {loadState.phase === "refreshing" && hasAnyRows ? (
+          <p role="status" className="text-2xs text-text-muted">Refreshing posture data - the rows below are the last known values.</p>
+        ) : null}
 
         {/* Host posture summary */}
-        <Card title="Hosts" subtitle="Latest audit per host - click through for the full report">
-          {devices.length === 0 && skippedHosts.length === 0 ? (
+        <Card title="Hosts" subtitle="Latest audit per host - open a host for the full report">
+          {pendingFirstLoad ? (
+            /* Inlined, not extracted to a component: the busy region is the
+               page's own promise to the reader, and keeping it in the page's
+               own output is what lets it be observed at all. */
+            <p role="status" aria-busy="true" className="text-xs text-text-muted py-6 text-center">Loading posture audits...</p>
+          ) : showEmptyHosts ? (
             <p className="text-xs text-text-muted">
               No posture audits yet. Audits run daily on Linux hosts (Lynis) and on demand; Apotrope covers Windows 10 21H2+.
             </p>
@@ -343,44 +420,70 @@ export default function PosturePage() {
             <>
             <div className="flex gap-3 flex-wrap">
               {devices.map((d) => (
-                <Link key={d.deviceId} href={`/devices/${d.deviceId}`} className="block">
-                  <div className="border border-[var(--border-default)] rounded-lg px-4 py-3 hover:border-[var(--accent)] transition-colors min-w-[220px]">
-                    <div className="flex items-center gap-2">
-                      <span className={`display text-2xl font-bold ${gradeChipColor(d.grade || "")}`}>{d.score}</span>
-                      <span className="text-2xs text-text-muted">/ 100</span>
-                      <Chip color={gradeChipColor(d.grade || "")} variant="soft" size="sm">{d.grade || "?"}</Chip>
-                    </div>
-                    <div className="text-xs font-semibold mt-1">{d.hostname}</div>
-                    <div className="text-2xs text-text-muted">{d.tool} {d.toolVersion} - {timeAgo(d.lastAuditAt)}</div>
-                    <div className="text-2xs text-text-muted mt-1">{d.failedCount} failed - {d.warnedCount} warnings</div>
+                /* FE-C009: the card is a plain container. It USED to be a <Link>
+                   wrapping a <Button>, which nests one interactive element in
+                   another: Enter on the button could follow the link, the
+                   focus order double-stops on the same action, and
+                   preventDefault/stopPropagation in the handler only hid the
+                   symptom. One named link, one sibling action. */
+                <div
+                  key={d.deviceId}
+                  className="border border-[var(--border-default)] rounded-lg px-4 py-3 transition-colors min-w-[220px]"
+                >
+                  <div className="flex items-center gap-2">
+                    <span className={`display text-2xl font-bold ${gradeChipColor(d.grade || "")}`}>{d.score}</span>
+                    <span className="text-2xs text-text-muted">/ 100</span>
+                    <Chip color={gradeChipColor(d.grade || "")} variant="soft" size="sm">{d.grade || "?"}</Chip>
+                  </div>
+                  <div className="text-xs font-semibold mt-1">{d.hostname}</div>
+                  <div className="text-2xs text-text-muted">{d.tool} {d.toolVersion} - {timeAgo(d.lastAuditAt)}</div>
+                  <div className="text-2xs text-text-muted mt-1">{d.failedCount} failed - {d.warnedCount} warnings</div>
+                  <div className="flex items-center justify-between gap-2 mt-2">
+                    <Link
+                      href={`/devices/${d.deviceId}`}
+                      aria-label={`Open device ${d.hostname}`}
+                      className="text-xs text-accent hover:underline"
+                    >
+                      Open device
+                    </Link>
                     {canAct ? (
                       <Button
                         variant="secondary"
                         size="sm"
-                        className="mt-2 w-full"
                         disabled={busy === `audit:${d.deviceId}`}
-                        onClick={(e: any) => { e.preventDefault(); e.stopPropagation(); requestAudit(d.deviceId, d.hostname); }}
+                        aria-label={rowActionLabel("Run audit now", `on ${d.hostname}`)}
+                        onClick={() => requestAudit(d.deviceId, d.hostname)}
                       >
                         {busy === `audit:${d.deviceId}` ? "Requested..." : "Run audit now"}
                       </Button>
-                    ) : null}
+                    ) : (
+                      <span className="text-2xs text-text-muted">{rowActionLabel("read-only", d.hostname)} — {postureRemediate.reason}</span>
+                    )}
                   </div>
-                </Link>
+                </div>
               ))}
               {/* Hosts the auditor cannot cover (OS below Apotrope's floor etc.)
                   carry an explicit skip from the last on-demand request - the
-                  honest alternative to an absent card (field-test round 3). */}
+                  honest alternative to an absent card (field-test round 3).
+                  Same container + named link shape as an audited host. */}
               {skippedHosts.map((s) => (
-                <Link key={`skip-${s.deviceId}`} href={`/devices/${s.deviceId}`} className="block">
-                  <div className="border border-dashed border-[var(--border-strong)] rounded-lg px-4 py-3 min-w-[220px] opacity-90">
-                    <div className="flex items-center gap-2">
-                      <Chip color="warning" variant="soft" size="sm">Audit skipped</Chip>
-                    </div>
-                    <div className="text-xs font-semibold mt-1">{s.hostname}</div>
-                    <div className="text-2xs text-text-muted mt-1 line-clamp-2 max-w-[240px]">{s.reason}</div>
-                    <div className="text-2xs text-text-muted mt-1">{timeAgo(s.at)}</div>
+                <div key={`skip-${s.deviceId}`} className="border border-dashed border-[var(--border-strong)] rounded-lg px-4 py-3 min-w-[220px] opacity-90">
+                  <div className="flex items-center gap-2">
+                    <Chip color="warning" variant="soft" size="sm">Audit skipped</Chip>
                   </div>
-                </Link>
+                  <div className="text-xs font-semibold mt-1">{s.hostname}</div>
+                  <div className="text-2xs text-text-muted mt-1 line-clamp-2 max-w-[240px]">{s.reason}</div>
+                  <div className="flex items-center justify-between gap-2 mt-1">
+                    <span className="text-2xs text-text-muted">{timeAgo(s.at)}</span>
+                    <Link
+                      href={`/devices/${s.deviceId}`}
+                      aria-label={`Open device ${s.hostname}`}
+                      className="text-xs text-accent hover:underline"
+                    >
+                      Open device
+                    </Link>
+                  </div>
+                </div>
               ))}
             </div>
             </>
@@ -403,7 +506,9 @@ export default function PosturePage() {
           </Alert>
         ) : null}
         <Card title={`Remediation activity (${rems.length})`} subtitle="Posture-own workflow - every change is verified by a re-audit, with the evidence audit recorded">
-          {rems.length === 0 ? (
+          {pendingFirstLoad ? (
+            <p role="status" aria-busy="true" className="text-xs text-text-muted py-6 text-center">Loading posture remediation activity...</p>
+          ) : showEmptyRems ? (
             <p className="text-xs text-text-muted">
               No posture remediations yet. Remediate a catalogued finding below - the workflow tracks proposal, approval, application and the re-audit that proves it.
             </p>
@@ -441,10 +546,14 @@ export default function PosturePage() {
                           <Table.Cell>
                             {canAct && r.status === "proposed" ? (
                               <div className="flex gap-1.5 flex-wrap">
-                                <Button size="sm" variant="secondary" disabled={busy === `appr:${r.id}`} onClick={() => approve(r.id)}>
+                                <Button size="sm" variant="secondary" disabled={busy === `appr:${r.id}`}
+                                  aria-label={rowActionLabel("Approve", `${r.checkId} on ${r.device?.hostname || r.deviceId}`)}
+                                  onClick={() => approve(r.id)}>
                                   {busy === `appr:${r.id}` ? "..." : "Approve"}
                                 </Button>
-                                <Button size="sm" variant="secondary" disabled={busy === `rej:${r.id}`} onClick={() => reject(r.id)}>
+                                <Button size="sm" variant="secondary" disabled={busy === `rej:${r.id}`}
+                                  aria-label={rowActionLabel("Reject", `${r.checkId} on ${r.device?.hostname || r.deviceId}`)}
+                                  onClick={() => reject(r.id)}>
                                   {busy === `rej:${r.id}` ? "..." : "Reject"}
                                 </Button>
                               </div>
@@ -497,7 +606,9 @@ export default function PosturePage() {
             </div>
           </div>
 
-          {filtered.length === 0 ? (
+          {pendingFirstLoad ? (
+            <p role="status" aria-busy="true" className="text-xs text-text-muted py-6 text-center">Loading posture findings...</p>
+          ) : filtered.length === 0 ? (
             <p className="text-xs text-text-muted py-6 text-center">
               {findings.length === 0 ? "No posture findings yet - run an audit on a host above." : "No findings match the current filters."}
             </p>
@@ -547,6 +658,7 @@ export default function PosturePage() {
                               <div className="flex gap-1.5 flex-wrap">
                                 {!f.remediation && f.catalogued ? (
                                   <Button size="sm" variant="secondary" disabled={busy === `rem:${f.deviceId}:${f.checkId}`}
+                                    aria-label={rowActionLabel("Remediate", `${f.checkId} on ${f.hostname}`)}
                                     onClick={() => proposeRemediation(f.deviceId, f.checkId)}>
                                     {busy === `rem:${f.deviceId}:${f.checkId}` ? "..." : "Remediate"}
                                   </Button>
@@ -554,10 +666,12 @@ export default function PosturePage() {
                                 {f.remediation?.status === "proposed" ? (
                                   <>
                                     <Button size="sm" variant="secondary" disabled={busy === `appr:${f.remediation.id}`}
+                                      aria-label={rowActionLabel("Approve", `${f.checkId} on ${f.hostname}`)}
                                       onClick={() => approve(f.remediation.id)}>
                                       {busy === `appr:${f.remediation.id}` ? "..." : "Approve"}
                                     </Button>
                                     <Button size="sm" variant="secondary" disabled={busy === `rej:${f.remediation.id}`}
+                                      aria-label={rowActionLabel("Reject", `${f.checkId} on ${f.hostname}`)}
                                       onClick={() => reject(f.remediation.id)}>
                                       {busy === `rej:${f.remediation.id}` ? "..." : "Reject"}
                                     </Button>
@@ -568,7 +682,12 @@ export default function PosturePage() {
                                 ) : null}
                               </div>
                             ) : (
-                              <span className="text-2xs text-text-muted">read-only</span>
+                              /* A bare "read-only" in the Actions cell told a
+                                 screen-reader user nothing: not which row, and
+                                 not what would unlock it. */
+                              <span className="text-2xs text-text-muted">
+                                {rowActionLabel("read-only", `${f.checkId} on ${f.hostname}`)} — {postureRemediate.reason}
+                              </span>
                             )}
                           </Table.Cell>
                         </Table.Row>

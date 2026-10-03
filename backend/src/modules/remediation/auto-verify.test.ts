@@ -3,11 +3,12 @@ import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../../main.js";
 import { prisma, isDbAvailable } from "../../lib/prisma.js";
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string, sub?: string) {
   const s = sub || ('test-' + role.toLowerCase());
-  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const op = (sub?: string) => bearer('Operator', sub);
@@ -90,7 +91,7 @@ describe("auto-verify after success", () => {
   });
 
   it("ingest with toggle ON auto-verifies success tasks when inventory shows the fix", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('auto-verify');
     await request(app).put('/api/v1/settings').set('Authorization', bearer('SuperAdmin')).send({ key: 'auto_verify_remediation', value: 'true' });
     const { tenant, dev } = await createDevice('autover-' + uid());
     track(dev.id);
@@ -111,7 +112,7 @@ describe("auto-verify after success", () => {
   });
 
   it("ingest with toggle ON does NOT verify when inventory still shows the vulnerable version", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('auto-verify');
     await request(app).put('/api/v1/settings').set('Authorization', bearer('SuperAdmin')).send({ key: 'auto_verify_remediation', value: 'true' });
     const { tenant, dev } = await createDevice('autover-' + uid());
     track(dev.id);
@@ -133,7 +134,7 @@ describe("auto-verify after success", () => {
   });
 
   it("ingest with toggle OFF never auto-verifies", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('auto-verify');
     await request(app).put('/api/v1/settings').set('Authorization', bearer('SuperAdmin')).send({ key: 'auto_verify_remediation', value: 'false' });
     const { tenant, dev } = await createDevice('autover-' + uid());
     track(dev.id);
@@ -151,7 +152,7 @@ describe("auto-verify after success", () => {
   });
 
   it("exact-name matcher: lxqt-sudo no longer satisfies a sudo fix (regression)", async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('auto-verify');
     await request(app).put('/api/v1/settings').set('Authorization', bearer('SuperAdmin')).send({ key: 'auto_verify_remediation', value: 'true' });
     const { tenant, dev } = await createDevice('autover-' + uid());
     track(dev.id);

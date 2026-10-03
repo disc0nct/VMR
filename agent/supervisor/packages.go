@@ -108,16 +108,126 @@ func deleteStagedPackage(stagedPath string) {
 	_ = os.Remove(stagedPath)
 }
 
+// --- AG-001: signed artifact binding ---------------------------------------
+//
+// A package/MSI/MSU/agent-binary download is the one agent input that turns a
+// signed command into executed third-party bytes. Before a socket is opened the
+// URL must match a record in the SIGNED artifact array, and the digest, the
+// size, and the signing key id must all agree. An unsigned URL is refused
+// outright: a params-only download path is exactly what this closes.
+
+// signedArtifactForURL returns the signed artifact record for rawURL, or an
+// error. Matching is exact on the URL - no prefix, no normalization, no
+// traversal - so a signed path cannot be widened into a neighbouring one.
+func signedArtifactForURL(artifacts []CommandArtifactV1, rawURL string) (CommandArtifactV1, error) {
+	url := strings.TrimSpace(rawURL)
+	if url == "" {
+		return CommandArtifactV1{}, fmt.Errorf("artifact url is required")
+	}
+	if len(artifacts) == 0 {
+		return CommandArtifactV1{}, fmt.Errorf("command carries no signed artifacts; refusing to download %q", url)
+	}
+	for _, artifact := range artifacts {
+		if artifact.URL != url {
+			continue
+		}
+		if !sha256HexRe.MatchString(artifact.SHA256) {
+			return CommandArtifactV1{}, fmt.Errorf("signed artifact for %q has a malformed digest", url)
+		}
+		if !keyIDRe.MatchString(artifact.KeyID) {
+			return CommandArtifactV1{}, fmt.Errorf("signed artifact for %q is not attributable to a key", url)
+		}
+		if artifact.SizeBytes < 0 {
+			return CommandArtifactV1{}, fmt.Errorf("signed artifact for %q has a negative size", url)
+		}
+		return artifact, nil
+	}
+	return CommandArtifactV1{}, fmt.Errorf("url %q is not present in the signed artifact list", url)
+}
+
+// verifySignedArtifact binds a params-carried digest and size to the signed
+// record. The digest is mandatory: the whole point is that the bytes the agent
+// verifies are the bytes the server signed for THAT url. A size of 0 means the
+// producer pinned no length, so only the digest is compared.
+func verifySignedArtifact(artifacts []CommandArtifactV1, rawURL, wantSHA256 string, wantSize int64) error {
+	artifact, err := signedArtifactForURL(artifacts, rawURL)
+	if err != nil {
+		return err
+	}
+	if want := strings.ToLower(strings.TrimSpace(wantSHA256)); want != "" && want != artifact.SHA256 {
+		return fmt.Errorf("digest for %q does not match the signed artifact", rawURL)
+	}
+	if wantSize > 0 && artifact.SizeBytes > 0 && wantSize != artifact.SizeBytes {
+		return fmt.Errorf("size for %q does not match the signed artifact", rawURL)
+	}
+	return nil
+}
+
+// --- AG-002: the dry-run download gate -------------------------------------
+//
+// A signed dry run must not open a socket, and it must not be decided by
+// anything other than the envelope's OUTER signed field. verifySignedArtifact
+// is the AG-001 binding (the URL/digest/size/keyId must match a signed record);
+// this wrapper is the AG-002 pre-gate in front of it: a dry run is refused
+// BEFORE the artifact lookup, so a simulation can never be one refactor away
+// from downloading and running third-party bytes.
+//
+// `dryRun` is passed in from the verified envelope by `execute`, which receives
+// it from executeSignedEnvelope. A params key named "dryRun" never reaches here.
+func refuseArtifactDownloadWhenDryRun(dryRun bool, rawURL string) error {
+	if dryRun {
+		return fmt.Errorf("signed dry run: refusing to download %q", rawURL)
+	}
+	return nil
+}
+
+// verifySignedArtifactForCommand is the gate every command-driven artifact
+// download goes through: dry-run refusal first, then the AG-001 binding.
+func verifySignedArtifactForCommand(dryRun bool, artifacts []CommandArtifactV1, rawURL, wantSHA256 string, wantSize int64) error {
+	if err := refuseArtifactDownloadWhenDryRun(dryRun, rawURL); err != nil {
+		return err
+	}
+	return verifySignedArtifact(artifacts, rawURL, wantSHA256, wantSize)
+}
+
 var msiShaRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 
+// msiStageEnv is the seam for the MSI staging path, so the claim worth
+// proving - that the file msiexec installs is inside an unpredictable 0700
+// directory - is observable on a host that has no installer and no way to run
+// one. The zero value is the production path: os.TempDir() as the parent, the
+// real public-fallback download, real msiexec.
+type msiStageEnv struct {
+	// TempBase is the parent of the private staging directory; os.TempDir()
+	// when empty. Only the parent is shared.
+	TempBase string
+	// Download fetches url to dst and returns the sha256 of the bytes written.
+	Download func(dst, url string) (string, error)
+	// Install runs the installer against a staged file.
+	Install func(staged string) (string, int)
+}
+
 // installMsiFromURL installs a server-mirrored app installer with msiexec
-// (the pkg_update equivalent of the wusa download path): the SHA-256 from
-// the signed task params is MANDATORY (fail closed — never download and
-// execute installer bytes without an integrity check) and only http(s)
-// URLs are fetched. On success the transient copy is deleted (the server
-// copy is durable iff the retention toggle is ON). Validation failures
-// return before any download or exec, so they are unit-testable offline.
-func installMsiFromURL(msiURL string, params map[string]interface{}) (string, int) {
+// (the pkg_update equivalent of the wusa download path). The SHA-256 from the
+// signed task params is MANDATORY (fail closed — never download and execute
+// installer bytes without an integrity check) and only http(s) URLs are
+// fetched. AG-001 adds the stronger requirement: the URL must match a record in
+// the SIGNED artifact array, so a signed command cannot be turned into "fetch
+// whatever this param points at". On success the transient copy is deleted with
+// its staging directory (the server copy is durable iff the retention toggle is
+// ON). Validation failures return before any download or exec, so they are
+// unit-testable offline.
+//
+// This is the production entry point and the zero-value env; the staging seam
+// lives in installMsiFromURLWithEnv.
+func installMsiFromURL(msiURL string, params map[string]interface{}, artifacts ...[]CommandArtifactV1) (string, int) {
+	return installMsiFromURLWithEnv(msiURL, params, msiStageEnv{}, artifacts...)
+}
+
+// installMsiFromURLWithEnv is installMsiFromURL with the downloader and the
+// installer injected, so the staging contract is observable on a host that has
+// no MSI to install.
+func installMsiFromURLWithEnv(msiURL string, params map[string]interface{}, env msiStageEnv, artifacts ...[]CommandArtifactV1) (string, int) {
 	sha, _ := params["msiSha256"].(string)
 	sha = strings.ToLower(strings.TrimSpace(sha))
 	if !msiShaRe.MatchString(sha) {
@@ -126,11 +236,55 @@ func installMsiFromURL(msiURL string, params map[string]interface{}) (string, in
 	if !strings.HasPrefix(msiURL, "http://") && !strings.HasPrefix(msiURL, "https://") {
 		return "msi install refused: msiUrl must be http(s)", 1
 	}
+	var signed []CommandArtifactV1
+	if len(artifacts) > 0 {
+		signed = artifacts[0]
+	}
+	if err := verifySignedArtifact(signed, msiURL, sha, 0); err != nil {
+		return "msi install refused: " + err.Error(), 1
+	}
+	// PRIVATE staging. The old path was
+	// os.TempDir()/vmr-pkg-<sha[:16]>.msi - a PURE FUNCTION of a server-supplied
+	// digest, in a shared directory, and the agent runs as SYSTEM here. That is
+	// the strongest shape of the AG-011 defect among the four privileged
+	// staging sites: no race to win, because the name is knowable the moment the
+	// digest is. Whether that is exploitable on Windows depends on symlink/
+	// junction semantics for the write and on the attacker being able to learn
+	// the digest, neither of which is established; the code-design defect is
+	// the certain part and this is its fix.
+	//
+	// Nothing depended on the old determinism: no manifest, cache key or
+	// signed name anywhere in the repo references this file, and the digest
+	// stays in the FILE name inside the private directory, so the staging path
+	// in a log still identifies its artifact.
+	dir, derr := privateStagingDir(env.TempBase)
+	if derr != nil {
+		return "msi install refused: " + derr.Error(), 1
+	}
+	// The whole directory goes on every exit path, including the download and
+	// digest failures below. The server copy is durable iff the retention
+	// toggle is ON, so nothing is lost by not keeping the transient copy.
+	defer os.RemoveAll(dir)
+	staged, perr := privateStagedPath(dir, "vmr-pkg-"+sha[:16]+".msi")
+	if perr != nil {
+		return "msi install refused: " + perr.Error(), 1
+	}
 	// Plain transport (public-fallback client): msiUrl is task-carried and may
 	// be an external vendor host where the VMR pin fails closed — integrity
 	// comes from the mandatory sha256 above, not the TLS pin.
-	staged := filepath.Join(os.TempDir(), "vmr-pkg-"+sha[:16]+".msi")
-	got, err := downloadFileHashed(staged, msiURL, 150*1024*1024)
+	download := env.Download
+	if download == nil {
+		download = func(dst, url string) (string, error) {
+			return downloadFileHashed(dst, url, 150*1024*1024)
+		}
+	}
+	install := env.Install
+	if install == nil {
+		install = func(staged string) (string, int) {
+			return runCmd(30*time.Minute, "msiexec", "/i", staged, "/quiet", "/norestart")
+		}
+	}
+	got, err := download(staged, msiURL)
 	if err != nil {
 		os.Remove(staged)
 		return fmt.Sprintf("msi download failed: %v", err), 1
@@ -139,15 +293,22 @@ func installMsiFromURL(msiURL string, params map[string]interface{}) (string, in
 		os.Remove(staged)
 		return fmt.Sprintf("msi sha256 mismatch: want %s got %s", sha, got), 1
 	}
-	out, code := runCmd(30*time.Minute, "msiexec", "/i", staged, "/quiet", "/norestart")
+	out, code := install(staged)
 	// 3010 = installed + reboot required (still a success — rebooting fleet
 	// hosts is the operator's call; the pending-reboot collector surfaces it).
-	if code == 0 || code == 3010 {
+	//
+	// AG-016: the code is PRESERVED rather than collapsed to 0 with the prose
+	// appended. execute() derives the SIGNED rebootRequired field from the exit
+	// code, and the server derives its own from `exitCode === 3010`, so
+	// returning 0 here made the pending reboot invisible to every structured
+	// consumer while the stdout note told the operator the opposite of what the
+	// device page said.
+	if isRebootSuccess(code) {
 		os.Remove(staged)
-		if code == 3010 {
-			return out + "\ninstalled successfully - REBOOT REQUIRED (exit 3010)", 0
+		if norm, note := wusaExitCode(code); note != "" {
+			return out + "\n" + note, norm
 		}
-		return out, 0
+		return out, code
 	}
 	return out, code
 }
@@ -248,8 +409,13 @@ func msiUninstallByDisplayName(name string) (string, int) {
 		return "no MSI-tracked install found for " + name + " (managers and registry both missed)", 1
 	}
 	uout, ucode := runCmd(30*time.Minute, "msiexec", "/x", id, "/quiet", "/norestart")
-	if ucode == 0 || ucode == 3010 {
-		return uout + "\nmsiexec /x " + id + " uninstall ok", 0
+	// AG-016: 3010 survives as 3010 - a successful uninstall that still owes a
+	// reboot is not the same claim as a completed one.
+	if isRebootSuccess(ucode) {
+		if norm, note := wusaExitCode(ucode); note != "" {
+			return uout + "\nmsiexec /x " + id + " uninstall ok\n" + note, norm
+		}
+		return uout + "\nmsiexec /x " + id + " uninstall ok", ucode
 	}
 	return uout + "\nmsiexec /x " + id + " failed", ucode
 }

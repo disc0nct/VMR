@@ -15,7 +15,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"time"
+	"sync"
+	"syscall"
 
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/eventlog"
@@ -74,7 +75,8 @@ func runAsWindowsService(cfgPath string) {
 		}
 		runAgent(cfg, deviceID)
 	}
-	if err := svc.Run(svcName, &vmrService{run: run, elog: elog}); err != nil {
+	serviceCfg := loadConfig(cfgPath)
+	if err := svc.Run(svcName, &vmrService{run: run, elog: elog, cfg: serviceCfg, deviceID: storedDeviceID(serviceCfg)}); err != nil {
 		log.Printf("svc.Run: %v", err)
 		if elog != nil {
 			elog.Error(1, "svc.Run failed: "+err.Error())
@@ -86,6 +88,16 @@ func runAsWindowsService(cfgPath string) {
 type vmrService struct {
 	run  func()
 	elog *eventlog.Log
+	// cfg/deviceID reach the stop path so an abandoned command can be POSTED to
+	// the platform. They used to exist only inside the `run` closure, which left
+	// the stop handler with no way to tell the platform anything at all - the
+	// absence this row is about.
+	cfg      Config
+	deviceID string
+	// stopOnce makes a service stop IDEMPOTENT. The SCM can deliver Stop and
+	// then Shutdown, and an operator can stop the service twice; before this
+	// each delivery started its own exit timer.
+	stopOnce sync.Once
 }
 
 func (s *vmrService) Execute(args []string, r <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
@@ -107,22 +119,81 @@ func (s *vmrService) Execute(args []string, r <-chan svc.ChangeRequest, status c
 			case svc.Interrogate:
 				status <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				if s.elog != nil {
-					s.elog.Info(1, "VMR Agent service stopping")
-				}
-				status <- svc.Status{State: svc.StopPending, WaitHint: 10000}
-				// agent loop is network-bound; give it a moment then exit
-				go func() {
-					time.Sleep(3 * time.Second)
+				// AG-028: a lifecycle protocol, not a delayed kill. Stop
+				// accepting commands, CANCEL the ones already running, let
+				// whatever the cancellation could not reach finish inside a
+				// bounded grace period, and POST the rest to the platform -
+				// because an abandoned task with no record is the whole
+				// defect. The old build slept three seconds and called
+				// os.Exit(0), which cut off a command that had already changed
+				// the host but had not yet posted its result, and told the
+				// platform nothing about it at all.
+				//
+				// runStopProtocol is SHARED with the POSIX signal path in
+				// service_other.go, deliberately: `sc stop` and
+				// `systemctl stop` must not be two different protocols.
+				s.stopOnce.Do(func() {
+					if s.elog != nil {
+						s.elog.Info(1, "VMR Agent service stopping: no new commands accepted, in-flight work cancelled")
+					}
+					// The WaitHint is the SCM's patience for the WHOLE stop, and the
+					// whole stop is the drain PLUS the abandonment reports that
+					// follow it - `runStopProtocol` posts them after the drain has
+					// consumed its own budget. A hint of `svcStopGrace` alone
+					// expires at the instant the first report begins, and the SCM
+					// treats a service that overran its hint as hung, so the
+					// agent_stopping result the row exists to deliver is the one
+					// most likely never to arrive. Same sum as the systemd unit's
+					// TimeoutStopSec, derived from the same constants.
+					status <- svc.Status{State: svc.StopPending, WaitHint: uint32((svcStopGrace + svcStopReportBudget).Milliseconds())}
+					abandoned := runStopProtocol(s.cfg, s.deviceID, svcStopGrace)
+					if len(abandoned) == 0 {
+						if s.elog != nil {
+							s.elog.Info(1, "VMR Agent service stopped cleanly: all in-flight commands finished")
+						}
+						return
+					}
+					// Loudly, and with the action, because the operator has to
+					// know what may have been half-applied.
+					for _, t := range abandoned {
+						if s.elog != nil {
+							s.elog.Error(1, "VMR Agent service stop abandoned an in-flight command whose outcome is UNKNOWN: "+t.String())
+						}
+					}
 					os.Exit(0)
-				}()
-				return false, 0
+				})
 			default:
 			}
 		case <-done:
 			return false, 0
 		}
 	}
+}
+
+// armStopSignals is the POSIX stop arm, declared on every platform so the call
+// site in runAgent needs no build tag.
+//
+// ON WINDOWS UNDER THE SCM IT IS DELIBERATELY INERT. The SCM is the authority
+// there: it owns the stop, it can ask for a WaitHint, and two owners of one
+// lifecycle is how a service ends up half-stopped. It arms only in console mode
+// (`-console`), where there is no SCM at all and a Ctrl-C would otherwise be an
+// unobserved kill - exactly the Linux case this row is about.
+func armStopSignals(cfg Config, deviceID string) {
+	if isWindowsService() && !flagConsoleRequested() {
+		return
+	}
+	armConsoleSignals(cfg, deviceID)
+}
+
+func armConsoleSignals(cfg Config, deviceID string) {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigs
+		log.Printf("AG-028: received %s", sig)
+		runStopProtocol(cfg, deviceID, svcStopGrace)
+		os.Exit(0)
+	}()
 }
 
 func svcControl(cmd, cfgPath string) int {

@@ -13,19 +13,68 @@ run-windows.bat
 REM Option 2: PowerShell (recommended, shows health check)
 powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 ```
-What it does (all Windows-native):
+### Development vs production boot modes
+
+The launcher has two modes. **The default is a local development launcher and is NOT a production security boundary** — it uses compiled production *builds*, but `NODE_ENV` is not `production`, secrets may be defaults, and traffic may be plain HTTP. It prints a warning saying so on every start.
+
+| | Default (dev) | `-Production` |
+| --- | --- | --- |
+| Command | `.\run-windows.ps1` / `run-windows.bat` | `.\run-windows.ps1 -Production` |
+| `NODE_ENV` | not `production` | `production` |
+| Origin pinning | `VMR_PUBLIC_URL` defaults to `http://localhost:3001` | must be an absolute **https** bare origin (`SERVER_URL` accepted as an alias) |
+| Secrets | may be defaults | `JWT_SECRET` + `ENROLL_TOKEN_SECRET` required, non-default, non-placeholder |
+| TLS | not required | `TLS_KEY_PATH` + `TLS_CERT_PATH` must point to existing files |
+| Trust material | created on first run | `ca.crt`, `ca.key`, `commands.ed25519.json` must exist |
+| On misconfiguration | starts (with a warning) | **refuses to start** with an actionable list, before installing, building, or launching anything |
+
+Settings are read from your environment first, then `backend/.env` — matching dotenv, a pre-set variable is not overridden.
+
+```powershell
+REM Real production. Refuses to start until everything below is configured:
+REM   VMR_PUBLIC_URL        absolute https:// origin, e.g. https://vmr.example.com
+REM   JWT_SECRET            unique random value, 32+ chars
+REM   ENROLL_TOKEN_SECRET   unique random value, 32+ chars
+REM   TLS_KEY_PATH          path to an existing PEM private key
+REM   TLS_CERT_PATH         path to an existing PEM certificate
+REM   backend\data\pki      ca.crt + ca.key + commands.ed25519.json
+powershell -ExecutionPolicy Bypass -File .\run-windows.ps1 -Production
+```
+
+What it does in **both** modes (all Windows-native):
 1. `npm install` (root + backend + frontend) — no Linux
 2. SQLite at `backend/prisma/dev.db` via `prisma/schema.sqlite.prisma` (no postgres, no docker)
 3. `npx prisma migrate` + `npx tsx src/seed.ts` (default tenant + RBAC users + policies; CVE catalog is scanner-built only — no seeded vulns, no demo hosts)
 4. `npx tsc` + `next build` (15 routes)
 5. Starts **backend** `http://localhost:3001/health` and **frontend** `http://localhost:3000` in two new CMD windows
 
-**Verify (in a new PowerShell):**
+**Verify (in a new PowerShell):** reads are authenticated by default, so log in before
+asking for anything but `/health`. An anonymous `GET /api/v1/findings` is **refused with
+`401 AUTH_REQUIRED`** — that is the documented behaviour, not a failed install
+(`VMR_PUBLIC_READ=true` opens reads and is a development-only opt-in; never set it in
+production).
+
 ```powershell
+# 1. Liveness needs no credential.
 Invoke-RestMethod http://localhost:3001/health | ConvertTo-Json
-Invoke-RestMethod http://localhost:3001/api/v1/findings | Select-Object -ExpandProperty stats
-# Logins: admin@vmr.local / Admin123!, analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!, auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
+
+# 2. Log in. Development logins only: admin@vmr.local / Admin123!,
+#    analyst@vmr.local / Analyst123!, operator@vmr.local / Operator123!,
+#    auditor@vmr.local / Auditor123!, viewer@vmr.local / Viewer123!
+#    A -Production deployment has NO default password: the seed printed a unique
+#    one per account at first start (see "Logins" below).
+$login = Invoke-RestMethod -Method Post -Uri http://localhost:3001/api/v1/auth/login `
+  -ContentType 'application/json' `
+  -Body (@{ email = 'admin@vmr.local'; password = 'Admin123!' } | ConvertTo-Json)
+$headers = @{ Authorization = "Bearer $($login.token)" }
+
+# 3. The same read, authenticated.
+Invoke-RestMethod http://localhost:3001/api/v1/findings -Headers $headers |
+  Select-Object -ExpandProperty stats
 ```
+
+The read gate itself is locked by `backend/tests/public-read-gate.test.ts` (unset and
+`false` ⇒ `401`; `true` ⇒ the route answers), so this procedure cannot drift away from
+the server without that suite going red.
 **Stop:**
 ```bat
 stop-windows.bat
@@ -34,16 +83,89 @@ powershell -File .\stop-windows.ps1
 ```
 
 ## Quick start — Docker (on-prem, Linux/macOS or Docker Desktop)
+Two deployment modes, one file. `VMR_DEPLOY_MODE` is mapped straight to `NODE_ENV`, so there is no second switch to disagree with, and the production preflight (`backend/src/lib/deploy-contract.ts`, run by `node dist/main.js` before it listens) refuses to start a production deployment that is not actually one.
+
 ```bash
-docker compose up --build
-# backend http://localhost:3001/health
-# frontend http://localhost:3000
-# minio http://localhost:9001 (vmr / vmrminio123)
-# nats http://localhost:8222 (reserved/unwired: no backend client yet — realtime is Redis pub/sub + file-journal; see AGENTS.md)
+# DEVELOPMENT (default) — plain HTTP on loopback, NOT a production security boundary
+# Compose ships NO default credentials (P1 Task 34): generate one and keep it in
+# .env (gitignored) so a rerun does not change the password under a live volume.
+printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 24)" > .env
+VMR_DEPLOY_MODE=development docker compose up --build
+# backend http://localhost:3001/health · console http://localhost:3000
+
+# PRODUCTION — one public host, https everywhere, TLS provisioned, secrets generated
+sudo VMR_PUBLIC_HOST=vmr.example.com bash setup-onprem.sh
+# or, by hand:
+#   VMR_DEPLOY_MODE=production \
+#   VMR_PUBLIC_URL=https://vmr.example.com:3001 \
+#   VMR_CONSOLE_URL=https://vmr.example.com \
+#   VMR_PUBLIC_API_URL=https://vmr.example.com:3001/api/v1 \
+#   JWT_SECRET=... ENROLL_TOKEN_SECRET=... VAULT_MASTER_KEY=... WEBHOOK_SECRET=... \
+#   POSTGRES_PASSWORD=... MINIO_ROOT_PASSWORD=... REDIS_PASSWORD=... \
+#   TLS_CERT_PATH=/tls/vmr.crt TLS_KEY_PATH=/tls/vmr.key \
+#   docker compose --profile full --profile tls up -d --build
+```
+
+**Re-running the installer.** A second run is an upgrade, not a re-provision: over an
+existing install the script refuses until you say what it may do.
+
+| Run | Effect |
+| --- | --- |
+| `bash setup-onprem.sh` | **Refused** when the target already holds an install. Nothing is changed. |
+| `VMR_UPGRADE_ACK=upgrade bash setup-onprem.sh` | Keeps the existing `.env`, TLS material and any data in the directory; replaces only the code. Credentials are **preserved**, so live tokens and enrolled agents keep working. `.env` is copied to `.env.bak.<timestamp>` first. |
+| `VMR_UPGRADE_ACK=destructive bash setup-onprem.sh` | Replaces the directory outright and rotates every credential. The old `.env` is still backed up. |
+| `bash setup-onprem.sh --dry-run [--target <dir>]` | Prints the plan and changes nothing: no packages, no docker, no writes, no TLS, no health checks. |
+
+New code is always staged in a temporary directory, validated, and only then moved
+into place, so a failed clone or an invalid checkout never leaves the target
+destroyed. A pre-set `VMR_BOOTSTRAP_ADMIN_PASSWORD` (≥16 chars, not a published
+value) is passed to the seed; without it the seed mints a unique password per
+account and prints it **once**.
+
+**The deployment contract (one public origin, derived everywhere):**
+
+| Variable | Meaning |
+| --- | --- |
+| `VMR_DEPLOY_MODE` | `development` (default) or `production`. Mapped to `NODE_ENV`. |
+| `VMR_PUBLIC_URL` | the ONE public API origin. `SERVER_URL` is its legacy alias and gets the same value. Read by the agent origin advertisement, installer scripts, offline-bundle pinning and `/health`. |
+| `VMR_CONSOLE_URL` | the browser-facing console origin. The CORS allow-list is derived from it, so it never has to be restated in `CORS_ORIGIN`. |
+| `VMR_PUBLIC_API_URL` | the API base the console bakes **at build time**; must be exactly `<VMR_PUBLIC_URL>/api/v1`. |
+| `JWT_SECRET`, `ENROLL_TOKEN_SECRET`, `VAULT_MASTER_KEY`, `WEBHOOK_SECRET` | generated by `setup-onprem.sh` (`openssl rand -hex 32`). No compose defaults — a shipped default, a `change_me` placeholder or a short value is refused. |
+| `POSTGRES_PASSWORD`, `MINIO_ROOT_PASSWORD`, `REDIS_PASSWORD` | the data-service credentials, also generated by `setup-onprem.sh` and **preserved across a rerun**. Compose ships no default for any of them: an unset value makes the postgres/minio entrypoint refuse to initialise rather than accept a password from the repository. `REDIS_PASSWORD` also switches `requirepass` on. |
+| `TLS_CERT_PATH`, `TLS_KEY_PATH` | **container** paths (`./tls` is bind-mounted at `/tls`). The certificate must be readable, match its key, be unexpired and cover the public host, or the boot is refused. |
+
+The `tls` compose profile is the console's TLS terminator (nginx to frontend): the console container speaks plain HTTP, and a production deployment must publish it over https. `setup-onprem.sh` provisions the certificate with the operator host in its `subjectAltName` and health-checks the public origin with `curl --cacert` (never `-k`).
+
+**What the stack exposes (P1 Task 34).** Only the console and the API are reachable
+from another host. Everything else is infrastructure the API reaches over the
+private compose network:
+
+| Service | Host exposure | Why |
+| --- | --- | --- |
+| `frontend` :3000, `backend` :3001, `console-tls` :443 | published | the operator's and agents' access path — do not bind these to loopback |
+| `postgres` :5432 | `127.0.0.1` | `psql` on the box still works; nothing on the LAN needs it |
+| `redis` :6379 | `127.0.0.1` (+ `requirepass` when `REDIS_PASSWORD` is set) | token revocations/rate limits are not a public service |
+| `minio` :9001 (console) | `127.0.0.1` | an operator can reach it over an SSH tunnel |
+| `minio` :9000 (S3 API) | **not published** | the API uses `http://minio:9000`; the installer's bucket bootstrap joins the container's network namespace |
+| `nats` :4222/:8222 | **not published** | reserved/unwired: the backend has no NATS client |
+| `awx` :8052 (lab profile) | `127.0.0.1` | lab tool, not part of the production install |
+
+Verify a deployment:
+```bash
+curl --cacert ./tls/vmr.crt https://vmr.example.com:3001/health   # includes deploy.{mode,publicUrl,consoleUrl,apiBase,tls}
 ```
 > On Windows without Docker, use the Windows section above. Docker Desktop on Windows needs WSL — this project does NOT require it.
 
-Default logins (seed):
+### Logins
+
+A **production** deployment has no default passwords: the seed mints a unique
+password per account and prints them once (or uses
+`VMR_BOOTSTRAP_ADMIN_PASSWORD`), and the install summary points at them instead of
+printing a reusable credential.
+
+The `Admin123!`-style accounts below exist only in **development** mode (the Windows
+launcher, `npm run seed`, the Playwright smoke and the vitest suites), which is
+explicitly not a security boundary:
 - admin@vmr.local / Admin123! (SuperAdmin)
 - analyst@vmr.local / Analyst123! (Analyst)
 - operator@vmr.local / Operator123! (Operator)
@@ -89,7 +211,10 @@ go build -o vmr-agent.exe ./agent/supervisor
 # Run (auto-enrolls with token)
 ./vmr-agent -config config.json
 # Or one-liner:
-./vmr-agent -server http://host:3001 -token ENROLL_TOKEN
+./vmr-agent -server https://vmr.example.com:3001 -token ENROLL_TOKEN
+# The origin comes from the deployment contract (VMR_PUBLIC_URL) on every
+# installer/enroll-token the backend generates; a plain http origin is only valid
+# for the local development deployment, and production refuses to hand one out.
 ```
 
 Real execution: Windows `wusa/winget/reg/netsh/sc`, Linux `apt/dnf/systemctl/ufw`. Ed25519 fail-closed command verification, offline file-queue, 6h periodic scan + long-poll heartbeat. See `agent/README.md`.
@@ -121,6 +246,37 @@ npx vitest run --reporter=verbose
 
 # Frontend smoke (Playwright, login → findings → remediate → audit CHAIN VALID)
 npx playwright test frontend/tests/e2e.spec.ts
+```
+
+### Live E2E smoke (Windows) — `backend/e2e-test.ps1`
+
+A separate **live-server** smoke (it boots `node dist/main.js`, enrolls a device, drives a real
+remediation, then deletes the device). It is not part of vitest.
+
+```powershell
+.\stop-windows.ps1                                   # :3001 must be free
+powershell -NoProfile -ExecutionPolicy Bypass -File backend\e2e-test.ps1
+```
+
+- **Trust the exit code, not the printed line.** `0` = every declared step ran and passed,
+  `1` = a step, an assertion or an error record failed, `2` = aborted before it could judge
+  (migration drift, failed build, `:3001` already owned, refused test-only switch). The
+  machine-readable line is `E2E_EXIT_STATUS: pass=.. fail=.. errors=.. missing=.. exit=..`.
+- An errored step is a **counted** failure, an unclaimed error record is a **counted** error, and
+  a declared step that never ran is reported as missing — a run can no longer print
+  "36 passed, 0 failed" over a failure, and `errors`/`missing` are in the result even when
+  `fail` is 0.
+- Preflight: it refuses to run against a database that is behind the migration history
+  (that failure otherwise shows up as a misleading `401 Invalid credentials`), and it never
+  migrates.
+- One owner: the smoke builds with `scripts\rebuild.ps1 -BuildOnly` (build only, starts
+  nothing) and then starts, tests and stops exactly one backend process.
+
+Its contract is tested behaviourally by `backend\e2e-test.contract.test.ps1` (Pester, ~12 min,
+needs the ports free):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Pester -Script backend\e2e-test.contract.test.ps1 -EnableExit"
 ```
 
 Screenshots dans `docs/rapport-pfe/rapport.md` (`screenshots/*.jpg` ; les captures before/after T01 n'ont volontairement pas été prises — voir §23).

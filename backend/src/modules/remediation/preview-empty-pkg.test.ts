@@ -3,9 +3,10 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const sa = () => `Bearer ${jwt.sign({ sub: 'test-super', email: 'sa@test.local', role: 'SuperAdmin', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const sa = () => `Bearer ${jwt.sign({ sub: 'test-super', email: 'sa@test.local', role: 'SuperAdmin', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function mkDevice(hostname: string) {
@@ -42,7 +43,7 @@ async function cleanup(devIds: string[], cves: string[], policyId?: string) {
 
 describe('Preview empty-pkg guard (HIGH)', () => {
   it('NEVER puts empty/missing/whitespace pkg in wouldCreate — blocked with reason', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('preview-empty-pkg');
     await prisma.platformSetting.upsert({ where: { key: 'auto_remediation_enabled' }, update: { value: 'true' }, create: { key: 'auto_remediation_enabled', value: 'true' } });
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });

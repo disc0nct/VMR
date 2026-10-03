@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, afterAll } from "vitest";
-import { getLanUrls, resolveServerUrl, backendPort, configuredPublicUrl } from "./net.js";
+import { getLanUrls, resolveServerUrl, backendPort, configuredPublicUrl, agentServerOrigins, isAllowedServerOrigin } from "./net.js";
 import type { NetworkInterfaceInfo } from "node:os";
 
 // .env (SERVER_URL=http://192.168.1.130:3001) leaks into process.env when any
@@ -119,5 +119,102 @@ describe("configuredPublicUrl (S10: bundle URLs prefer configured origin over Ho
       expect(configuredPublicUrl()).toBeNull();
     }
     expect(resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toBe("http://vmr.corp.local:3001");
+  });
+  // P1 Task 33: the deployment contract (lib/deploy-contract.ts) refuses to BOOT a
+  // production deployment whose public origin is plain http. This seam keeps every
+  // reader fail-closed on its own, so nothing can hand the fleet or an installer a
+  // plaintext origin in a TLS deployment even if it is reached before/without the
+  // boot gate.
+  it("production never hands out a plaintext configured origin", () => {
+    const savedNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.VMR_PUBLIC_URL = "http://vmr.example.com:3001";
+      expect(configuredPublicUrl()).toBeNull();
+      expect(agentServerOrigins()).toEqual([]); // fail closed, not downgraded
+      expect(() => resolveServerUrl(req("vmr.corp.local:3001"), 3001)).toThrow(/not configured/i);
+      process.env.VMR_PUBLIC_URL = "https://vmr.example.com:3001";
+      expect(configuredPublicUrl()).toBe("https://vmr.example.com:3001");
+      expect(agentServerOrigins()).toEqual(["https://vmr.example.com:3001"]);
+    } finally {
+      if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = savedNodeEnv;
+    }
+  });
+});
+
+// AG-007: agentServerOrigins is the ONE seam that hands server origins to an
+// agent (heartbeat advertisement, /server-urls, installer failover list). It
+// must be a single pinned set - never a mix of the configured origin and
+// discovered LAN addresses, and never an http entry behind an https primary.
+describe("agentServerOrigins (AG-007: the origin list an agent may be told about)", () => {
+  const lanIfaces = {
+    lo: [nic("127.0.0.1", "IPv4", true)],
+    eth0: [nic("192.168.1.17")],
+    eth1: [nic("10.9.9.4")],
+  } as any;
+  it("configured origin is the whole list (a configured origin is an allow-list of one)", () => {
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+    expect(agentServerOrigins(3001, lanIfaces)).toEqual(["https://vmr.example.com:8443"]);
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    expect(agentServerOrigins(3001, lanIfaces)).toEqual(["https://vmr.example.com:8443"]);
+  });
+  it("a TLS primary never yields an http LAN fallback", () => {
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443/ignored/path?q=1";
+    const got = agentServerOrigins(3001, lanIfaces);
+    expect(got.some(u => u.startsWith("http://"))).toBe(false);
+  });
+  it("unconfigured development keeps LAN discovery (loopback-only host still answers)", () => {
+    expect(agentServerOrigins(3001, lanIfaces).every(u => u.startsWith("http://"))).toBe(true);
+    const bare = agentServerOrigins(3001, { lo: [nic("127.0.0.1", "IPv4", true)] } as any);
+    expect(bare).toEqual(["http://localhost:3001"]);
+  });
+  it("production without a configured origin hands out nothing (fail closed)", () => {
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      expect(agentServerOrigins(3001, lanIfaces)).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev;
+    }
+  });
+});
+
+// isAllowedServerOrigin is the server-side twin of the agent's Go gate: the
+// exact-origin comparison (scheme + host + effective port) plus the
+// TLS-primary rule. A spelling trick must never read as the pinned origin.
+describe("isAllowedServerOrigin", () => {
+  const configured = ["https://vmr.example.com:8443"];
+  it("accepts the configured origin in any equivalent spelling", () => {
+    for (const ok of ["https://vmr.example.com:8443", "https://VMR.Example.com:8443/", "https://vmr.example.com:8443/api/v1"]) {
+      expect(isAllowedServerOrigin(ok, configured, "https")).toBe(true);
+    }
+  });
+  it("rejects a different host, port, scheme or credentials", () => {
+    for (const bad of [
+      "https://evil.example.com:8443",
+      "https://vmr.example.com:9443",
+      "http://vmr.example.com:8443",
+      "https://vmr.example.com:8443.evil.com",
+      "https://user:pw@vmr.example.com:8443",
+      "not a url",
+      "file:///etc/passwd",
+      null,
+      42,
+    ]) {
+      expect(isAllowedServerOrigin(bad as any, configured, "https")).toBe(false);
+    }
+  });
+  it("an https primary never admits an http candidate; an http primary keeps its http fallback", () => {
+    expect(isAllowedServerOrigin("http://vmr.example.com:8443", ["http://vmr.example.com:8443"], "https")).toBe(false);
+    expect(isAllowedServerOrigin("http://vmr.example.com:8443", ["http://vmr.example.com:8443"], "http")).toBe(true);
+    // An http primary does not make an UNCONFIGURED https origin allowed.
+    expect(isAllowedServerOrigin("https://other.example:8443", ["http://vmr.example.com:8443"], "http")).toBe(false);
+    // Rotation up to a configured TLS entry stays legal behind an http primary.
+    const mixed = ["http://a.example:3001", "https://b.example:8443"];
+    expect(isAllowedServerOrigin("https://b.example:8443", mixed, "http")).toBe(true);
+    expect(isAllowedServerOrigin("https://b.example:8443", mixed, "https")).toBe(true);
+    // ...but the plaintext entry of a mixed list is dropped once the primary is TLS.
+    expect(isAllowedServerOrigin("http://a.example:3001", mixed, "https")).toBe(false);
   });
 });

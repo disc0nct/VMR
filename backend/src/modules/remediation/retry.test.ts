@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * F3 task-level retry: terminal `failed` tasks with retryable outcomes
@@ -14,7 +15,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
  * doomed — pick a build-accurate KB instead).
  */
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function mkFailedTask(deviceId: string, tenantId: string, errorCode: string | null, action = 'pkg_update', params: any = { pkg: 'retry-pkg' }) {
@@ -33,7 +34,7 @@ async function mkFailedTask(deviceId: string, tenantId: string, errorCode: strin
 
 describe('POST /remediations/:id/retry', () => {
   it('clones a TOOL_MISSING failure into a fresh pending_approval task', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('retry');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const tag = uid();
@@ -59,7 +60,7 @@ describe('POST /remediations/:id/retry', () => {
   });
 
   it('refuses non-failed tasks and NOT_APPLICABLE failures', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('retry');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const tag = uid();

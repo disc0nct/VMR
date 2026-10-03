@@ -3,9 +3,14 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+// BE-036: the guard is now a `requireDb()` call, which cannot return a boolean
+// and so cannot be used to skip. The `isDbAvailable()` in `afterAll` is left
+// alone deliberately — that one is "clean up if there is a store", not "pass
+// without asserting".
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const analyst = () => `Bearer ${jwt.sign({ sub: 'test-analyst', email: 'a@test.local', role: 'Analyst', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const analyst = () => `Bearer ${jwt.sign({ sub: 'test-analyst', email: 'a@test.local', role: 'Analyst', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 const isSqlite = () => (process.env.DATABASE_URL || '').startsWith('file:');
 
@@ -57,7 +62,7 @@ async function teardown() {
 
 describe('KB reverse search (q=KBnnnnn)', () => {
   it('returns linked findings + kbHint { kb, cves }', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('vuln/kb-reverse-search.test.ts');
     await setup();
     try {
       const r = await request(app).get(`/api/v1/findings?q=${KB}`).set('Authorization', analyst());

@@ -15,6 +15,18 @@
  *    (CSR_WEAK_KEY / CSR_SUBJECT_MISMATCH / ...)
  *  - simpleenroll itself is untouched (enroll-token path still works)
  *
+ * AG-029 RELOCATED THREE ASSERTIONS IN THIS FILE, and the reason is recorded
+ * because the reason IS the fix. These cases used to assert that
+ * `Device.certFingerprint` equals the NEW fingerprint IMMEDIATELY after a 200 —
+ * which is precisely the defect: a rotation is a two-party transition and the
+ * server was rebinding the device before the agent had written a single byte.
+ * They now assert the two-phase contract instead — the previous pin AND the
+ * previous `certExpiry` survive the 200, a pending claim names the transition,
+ * and the pin moves only when the agent presents the new one. Nothing was moved
+ * to dodge a failure: the behaviour the old assertion named was the bug, and the
+ * pin comparison it made is still made, now in BOTH directions (retained before
+ * the acknowledgement, promoted after it, old pin refused once promoted).
+ *
  * Isolation: isolated test.db copy (globalSetup), never dev.db. The shared
  * enroll/EST IP bucket is reset before each case.
  */
@@ -24,9 +36,10 @@ import jwt from "jsonwebtoken";
 import forge from "node-forge";
 import crypto from "node:crypto";
 import { app } from "../src/main.js";
-import { prisma, isDbAvailable } from "../src/lib/prisma.js";
+import { prisma } from "../src/lib/prisma.js";
 import { getOrCreateCa } from "../src/lib/pki.js";
 import { __resetEnrollLimiterForTests } from "../src/modules/auth/routes.js";
+import { requireDb } from "./require-db.js";
 
 const ENROLL_SECRET = process.env.ENROLL_TOKEN_SECRET || "dev_enroll_secret_change_me";
 const SAVED_MTLS_CA = process.env.MTLS_CA_PATH;
@@ -101,7 +114,7 @@ let currentCert = "";
 beforeAll(async () => {
   process.env.MTLS_CA_PATH = "test-lab-bundle";
   __resetEnrollLimiterForTests();
-  if (!(await isDbAvailable())) return;
+  await requireDb("est-renew beforeAll");
   const host = "est-renew-" + Math.random().toString(36).slice(2, 8);
   const r = await request(app).post("/api/v1/auth/enroll").send({
     enrollToken: enrollJwt(), csr: makeCsr(host),
@@ -116,8 +129,22 @@ beforeAll(async () => {
     enrollToken: enrollJwt(), deviceId, csr: makeCsr(deviceId),
   });
   expect(e.status).toBe(200);
+  // AG-029: this first EST issuance is itself a two-phase transition, so the
+  // device row still pins the /auth/enroll certificate. Acknowledge it the way
+  // the agent does before using the new pin as a credential — otherwise every
+  // case below would start from a device whose stored pin and held pin differ.
+  expect(e.body.pinTransition).toBe("pending");
+  const enrolled: any = await prisma.device.findUnique({ where: { id: deviceId } });
+  expect(String(enrolled.certFingerprint).toLowerCase()).toBe(String(pin).toLowerCase());
+  const ack = await request(app)
+    .post("/api/v1/agent/result-key/challenge")
+    .set("X-VMR-Cert-Fingerprint", e.body.certFingerprint)
+    .send({ deviceId });
+  expect(ack.status, `fixture acknowledgement failed: ${JSON.stringify(ack.body).slice(0, 300)}`).toBe(200);
   currentPin = e.body.certFingerprint as string;
   currentCert = e.body.deviceCert as string;
+  const promoted: any = await prisma.device.findUnique({ where: { id: deviceId } });
+  expect(String(promoted.certFingerprint).toLowerCase()).toBe(String(currentPin).toLowerCase());
   expect(currentPin).toBeTruthy();
   expect(currentCert).toContain("BEGIN CERTIFICATE");
 }, 90000);
@@ -136,11 +163,52 @@ function postRenew(body: any, fpHeader?: string | null) {
   return r;
 }
 
+/**
+ * AG-029: THE ACKNOWLEDGEMENT, driven exactly as the agent makes it.
+ *
+ * `agent/supervisor/est.go` calls `ensureResultKeyRegistered` the moment
+ * `persistIssuedPair` returns nil — the new certificate, chain, key and
+ * fingerprint are all on disk by then — and its HTTP client stamps
+ * `X-VMR-Cert-Fingerprint` from that on-disk file. So this POST carries the NEW
+ * pin while the device row still pins the OLD one, and a 200 here is the
+ * platform learning that the device really did persist the pair.
+ */
+function acknowledge(pin: string) {
+  return request(app)
+    .post("/api/v1/agent/result-key/challenge")
+    .set("X-VMR-Cert-Fingerprint", pin)
+    .send({ deviceId });
+}
+
+const readPin = async () => String((await prisma.device.findUnique({ where: { id: deviceId } }))?.certFingerprint || "");
+const readExpiry = async () => (await prisma.agent.findUnique({ where: { deviceId } }))?.certExpiry ?? null;
+
+/**
+ * Run a rotation the way the agent does and observe BOTH halves of it: the
+ * renewal, during which the previous pin and expiry are retained, and then the
+ * acknowledgement, which promotes them. No caller gets only the deferred half,
+ * so no case in this file can pass against a server that never promotes at all.
+ */
+async function renewAndAcknowledge(body: any, fpHeader?: string | null) {
+  const previousPin = await readPin();
+  const previousExpiry = await readExpiry();
+  const r = await postRenew(body, fpHeader);
+  expect(r.status, `renew failed: ${JSON.stringify(r.body).slice(0, 300)}`).toBe(200);
+  expect(r.body.pinTransition).toBe("pending");
+  // The old pin AND the old expiry both survive the reply. A server that had
+  // already rebound the device is the whole defect.
+  expect(await readPin()).toBe(previousPin);
+  expect(await readExpiry()).toEqual(previousExpiry);
+  const newPin = String(r.body.certFingerprint);
+  expect(newPin.toLowerCase()).not.toBe(previousPin.toLowerCase());
+  return { response: r, previousPin, previousExpiry, newPin };
+}
+
 describe("EST simplereenroll (Task 6 renewal)", () => {
-  it("token-credential renew -> 200, rotates pin+expiry, audits device.cert_renewed", async () => {
+  it("token-credential renew -> 200, PENDING pin, audits device.cert_renewed, promotes on acknowledgement", async () => {
     const issuedBefore = await prisma.auditEvent.count({ where: { action: "device.cert_issued", targetId: deviceId } });
-    const r = await postRenew({ enrollToken: enrollJwt(), deviceId, csr: makeCsr(deviceId) });
-    expect(r.status).toBe(200);
+    // AG-029 phase 1: the 200 arrives with the previous pin and expiry intact.
+    const { response: r, previousPin, newPin } = await renewAndAcknowledge({ enrollToken: enrollJwt(), deviceId, csr: makeCsr(deviceId) });
     expect(typeof r.body.deviceCert).toBe("string");
     expect(r.body.deviceCert).toContain("BEGIN CERTIFICATE");
     const cert = new crypto.X509Certificate(r.body.deviceCert as string);
@@ -151,10 +219,6 @@ describe("EST simplereenroll (Task 6 renewal)", () => {
     const fpHex = String(cert.fingerprint256).replace(/:/g, "").toLowerCase();
     expect(fpHex).toBe(String(r.body.certFingerprint).toLowerCase());
     expect(String(r.body.certFingerprint).toLowerCase()).not.toBe(currentPin.toLowerCase());
-    const dev: any = await prisma.device.findUnique({ where: { id: deviceId } });
-    expect(String(dev.certFingerprint).toLowerCase()).toBe(String(r.body.certFingerprint).toLowerCase());
-    const agent: any = await prisma.agent.findUnique({ where: { deviceId } });
-    expect(agent?.certExpiry).not.toBeNull();
     // Distinct audit event — renew must NOT mint another cert_issued.
     const issuedAfter = await prisma.auditEvent.count({ where: { action: "device.cert_issued", targetId: deviceId } });
     expect(issuedAfter).toBe(issuedBefore);
@@ -163,37 +227,72 @@ describe("EST simplereenroll (Task 6 renewal)", () => {
       orderBy: { createdAt: "desc" },
     });
     expect(audit).not.toBeNull();
-    currentPin = r.body.certFingerprint as string;
+    // The issuance event says the transition is pending, and names the pin that
+    // is still in force — a 200 that silently meant "rotated" is what the row
+    // is about, so the event has to distinguish the two.
+    const rawAfter: any = (audit as any).afterJson;
+    const after = typeof rawAfter === "string" ? JSON.parse(rawAfter) : rawAfter;
+    expect(after?.pinTransition).toBe("pending");
+    expect(String(after?.retainedFingerprint || "").toLowerCase()).toBe(previousPin.toLowerCase());
+
+    // AG-029 phase 2: the agent persists the pair and presents the new pin. The
+    // pin and the expiry move together, and the old pin is retired with them.
+    const ack = await acknowledge(newPin);
+    expect(ack.status, `acknowledgement failed: ${JSON.stringify(ack.body).slice(0, 300)}`).toBe(200);
+    expect(ack.body.pinTransition).toBe("promoted");
+    expect(String(ack.body.challenge || "").length).toBeGreaterThan(8);
+    expect(String(await readPin()).toLowerCase()).toBe(newPin.toLowerCase());
+    const expiry = await readExpiry();
+    expect(expiry).toBeInstanceOf(Date);
+    expect(new Date(expiry as Date).getTime()).toBe(new Date(r.body.expiresAt).getTime());
+    // POSITIVE CONTROL for the retirement claim: the pin that was just promoted
+    // authenticates and the one it replaced does not. Without the first half,
+    // the second would be satisfied by a gate that rejects everything.
+    expect((await acknowledge(newPin)).status).toBe(200);
+    expect((await acknowledge(previousPin)).status).toBe(401);
+    // The promotion is audited, so the second phase is visible to an operator
+    // and not only in a log line.
+    const promoted: any = await prisma.auditEvent.findFirst({
+      where: { action: "device.cert_pin_promoted", targetId: deviceId },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(promoted).not.toBeNull();
+    currentPin = newPin;
     currentCert = r.body.deviceCert as string;
   }, 60000);
 
-  it("cert-credential renew (no token) -> 200 + rotation", async () => {
-    const r = await postRenew({ deviceId, csr: makeCsr(deviceId), clientCert: currentCert });
-    expect(r.status).toBe(200);
+  it("cert-credential renew (no token) -> 200 + PENDING pin, promoted on acknowledgement", async () => {
+    const { response: r, newPin } = await renewAndAcknowledge({ deviceId, csr: makeCsr(deviceId), clientCert: currentCert });
     expect(typeof r.body.deviceCert).toBe("string");
     expect(String(r.body.certFingerprint).toLowerCase()).not.toBe(currentPin.toLowerCase());
-    const dev: any = await prisma.device.findUnique({ where: { id: deviceId } });
-    expect(String(dev.certFingerprint).toLowerCase()).toBe(String(r.body.certFingerprint).toLowerCase());
     const audit: any = await prisma.auditEvent.findFirst({
       where: { action: "device.cert_renewed", targetId: deviceId },
       orderBy: { createdAt: "desc" },
     });
     expect(audit).not.toBeNull();
-    currentPin = r.body.certFingerprint as string;
+    const ack = await acknowledge(newPin);
+    expect(ack.status).toBe(200);
+    expect(String(await readPin()).toLowerCase()).toBe(newPin.toLowerCase());
+    currentPin = newPin;
     currentCert = r.body.deviceCert as string;
   }, 60000);
 
-  it("stale cert replay (old pin) -> 401, rotation holds", async () => {
-    // Re-issue once more so a provably-stale cert exists.
-    const fresh = await postRenew({ enrollToken: enrollJwt(), deviceId, csr: makeCsr(deviceId) });
-    expect(fresh.status).toBe(200);
-    const staleCert = currentCert;
-    currentPin = fresh.body.certFingerprint as string;
-    currentCert = fresh.body.deviceCert as string;
-    const r = await postRenew({ deviceId, csr: makeCsr(deviceId), clientCert: staleCert });
+  it("stale cert replay (a pin already retired) -> 401, rotation holds", async () => {
+    // AG-029: the premise of this case had to be rebuilt, because the fix
+    // removes it. It used to rotate once and immediately call the PREVIOUS
+    // certificate "stale" — which was only true because the server had rebound
+    // the device before the agent acknowledged. Now the previous certificate is
+    // NOT stale until the new one is presented, so the rotation is completed
+    // (acknowledged) first and only then is the old cert genuinely retired. The
+    // negative case is preserved; its setup is what the fix invalidated.
+    const retiredCert = currentCert;
+    const { newPin } = await renewAndAcknowledge({ enrollToken: enrollJwt(), deviceId, csr: makeCsr(deviceId) });
+    currentPin = newPin;
+    // Acknowledged: the pin has moved, so `retiredCert` is now provably stale.
+    expect((await acknowledge(newPin)).status).toBe(200);
+    const r = await postRenew({ deviceId, csr: makeCsr(deviceId), clientCert: retiredCert });
     expect(r.status).toBe(401);
-    const dev: any = await prisma.device.findUnique({ where: { id: deviceId } });
-    expect(String(dev.certFingerprint).toLowerCase()).toBe(currentPin.toLowerCase());
+    expect(String(await readPin()).toLowerCase()).toBe(currentPin.toLowerCase());
   }, 60000);
 
   it("forged self-signed cert credential -> 401", async () => {
@@ -273,12 +372,19 @@ describe("EST simplereenroll (Task 6 renewal)", () => {
   }, 30000);
 
   it("enroll-token simpleenroll path still works (not weakened)", async () => {
+    const previousPin = await readPin();
     const r = await request(app).post(ENROLL).set("X-VMR-Cert-Fingerprint", currentPin).send({
       enrollToken: enrollJwt(), deviceId, csr: makeCsr(deviceId),
     });
     expect(r.status).toBe(200);
     expect(typeof r.body.deviceCert).toBe("string");
-    currentPin = r.body.certFingerprint as string;
+    // AG-029: simpleenroll is the same issuance tail, so it defers identically.
+    expect(r.body.pinTransition).toBe("pending");
+    expect(await readPin()).toBe(previousPin);
+    const newPin = String(r.body.certFingerprint);
+    expect((await acknowledge(newPin)).status).toBe(200);
+    expect(String(await readPin()).toLowerCase()).toBe(newPin.toLowerCase());
+    currentPin = newPin;
     currentCert = r.body.deviceCert as string;
   }, 60000);
 

@@ -14,10 +14,14 @@ export interface GlpiDispatchResult {
   delivered: boolean;
   provider: string;
   stub?: boolean;
-  status?: number;
+  status?: number | null;
   id?: number | string;
   url?: string;
   error?: string;
+  /** BE-045: true ONLY on the arm that made no request because nothing is configured. */
+  notConfigured?: boolean;
+  /** BE-045: `false` when a 2xx body says the ticket was not created. */
+  bodyOk?: boolean;
 }
 
 function getGlpiConfig(): { url: string; appToken: string; userToken: string } | null {
@@ -28,7 +32,15 @@ function getGlpiConfig(): { url: string; appToken: string; userToken: string } |
   return { url, appToken, userToken };
 }
 
-async function initSession(cfg: { url: string; appToken: string; userToken: string }): Promise<string | null> {
+/**
+ * BE-045: report the status ALONGSIDE the session token. The old signature
+ * returned `string | null`, so every failure collapsed to "no token" and the
+ * dispatch arm answered a hard-coded `status: 401` for what could have been a
+ * 403, a 500, or a host that never answered — three different operator
+ * problems reported as one, and one of them (a dead host) as a credential
+ * problem.
+ */
+async function initSession(cfg: { url: string; appToken: string; userToken: string }): Promise<{ token: string | null; status: number }> {
   const endpoint = `${cfg.url}/apirest.php/initSession`;
   try {
     const controller = new AbortController();
@@ -43,12 +55,14 @@ async function initSession(cfg: { url: string; appToken: string; userToken: stri
       signal: controller.signal,
     } as any);
     clearTimeout(t);
-    if (!res.ok) return null;
+    if (!res.ok) return { token: null, status: res.status };
     const j: any = await res.json().catch(() => null);
     const token = j?.session_token || j?.sessionToken || j?.token;
-    return token ? String(token) : null;
+    return { token: token ? String(token) : null, status: res.status };
   } catch {
-    return null;
+    // No response at all. `0` is the only honest report and the delivery receipt
+    // reads it as `unreachable` rather than as a credential refusal.
+    return { token: null, status: 0 };
   }
 }
 
@@ -59,9 +73,10 @@ export async function testConnection(): Promise<GlpiTestResult> {
     return { ok: true, latency: Date.now() - start, stub: true, url: "stub://glpi" };
   }
   // Try initSession
-  const token = await initSession(cfg);
+  const session = await initSession(cfg);
   const latency = Date.now() - start;
-  if (token) {
+  if (session.token) {
+    const token = session.token;
     // kill session to clean up
     try {
       const controller = new AbortController();
@@ -97,14 +112,19 @@ export async function dispatch(event: string, payload: any): Promise<GlpiDispatc
   const start = Date.now();
   const cfg = getGlpiConfig();
   if (!cfg) {
-    const id = Math.floor(Math.random() * 9000) + 1000;
-    const glpiUrl = process.env.GLPI_URL || "https://glpi.local";
-    return { delivered: true, provider: "glpi", stub: true, status: 201, id, url: `${glpiUrl}/front/ticket.form.php?id=${id}` };
+    // BE-045: no request was made, so no ticket exists. The old arm minted a
+    // RANDOM ticket number and a `.../ticket.form.php?id=<n>` URL — a fabricated
+    // receipt that looks exactly like a real GLPI ticket, for a GLPI that was
+    // never contacted. A random id is the most dangerous kind of lie on this
+    // route: it survives a manual eyeball of the answer.
+    return { delivered: false, provider: "glpi", stub: true, notConfigured: true, status: null };
   }
-  const sessionToken = await initSession(cfg);
-  if (!sessionToken) {
-    return { delivered: false, provider: "glpi", stub: false, status: 401, error: "initSession failed" };
+  const session = await initSession(cfg);
+  if (!session.token) {
+    // The REAL status, not a hard-coded 401 (see initSession).
+    return { delivered: false, provider: "glpi", stub: false, status: session.status, error: `initSession failed (GLPI answered ${session.status || 'nothing'})` };
   }
+  const sessionToken = session.token;
   const cve = payload?.cve || payload?.finding?.cve || payload?.vulnerability?.cveId || "unknown";
   const risk = payload?.risk ?? payload?.finding?.risk ?? payload?.riskScore ?? "";
   const host = payload?.host || payload?.deviceId || payload?.hostname || payload?.finding?.deviceId || "unknown";
@@ -133,14 +153,26 @@ export async function dispatch(event: string, payload: any): Promise<GlpiDispatc
         headers: { "App-Token": cfg.appToken, "Session-Token": sessionToken },
       } as any);
     } catch {}
-    if (res.ok || res.status === 201) {
-      const j: any = await res.json().catch(() => ({}));
-      const id = j?.id ?? j?.ticket?.id ?? Math.floor(Math.random() * 9000) + 1000;
-      return { delivered: true, provider: "glpi", stub: false, status: res.status, id, url: `${cfg.url}/front/ticket.form.php?id=${id}` };
-    }
     const text = await res.text().catch(() => "");
-    return { delivered: false, provider: "glpi", stub: false, status: res.status, error: text.slice(0, 200) };
+    let j: any = {};
+    try { j = JSON.parse(text) || {}; } catch {}
+    // BE-045: a success status whose body says `ok: false` is an error in a
+    // success envelope, and a success status with NO ticket id is not a ticket.
+    // The old arm invented an id in both cases.
+    const bodyOk = typeof j.ok === "boolean" ? j.ok : undefined;
+    const realId = j?.id ?? j?.ticket?.id;
+    if ((res.ok || res.status === 201) && bodyOk !== false && realId != null) {
+      return { delivered: true, provider: "glpi", stub: false, status: res.status, id: realId, url: `${cfg.url}/front/ticket.form.php?id=${realId}`, ...(bodyOk === undefined ? {} : { bodyOk }) };
+    }
+    return {
+      delivered: false, provider: "glpi", stub: false, status: res.status,
+      error: (bodyOk === false
+        ? `GLPI answered ${res.status} with ok:false`
+        : realId == null ? `GLPI answered ${res.status} with no ticket id` : `GLPI answered ${res.status}`) + (text ? `: ${text.slice(0, 200)}` : ""),
+      ...(bodyOk === undefined ? {} : { bodyOk }),
+    };
   } catch (e: any) {
+    // A request went out and never came back.
     return { delivered: false, provider: "glpi", stub: false, status: 0, error: String(e).slice(0, 200) };
   }
 }

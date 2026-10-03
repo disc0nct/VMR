@@ -3,9 +3,10 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 // Regression: GET /api/v1/remediations ignored limit/offset (unbounded
@@ -37,7 +38,7 @@ describe('remediation list pagination + errorCode filter', () => {
   }
 
   it('pages with disjoint windows and a stable total', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/remediation/pagination.test.ts');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     await prisma.device.create({ data: { id: devId, tenantId: tenant.id, hostname: 'rem-page-e2e', os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'servers' } as any }).catch(() => null);
@@ -67,7 +68,7 @@ describe('remediation list pagination + errorCode filter', () => {
   });
 
   it('clamps limit/offset and defaults sanely', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/remediation/pagination.test.ts');
     const q = (qs: string) => request(app).get(`/api/v1/remediations?deviceId=${devId}${qs}`).set('Authorization', op());
     const def = await q('');
     expect(def.status).toBe(200);
@@ -88,7 +89,7 @@ describe('remediation list pagination + errorCode filter', () => {
   });
 
   it('?errorCode= filters exact matches and composes with status/deviceId', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('modules/remediation/pagination.test.ts');
     const missingId = await mkTask('tm');
     const okId = await mkTask('ok');
     const tMissing = await toTerminal(missingId, true);

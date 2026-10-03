@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { prisma } from '../lib/prisma.js';
+import { requireDb } from '../../tests/require-db.js';
 import { sweepPostureRetention } from './posture-sweep.js';
 
 // Retention pin: audits older than 90d are deleted EXCEPT the latest audit
@@ -20,7 +21,10 @@ async function mkAudit(deviceId: string, daysAgo: number) {
 
 describe('posture-sweep retention', () => {
   it('deletes old non-latest audits, keeps recent latest and old sole-latest', async () => {
-    if (!(await isDbAvailable())) return;
+    // BE-036: this returned early when the probe missed. The grouped-max retention
+    // rule and its "a device whose ONLY audit is old keeps it" exception were
+    // then never exercised, and the case reported success.
+    await requireDb('worker/posture-sweep.test.ts');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const tag = uid();

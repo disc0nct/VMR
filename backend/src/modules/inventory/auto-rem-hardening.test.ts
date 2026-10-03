@@ -11,10 +11,11 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 const sa = () => bearer('SuperAdmin');
@@ -86,7 +87,7 @@ async function postInventory(deviceId: string) {
 
 describe('auto-remediation trigger hardening (Tier 1)', () => {
   it('creates at most ONE open task per device+CVE across repeated inventories', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('auto-rem-hardening');
     await setupAutoRem();
     const dev = await createDeviceWithAgent('ar-dedup-' + uid(), 0);
     try {
@@ -109,7 +110,7 @@ describe('auto-remediation trigger hardening (Tier 1)', () => {
   }, 60000);
 
   it('skips auto task creation for a stale-heartbeat device', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('auto-rem-hardening');
     await setupAutoRem();
     // 30 min old heartbeat — far past the 15 min online window
     const dev = await createDeviceWithAgent('ar-stale-' + uid(), 30 * 60 * 1000);
@@ -145,7 +146,7 @@ describe('auto-remediation trigger hardening (Tier 1)', () => {
 
 describe('auto-remediation trigger hardening (Tier 3)', () => {
   it('change freeze blocks auto task creation (finding still recorded)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('auto-rem-hardening');
     await setupAutoRem();
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });

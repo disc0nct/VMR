@@ -1,9 +1,28 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, parseJsonField, isSqliteUrl } from '../../lib/db.js';
+import { withDb, parseJsonField, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
 import { capArray } from '../../lib/cap.js';
+import { VmrError } from '../../lib/errors.js';
 import { requireRole } from '../../middleware/auth.js';
+// THE canonical chain payload + verifier lives in lib/audit-chain.ts so the
+// operator gate (scripts/chain-check.ts) verifies with the SAME code as this
+// route instead of a weaker local copy. Re-exported here because the append
+// path below, the report module and the suites all import them from the route.
+import {
+  AUDIT_CHAIN_VERSION, CHAIN_GENESIS, CHAIN_VERIFY_BUDGET_MS,
+  CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT,
+  CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT,
+  chainPayload, eventMatches,
+  sortedChain, verifyChainReport, verifyChainDetailed, verifyChain, verifyChainWindow,
+} from '../../lib/audit-chain.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
+export {
+  AUDIT_CHAIN_VERSION, CHAIN_VERIFY_BUDGET_MS,
+  CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT,
+  CHAIN_VERIFY_TIMESTAMP_PARSES_PER_EVENT,
+  verifyChainDetailed, verifyChain,
+} from '../../lib/audit-chain.js';
 export const auditRouter = Router();
 
 // Tenant scope for audit reads. Data reality: appendAudit stamps the LITERAL
@@ -17,13 +36,53 @@ export const auditRouter = Router();
 // out-of-scope rows exist anywhere in the table.
 // Exported for the report module (its auditEvents section needs the same
 // legacy mapping; findings/devices/tasks use real tenantIds).
+//
+// READ THE SIGN OF `tenantFiltered` BEFORE CHANGING EITHER CATCH IN HERE,
+// because the name reads backwards and both arms are correct in the direction
+// they run. `chainVerdict` (below) reads `tenantFiltered: true` as
+// `{chainValid: null, chainValidOf: 'none', chainScope: 'tenant-filtered'}` -
+// NO verdict at all. `tenantFiltered: false` is the arm that lets
+// `verifyChainWindow(page)` publish a `chainValid`. So:
+//
+//   - a foreign tenant, and a default tenant whose OUT-OF-SCOPE count could not
+//     be performed, BOTH answer `true` = "this slice is filtered, I refuse to
+//     certify a contiguous chain over it". A failed count is the CONSERVATIVE
+//     arm, not a certificate of continuity it never verified, and a case in
+//     src/modules/be066.test.ts pins that direction by injecting the failure.
+//   - only `outside === 0` - a count that was actually performed and says there
+//     is nothing outside the scope - answers `false`.
+//
+// BE-066, THE ARM THAT WAS NOT CONSERVATIVE: the default-tenant LOOKUP, five
+// lines below. It read `.catch(() => null)`, so a failed read produced
+// `isDefault === false`, which NARROWS the predicate from `[own-id,
+// 't_default']` to `[own-id]` alone. Legacy rows are stamped with the literal
+// 't_default', so a locked tenant table made the default tenant's audit page
+// answer 200 with `events: []` and `total: 0` - "this tenant has no history",
+// which is the statement BE-063 removed from `GET /audit/verify`. It is also
+// the WRITE/READ ASYMPTOMY INVERTED: `appendAudit` is fail-closed by design (a
+// configured database that cannot take the append throws
+// `VmrError('DB_UNAVAILABLE')` and counts into `durableFailures`, which
+// `GET /audit/verify` publishes as `durability`), so the read side of the same
+// ledger was the only one that would publish a number it had not derived.
 export async function auditScope(req: any): Promise<{ where: any; tenantFiltered: boolean }> {
   const { currentTenantId } = await import('../../lib/tenant.js');
   const tenantId = await currentTenantId(req);
   // Fail closed: an unresolvable tenant matches nothing (never the full
   // chain), and the slice is definitionally non-consecutive.
   if (!tenantId) return { where: { tenantId: { in: [] } }, tenantFiltered: true };
-  const dflt: any = await prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }).catch(() => null);
+  // On the READ BOUNDARY, for the reason above. `withDb` answers three ways:
+  // no DATABASE_URL runs the demo arm (`null` - there is no tenant table to ask,
+  // and the memory chain carries literal 't_default' rows, so the caller's own
+  // single-id scope is the demo answer); a CONFIGURED primary that is
+  // unreachable, or whose query throws, answers 503 DB_UNAVAILABLE; a query
+  // that RESOLVES with no default tenant answers `null` and nothing else. The
+  // caller of this function is already inside `asyncHandler` (both audit routes)
+  // or inside a try that answers 503 (modules/report/routes.ts), so a throw is
+  // a shape every consumer already knows.
+  const dflt: any = await withDb(
+    () => prisma.tenant.findFirst({ where: { name: 'default' }, select: { id: true } }),
+    () => null,
+  );
   const isDefault = !!dflt && String(dflt.id) === String(tenantId);
   const scopeIds = isDefault ? [String(tenantId), 't_default'] : [String(tenantId)];
   const where: any = { tenantId: scopeIds.length === 1 ? scopeIds[0] : { in: scopeIds } };
@@ -32,29 +91,28 @@ export async function auditScope(req: any): Promise<{ where: any; tenantFiltered
     const outside = await prisma.auditEvent.count({ where: { tenantId: { notIn: scopeIds } } });
     return { where, tenantFiltered: outside > 0 };
   } catch {
+    // BE-066: FAIL CLOSED, and this arm was already correct - `true` means
+    // "this slice is tenant-filtered", which `chainVerdict` turns into
+    // `chainValid: null, chainScope: 'tenant-filtered'`. A count that could not
+    // be performed must NOT be read as `outside === 0`, which is the only value
+    // that lets a window be certified. Changed on purpose? No: pinned on
+    // purpose, by a case that injects exactly this failure and requires the
+    // refusal. The route's OWN count and page read sit inside `withDb`, so a
+    // store that is entirely unreadable answers 503 at the boundary rather than
+    // reaching here at all.
     return { where, tenantFiltered: true };
   }
 }
 
 // Fallback in-memory chain when DB not available — real chain is in Prisma (sqlite file:./dev.db or postgres)
 let chain: any[] = [];
-let prevHash = 'genesis';
+let prevHash = CHAIN_GENESIS;
 // Drop counter: capArray evicts oldest rows in memory-only mode; the count is
 // surfaced via verify responses (chainScope 'fallback-truncated') so callers
 // never mistake a truncated window for a full chain.
 let fallbackDropped = 0;
 export function getAuditFallbackDropped(): number { return fallbackDropped; }
-export function __resetAuditFallbackForTests(): void { chain = []; prevHash = 'genesis'; fallbackDropped = 0; }
-
-// Canonical payload used BOTH when appending and verifying — any mismatch = tamper
-function chainPayload(e: any, prev: string): string {
-  return JSON.stringify({
-    id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
-    targetType: e.targetType, targetId: e.targetId,
-    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
-    createdAt: e.createdAt, prevHash: prev,
-  });
-}
+export function __resetAuditFallbackForTests(): void { chain = []; prevHash = CHAIN_GENESIS; fallbackDropped = 0; }
 
 // Append-only chain (v2): stored rows are NEVER rewritten. Legacy rows hashed
 // with undefined-vs-null inconsistencies stay byte-identical on disk; the
@@ -69,7 +127,6 @@ function chainPayload(e: any, prev: string): string {
 // One-time guard: a PlatformSetting marker row ensures history is never re-rewritten
 // on every boot — after the first successful pass the flag short-circuits.
 const LEGACY_MIGRATION_FLAG = 'audit_legacy_migration_done';
-export const AUDIT_CHAIN_VERSION = '2';
 const CHAIN_VERSION_KEY = 'audit_chain_version';
 async function migrateLegacyChain(): Promise<void> {
   try {
@@ -80,7 +137,7 @@ async function migrateLegacyChain(): Promise<void> {
   try {
     rows = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
   } catch { return; }
-  let prev = 'genesis';
+  let prev = CHAIN_GENESIS;
   let filled = 0;
   for (const e of rows) {
     const needsFill = e.hashChain == null || e.hashChain === 'temp' || e.prevHash == null;
@@ -157,54 +214,120 @@ const APPEND_QUEUE_MAX = 1000;
 let migrationDone: Promise<void> | null = null;
 export function getAuditQueueDepth(): number { return appendQueueDepth; }
 
-async function appendDbOnce(event: any): Promise<any> {
+// Degraded-audit counters (P1 Task 8). Appends that did not reach the durable
+// hash chain are COUNTED here rather than being redirected into the memory chain
+// and reported as success.
+let memoryAppends = 0;
+let durableFailures = 0;
+let lastDegradedReason: string | null = null;
+
+export interface AuditEventInput {
+  action: string;
+  targetType: string;
+  targetId?: string;
+  actorId?: string;
+  beforeJson?: any;
+  afterJson?: any;
+  tenantId?: string;
+}
+
+/**
+ * THE durable audit append, on a caller-supplied Prisma client.
+ *
+ * `client` is an interactive-transaction client when the caller must commit the
+ * audit row in the SAME transaction as the state it describes — P1 Task 4 /
+ * BE-007 does exactly that for enrollment, where a device identity without its
+ * `device.enrolled` event (or the reverse) is an unbacked claim. Everything
+ * else goes through `appendAudit`, which supplies its own transaction.
+ *
+ * Extracted from the previous `appendDbOnce` body so there is still exactly ONE
+ * chain writer: the same prev-hash read, the same canonical hash, the same
+ * strictly-increasing createdAt, the same advisory lock on PostgreSQL. Nothing
+ * about the appended row or the chain shape changes for existing callers.
+ */
+export async function appendAuditDurable(client: any, event: AuditEventInput): Promise<any> {
+  const e: any = { ...event };
   // actorId has FK to User — only real cuid user ids stored (else null)
-  if (event.actorId && !String(event.actorId).startsWith('cmt')) event.actorId = null;
-  return prisma.$transaction(async (tx: any) => {
-    if (!isSqliteUrl()) {
-      // W3: two backend processes on Postgres could read the same chain head
-      // and commit two rows with identical prevHash (fork). Serialize
-      // cross-process appends with a transaction-scoped advisory lock —
-      // released automatically at commit/rollback. SQLite skips this (its
-      // write lock already serializes). Touches no JSON columns (pg-parity
-      // clean); the key is a fixed literal, never user input.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('vmr_audit_chain'))`;
-    }
-    const id = event.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
-    const prevRow: any = await tx.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
-    const prev = prevRow?.hashChain || 'genesis';
-    // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
-    let createdAt = new Date();
-    if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
-      createdAt = new Date(new Date(prevRow.createdAt).getTime() + 1);
-    }
-    const beforeJson = event.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.beforeJson) : event.beforeJson);
-    const afterJson = event.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(event.afterJson) : event.afterJson);
-    // Hash over the EXACT row that will be stored (real id + real createdAt) — single INSERT, no placeholder
-    const hashEvent = {
-      id, tenantId: event.tenantId || 't_default', actorId: event.actorId, action: event.action,
-      targetType: event.targetType, targetId: event.targetId || null,
-      beforeJson: event.beforeJson ?? null, afterJson: event.afterJson ?? null,
-      createdAt: createdAt.toISOString(), prevHash: prev,
-    };
-    const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
-    await tx.auditEvent.create({
-      data: {
-        id,
-        tenantId: event.tenantId || 't_default',
-        actorId: event.actorId,
-        action: event.action,
-        targetType: event.targetType,
-        targetId: event.targetId || null,
-        beforeJson,
-        afterJson,
-        createdAt,
-        hashChain: hash,
-        prevHash: prev,
-      },
-    });
-    return { ...hashEvent, hashChain: hash, prevHash: prev };
-  }, { timeout: 15000 });
+  if (e.actorId && !String(e.actorId).startsWith('cmt')) e.actorId = null;
+  // BE-013: normalise the OPTIONAL field to an explicit `null` before it is
+  // hashed, and for the same reason `targetId` and the JSON columns already are.
+  //
+  // THE DEFECT THIS FIXES, found by the suite this lane added and not by reading.
+  // A caller that OMITS `actorId` left `e.actorId === undefined`. The hash is
+  // taken over the in-memory object, and `JSON.stringify` DROPS a key whose value
+  // is `undefined`; the INSERT omits the column too, so the STORED row has
+  // `actorId: NULL`. The verifier then reads `null`, `chainPayload` emits
+  // `"actorId":null`, and the recomputed hash does not match the stored one. So
+  // every event written without an explicit actorId — which is most of them:
+  // `user.created`/`user.updated`/`user.deleted`, `device.created`, the whole
+  // system/telemetry vocabulary — made `GET /audit/verify` report
+  // `chainValid: false` on a platform nobody had tampered with. The chain was
+  // not forked and nothing was forged; the hash simply covered a payload shape
+  // the row did not have. Stale `device.created` rows in a reused test database
+  // reproduced it, and `write-durability.test.ts` now pins it: 20 interleaved
+  // appends with no actorId, 10 of them through the durable boundary, and the
+  // gate must report the chain intact.
+  //
+  // WHAT THIS IS NOT, because the first theory was wrong and the wrong theory
+  // nearly shipped a locking change to the core boundary. It looked like a chain
+  // FORK: `withDurableWrite` calls `appendAuditDurable` on its own transaction
+  // client rather than through `appendQueue`, so a durable-write transaction and
+  // a standalone append could in principle both read one head. Serializing the
+  // two paths (in `withDurableWrite`, outside the transaction, so it cannot
+  // deadlock on the write lock) changed the measurement by ZERO rows, and the
+  // "forks" that first appeared were an artifact of the test walking a whole
+  // table from a mid-chain seed. 20 interleaved appends produce 20 distinct
+  // prevHash values. That change was therefore REVERTED and `lib/db.ts` is
+  // untouched by this lane. The cross-process guarantee remains what it always
+  // was: the transaction-scoped advisory lock above, for Postgres.
+  if (e.actorId === undefined) e.actorId = null;
+  if (!isSqliteUrl()) {
+    // W3: two backend processes on Postgres could read the same chain head
+    // and commit two rows with identical prevHash (fork). Serialize
+    // cross-process appends with a transaction-scoped advisory lock —
+    // released automatically at commit/rollback. SQLite skips this (its
+    // write lock already serializes). Touches no JSON columns (pg-parity
+    // clean); the key is a fixed literal, never user input.
+    await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('vmr_audit_chain'))`;
+  }
+  const id = e.id || ('a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20));
+  const prevRow: any = await client.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+  const prev = prevRow?.hashChain || CHAIN_GENESIS;
+  // Ensure strictly-increasing createdAt so verifyChain's createdAt ordering is unambiguous
+  let createdAt = new Date();
+  if (prevRow && new Date(createdAt).getTime() <= new Date(prevRow.createdAt).getTime()) {
+    createdAt = new Date(new Date(prevRow.createdAt).getTime() + 1);
+  }
+  const beforeJson = e.beforeJson == null ? null : (isSqliteUrl() ? JSON.stringify(e.beforeJson) : e.beforeJson);
+  const afterJson = e.afterJson == null ? null : (isSqliteUrl() ? JSON.stringify(e.afterJson) : e.afterJson);
+  // Hash over the EXACT row that will be stored (real id + real createdAt) — single INSERT, no placeholder
+  const hashEvent = {
+    id, tenantId: e.tenantId || 't_default', actorId: e.actorId, action: e.action,
+    targetType: e.targetType, targetId: e.targetId || null,
+    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
+    createdAt: createdAt.toISOString(), prevHash: prev,
+  };
+  const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
+  await client.auditEvent.create({
+    data: {
+      id,
+      tenantId: e.tenantId || 't_default',
+      actorId: e.actorId,
+      action: e.action,
+      targetType: e.targetType,
+      targetId: e.targetId || null,
+      beforeJson,
+      afterJson,
+      createdAt,
+      hashChain: hash,
+      prevHash: prev,
+    },
+  });
+  return { ...hashEvent, hashChain: hash, prevHash: prev };
+}
+
+async function appendDbOnce(event: any): Promise<any> {
+  return prisma.$transaction(async (tx: any) => appendAuditDurable(tx, event), { timeout: 15000 });
 }
 
 async function appendDb(event: any): Promise<any> {
@@ -216,7 +339,7 @@ async function appendDb(event: any): Promise<any> {
   // which falls back to memory exactly as before.
   // Bounded: if queue depth exceeds APPEND_QUEUE_MAX, throw immediately (caller maps to 429+retry-after).
   if (appendQueueDepth >= APPEND_QUEUE_MAX) {
-    throw Object.assign(new Error('audit queue full — retry after 1s'), { status: 429, retryAfter: 1 });
+    throw Object.assign(new Error('audit queue full — retry after 1s'), { status: 429, code: 'RATE_LIMITED', retryAfter: 1 });
   }
   const isLockError = (e: any): boolean => {
     const msg = String(e?.message ?? e ?? '');
@@ -242,36 +365,103 @@ async function appendDb(event: any): Promise<any> {
   }
   throw lastErr; // unreachable (loop either returns or throws)
 }
-export async function appendAudit(event: { action: string; targetType: string; targetId?: string; actorId?: string; beforeJson?: any; afterJson?: any; tenantId?: string }) {
-  const dbOk = await isDbAvailable();
-  if (dbOk) {
-    try {
-      // id/createdAt are minted inside appendDbOnce (uuid + monotonic timestamp)
-      return await appendDb({
-        tenantId: event.tenantId || 't_default',
-        actorId: event.actorId || 'system',
-        action: event.action,
-        targetType: event.targetType,
-        targetId: event.targetId,
-        beforeJson: event.beforeJson ?? null,
-        afterJson: event.afterJson ?? null,
-      });
-    } catch (e) {
-      // Audit writes must never be silently dropped — surface and fall back to memory
-      console.warn('[audit] appendDb failed, using memory fallback', String(e).slice(0, 150));
-    }
+/**
+ * Append an audit event.
+ *
+ * P1 Task 8 — DURABLE APPENDS. The memory chain is now reachable ONLY in
+ * explicit demo mode (no DATABASE_URL). Previously ANY append failure quietly
+ * landed the event in the in-memory chain and the caller saw a normal return
+ * value, so:
+ *
+ *  - the event was absent from the durable hash chain the operator gate
+ *    verifies (`GET /audit/verify` stays `chainValid: true` because the gap is
+ *    invisible), and
+ *  - every security-relevant mutation whose audit was best-effort (`try {} catch
+ *    {}` at the call site) committed anyway, leaving an unbacked claim.
+ *
+ * A caller that needs the event committed WITH its mutation must not use this
+ * function at all: use `withDurableWrite` (lib/db.ts), which puts the append in
+ * the same transaction as the state and rolls the state back if the append
+ * fails. This function is for the non-transactional, best-effort telemetry
+ * writers, and it now fails loudly rather than lying.
+ *
+ * The returned receipt keeps every field of the appended event (callers read
+ * `.id`) and ADDS `durable` / `degraded` / `degradedReason`, so a consumer can
+ * see that a demo-mode append is not in the durable chain.
+ */
+export async function appendAudit(event: AuditEventInput) {
+  // Explicit demo mode and nothing else may use the memory chain.
+  if (!hasConfiguredDatabase()) {
+    const entry: any = await appendMemory({
+      id: 'a_' + Math.random().toString(36).slice(2, 6),
+      tenantId: event.tenantId || 't_default',
+      actorId: event.actorId || 'system',
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId,
+      beforeJson: event.beforeJson ?? null,
+      afterJson: event.afterJson ?? null,
+      createdAt: new Date().toISOString(),
+    });
+    memoryAppends++;
+    return { ...entry, durable: false, degraded: true, degradedReason: 'demo-mode-no-database' };
   }
-  return appendMemory({
-    id: 'a_' + Math.random().toString(36).slice(2, 6),
-    tenantId: event.tenantId || 't_default',
-    actorId: event.actorId || 'system',
-    action: event.action,
-    targetType: event.targetType,
-    targetId: event.targetId,
-    beforeJson: event.beforeJson ?? null,
-    afterJson: event.afterJson ?? null,
-    createdAt: new Date().toISOString(),
-  });
+  // A configured database is the only durable chain. If it cannot be reached the
+  // append is a retryable failure, never a memory event masquerading as one.
+  const dbOk = await isDbAvailable();
+  if (!dbOk) {
+    durableFailures++;
+    lastDegradedReason = 'database-unavailable';
+    throw new VmrError('DB_UNAVAILABLE', 'Audit append could not be made durable - retry the request');
+  }
+  try {
+    // id/createdAt are minted inside appendDbOnce (uuid + monotonic timestamp)
+    const appended: any = await appendDb({
+      tenantId: event.tenantId || 't_default',
+      actorId: event.actorId || 'system',
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId,
+      beforeJson: event.beforeJson ?? null,
+      afterJson: event.afterJson ?? null,
+    });
+    return { ...appended, durable: true, degraded: false };
+  } catch (e) {
+    // 429 (queue full) is a back-pressure refusal with its own retry-after and
+    // must reach the caller as itself, not be flattened into a 503.
+    if ((e as any)?.status === 429) {
+      durableFailures++;
+      lastDegradedReason = 'queue-full';
+      throw e;
+    }
+    durableFailures++;
+    lastDegradedReason = 'append-failed';
+    console.warn('[audit] durable append failed; NOT falling back to memory', String(e).slice(0, 150));
+    throw new VmrError('DB_UNAVAILABLE', 'Audit append could not be made durable - retry the request', String(e).slice(0, 200));
+  }
+}
+
+/**
+ * Degraded-audit state, exposed for the demo-mode receipt and for an operator
+ * probe. `degraded` is true whenever events have landed somewhere other than the
+ * durable hash chain, which in a configured deployment means the appends FAILED
+ * (they are counted, not silently redirected) and in demo mode means the memory
+ * chain is the only chain there is.
+ */
+export function auditDegradedState(): { degraded: boolean; reason: string | null; memoryAppends: number; durableFailures: number; fallbackDropped: number } {
+  return {
+    degraded: memoryAppends > 0 || durableFailures > 0,
+    reason: lastDegradedReason,
+    memoryAppends,
+    durableFailures,
+    fallbackDropped,
+  };
+}
+
+export function __resetAuditDegradedForTests(): void {
+  memoryAppends = 0;
+  durableFailures = 0;
+  lastDegradedReason = null;
 }
 export async function getAuditChain() {
   const dbOk = await isDbAvailable();
@@ -305,47 +495,203 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
 // Full-chain verification: recomputes the ENTIRE hash chain with verifyChain
 // (not the windowed check). Read-only; same RBAC as the other audit GET
 // routes (any authenticated role via the global GET guard, no extra gate).
-// Returns { chainValid, valid (alias), events, checkedAt }.
-auditRouter.get('/verify', async (req, res) => {
+// Returns { chainValid, valid (alias), events, checkedAt } plus the explicit
+// BE-001 budget metadata (verifiedEvents, durationMs, budgetMs, withinBudget,
+// msPerEvent) — a verification that cannot say what it cost cannot be held to
+// a cost, and the pre-fix route had no number at all.
+auditRouter.get('/verify', asyncHandler(async (req, res) => {
   const data = await withDb<any>(async () => {
     // The hash chain is append-only and links across tenants, so validity is
     // a GLOBAL structural property (a per-tenant slice cannot be verified
-    // honestly). Bodies never leave this endpoint — only the verdict plus a
+    // honestly). Bodies never leave this endpoint - only the verdict plus a
     // tenant-scoped event count, so no foreign content is disclosed.
     const scope = await auditScope(req);
-    const rows: any[] = await prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
-    const mapped = rows.map((e: any) => ({
-      ...e,
-      beforeJson: parseJsonField(e.beforeJson),
-      afterJson: parseJsonField(e.afterJson),
-      createdAt: e.createdAt.toISOString ? e.createdAt.toISOString() : String(e.createdAt),
-    }));
-    const chainValid = verifyChainDetailed(mapped);
-    const scoped = await prisma.auditEvent.count({ where: scope.where }).catch(() => mapped.length);
-    return { chainValid: chainValid.valid, valid: chainValid.valid, legacyTolerated: chainValid.legacyTolerated, events: scoped, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db' };
+    // MERGE RESOLUTION (P1-T8 onto P1-T1). Both lanes rewrote this handler. T1's
+    // side is kept wholesale because it is strictly the better implementation -
+    // the scoped COUNT runs concurrently with the ledger read instead of after the
+    // recompute, rows are normalised IN PLACE rather than copied into a second
+    // array (the map used to double the peak object graph of a 100k-event
+    // ledger, measured 348 MB rss at 50k rows), and the response carries the
+    // verifier's own budget metadata. T8's contribution to this handler was a
+    // single field, `durability: auditDegradedState()`, which is added to BOTH
+    // arms below so a degraded audit chain is visible on the same endpoint that
+    // reports its validity. T8's version of the same code path - spread-copy plus
+    // a sequential count plus `verifyChain` - is discarded, not merged.
+    //
+    // The scoped count is a cheap indexed COUNT and does not depend on the
+    // rows, so it runs CONCURRENTLY with the ledger read instead of after the
+    // recompute (same pairing the list route below already uses).
+    const [rows, scoped] = await Promise.all([
+      prisma.auditEvent.findMany({ orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }) as Promise<any[]>,
+      prisma.auditEvent.count({ where: scope.where }).catch(() => -1),
+    ]);
+    // Normalize the rows IN PLACE rather than mapping them into a second array
+    // of spread copies: this is the whole table, so the map used to double the
+    // peak object graph of a 100k-event ledger (measured 348 MB rss at 50k
+    // rows) for data only the verifier reads. `rows` is a fresh result of this
+    // query and is used nowhere else, and the response carries no row bodies,
+    // so nothing observable depends on leaving it untouched.
+    for (const e of rows) {
+      e.beforeJson = parseJsonField(e.beforeJson);
+      e.afterJson = parseJsonField(e.afterJson);
+      if (e.createdAt && typeof e.createdAt.toISOString === 'function') e.createdAt = e.createdAt.toISOString();
+    }
+    const chainReport = verifyChainReport(rows);
+    return {
+      chainValid: chainReport.valid, valid: chainReport.valid, legacyTolerated: chainReport.legacyTolerated,
+      events: scoped < 0 ? rows.length : scoped,
+      verifiedEvents: chainReport.events,
+      checkedAt: new Date().toISOString(),
+      durationMs: chainReport.durationMs,
+      budgetMs: chainReport.budgetMs,
+      withinBudget: chainReport.withinBudget,
+      msPerEvent: chainReport.msPerEvent,
+      chainVersion: AUDIT_CHAIN_VERSION, chainScope: 'db',
+      // P1-T8: a failed DURABLE audit append is counted here, so the endpoint
+      // that reports whether the chain is valid also reports whether the audit
+      // trail behind it is complete.
+      durability: auditDegradedState(),
+    };
   }, async () => {
-    const chainValid = fallbackDropped > 0 ? null : verifyChain(chain);
-    return { chainValid, valid: chainValid, events: chain.length, checkedAt: new Date().toISOString(), chainVersion: AUDIT_CHAIN_VERSION, chainScope: fallbackDropped > 0 ? 'fallback-truncated' : 'fallback', fallbackDropped };
+    // Truncated fallback: the in-memory chain is not the ledger, so it is not
+    // verified at all (the pre-existing contract) — but the metadata keys stay
+    // present so a caller can read one shape.
+    const truncated = fallbackDropped > 0;
+    const report = truncated ? null : verifyChainReport(chain);
+    const chainValid = truncated ? null : report!.valid;
+    return {
+      chainValid, valid: chainValid, events: chain.length,
+      verifiedEvents: report ? report.events : 0,
+      checkedAt: new Date().toISOString(),
+      durationMs: report ? report.durationMs : 0,
+      budgetMs: CHAIN_VERIFY_BUDGET_MS,
+      withinBudget: report ? report.withinBudget : null,
+      msPerEvent: report ? report.msPerEvent : 0,
+      chainVersion: AUDIT_CHAIN_VERSION, chainScope: truncated ? 'fallback-truncated' : 'fallback',
+      fallbackDropped,
+      // P1-T8: same field on the fallback arm, so the shape is one shape.
+      durability: auditDegradedState(),
+    };
   });
   res.json(data);
-});
+}));
 
-auditRouter.get('/', async (req, res) => {
-  const action = req.query.action as string | undefined;
-  const targetType = req.query.targetType as string | undefined;
-  // --- Pagination (audit fix 2b: append-only table + full-chain SHA-256 per request) ---
-  // ?limit (default 100, max 500) + ?offset page the findMany so both the
-  // payload AND the per-request hash recomputation stay bounded. `chainValid`
-  // is a WINDOWED check over the returned page only (see verifyChainWindow) —
-  // not a full-chain check; full-chain verification is scripts/chain-check3.ts
-  // / a future dedicated endpoint (documented follow-up). `total` is the
-  // filtered count BEFORE pagination.
-  const DEFAULT_LIMIT = 100;
-  const MAX_LIMIT = 500;
-  const limitRaw = parseInt(String(req.query.limit ?? ''), 10);
-  const offsetRaw = parseInt(String(req.query.offset ?? ''), 10);
-  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), MAX_LIMIT) : DEFAULT_LIMIT;
-  const offset = Number.isFinite(offsetRaw) ? Math.max(offsetRaw, 0) : 0;
+/* ------------------------------------------------------------------ *
+ * GET /api/v1/audit - the page/filter contract
+ *
+ * P2 Task 9 (FE-014). The console used to fetch `?limit=500` once, throw the
+ * rest away, and search/page that window on the client, so an auditor looking
+ * for an actor, host or CVE whose events were older than the newest 500 got
+ * "No events match the current search" - a false negative on the
+ * tamper-evident record, rendered next to a CHAIN VALID badge. Every filter
+ * the console offers is therefore a SERVER filter here, over the whole
+ * ledger, and `total` is the exact count of the filter.
+ *
+ * THE PAGE POSITION IS A POSITION, NOT A KEY, AND THAT MATTERS ON THIS TABLE.
+ * Two independent facts have to hold for `?offset` to be a stable address:
+ *
+ *   1. THE ORDER IS TOTAL. `orderBy: [{ createdAt: desc }, { id: desc }]` with
+ *      a unique `id` tie-break has no ties at all, so a page is fully
+ *      determined by its position. (The auto-dispatch bug this campaign fixed
+ *      in worker/auto-dispatch.ts was the opposite: a MUTABLE candidate set
+ *      paged with `skip` over a NON-UNIQUE sort key, which stranded tied rows.
+ *      This query has no such key.)
+ *   2. THE ORDERED SET DOES NOT MOVE. Nothing deletes or re-orders an audit row
+ *      in production - but the list is served NEWEST FIRST, so every append
+ *      pushes every existing position down by one. A page-2 read taken after an
+ *      append therefore repeats page 1's last row.
+ *
+ * So the walk is PINNED: the response carries `asOf`, the instant of the
+ * newest row in scope, and the read is restricted to rows at or before it.
+ * `createdAt` is immutable (the one-time legacy migration only ever fills
+ * hashChain/prevHash, never a timestamp) and every append takes a strictly
+ * greater one, so a pinned set cannot grow and `?offset` is an address that
+ * keeps pointing at the same event while the operator reads the page. The pin
+ * is what makes `?offset` sound here; without it, the honest answer would be
+ * "positions are best-effort", which is not something an audit trail should
+ * say out loud.
+ * ------------------------------------------------------------------ */
+
+/** Page cap. One page of payload AND of per-request hash recomputation. */
+const AUDIT_MAX_LIMIT = 500;
+const AUDIT_DEFAULT_LIMIT = 100;
+
+/**
+ * The columns `?q` searches - all dialect-neutral scalars.
+ *
+ * The `beforeJson`/`afterJson` payload columns are deliberately NOT searched:
+ * `contains` on them compiles to JSONB containment on the postgres profile and
+ * matches nothing there (that is why `lib/pg-parity.test.ts` fails the build on
+ * a JSON-substring filter), so a search box over the payloads would answer
+ * "no match" on one provider and "match" on the other. The response reports
+ * `searchFields` so a caller can never assume the payloads were searched.
+ */
+export const AUDIT_SEARCH_FIELDS = ['action', 'targetType', 'targetId', 'actorId'] as const;
+
+/**
+ * The `OR` fragment for `?q`, per provider.
+ *
+ * Case-insensitivity is EXPLICIT per dialect rather than inherited from
+ * accident: sqlite's `contains` is a case-insensitive LIKE, while PostgreSQL
+ * needs `mode: 'insensitive'` or a case-sensitive `contains` silently matches
+ * nothing for a differently-cased term. The dialect is a parameter so the
+ * branch is testable from a suite that only ever runs sqlite.
+ */
+export function auditSearchWhere(q: string, dialect: 'sqlite' | 'postgres'): any[] {
+  const term = String(q ?? '').trim();
+  if (!term) return [];
+  const filter = (column: string): any => (dialect === 'sqlite' ? { contains: term } : { contains: term, mode: 'insensitive' });
+  return AUDIT_SEARCH_FIELDS.map((column) => ({ [column]: filter(column) }));
+}
+
+/** An integer query parameter clamped into [min, max], with a default. */
+function auditIntParam(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(n, min), max);
+}
+
+/**
+ * A `?from`/`?to`/`?asOf` instant.
+ *
+ * A bare `YYYY-MM-DD` is that UTC day (start inclusive for `from`, end
+ * inclusive for `to`), which is the form a human writes; anything else must be
+ * a parseable instant. The console sends the ISO instant of its LOCAL day
+ * bounds, so a console date filter keeps the exact window it had when it was a
+ * client-side comparison. An unparseable value is a 400, never a silently
+ * dropped filter: a filter the caller believes is applied and the server
+ * ignored is a false negative on the audit record.
+ */
+function auditInstant(raw: unknown, name: string, edge: 'start' | 'end' | 'point'): Date | null {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const day = /^(\d{4}-\d{2}-\d{2})$/.exec(text);
+  if (day) {
+    if (edge === 'point') throw new VmrError('VALIDATION', `${name} must be a full instant, not a bare day`, { name, value: text });
+    return new Date(`${text}T${edge === 'start' ? '00:00:00.000' : '23:59:59.999'}Z`);
+  }
+  const ms = Date.parse(text);
+  if (Number.isNaN(ms)) throw new VmrError('VALIDATION', `${name} is not a valid date`, { name, value: text });
+  return new Date(ms);
+}
+
+auditRouter.get('/', asyncHandler(async (req, res) => {
+  const action = String(req.query.action ?? '').trim() || undefined;
+  // `?target` is the name the shared console contract uses; `?targetType` is the
+  // name this route has always accepted. Both are the same filter.
+  const targetType = String(req.query.targetType ?? req.query.target ?? '').trim() || undefined;
+  const q = String(req.query.q ?? '').trim();
+  const from = auditInstant(req.query.from, 'from', 'start');
+  const to = auditInstant(req.query.to, 'to', 'end');
+  const asOfParam = auditInstant(req.query.asOf, 'asOf', 'point');
+  const limit = auditIntParam(req.query.limit, AUDIT_DEFAULT_LIMIT, 1, AUDIT_MAX_LIMIT);
+  const offset = auditIntParam(req.query.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  const searched = q ? AUDIT_SEARCH_FIELDS.slice() as unknown as string[] : null;
+  // Filtered queries return NON-consecutive rows, so the windowed check cannot
+  // verify them: a structurally-false `false` would read as tamper. Those
+  // answer `null` + a scope that says why (see chainVerdict below); the
+  // full-chain verdict is GET /audit/verify and scripts/chain-check.ts.
+  const filtered = !!(action || targetType || q || from || to);
   // Enrichment (backward-compatible additions, never removes fields):
   // - remediation.needs_attention events always carry the reason + owning
   //   task link (afterJson.reason + afterJson.taskId, derived from
@@ -368,169 +714,118 @@ auditRouter.get('/', async (req, res) => {
     }
     return e;
   };
+  /**
+   * The page's chain verdict, with the scope it actually covers.
+   *
+   * `chainValidOf: 'page'` says the boolean covers the returned page and
+   * nothing else; `'none'` says there is no verdict. An EMPTY page is the case
+   * that made the old answer a lie: `verifyChainWindow([])` is vacuously
+   * true, so a page past the end of the ledger reported `chainValid: true` -
+   * a CHAIN VALID badge on a page containing no events at all.
+   *
+   * `chainAnchor` names the row the window TRUSTED rather than verified: the
+   * page's oldest row, whose stored prevHash is the link to the row outside the
+   * window. It is reported so a reader can see where the window starts instead
+   * of having to assume it starts at a chain boundary.
+   */
+  const chainVerdict = (page: any[], opts: { filtered: boolean; tenantFiltered: boolean; forced?: string | null }) => {
+    const forced = opts.forced ?? null;
+    if (forced) return { chainValid: null, chainValidOf: 'none', chainScope: forced, chainAnchor: null };
+    if (opts.filtered) return { chainValid: null, chainValidOf: 'none', chainScope: 'filtered', chainAnchor: null };
+    if (opts.tenantFiltered) return { chainValid: null, chainValidOf: 'none', chainScope: 'tenant-filtered', chainAnchor: null };
+    if (!page.length) return { chainValid: null, chainValidOf: 'none', chainScope: 'empty-window', chainAnchor: null };
+    // The list is newest-first, so the OLDEST row of the page is the one whose
+    // link points outside the window.
+    const oldest = page[page.length - 1];
+    return {
+      chainValid: verifyChainWindow(page),
+      chainValidOf: 'page',
+      chainScope: 'window',
+      chainAnchor: { rowId: String(oldest.id), prevHash: oldest.prevHash ?? null },
+    };
+  };
   // Hoisted so the DB and fallback closures share one scope computation.
   const scope = await auditScope(req);
   const data = await withDb(async () => {
     // Tenant scoping via auditScope (legacy 't_default' rows read as default
-    // scope — see helper). Non-consecutive slices null the window check.
+    // scope — see helper).
     const where: any = { ...scope.where };
     if (action) where.action = action;
     if (targetType) where.targetType = targetType;
+    if (q) where.AND = [{ OR: auditSearchWhere(q, isSqliteUrl() ? 'sqlite' : 'postgres') }];
+    if (from || to) where.createdAt = { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) };
+    // The pin. `asOf` supplied = a continuation of a walk already in progress;
+    // absent = start a new walk pinned to the newest row currently in scope.
+    // Both resolve to the same one-sided bound, so `offset` addresses an
+    // immutable set and the count `total` reports is the count of that set.
+    const pinned: Date | null = asOfParam ?? (
+      await prisma.auditEvent.findFirst({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { createdAt: true } })
+    )?.createdAt ?? null;
+    const scoped: any = pinned ? { AND: [where, { createdAt: { lte: pinned } }] } : where;
     const [total, dbPage] = await Promise.all([
-      prisma.auditEvent.count({ where }),
+      prisma.auditEvent.count({ where: scoped }),
       // migration runs at startup — the read path must never mutate (audit immutability)
-      prisma.auditEvent.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: offset }),
+      prisma.auditEvent.findMany({ where: scoped, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: limit, skip: offset }),
     ]);
-    const raw = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
-    // Filtered queries return non-consecutive rows, so the windowed check
-    // cannot verify them — a structurally-false `false` would read as
-    // tamper. Return null + scope 'filtered' instead (R8); the full-chain
-    // verdict lives at GET /audit/verify. A tenant slice that excludes rows
-    // (scope.tenantFiltered) is likewise non-consecutive → null with scope
-    // 'tenant-filtered' rather than a false tamper alarm.
-    const filtered = !!(action || targetType);
-    const tenantFiltered = scope.tenantFiltered && !filtered;
     // chainValid is computed over the STORED payloads (pre-enrichment) so the
     // presentation-only reason/taskId additions never break the hash check.
-    const chainValid = (filtered || tenantFiltered) ? null : verifyChainWindow(raw);
-    const mapped = raw.map(enrichAuditEvent);
-    return { events: mapped, total, limit, offset, chainValid, chainScope: filtered ? 'filtered' : tenantFiltered ? 'tenant-filtered' : 'window', source: 'db' };
+    const raw = dbPage.map((e: any) => ({ ...e, beforeJson: parseJsonField(e.beforeJson), afterJson: parseJsonField(e.afterJson), createdAt: e.createdAt.toISOString() }));
+    const verdict = chainVerdict(raw, { filtered, tenantFiltered: scope.tenantFiltered });
+    return {
+      events: raw.map(enrichAuditEvent), total, limit, offset,
+      asOf: pinned ? pinned.toISOString() : null,
+      ...(searched ? { searchFields: searched } : {}),
+      ...verdict, source: 'db',
+    };
   }, async () => {
-    let filtered = [...chain];
+    let filteredRows = [...chain];
     // Same tenant scope as the DB path (memory rows carry tenantId too).
     const tCond: any = (scope.where as any)?.tenantId;
-    if (typeof tCond === 'string') filtered = filtered.filter((e: any) => String(e.tenantId) === tCond);
-    else if (tCond?.in) filtered = filtered.filter((e: any) => (tCond.in as string[]).map(String).includes(String(e.tenantId)));
-    if (action) filtered = filtered.filter(e => e.action === action);
-    if (targetType) filtered = filtered.filter(e => e.targetType === targetType);
-    filtered.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    const total = filtered.length;
-    const rawPage = filtered.slice(offset, offset + limit);
-    const isFiltered = !!(action || targetType);
+    if (typeof tCond === 'string') filteredRows = filteredRows.filter((e: any) => String(e.tenantId) === tCond);
+    else if (tCond?.in) filteredRows = filteredRows.filter((e: any) => (tCond.in as string[]).map(String).includes(String(e.tenantId)));
+    if (action) filteredRows = filteredRows.filter(e => e.action === action);
+    if (targetType) filteredRows = filteredRows.filter(e => e.targetType === targetType);
+    if (q) {
+      const needle = q.toLowerCase();
+      filteredRows = filteredRows.filter((e: any) => [e.action, e.targetType, e.targetId, e.actorId]
+        .some((v: any) => String(v ?? '').toLowerCase().includes(needle)));
+    }
+    const at = (e: any) => new Date(e.createdAt).getTime();
+    if (from) filteredRows = filteredRows.filter((e: any) => at(e) >= from.getTime());
+    if (to) filteredRows = filteredRows.filter((e: any) => at(e) <= to.getTime());
+    // Newest first, `id` descending as the tie-break, so this arm orders
+    // identically to the query above.
+    filteredRows.sort((a, b) => (at(a) !== at(b) ? at(b) - at(a) : String(b.id).localeCompare(String(a.id))));
+    // Same pin as the DB arm: bound the walk at the newest in-scope row.
+    const pinnedMs = asOfParam ? asOfParam.getTime() : (filteredRows.length ? at(filteredRows[0]) : null);
+    if (pinnedMs != null) filteredRows = filteredRows.filter((e: any) => at(e) <= pinnedMs);
+    const total = filteredRows.length;
+    const rawPage = filteredRows.slice(offset, offset + limit);
     const truncated = fallbackDropped > 0;
-    const chainValid = (isFiltered || scope.tenantFiltered || truncated) ? null : verifyChainWindow(rawPage);
-    const page = rawPage.map(enrichAuditEvent);
-    return { events: page, total, limit, offset, chainValid, chainScope: truncated ? 'fallback-truncated' : isFiltered ? 'filtered' : scope.tenantFiltered ? 'tenant-filtered' : 'window', source: 'fallback', ...(truncated ? { fallbackDropped } : {}) };
+    const verdict = chainVerdict(rawPage, { filtered, tenantFiltered: scope.tenantFiltered, forced: truncated ? 'fallback-truncated' : null });
+    return {
+      events: rawPage.map(enrichAuditEvent), total, limit, offset,
+      asOf: pinnedMs != null ? new Date(pinnedMs).toISOString() : null,
+      ...(searched ? { searchFields: searched } : {}),
+      ...verdict, source: 'fallback', ...(truncated ? { fallbackDropped } : {}),
+    };
   });
   res.json(data);
-});
+}));
 
-/**
- * Real hash-chain verification: recomputes sha256(prevHash || event-json) for every
- * event in chronological order and compares against stored hashChain.
- * Version-aware: v2-canonical payload first; on mismatch, a legacy variant
- * (explicit null-fill for scalar fields — pre-v2 appends hashed with
- * undefined-vs-null inconsistencies) is tried before declaring tamper. Returns
- * false ONLY when no known payload shape reproduces the stored hash (genuine
- * content tamper or link break).
- */
-function eventMatches(e: any, prev: string): 'canonical' | 'legacy' | null {
-  const [canonical, ...alts] = chainPayloadVariants(e, prev);
-  const h = crypto.createHash('sha256').update(canonical).digest('hex');
-  if (h === e.hashChain) return 'canonical';
-  for (const alt of alts) {
-    const lh = crypto.createHash('sha256').update(alt).digest('hex');
-    if (lh === e.hashChain) return 'legacy';
-  }
-  return null;
-}
-
-// Legacy payload shapes: pre-v2 appends hashed with undefined-vs-null
-// inconsistencies (e.g. `targetId: event.targetId` with NO `|| null` —
-// JSON.stringify DROPS undefined keys, so the stored hash covers a payload
-// without the key, while the row reads back with targetId NULL). Trying the
-// alternate shapes reproduces the original bytes without rewriting history.
-// A genuine content tamper matches NO shape (content differs in all of them).
-function chainPayloadVariants(e: any, prev: string): string[] {
-  const canonical = chainPayload(e, prev);
-  const fill = (v: any) => (v ?? null);
-  const filled = JSON.stringify({
-    id: fill(e.id), tenantId: fill(e.tenantId), actorId: fill(e.actorId), action: fill(e.action),
-    targetType: fill(e.targetType), targetId: fill(e.targetId),
-    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
-    createdAt: e.createdAt, prevHash: prev,
-  });
-  // Drop-variant: omit null/undefined scalar IDENTITY keys (legacy
-  // undefined-drop). beforeJson/afterJson stay as-is (null-included):
-  // appends have always null-filled those, only targetId-style scalars were
-  // historically unguarded — dropping a null beforeJson would reproduce a
-  // shape no writer ever produced and risk false-accepting tamper-adjacent
-  // rows, so it is deliberately NOT tried.
-  const dropped: any = {
-    id: e.id, tenantId: e.tenantId, actorId: e.actorId, action: e.action,
-    targetType: e.targetType, targetId: e.targetId,
-    beforeJson: e.beforeJson ?? null, afterJson: e.afterJson ?? null,
-    createdAt: e.createdAt, prevHash: prev,
-  };
-  for (const k of ['id', 'tenantId', 'actorId', 'action', 'targetType', 'targetId']) {
-    if (dropped[k] == null) delete dropped[k];
-  }
-  return [canonical, JSON.stringify(dropped), filled];
-}
-
-function sortedChain(events: any[]): any[] {
-  // Same deterministic order as the append path: createdAt asc, id asc tie-break
-  return [...events].sort((a, b) => {
-    const d = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-    return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
-  });
-}
-
-// Detailed verdict: valid + how many rows only matched the legacy shape.
-// legacyTolerated > 0 means "intact, but N pre-v2 rows" — never a rewrite,
-// never silent: the count is surfaced by GET /verify.
-export function verifyChainDetailed(events: any[]): { valid: boolean; legacyTolerated: number } {
-  if (!events.length) return { valid: true, legacyTolerated: 0 };
-  const sorted = sortedChain(events);
-  let prev = 'genesis';
-  let legacyTolerated = 0;
-  for (const e of sorted) {
-    const m = eventMatches(e, prev);
-    if (!m) return { valid: false, legacyTolerated };
-    if (m === 'legacy') legacyTolerated++;
-    prev = e.hashChain;
-  }
-  return { valid: true, legacyTolerated };
-}
-
-export function verifyChain(events: any[]): boolean {
-  return verifyChainDetailed(events).valid;
-}
-
-/**
- * WINDOWED chain verification for paginated pages (audit fix 2b): recomputes
- * sha256 over ONLY the returned page in chronological order, anchoring at the
- * page's OLDEST event's stored prevHash (the link back to the preceding global
- * event is trusted, not recomputed — that row is outside the window).
- * Detects tampering within the window and any break in the sealed links
- * between page rows. This is NOT a full-chain check: tampering of events
- * before/after the page window is out of scope here. Full-chain verification
- * exists as a script (scripts/chain-check3.ts); a dedicated full-chain API
- * endpoint is a documented follow-up.
- */
-function verifyChainWindow(events: any[]): boolean {
-  if (!events.length) return true;
-  const sorted = [...events].sort((a, b) => {
-    const d = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-    return d !== 0 ? d : String(a.id).localeCompare(String(b.id));
-  });
-  let prev: string = sorted[0].prevHash || 'genesis';
-  for (const e of sorted) {
-    // Tolerant like the full-chain verifier: pre-v2 rows match the legacy
-    // shape instead of failing the window as false tamper.
-    if (!eventMatches(e, prev)) return false;
-    prev = e.hashChain;
-  }
-  return true;
-}
+// The verifier itself — chainPayload / eventMatches / chainPayloadVariants /
+// sortedChain / verifyChainDetailed / verifyChain / verifyChainWindow — now
+// lives in src/lib/audit-chain.ts and is re-exported above, so this route and
+// the operator gate (scripts/chain-check.ts) can never drift apart. The
+// pre-v2 legacy payload shapes it still tolerates are documented there.
 
 // Direct appends are SuperAdmin-only AND gated behind ALLOW_AUDIT_WRITE (default off):
 // no frontend UI calls POST /api/v1/audit (audit page only GETs; server code uses
 // appendAudit via import). Grep-verified 2026-09-03: only backend e2e GETs matched.
-auditRouter.post('/', requireRole('SuperAdmin'), async (req, res) => {
+auditRouter.post('/', requireRole('SuperAdmin'), asyncHandler(async (req, res) => {
   if (process.env.ALLOW_AUDIT_WRITE !== 'true') return res.status(403).json({ error: 'Audit writes disabled (set ALLOW_AUDIT_WRITE=true to enable)' });
   const { actorId, action, targetType, targetId, beforeJson, afterJson } = req.body;
   if (!action || !targetType) return res.status(400).json({ error: 'action and targetType required' });
   const entry = await appendAudit({ actorId, action, targetType, targetId, beforeJson, afterJson });
   res.status(201).json({ event: entry });
-});
+}));

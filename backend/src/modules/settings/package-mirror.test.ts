@@ -1,13 +1,34 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { app } from '../../main.js';
-import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { prisma } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
+import { AGENT_MIRROR_TEST_ROOT_ENV, packagesDir } from '../../lib/agent-mirror.js';
+
+// Staging goes into a PER-RUN MIRROR through the one seam
+// (lib/agent-mirror.ts), never into the operator's agent/dist/packages. The
+// staging route and the serving route resolve the same directory, so this file
+// stages where the server reads instead of beside a developer's staged apps.
+let mirrorRoot = '';
+const previousSeam = process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+beforeAll(() => {
+  mirrorRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-settings-mirror-'));
+  process.env[AGENT_MIRROR_TEST_ROOT_ENV] = mirrorRoot;
+});
+afterAll(() => {
+  if (previousSeam === undefined) delete process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+  else process.env[AGENT_MIRROR_TEST_ROOT_ENV] = previousSeam;
+  try { fs.rmSync(mirrorRoot, { recursive: true, force: true }); } catch { /* temp will do */ }
+});
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 
@@ -16,7 +37,7 @@ function bearer(role: string) {
 // OFF = pass-through cache (fetch upstream, stream, delete).
 describe('settings package-mirror retention toggle', () => {
   it('GET defaults the toggle to true when unset', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('package-mirror');
     try { await prisma.platformSetting.delete({ where: { key: 'package_mirror_retain_server' } }); } catch {}
     const res = await request(app).get('/api/v1/settings/').set('Authorization', bearer('SuperAdmin'));
     expect(res.status).toBe(200);
@@ -24,7 +45,7 @@ describe('settings package-mirror retention toggle', () => {
   });
 
   it('SuperAdmin can flip the toggle both ways (audited, exact key)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('package-mirror');
     for (const value of ['false', 'true']) {
       const res = await request(app).put('/api/v1/settings/').set('Authorization', bearer('SuperAdmin')).send({ key: 'package_mirror_retain_server', value });
       expect(res.status).toBe(200);
@@ -47,11 +68,7 @@ describe('settings package-mirror retention toggle', () => {
 });
 
 describe('settings on-demand package staging (POST /settings/packages/stage)', () => {
-  const fs = require('node:fs');
-  const path = require('node:path');
-  const distDir = path.resolve(path.dirname(require('node:url').fileURLToPath(import.meta.url)), '../../../..', 'agent', 'dist');
-  const packagesDir = path.join(distDir, 'packages');
-  const metaPath = path.join(packagesDir, 'packages-meta.json');
+  function metaPath() { return path.join(packagesDir(), 'packages-meta.json'); }
 
   it('non-SuperAdmin cannot stage packages', async () => {
     const res = await request(app).post('/api/v1/settings/packages/stage')
@@ -72,9 +89,9 @@ describe('settings on-demand package staging (POST /settings/packages/stage)', (
   });
 
   it('stages an installer, lists it in the manifest, serves it, then cleans up', async () => {
-    if (!(await isDbAvailable())) return;
-    fs.mkdirSync(packagesDir, { recursive: true });
-    const realMeta = fs.existsSync(metaPath) ? fs.readFileSync(metaPath, 'utf8') : null;
+    await requireDb('package-mirror');
+    fs.mkdirSync(packagesDir(), { recursive: true });
+    const realMeta = fs.existsSync(metaPath()) ? fs.readFileSync(metaPath(), 'utf8') : null;
     try {
       const up = await request(app).post('/api/v1/settings/packages/stage')
         .set('Authorization', bearer('SuperAdmin'))
@@ -83,15 +100,17 @@ describe('settings on-demand package staging (POST /settings/packages/stage)', (
       expect(up.status).toBe(200);
       expect(up.body.app).toBe('r8stage');
       expect(up.body.sha256).toMatch(/^[0-9a-f]{64}$/);
+      // Staged where the one resolver says, i.e. the per-run mirror.
+      expect(fs.existsSync(path.join(packagesDir(), 'r8stage-1.0.msi'))).toBe(true);
       const m = await request(app).get('/api/v1/agent/packages/manifest').set('Authorization', bearer('Operator'));
       expect(m.body.apps.r8stage.version).toBe('1.0');
       const b = await request(app).get('/api/v1/agent/packages/r8stage');
       expect(b.status).toBe(200);
       expect(Buffer.from(b.body).toString()).toBe('STAGED-MSI-BYTES');
     } finally {
-      fs.rmSync(path.join(packagesDir, 'r8stage-1.0.msi'), { force: true });
-      if (realMeta !== null) fs.writeFileSync(metaPath, realMeta);
-      else fs.rmSync(metaPath, { force: true });
+      fs.rmSync(path.join(packagesDir(), 'r8stage-1.0.msi'), { force: true });
+      if (realMeta !== null) fs.writeFileSync(metaPath(), realMeta);
+      else fs.rmSync(metaPath(), { force: true });
     }
   });
 });

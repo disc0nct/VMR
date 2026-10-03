@@ -3,20 +3,53 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { app } from '../../main.js';
 import { revokeDeviceCert } from '../../lib/pki.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'operator@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'operator@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
+
+/**
+ * `backend/data/pki/crl.json`, located from THIS FILE and never by a probe.
+ *
+ * This used to walk six levels up looking for a directory holding both
+ * `package.json` and `prisma`, then fall back to `process.cwd()`. Two things are
+ * wrong with that, and the second is the one that matters.
+ *
+ * The first is that a multi-candidate probe is a silent record of not knowing where
+ * a file is. This repository has already deleted one for exactly that reason - the
+ * four-candidate `resolveTrivyDir` copies in `worker/trivy-release.ts` and
+ * `settings/routes.ts` - and fixed another this week in `vuln/lab.test.ts`, whose
+ * probe found its file only because vitest happened to be invoked from `backend/`.
+ *
+ * The second is that this probe's correctness depends on a property of the tree that
+ * nothing asserts: it finds `backend/` because that directory has BOTH
+ * `package.json` and `prisma`, while the repository root has `package.json` but no
+ * `prisma`. The moment a `prisma/` directory appears at the root - a plausible
+ * change to someone - the loop stops one level too high, the path it returns does
+ * not exist, and it silently falls through to the `process.cwd()` answer, which is
+ * wrong from any other launch directory. Nothing reports any of it.
+ *
+ * The location is knowable and fixed: this file is `backend/src/modules/auth/`, the
+ * CRL is `backend/data/pki/crl.json`, and that is three levels up. `import.meta.url`
+ * is fixed per module, so the value cannot change with how the process was launched.
+ *
+ * `fileURLToPath` rather than the `new URL(import.meta.url).pathname` form this used
+ * to carry: on Windows the pathname is `/C:/...` and needs a drive-letter strip and a
+ * percent-decode, which is a hand-rolled reimplementation of a function that exists.
+ */
+const BACKEND_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  '..',
+  '..',
+);
 
 function crlPath(): string {
-  const here = path.dirname(decodeURIComponent(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1'));
-  let dir = here;
-  for (let i = 0; i < 6; i++) {
-    if (fs.existsSync(path.join(dir, 'package.json')) && fs.existsSync(path.join(dir, 'prisma'))) return path.join(dir, 'data', 'pki', 'crl.json');
-    dir = path.dirname(dir);
-  }
-  return path.join(process.cwd(), 'data', 'pki', 'crl.json');
+  // No `existsSync` branch and no fallback: if this file is missing the error must
+  // name THIS path, not whatever a probe happened to try.
+  return path.join(BACKEND_DIR, 'data', 'pki', 'crl.json');
 }
 
 function unrevoke(serial: string): void {

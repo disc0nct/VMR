@@ -1,36 +1,37 @@
 /**
- * Round-6 heal: evidence rows mis-flagged by the storeEvidence ordering bug.
- * Any locally-persisted diff.json that says verified:false but whose postJson
- * declares verified:true AND carries a real signature (server- or agent-
- * attested) is re-stamped verified:true. Idempotent; dry-run by default,
- * --apply to write.
+ * DEPRECATED - a no-op by design, kept so an operator who still runs it gets a
+ * clear answer instead of silently re-introducing I3.
+ *
+ * This used to re-stamp any diff.json that said verified:false but whose
+ * postJson declared verified:true AND carried a signature the script accepted as
+ * "server- or agent-attested". That check was the bug, not the healing: an
+ * `ed25519:` string was accepted without ever being verified, and the server's
+ * OWN signature over the hash pair satisfied it. Running it therefore upgraded
+ * unbacked rows to verified:true - the exact pattern I3 removes, and the reason
+ * `storeEvidence` no longer lets a server signature mark a row verified.
+ *
+ * A verified row now requires a real device-signed result proof, which this
+ * script cannot evaluate: it would have to re-verify signatures against enrolled
+ * DeviceResultKeys. Re-verify through the API instead
+ * (GET /api/v1/reports/evidence/:deviceId/:findingId/diff reports verifiedReason
+ * and resultKeyFingerprint for every row).
+ *
+ * This script writes NOTHING, with or without --apply. --apply is accepted and
+ * reported as refused, so an existing runbook entry fails loudly rather than
+ * quietly healing rows the way it used to.
  */
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const apply = process.argv.includes('--apply');
 const here = typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, '../data/evidence');
-let scanned = 0, healed = 0;
 
-function walk(dir: string) {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) { walk(p); continue; }
-    if (!/diff\.json$/.test(e.name)) continue;
-    scanned++;
-    try {
-      const rec = JSON.parse(fs.readFileSync(p, 'utf8'));
-      const sig = typeof rec.attestationSig === 'string' && (rec.attestationSig.startsWith('ed25519:') || rec.attestationSig.startsWith('agent:'));
-      if (rec.verified === false && rec.postJson?.verified === true && sig) {
-        if (apply) { rec.verified = true; fs.writeFileSync(p, JSON.stringify(rec, null, 2), 'utf8'); }
-        healed++;
-      }
-    } catch { /* unreadable rows are left alone */ }
-  }
+console.log('heal-evidence-verified is DEPRECATED and made no changes.');
+console.log(`It would have scanned ${ROOT}, but a "verified" row now requires a real device-signed`);
+console.log('result proof, which this script cannot verify. Re-verify through the API:');
+console.log('  GET /api/v1/reports/evidence/:deviceId/:findingId/diff');
+console.log('  -> evidence.verified, evidence.verifiedReason, evidence.resultKeyFingerprint');
+if (process.argv.includes('--apply')) {
+  console.log('--apply refused: this script used to upgrade unbacked rows to verified:true, which is the defect.');
 }
-
-if (!fs.existsSync(ROOT)) { console.log('no evidence dir at', ROOT); process.exit(0); }
-walk(ROOT);
-console.log(`${apply ? 'HEALED' : 'DRY'}: scanned=${scanned} misflagged=${healed}`);
+process.exit(0);

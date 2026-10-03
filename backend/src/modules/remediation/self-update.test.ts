@@ -3,9 +3,10 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'operator@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'operator@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function ensureDevice(tag: string) {
@@ -31,7 +32,7 @@ async function cleanupTasks(ids: string[], deviceId?: string) {
 // the action, so rollout was impossible through the audited pipeline.
 describe('self_update task creation (fleet rollout)', () => {
   it('creates a self_update task with binaryUrl + binarySha256', { timeout: 60000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('self-update');
     const deviceId = await ensureDevice('create');
     const ids: string[] = [];
     try {
@@ -48,7 +49,7 @@ describe('self_update task creation (fleet rollout)', () => {
   });
 
   it('rejects self_update without binaryUrl/binarySha256 (agent would refuse)', { timeout: 60000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('self-update');
     const deviceId = await ensureDevice('noval');
     try {
       const c = await request(app).post('/api/v1/remediations').set('Authorization', op()).send({
@@ -88,7 +89,7 @@ describe('self_update verify (no-finding gap)', () => {
   }
 
   it('verifies when exit 0 and agent version carries the rolled-out hash', { timeout: 60000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('self-update');
     const deviceId = await ensureDevice('verifyok');
     let taskId = '';
     try {
@@ -108,7 +109,7 @@ describe('self_update verify (no-finding gap)', () => {
   });
 
   it('stays failed when the agent never picked up the new build', { timeout: 60000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('self-update');
     const deviceId = await ensureDevice('verifyno');
     let taskId = '';
     try {

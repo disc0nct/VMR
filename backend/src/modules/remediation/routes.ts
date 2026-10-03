@@ -3,8 +3,28 @@ import { z } from 'zod';
 import crypto from 'node:crypto';
 import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { withDb, isSqliteUrl, parseJsonField } from '../../lib/db.js';
-import { signCommand, isRevoked } from '../../lib/pki.js';
+import {
+  agentDispatchResponse,
+  attestationFor,
+  dryRunUnavailableResponse,
+  DRY_RUN_UNAVAILABLE_STATUS,
+  signedDryRunDispatchResponse,
+} from '../../lib/remediation-contract.js';
+import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, parseJsonField } from '../../lib/db.js';
+import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
+// AG-024 (server half). `redactDiagnosticText` shipped in 83cdcd3, is bounded, is
+// allow-listed, and is pinned against the Go agent in BOTH directions by
+// `agent/supervisor/redaction_contract_test.go` - and had ZERO production callers,
+// so nothing an agent sent was scrubbed on the way IN. The agent redacts its own
+// capture, which is why no agent-side test could see this: the common path looked
+// clean and the gap was the shapes the shared vocabulary does not enumerate. The
+// four `String(stdout || '').slice(0, 2000)` sites below are the boundary. They
+// are replaced by ONE derivation, `redactPersistedStream`, because a second copy
+// of a redaction rule is a copy that will drift - and this repository has been
+// bitten five times by a restated expression.
+import { redactDiagnosticStream, type RedactedStream } from '../../lib/diagnostic-redaction.js';
+import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
+import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
 import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
 import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
 import { hashPayloadShort } from '../../lib/hash.js';
@@ -13,17 +33,27 @@ import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFindin
 import { deriveFindingPackage, deriveSoftwareName } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { diagnoseTaskFailure } from '../../lib/failure-diagnosis.js';
-import { policyScoped, policiesScoped, policiesForTenant } from '../../lib/policy.js';
+import { policyScoped, policiesScoped, policiesForTenantStrict } from '../../lib/policy.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
+import {
+  createTaskGuarded,
+  duplicateTaskRefusal,
+  isOpenTaskStatus,
+  OPEN_TASK_STATUSES,
+  DUPLICATE_OPEN_TASK_CODE,
+  type DuplicateRefusal,
+} from '../../lib/remediation-dedupe.js';
 import { runPrecheck } from './precheck.js';
+import { approvedPlaybookHint } from './awx-receipt.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
-import { resolveServerUrl, configuredPublicUrl } from '../../lib/net.js';
+import { resolveServerUrl, resolveBootstrapOrigin, configuredPublicUrl } from '../../lib/net.js';
 import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
 import { capArray } from '../../lib/cap.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
 import { markAlive } from '../../lib/liveness.js';
-import { currentTenantId } from '../../lib/tenant.js';
+import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
+import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const remediationRouter = Router();
 
@@ -43,12 +73,57 @@ export type TaskStatus = 'pending_approval'|'scheduled'|'dispatched'|'executing'
 
 // Command-injection guard: remediation params are interpolated by the agent
 // into PowerShell -Command / sh -c. Server-side allow-lists for the params
-// that end up in shell command lines (the agent is NOT changed):
-//   patch_install.kb → bare KB number, optional kb/KB prefix
+// that end up in shell command lines (the agent refuses them again, and must,
+// but a task that can never execute should not be created or dispatched at all):
+//   patch_install.kb / wua_update.kb / rollback.kb → bare KB number, optional
+//     kb/KB prefix. The agent's WUA path passes the value to PowerShell through
+//     an ENVIRONMENT boundary, but the value still has to reduce to digits
+//     before it gets there.
 //   pkg / name / targetVersion → package-name characters only
+//   script_run_sandboxed.script / config_hardening.script → bounded size, the
+//     same 64KB cap the agent enforces before it writes the file to disk.
 // Everything else stays permissive this round (agent treats those as data).
 export const SAFE_PKG_RE = /^[A-Za-z0-9._+-]+$/;
-const SAFE_KB_RE = /^(kb)?\d+$/i;
+export const SAFE_KB_RE = /^(kb)?\d+$/i;
+
+/** Actions whose params carry a KB article the agent turns into a wusa/WUA call. */
+export const KB_PARAM_ACTIONS: ReadonlySet<string> = new Set(['patch_install', 'wua_update', 'rollback']);
+
+/**
+ * The single numeric-KB grammar, shared by every action that names a KB.
+ * Returns null when the value is acceptable, or the message to reject with.
+ * The rejected value is never echoed: this message is stored as evidence and
+ * shown in the console.
+ */
+export function kbParamError(kb: unknown): string | null {
+  if (kb === undefined || kb === null) return null;
+  const s = String(kb).trim();
+  if (s === '') return null;
+  if (!SAFE_KB_RE.test(s)) {
+    return 'kb must be a KB number (matches /^kb?\\d+$/i, e.g. "KB5031354" or "5031354")';
+  }
+  return null;
+}
+
+/**
+ * Actions whose `script` param is written to disk and executed by the agent.
+ * The cap mirrors the agent's own maxScriptBytes, so a task that passes here is
+ * a task the device will actually run (and a 1MB body-limit script is refused
+ * at the door instead of becoming a guaranteed failure on the host).
+ */
+export const SCRIPT_PARAM_ACTIONS: ReadonlySet<string> = new Set(['script_run_sandboxed', 'config_hardening']);
+export const MAX_SCRIPT_BYTES = 64 * 1024;
+
+export function scriptParamError(script: unknown): string | null {
+  if (script === undefined || script === null) return null;
+  if (typeof script !== 'string') return 'script must be a string';
+  const bytes = Buffer.byteLength(script, 'utf8');
+  if (bytes > MAX_SCRIPT_BYTES) {
+    return `script must be at most ${MAX_SCRIPT_BYTES} bytes (got ${bytes})`;
+  }
+  return null;
+}
+
 // Detector/vulnerability ids are never installable package names: the live
 // E2E caught remediation tasks created with pkg=CVE-… / EOL-… (usually a
 // cveId wired into the pkg field by automation). Such tasks can never
@@ -58,10 +133,29 @@ export const INVALID_PKG_RE = /^(CVE-|EOL-)/i;
 const createSchema = z.object({
   deviceId: z.string(),
   findingId: z.string().optional(),
-  // Aligned with shared/types.ts (22) × agent allow-list (20): includes agent-valid
-  // ops that previously bypassed this endpoint (run_scan/precheck/postcheck/rollback/uninstall_agent).
-  // posture_audit stays EXCLUDED by design (measurement via PostureAuditRequest, not remediation).
-  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','offline_pkg_install','system_reboot','snapshot_create','self_update','run_scan','precheck','postcheck','rollback','uninstall_agent','reboot']),
+  // Aligned with shared/types.ts and the AGENT'S REAL GATE (commandAllowedActions in
+  // command_envelope.go, 23 actions) — NOT with main.go's `allowList`, which is TEST-ONLY and
+  // has 21. Reading the wrong map is how this enum drifted in the first place: `reboot` was a
+  // member here that no gate contained. Every member below is executable by the agent, and
+  // agent/supervisor/action_vocabulary_contract_test.go now pins that in BOTH directions.
+  // Includes agent-valid ops that previously bypassed this endpoint
+  // (run_scan/precheck/postcheck/rollback/uninstall_agent).
+  // posture_audit stays EXCLUDED by design (measurement via PostureAuditRequest, not remediation),
+  // and that exclusion is DECLARED in the contract rather than merely tolerated.
+  action: z.enum(['patch_install','pkg_update','software_remove','service_disable','registry_set','firewall_rule','config_hardening','script_run_sandboxed','wua_update','pip_update','npm_update','offline_pkg_install','system_reboot','snapshot_create','self_update','run_scan','precheck','postcheck','rollback','uninstall_agent']),
+  // NOTE: 'reboot' was here and has been REMOVED (AG-038). It was the one member of this enum
+  // that the agent could not execute — the gate has `system_reboot` and never had `reboot` — so
+  // a POST carrying action 'reboot' passed validation here, created a task, and dispatched it to
+  // a host that would never run it: a task that silently never completes, with no handler
+  // anywhere and the literal string appearing in exactly ONE place in the whole repository, this
+  // enum. It is now refused at creation with a 400, which is loud and correct.
+  //
+  // Removing it rather than teaching the agent a second spelling of a reboot, because `system_reboot`
+  // already does the work and two names for one action is how the vocabulary drifted at all.
+  //
+  // `offline_pkg_install` was ALSO absent from shared/types.ts until AG-034: the agent could
+  // execute it and the server could accept it, so the type that calls itself the canonical union
+  // could not express an action the system really dispatches.
   // NOTE: posture_audit was REMOVED from this enum - posture audits are
   // measurements, not remediations. On-demand audits flow through
   // PostureAuditRequest (posture module) instead of the remediation pipeline.
@@ -71,8 +165,13 @@ const createSchema = z.object({
   const p = val.params;
   if (!p || typeof p !== 'object' || Array.isArray(p)) return; // z.record already rejects non-objects
   const add = (key: string, msg: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['params', key], message: msg });
-  if (val.action === 'patch_install' && p.kb !== undefined && !SAFE_KB_RE.test(String(p.kb))) {
-    add('kb', 'kb must be a KB number (matches /^kb?\\d+$/i, e.g. "KB5031354" or "5031354")');
+  if (KB_PARAM_ACTIONS.has(val.action)) {
+    const kbErr = kbParamError(p.kb);
+    if (kbErr) add('kb', kbErr);
+  }
+  if (SCRIPT_PARAM_ACTIONS.has(val.action)) {
+    const scriptErr = scriptParamError(p.script);
+    if (scriptErr) add('script', scriptErr);
   }
   if (val.action === 'pkg_update' || val.action === 'software_remove' || val.action === 'pip_update' || val.action === 'npm_update' || val.action === 'offline_pkg_install') {
     for (const key of ['pkg', 'name', 'targetVersion'] as const) {
@@ -134,6 +233,122 @@ const createSchema = z.object({
 function hashPayload(params: any): string {
   return hashPayloadShort(params);
 }
+
+// --- AG-024 (server half): the ONE derivation for a persisted stream ---------
+//
+// Every place below that wrote `String(stdout || '').slice(0, 2000)` into a
+// `resultJson` now calls this. It exists so the redaction rule has ONE home: the
+// four sites were identical, and four identical copies of a security-relevant
+// expression is how the "duplicated `resolveTrivyDir`" and "duplicated
+// `stop-windows` in a .bat" defects happened here before.
+//
+// THE ORDER IS LOAD-BEARING AND IS NOT AN ASSERTION ABOUT IT. Redact first, then
+// bound. Truncating first would discard whatever sits past the cap, and would hand
+// the redactor a prefix - so a credential at byte 1900 of a 2000-byte cap would
+// survive as a truncated fragment, and a fragment is exactly the shape a pattern
+// does not match. The console half of this row measured that failure directly: a
+// sentinel pushed past a 1500-character cap rendered as `token=AKIA-SENT`.
+//
+// THE REPORTING IS THE POINT, NOT DECORATION. A redaction nobody can observe is a
+// hope. `diagnosticRedactionNotice` counts what was scrubbed and what was cut, and
+// the two are reported SEPARATELY because they are different facts that used to
+// read as one: an operator who sees "truncated" must not conclude "scrubbed", and
+// one who sees "scrubbed" must not conclude "nothing was lost".
+//
+// `where` is the persistence site, so a fleet-wide sweep names which boundary
+// leaked rather than reporting one anonymous count for the whole server.
+function redactPersistedStream(input: unknown, where: string, taskId?: string | null): string {
+  const out: RedactedStream = redactDiagnosticStream(input);
+  const notice = diagnosticRedactionNotice(out, where, taskId);
+  if (notice) console.warn(notice);
+  return out.text;
+}
+
+/** The observable, or `null` when nothing happened. Empty is not "clean" here. */
+function diagnosticRedactionNotice(out: RedactedStream, where: string, taskId?: string | null): string | null {
+  if (!out.redactions && !out.truncated) return null;
+  const parts: string[] = [];
+  if (out.redactions) parts.push(`${out.redactions} credential-shaped substring(s) removed`);
+  if (out.truncated) parts.push(`truncated to ${out.bytes} bytes AFTER redaction`);
+  return `[remediation] ${where}${taskId ? ` task=${taskId}` : ''}: ${parts.join('; ')}`
+    + ' - the platform scrubbed this, it is not a device-side guarantee';
+}
+
+// --- AG-001: the single remediation producer seam ---------------------------
+//
+// Every route below (create, dispatch/agent, dispatch/AWX, rollback, retry,
+// timeout retry, auto-dispatch) issues its command through this one helper,
+// which is `lib/command-store.ts#issueCommandEnvelope`:
+//   beginCommandAttempt() -> enrich -> signCommandEnvelope() -> commitSignedEnvelope().
+// A producer can no longer hand the agent a short mutable hash, and a retry
+// always mints a fresh nonce + attempt instead of reusing a reservation.
+export interface TaskCommandInput {
+  task: any;
+  params: Record<string, unknown>;
+  action?: string;
+  dryRun?: boolean;
+  persistence: 'task-attempt' | 'delivery';
+  claimTask?: boolean;
+  /** See IssueCommandEnvelopeInput.recordAttempt - bookkeeping stamps pass false. */
+  recordAttempt?: boolean;
+  now?: Date;
+  ttlMs?: number;
+}
+
+/**
+ * Issue the ONE canonical signed envelope for a remediation task. The artifact
+ * array is derived from the ALREADY-enriched params (msuUrl/msiUrl/binaryUrl
+ * plus their digests), so the download URL the agent will fetch is inside the
+ * signed bytes.
+ */
+export async function issueTaskCommand(input: TaskCommandInput): Promise<CommandEnvelopeV1> {
+  const task = input.task || {};
+  const action = String(input.action || task.action || '');
+  const params = (input.params && typeof input.params === 'object' ? input.params : {}) as Record<string, unknown>;
+  const artifacts = deriveCommandArtifacts(params, { keyId: serverKeyId() });
+  const issued = await issueCommandEnvelope({
+    persistence: input.persistence,
+    taskId: String(task.id),
+    deviceId: String(task.deviceId),
+    tenantId: task.tenantId === undefined ? null : task.tenantId,
+    action,
+    dryRun: input.dryRun === undefined ? !!task.dryRun : !!input.dryRun,
+    params,
+    artifacts,
+    claimTask: input.claimTask,
+    recordAttempt: input.recordAttempt,
+    now: input.now,
+    ttlMs: input.ttlMs,
+  });
+  return issued.envelope;
+}
+
+/**
+ * The wire shape a device receives is EXACTLY the envelope - no legacy `id`
+ * alias, because the agent decoder rejects any field outside the canonical set
+ * (that rejection is what makes an unsigned legacy command unusable).
+ */
+export function commandWireItem(envelope: CommandEnvelopeV1): CommandEnvelopeV1 {
+  return envelope;
+}
+
+/** Stamp the canonical payloadHash/signature back onto the task row. */
+export async function stampTaskSignature(taskId: string, envelope: CommandEnvelopeV1): Promise<void> {
+  try {
+    await prisma.remediationTask.update({
+      where: { id: taskId },
+      data: { payloadHash: envelope.payloadHash, signature: envelope.signature } as any,
+    });
+  } catch { /* the row keeps its previous stamp; the wire envelope is authoritative */ }
+}
+
+// --- Precheck disk floor (AG-021) ---------------------------------------------
+// The legacy "no disk telemetry" figure. It is a NAMED constant rather than a
+// literal at the use site because it is now load-bearing in a comparison: a
+// stored `params.freeDiskMb` is admitted only when it is BELOW this, so the
+// claim can lower the gate and never raise it. A literal would make that
+// comparison a second, unlabelled number.
+export const PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB = 2048;
 
 // --- Offline-bundle URL pinning (B5) ----------------------------------------
 // offline_pkg_install params must reference a bundle THIS server pinned
@@ -331,17 +546,67 @@ export async function suggestFindingIds(deviceId: string, pkg: string, limit = 5
   } catch { return []; }
 }
 
-// Unified task loader: DB primary, memory fallback
-async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory' } | null> {
-  if (await isDbAvailable()) {
-    try {
-      const t = await prisma.remediationTask.findUnique({ where: { id } });
-      if (t) return { task: serializeTask(t), where: 'db' };
-    } catch {}
-  }
+// The memory store, on its own. BE-066 splits it out of `loadTask` so the same
+// lookup can be reached from two places that mean DIFFERENT things by it: the
+// demo arm (no DATABASE_URL, where it IS the ledger) and the primary arm's
+// resolved-null arm (below).
+async function loadTaskFromMemory(id: string): Promise<{ task: any; where: 'memory' } | null> {
   const mem: any[] = (remediationRouter as any).memoryTasks || [];
   const t = mem.find(x => x.id === id);
   return t ? { task: t, where: 'memory' } : null;
+}
+
+/**
+ * Unified task loader: DB primary, memory fallback — ON THE READ BOUNDARY.
+ *
+ * BE-066. WHAT IT WAS, and why 20 call sites were wrong at once:
+ *
+ *     if (await isDbAvailable()) {
+ *       try { const t = await prisma.remediationTask.findUnique(...); if (t) return {task, where:'db'}; }
+ *       catch {}
+ *     }
+ *     ... memory lookup ... return null
+ *
+ * THREE different facts collapsed into that one `null`:
+ *
+ *   (a) no DATABASE_URL (explicit demo mode)  — the memory store IS the ledger;
+ *   (b) a CONFIGURED primary cannot be asked  — `isDbAvailable()` false, or the
+ *       query threw;
+ *   (c) the row genuinely does not exist      — the query RESOLVED with null.
+ *
+ * (b) and (c) are different answers and both produced 404 `NOT_FOUND` through
+ * the caller's own `if (!found) return res.status(404)`. A 404 is a confident,
+ * cacheable statement that the task id names nothing, produced by a request
+ * that never reached the database — BE-063's class, at twenty sites instead of
+ * one, and the reason it needed ONE derivation rather than twenty edits.
+ *
+ * THE DERIVATION IS `withDb` (lib/db.ts), because it already holds the contract:
+ * no DATABASE_URL runs the demo arm; a CONFIGURED primary that is unreachable,
+ * or whose query throws, answers 503 DB_UNAVAILABLE with the fallback NEVER
+ * consulted; a query that RESOLVES with no row is an answer, not an outage; and
+ * a `VmrError` thrown deliberately keeps its own status. `isDbAvailable()` is
+ * still called — `withDb` calls it exactly once per invocation, where this
+ * function called it once before — so the fix adds ZERO database round-trips.
+ *
+ * THE MEMORY FALLBACK IS STILL CONSULTED AFTER A RESOLVED `null`, and that is
+ * not sentiment. `memoryTasks` is populated ON A CONFIGURED DEPLOYMENT at the
+ * rollback inverse below (a `remediationTask.create` that threw) and at
+ * `inventory/routes.ts` (the device-uninstall fallback), so a task this process
+ * created can exist ONLY there. Dropping the fallback would turn a real task
+ * into a permanent 404 — a new defect in the opposite direction, and the reason
+ * the primary arm calls the same lookup rather than returning null.
+ *
+ * WHAT THIS DOES NOT CHANGE: a task that genuinely does not exist still answers
+ * 404, a task that genuinely exists still answers 200, and demo mode still
+ * serves the in-memory store. Only "the database could not be asked" changes
+ * shape.
+ */
+async function loadTask(id: string): Promise<{ task: any; where: 'db' | 'memory' } | null> {
+  return withDb(async () => {
+    const t = await prisma.remediationTask.findUnique({ where: { id } });
+    if (t) return { task: serializeTask(t), where: 'db' as const };
+    return loadTaskFromMemory(id);
+  }, () => loadTaskFromMemory(id));
 }
 
 // H1 tenant guard (round-7): every per-task route must prove the task belongs
@@ -417,6 +682,36 @@ async function dispatch(event: string, data: any) {
   try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch(event, data); } catch {}
 }
 
+/**
+ * Envelope issuance fails for two very different reasons, and an operator has to
+ * be able to tell them apart:
+ *
+ *   transient  - the database was briefly unavailable or contended; the same
+ *                request can be retried and may succeed.
+ *   permanent  - the deployment itself is wrong: the database is behind its
+ *                migration (the F0 command-security tables do not exist yet),
+ *                the server trust material is missing or malformed, or the
+ *                envelope is structurally invalid. Retrying can NEVER clear
+ *                these; they need an operator to fix the install.
+ *
+ * A permanent condition reported as a retryable 503 is how the P0 command
+ * protocol shipped with a dead dispatch path: the full unit suite was green
+ * (vitest migrates its throwaway copy) while every live dispatch failed on a
+ * dev database that had never been migrated.
+ */
+export function isPermanentEnvelopeFailure(err: unknown): boolean {
+  if (!err) return false;
+  const code = String((err as any)?.code || '');
+  const text = `${code} ${String((err as any)?.message || '')}`.toLowerCase();
+  // Schema/migration drift: the command-security tables are absent.
+  if (/no such table|undefined table|the table .* does not exist|prisma.*p1\d{3}/.test(text)) return true;
+  // Trust material absent/malformed/unsupported: pki.ts is fail-closed on these.
+  if (/trust_material|command key record|command key fingerprint|not a 32-byte|unsupported command key/.test(text)) return true;
+  // Structurally invalid envelope: the input can never be signed.
+  if (/command_input_invalid|canonical_envelope|command_envelope_/.test(text)) return true;
+  return false;
+}
+
 function errorCodeOf(task: any): string | null {
   try {
     const rj = parseJsonField(task?.resultJson);
@@ -425,7 +720,7 @@ function errorCodeOf(task: any): string | null {
   } catch { return null; }
 }
 
-remediationRouter.get('/', async (req, res) => {
+remediationRouter.get('/', asyncHandler(async (req, res) => {
   const status = req.query.status as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
   // Virtual "in progress" filter: the queue UI merges dispatched+executing
@@ -464,14 +759,16 @@ remediationRouter.get('/', async (req, res) => {
   const sortKey = sortDef ? sortRaw : 'created';
   const sortDir: 'asc' | 'desc' = dirRaw === 'asc' || dirRaw === 'desc' ? dirRaw : (sortDef ? sortDef.defaultDir : 'desc');
   const sortOrder = SORT_KEYS[sortKey].order;
+  // P1 Task 5: typed scope, resolved BEFORE any query. The old comment admitted
+  // the defect — "unresolvable tenant → no filter … (fail-open matches sibling
+  // list routes)" — and a sibling that widens is still a leak: the queue is a
+  // list of every task on the platform, including another tenant's hosts and
+  // remediation payloads.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const data = await withDb(async () => {
-    // Request-tenant scoping (was: hardcoded {name:'default'} — tenant-B
-    // operators saw tenant-A tasks). Unresolvable tenant → no filter only
-    // when no tenant resolves at all (fail-open matches sibling list routes;
-    // deviceId/status filters still apply).
-    const tenantId = await currentTenantId(req);
     const where: any = {};
-    if (tenantId) where.tenantId = tenantId;
+    if (scope.kind === 'tenant') where.tenantId = scope.tenantId;
     if (status === 'in_progress') where.status = { in: ['dispatched', 'executing'] };
     else if (status) where.status = status;
     if (deviceId) where.deviceId = deviceId;
@@ -482,6 +779,9 @@ remediationRouter.get('/', async (req, res) => {
     return { tasks: filtered.slice(offset, offset + limit), total, limit, offset, sort: sortKey, dir: sortDir, source: 'db' };
   }, async () => {
     let tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    // Same tenant predicate as the DB arm: a degraded store is not a licence to
+    // serve the whole platform.
+    if (scope.kind === 'tenant') tasks = tasks.filter(t => String((t as any).tenantId || '') === String(scope.tenantId));
     if (status === 'in_progress') tasks = tasks.filter(t => ['dispatched', 'executing'].includes(t.status));
     else if (status) tasks = tasks.filter(t => t.status === status);
     if (deviceId) tasks = tasks.filter(t => t.deviceId === deviceId);
@@ -497,23 +797,26 @@ remediationRouter.get('/', async (req, res) => {
     return { tasks: tasks.slice(offset, offset + limit), total, limit, offset, sort: sortKey, dir: sortDir, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
 // --- Tab-badge counts (no rows): GET /remediations/counts returns exact
 // per-status totals + overall total. The queue page used to derive badges
 // from a 500-row status-less fetch (silently wrong past 500 rows, and a
 // fourth heavy fetch on every 10s poll). One aggregated groupBy instead.
 // Same request-tenant scoping as the list route. Registered before /:id.
-remediationRouter.get('/counts', async (req, res) => {
+remediationRouter.get('/counts', asyncHandler(async (req, res) => {
   // deviceId filter (was: ignored — the endpoint returned fleet-global
   // counts even when callers passed ?deviceId, unlike the list route).
   const deviceId = typeof req.query.deviceId === 'string' && req.query.deviceId.trim()
     ? req.query.deviceId.trim()
     : undefined;
+  // P1 Task 5: a count is still a disclosure — the badges are an existence
+  // oracle for another tenant's queue. Typed gate before the groupBy.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const data = await withDb(async () => {
-    const tenantId = await currentTenantId(req);
     const where: any = {};
-    if (tenantId) where.tenantId = tenantId;
+    if (scope.kind === 'tenant') where.tenantId = scope.tenantId;
     if (deviceId) where.deviceId = deviceId;
     // groupBy overloads reject the narrowed tuple on this generated client;
     // any-cast matches the file's warn-by-design any convention for payloads.
@@ -528,27 +831,28 @@ remediationRouter.get('/counts', async (req, res) => {
     return { counts, total, source: 'db' };
   }, async () => {
     let tasks: any[] = (remediationRouter as any).memoryTasks || [];
+    if (scope.kind === 'tenant') tasks = tasks.filter((t) => String((t as any)?.tenantId || '') === String(scope.tenantId));
     if (deviceId) tasks = tasks.filter((t) => String((t as any)?.deviceId) === deviceId);
     const counts: Record<string, number> = {};
     for (const t of tasks) counts[String((t as any)?.status)] = (counts[String((t as any)?.status)] || 0) + 1;
     return { counts, total: tasks.length, source: 'fallback' };
   });
   res.json(data);
-});
+}));
 
 // --- Auto-remediation circuit breaker (Tier 1 stability) ---
 // GET  /remediations/breaker  — health introspection (any authenticated user)
 // POST /remediations/breaker/reset — audited manual resume (SuperAdmin+)
-remediationRouter.get('/breaker', async (_req: any, res) => {
+remediationRouter.get('/breaker', asyncHandler(async (_req: any, res) => {
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   res.json(getRemediationBreaker().snapshot());
-});
+}));
 
 // --- Auto-remediation daily digest (Tier 3) ---
 // GET /remediations/digest — last-24h activity rollup for the "one popup, not
 // per-event toasts" UX: auto-created, retried, timed out, suppressed, ring
 // holds, and the tasks needing operator attention. Works without DB (zeros).
-remediationRouter.get('/digest', async (_req: any, res) => {
+remediationRouter.get('/digest', asyncHandler(async (_req: any, res) => {
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
   const digest: any = {
     since: since.toISOString(),
@@ -593,13 +897,13 @@ remediationRouter.get('/digest', async (_req: any, res) => {
     digest.breaker = getRemediationBreaker().snapshot();
   } catch {}
   res.json(digest);
-});
+}));
 
 // --- Auto-remediation dry-run preview (Tier 2) ---
 // POST /remediations/preview — Operator+: computes what the auto-remediation
 // trigger WOULD create right now (or why each candidate is blocked) without
 // touching any device. Read-only; no tasks, no commands, no breaker effects.
-remediationRouter.post('/preview', async (req: any, res) => {
+remediationRouter.post('/preview', asyncHandler(async (req: any, res) => {
   if (bulkRoleOrder((req as any).user?.role || null) < 3) {
     return res.status(403).json({ error: 'Forbidden: Operator+ required for preview', code: 'FORBIDDEN' });
   }
@@ -609,7 +913,13 @@ remediationRouter.post('/preview', async (req: any, res) => {
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const breaker = getRemediationBreaker().snapshot();
 
-  const callerTenant = await (async () => { const { currentTenantId } = await import('../../lib/tenant.js'); return currentTenantId(req); })();
+  // P1 Task 5: typed scope. The old `callerTenant || '__unresolved__'` sent
+  // preview at a predicate that matched nothing, which is fail-closed but
+  // indistinguishable from "you have no candidates" — an operator could not
+  // tell a mis-scoped request from a quiet fleet.
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const callerTenant = scope.kind === 'tenant' ? scope.tenantId : null;
   const pol: any = await policyScoped('auto_remediate', callerTenant);
   const cfg: any = pol ? (typeof pol.configJson === 'string' ? JSON.parse(pol.configJson) : pol.configJson) : {};
   const policy = pol ? { id: pol.id, riskThreshold: cfg.riskThreshold ?? 90, requireApproval: cfg.requireApproval !== false, allowActions: cfg.allowActions || ['pkg_update'] } : null;
@@ -624,7 +934,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
   const isSuper = String((req as any).user?.role || '') === 'SuperAdmin';
   if (globalEnabled && policy && !breaker.tripped && (policy.allowActions.includes('pkg_update') || policy.allowActions.includes('software_remove'))) {
     const findings = await prisma.finding.findMany({
-      where: { status: 'open', ...(isSuper ? {} : { tenantId: callerTenant || '__unresolved__' }) },
+      where: { status: 'open', ...(callerTenant ? { tenantId: callerTenant } : {}) },
       include: { device: { include: { agent: { select: { lastHeartbeat: true } } } }, vulnerability: true },
       take: 500,
       orderBy: { riskScore: 'desc' },
@@ -640,7 +950,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
       const suggested = kernelPinned && policy.allowActions.includes('software_remove') ? 'software_remove' : 'pkg_update';
       if (!policy.allowActions.includes(suggested)) continue; // same gate the trigger applies
       const open = await prisma.remediationTask.findFirst({
-        where: { deviceId: f.deviceId, action: suggested, status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])] },
+        where: { deviceId: f.deviceId, action: suggested, status: { in: [...OPEN_TASK_STATUSES] }, OR: [{ targetCve: f.vulnerability.cveId }, ...(entryPkg ? [{ targetPkg: entryPkg }] : [])] },
         select: { id: true },
       });
       const recent = await prisma.remediationTask.findFirst({
@@ -678,7 +988,7 @@ remediationRouter.post('/preview', async (req: any, res) => {
     wouldCreate,
     blocked,
   });
-});
+}));
 
 // Bulk findings -> tasks (GAP3, production readiness 2026-09-15): turn a
 // multi-selected set of findings into approval-ready tasks in ONE action.
@@ -687,20 +997,24 @@ remediationRouter.post('/preview', async (req: any, res) => {
 // reason (they need the KB remediation flow, not pkg_update). Tasks land at
 // pending_approval exactly like the per-finding Remediate button; deduped
 // against any open task for the same finding.
-remediationRouter.post('/bulk-create', async (req: any, res) => {
+remediationRouter.post('/bulk-create', asyncHandler(async (req: any, res) => {
   if (bulkRoleOrder((req as any).user?.role || null) < 3) {
     return res.status(403).json({ error: 'Forbidden: Operator+ required for bulk remediation', code: 'FORBIDDEN' });
   }
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'DB unavailable', code: 'DB_UNAVAILABLE' });
+  // P1 Task 5: refuse BEFORE the first finding read. The old
+  // `callerTenant || 't_default'` + `if (callerTenant && ...)` pair meant an
+  // unidentifiable caller got a default-tenant stamp AND a skipped tenant
+  // guard — i.e. it could queue work against another tenant's findings.
+  const scope = await resolveTenantScope(req);
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const callerTenant = scope.tenantId;
   const ids = Array.isArray(req.body?.findingIds) ? (req.body.findingIds as unknown[]).slice(0, 100).map(String) : [];
   if (!ids.length) return res.status(400).json({ error: 'findingIds (non-empty array) required', code: 'VALIDATION' });
   const created: any[] = [];
   const skipped: any[] = [];
-  const { currentTenantId } = await import('../../lib/tenant.js');
   const { firstFixed } = await import('../../lib/finding-package.js');
-  const callerTenant = await currentTenantId(req);
-  let tenantId = callerTenant || 't_default';
-  try { if (!callerTenant) { const t: any = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantId = t?.id || tenantId; } } catch {}
+  const tenantId = callerTenant;
   const isSqlite = isSqliteUrl();
   for (const fid of ids) {
     try {
@@ -709,8 +1023,33 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
       // Tenant guard (QA pass HIGH-1, TN2 class): queueing against another
       // tenant's device must not be possible through the bulk door.
       if (callerTenant && String(f.tenantId) !== String(callerTenant)) { skipped.push({ findingId: fid, reason: 'not in your tenant' }); continue; }
-      if ([...FINDING_OPERATOR_CLOSED].includes(String(f.status))) { skipped.push({ findingId: fid, reason: 'operator-closed finding' }); continue; }
-      if (!['open', 'triaged', 'in_progress', 'failed'].includes(String(f.status))) { skipped.push({ findingId: fid, reason: `status ${f.status}` }); continue; }
+      // ONE status gate for the bulk door, derived from the two classes the
+      // server declares: the operator's terminal decisions
+      // (`FINDING_OPERATOR_CLOSED`) and the already-proven-fixed class
+      // (`FINDING_VERIFIED`). That is exactly the pair
+      // `lib/remediation-dedupe.ts`'s `duplicateTaskRefusal` refuses on, so
+      // the two doors now agree.
+      //
+      // What this replaced, and why it mattered: a hand-typed
+      // `['open','triaged','in_progress','failed']` allowlist that sat ONE LINE
+      // below a `FINDING_OPERATOR_CLOSED` check it fully subsumed (all three
+      // operator-closed statuses are absent from that list), so the specific
+      // "operator-closed finding" reason could never fire and the specific
+      // check was dead code. The allowlist was also WRONG against the rest of
+      // the server: it refused `remediation_approved` — the status a finding
+      // sits in precisely when it has been approved and still needs the patch —
+      // while `POST /remediations` accepted it. The same finding, bulk vs
+      // single, produced opposite answers.
+      //
+      // No status weakens: `in_progress` and `failed` stay eligible (a failed
+      // patch is the legitimate re-run `remediation-dedupe.ts` documents, and
+      // `in_progress` still meets the open-task check below), and the only
+      // behaviour that changes is that `remediation_approved` is no longer
+      // refused — which is what "keep bulk behaviour consistent with the single
+      // create" means. The refusal keeps naming the operator decision, because
+      // the closed check runs first and returns its own text.
+      if (FINDING_OPERATOR_CLOSED.includes(String(f.status))) { skipped.push({ findingId: fid, reason: 'operator-closed finding' }); continue; }
+      if (FINDING_VERIFIED.includes(String(f.status))) { skipped.push({ findingId: fid, reason: `already ${String(f.status)}` }); continue; }
       let ev: any = {};
       try { ev = typeof f.evidenceJson === 'string' ? JSON.parse(f.evidenceJson || '{}') : (f.evidenceJson || {}); } catch { ev = {}; }
       if (ev?.os || ev?.lifecycle) { skipped.push({ findingId: fid, reason: 'OS-level finding - use the KB remediation flow (findings detail)' }); continue; }
@@ -758,7 +1097,7 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
       // queue 42 identical installs. A live task whose target already covers
       // this finding's required fix absorbs it; one with a LOWER target is
       // upgraded (params re-signed) so a single install fixes every CVE.
-      const openDup: any = await prisma.remediationTask.findFirst({ where: { status: { in: ['pending_approval', 'scheduled', 'dispatched', 'executing'] }, OR: [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }] }, select: { id: true, findingId: true, paramsJson: true } });
+      const openDup: any = await prisma.remediationTask.findFirst({ where: { status: { in: [...OPEN_TASK_STATUSES] }, OR: [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }] }, select: { id: true, findingId: true, paramsJson: true, dryRun: true } });
       if (openDup && (openDup.findingId === fid || kernelPinned)) { skipped.push({ findingId: fid, reason: 'task already queued' }); continue; }
       if (openDup && !kernelPinned) {
         let curTarget = '';
@@ -777,44 +1116,164 @@ remediationRouter.post('/bulk-create', async (req: any, res) => {
           try {
             const cp: any = typeof openDup.paramsJson === 'string' ? JSON.parse(openDup.paramsJson || '{}') : { ...((openDup.paramsJson as any) || {}) };
             const np = { ...cp, targetVersion: need };
-            const ph = hashPayloadShort(np);
+            // AG-001: the raised target is re-signed as a canonical envelope, so
+            // a queue-coalesced task never ships the superseded short hash.
+            // AG-001: the raised target is re-signed as a canonical envelope, so
+            // a queue-coalesced task never ships the superseded short hash. The
+            // identity comes from the open task row plus this finding's device -
+            // the coalesce query only selected the fields the comparison needed.
+            // AG-002: the queued task's OWN dryRun is carried over. Coalescing
+            // must not promote a simulated task into a real one.
+            const raised = await issueTaskCommand({
+              task: { id: openDup.id, deviceId: f.deviceId, tenantId: f.tenantId || tenantId, action, dryRun: !!openDup.dryRun },
+              params: np,
+              persistence: 'delivery',
+              // Bookkeeping stamp only: this envelope never reaches a device, so
+              // it must not occupy the (task, device, action) delivery slot.
+              recordAttempt: false,
+            });
             await prisma.remediationTask.update({
               where: { id: openDup.id },
-              data: { paramsJson: (isSqlite ? JSON.stringify(np) : np) as any, payloadHash: ph, signature: signCommand(ph) },
+              data: {
+                paramsJson: (isSqlite ? JSON.stringify(np) : np) as any,
+                // Round-6: this rewrite of paramsJson must restamp the index
+                // columns derived from it. The coalesce query keys on
+                // `targetPkg`, so a row whose payload is replaced while
+                // targetCve/targetPkg keep describing the OLD payload is a
+                // drift this exact sweep now reports (and, before it, nothing
+                // did: the `...taskIndexFields(params)` spread 27 lines below
+                // belongs to a DIFFERENT statement, the `create` in the
+                // fall-through branch, so the file-level name-grep was
+                // satisfied by it).
+                ...taskIndexFields(np),
+                payloadHash: raised.payloadHash,
+                signature: raised.signature,
+              },
             });
             skipped.push({ findingId: fid, reason: `coalesced into ${openDup.id} (queued target raised to ${need})` });
             continue;
           } catch { /* upgrade failed — fall through and create */ }
         }
       }
-      const payloadHash = hashPayloadShort(params);
-      const task: any = await prisma.remediationTask.create({
-        data: {
-          tenantId: f.tenantId || tenantId,
-          deviceId: f.deviceId,
-          findingId: fid,
-          action,
-          paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
-          ...taskIndexFields(params),
-          payloadHash,
-          signature: signCommand(payloadHash),
-          status: 'pending_approval',
-          dryRun: false,
-        } as any,
-      });
+      const seedHash = hashPayloadShort(params);
+      // BE-013: the queued task and its `remediation.created` event are ONE
+      // transaction. The route used to emit a single `remediation.bulk_created`
+      // SUMMARY after the loop, inside a swallowed `try {}` — so a failure there
+      // left N queued patches (each of which an approver can then approve and a
+      // dispatcher will push to a host) with no event naming who queued them. The
+      // per-task event is what `POST /remediations` already emits, so bulk and
+      // single now record the same claim; the summary below stays as the roll-up.
+      //
+      // WK-008. THE AUTHORITATIVE DEDUP READ MOVED INSIDE THE CREATING TRANSACTION.
+      //
+      // The `openDup` read above is a cheap filter, and being outside the
+      // transaction it was a TOCTOU: two operators pressing Remediate over the
+      // same finding both saw no open task and both created one, so the host got
+      // two patch attempts and two conflicting verification outcomes for a single
+      // finding. `POST /remediations` (the single-create door) already does not
+      // have this hole — it runs `createTaskGuarded`, whose check and insert share
+      // one transaction, for exactly this reason.
+      //
+      // THE PREDICATE IS NARROWER THAN THE READ ABOVE, AND THAT IS THE WHOLE
+      // SUBTLETY. The outer read matches a package-scope sibling too, but it does
+      // not treat that as a refusal: `:1052` either coalesces this finding into the
+      // sibling's task or upgrades the sibling's target, and only falls through to
+      // a create when neither applies. Re-reading with the OUTER predicate here
+      // would therefore refuse exactly the case the coalescing logic just decided
+      // is legitimate. So this re-read matches only what `:1051` treats as an
+      // absolute skip: an open task for THIS finding, plus — only for the
+      // kernel-pinned fan-out, where the purge is deduped per package — an open
+      // task for this package.
+      //
+      // The result is a discriminated union rather than a bare row, for the reason
+      // `createTaskGuarded` uses: "did I create it or was I refused" must not be a
+      // question a caller can answer wrongly. And the audit returns null on the
+      // refusal arm, so a refused create writes no `remediation.created` event for a
+      // task that does not exist.
+      const outcome = await withDurableWrite<{ created: any } | { duplicate: any }>(
+        async (tx: any) => {
+          const stillDup: any = await tx.remediationTask.findFirst({
+            where: {
+              status: { in: [...OPEN_TASK_STATUSES] },
+              OR: kernelPinned
+                ? [{ findingId: fid }, { deviceId: f.deviceId, action, targetPkg: pkg }]
+                : [{ findingId: fid }],
+            },
+            select: { id: true, findingId: true },
+          });
+          if (stillDup) return { duplicate: stillDup };
+          return {
+            created: await tx.remediationTask.create({
+              data: {
+                tenantId: f.tenantId || tenantId,
+                deviceId: f.deviceId,
+                findingId: fid,
+                action,
+                paramsJson: isSqlite ? JSON.stringify(params) : (params as any),
+                ...taskIndexFields(params),
+                payloadHash: seedHash,
+                signature: signCommand(seedHash),
+                status: 'pending_approval',
+                dryRun: false,
+              } as any,
+            }),
+          };
+        },
+        (_tx: any, value: any) => {
+          if (!value || !value.created) return null;
+          return {
+            action: 'remediation.created',
+            targetType: 'remediation',
+            targetId: value.created.id,
+            actorId: (req as any).user?.sub || null,
+            afterJson: { action, deviceId: f.deviceId, findingId: fid, signed: true, via: 'bulk-create' },
+          };
+        },
+        async () => { throw new VmrError('DB_UNAVAILABLE', 'Database temporarily unavailable - retry the request'); },
+        { op: 'remediation:bulk-create' },
+      );
+      // The refusal is REPORTED, not silent: a bulk create that quietly drops a
+      // finding is indistinguishable from one where the finding was ineligible, and
+      // the operator has no way to learn the task already exists.
+      if (!outcome || !(outcome as any).created) {
+        const dupeId = String((outcome as any)?.duplicate?.id || 'unknown');
+        skipped.push({ findingId: fid, reason: `task already queued (${dupeId}) - a concurrent request claimed this finding first` });
+        continue;
+      }
+      const task: any = (outcome as any).created;
+      // AG-001: stamp the canonical envelope on the freshly queued task. This one
+      // is bookkeeping - it is NOT delivered, so it records no attempt (AG-003).
+      try {
+        const queued = await issueTaskCommand({ task, params, persistence: 'delivery', recordAttempt: false });
+        await stampTaskSignature(task.id, queued);
+      } catch { /* the queued row keeps its seed stamp; dispatch re-signs */ }
       created.push({ id: task.id, findingId: fid, action, pkg: String(params.pkg || ''), targetVersion, cve, status: 'pending_approval' });
     } catch (e: any) {
+      // A BOUNDARY failure is not a per-finding skip. `withDurableWrite` throws
+      // when the task could not be committed WITH its event, and recording that
+      // as `{reason: 'Database temporarily unavailable'}` under `skipped` would
+      // be a fabricated outcome: the operator reads `created: []` and concludes
+      // the finding was ineligible, when in fact the store refused the write. It
+      // escapes to the route, which answers a retryable 503.
+      if (e instanceof VmrError && (e.code === 'DB_UNAVAILABLE' || e.code === 'CONFLICT')) throw e;
       skipped.push({ findingId: fid, reason: String(e?.message || e).slice(0, 120) });
     }
   }
+  // The ROLL-UP, not the claim. Every queued task already committed with its own
+  // `remediation.created` event above, so a lost summary cannot hide a patch
+  // that exists — and the loss is still counted by `appendAudit` into
+  // `auditDegradedState()`, which `GET /audit/verify` exposes. Swallowing is
+  // therefore correct HERE and only here: the alternative is a 503 that tells an
+  // operator to retry a bulk create whose tasks already exist (the retry would
+  // report every one of them as "task already queued", i.e. a false zero).
   try {
     const a: any = await import('../audit/routes.js');
     await a.appendAudit({ action: 'remediation.bulk_created', targetType: 'remediation', targetId: 'bulk', actorId: (req as any).user?.sub || null, afterJson: { created: created.length, skipped: skipped.length, createdIds: created.map((c) => c.id).slice(0, 50) } });
   } catch {}
   res.json({ created, skipped });
-});
+}));
 
-remediationRouter.post('/breaker/reset', async (req: any, res) => {
+remediationRouter.post('/breaker/reset', asyncHandler(async (req: any, res) => {
   // Role gate lives here (instead of requireRole middleware) so the 403
   // carries the taxonomy code. Message text matches requireRole exactly.
   if (!(req as any).user) {
@@ -827,23 +1286,47 @@ remediationRouter.post('/breaker/reset', async (req: any, res) => {
   }
   const { getRemediationBreaker } = await import('./breaker-instance.js');
   const before = getRemediationBreaker().snapshot();
-  getRemediationBreaker().reset();
   const actor = req.user?.email || req.user?.sub || 'operator';
-  try {
-    const a: any = await import('../audit/routes.js');
-    await a.appendAudit({ action: 'remediation.breaker_reset', targetType: 'system', targetId: 'auto-remediation', afterJson: { actor, wasTripped: before.tripped, reason: before.reason, detail: before.detail } });
-  } catch {}
+  // BE-013: the record is made BEFORE the interlock is released, and a failure
+  // to make it durable REFUSES the reset. There is no transaction to put this in
+  // — the breaker is a process-local circuit breaker, not a row — so wrapping the
+  // reset in `withDurableWrite` would be a ceremonial transaction holding no
+  // state. The honest fail-closed shape is the ordering: "who re-enabled
+  // auto-remediation after the breaker tripped, and why" must be answerable from
+  // the hash chain before the platform is allowed to act on it again. The
+  // residual torn state is the SAFE direction: a crash between the append and the
+  // reset leaves the breaker tripped, never a silently re-armed platform.
+  const a: any = await import('../audit/routes.js');
+  await a.appendAudit({ action: 'remediation.breaker_reset', targetType: 'system', targetId: 'auto-remediation', afterJson: { actor, wasTripped: before.tripped, reason: before.reason, detail: before.detail } });
+  getRemediationBreaker().reset();
   res.json({ ok: true, breaker: getRemediationBreaker().snapshot() });
-});
+}));
 
-remediationRouter.get('/:id', async (req, res) => {
+remediationRouter.get('/:id', asyncHandler(async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   if (!(await assertTaskInTenant(found.task, req, res))) return;
   res.json({ task: found.task, source: found.where === 'db' ? 'db' : 'fallback' });
-});
+}));
 
-remediationRouter.post('/', async (req, res) => {
+/**
+ * The FE-002 refusal for the in-memory (DB-down) store. Same code and same
+ * shape as the DB-backed guard, so a caller cannot tell which door stopped
+ * it - the client contract is one contract.
+ */
+function memoryDuplicateRefusal(findingId: string, openMem: any): DuplicateRefusal {
+  const existingTask = { id: String(openMem.id), status: String(openMem.status), action: String(openMem.action || '') };
+  return {
+    status: 409,
+    body: {
+      error: `A remediation task for this finding is already ${existingTask.status} (${existingTask.id}) - approve or cancel it instead of queueing a second one, or two patch attempts will run against the host.`,
+      code: DUPLICATE_OPEN_TASK_CODE,
+      details: { findingId, existingTask },
+    },
+  };
+}
+
+remediationRouter.post('/', asyncHandler(async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) {
     const eb = toErrorBody(parsed.error);
@@ -870,6 +1353,23 @@ remediationRouter.post('/', async (req, res) => {
       targetTenantId = String((devRow as any)?.tenantId || '') || null;
     }
   }
+  // P1 Task 6: a task may only name a finding that EXISTS and belongs to the
+  // SAME device (and a compatible tenant). `findingId` used to be an
+  // unconstrained scalar, so `POST /remediations { deviceId: A, findingId: <a
+  // finding on B> }` was accepted - and every later lifecycle transition then
+  // drove the WRONG device's finding (approve -> remediation_approved, result
+  // -> failed/in_progress, verify -> verified_fixed, rollback -> open). A
+  // 201 here would be a task whose finding cannot be its finding.
+  //
+  // A blank/whitespace findingId is normalized to NULL ("this task is not about
+  // a finding" - proactive offline work, script runs) instead of being written
+  // as ''. The column is now a real foreign key, and '' is neither a finding nor
+  // an honest "none".
+  const boundFindingId: string | null = String(findingId ?? '').trim() || null;
+  if (boundFindingId && (await isDbAvailable())) {
+    const bound = await assertFindingBoundToTask({ findingId: boundFindingId, deviceId, targetTenantId });
+    if (bound.status !== 201) return res.status(bound.status).json(bound.body);
+  }
   // Param contract normalization (live E2E 2026-09-14: numeric `port` and
   // `pkg`-vs-`name` naming mismatches were accepted by the API but rejected
   // by the agent at execution time, surfacing as late failed tasks). The
@@ -880,6 +1380,28 @@ remediationRouter.post('/', async (req, res) => {
   if (action === 'offline_pkg_install') {
     const bundleErr = offlineBundleParamsError(params, req);
     if (bundleErr) return res.status(400).json({ error: bundleErr, code: 'VALIDATION' });
+    // WK-012: shape-and-origin is not enough - the BYTES have to still be here.
+    // This is the create-time half of the resolver-return / GC-delete /
+    // later-create sequence: the reference set the GC reads is built from
+    // non-terminal `offline_pkg_install` tasks, so between a fallback-resolve and
+    // the operator pressing the button there is nothing holding the bundle and
+    // `rmSync` can take it. Creating the task anyway produced a task whose agent
+    // fetch 404s mid-install. Refusing here names the remedy instead.
+    const mirrored = await mirroredBundleOnDisk(params?.sha256);
+    if (!mirrored.present) {
+      await audit('remediation.offline_bundle_missing', String(deviceId), {
+        action,
+        sha256: String(params?.sha256 || '').toLowerCase(),
+        deviceId,
+        reason: 'bundle bytes are not in the content-addressed store',
+      });
+      return res.status(409).json({
+        error: `The offline bundle ${String(params?.sha256 || '').slice(0, 12)}... is not in this server's mirror any more, so a task pointing at it would fail on the host with PACKAGE_NOT_MIRRORED. Re-run POST /api/v1/remediations/:id/fallback-resolve to pin the bytes again, then create the task.`,
+        code: 'BUNDLE_NOT_MIRRORED',
+        action,
+        sha256: String(params?.sha256 || '').toLowerCase(),
+      });
+    }
   }
   // Idempotency guard: key+hash(payload) 24h, 409 duplicate
   const idemKey = getIdempotencyKeyFromReq(req);
@@ -889,10 +1411,25 @@ remediationRouter.post('/', async (req, res) => {
       return res.status(409).json({ error: 'Duplicate idempotent request', code: 'CONFLICT', idempotencyKey: idemKey, payloadHash: chk.payloadHash, composite: chk.composite });
     }
   }
-  const payloadHash = hashPayload(params);
-  const signature = signCommand(payloadHash); // real Ed25519 — agent can verify against server pubkey
+  // AG-001: the create-time stamp is a placeholder. The task is not
+  // dispatchable yet (pending_approval), so it can have no nonce ATTEMPT; the
+  // wire envelope is signed at dispatch time and re-signed on every retry.
+  // It is still a real Ed25519 signature over the canonical envelope body so
+  // the stored row is never a short mutable hash.
+  let payloadHash = hashPayload(params);
+  let signature = signCommand(payloadHash);
   // KB catalog stamping: a patch_install with a cached .msu gets msuUrl +
   // msuSha256 baked into the signed params, so the agent can download and
+  // Artifact URLs are handed to the agent and become part of a signed task
+  // payload, so they must be the operator-configured origin. Production never
+  // derives them from a request; development keeps LAN discovery for labs.
+  const artifactOrigin = (): string => {
+    const origin = process.env.NODE_ENV === 'production'
+      ? resolveBootstrapOrigin(req).origin
+      : (configuredPublicUrl() || resolveServerUrl(req));
+    return origin.replace(/\/$/, '');
+  };
+
   // `wusa <file> /quiet /norestart` it (bare `wusa /kb:` cannot INSTALL).
   // Fail closed: the agent REQUIRES msuSha256 on the download path, so a
   // catalog entry without a sha256 is never stamped as msuUrl — the task
@@ -904,8 +1441,7 @@ remediationRouter.post('/', async (req, res) => {
       const entry = loadMsuCatalog()[kbNum];
       if (entry?.file) {
         if (entry.sha256) {
-          const origin = resolveServerUrl(req).replace(/\/$/, '');
-          params.msuUrl = `${origin}/api/v1/agent/msu/${kbNum}`;
+          params.msuUrl = `${artifactOrigin()}/api/v1/agent/msu/${kbNum}`;
           params.msuSha256 = entry.sha256;
         } else {
           params.msuSkipped = 'catalog entry missing sha256';
@@ -921,15 +1457,40 @@ remediationRouter.post('/', async (req, res) => {
   if (action === 'pkg_update' && params?.pkg) {
     try {
       const { resolveMirroredPackage } = await import('../agent/routes.js');
-      const hit = resolveMirroredPackage(String(params.pkg));
+      // Async since BE-026: the mirror digest is a STREAMED read of the staged
+      // installer, not a synchronous whole-file hash, so a create does not
+      // block the event loop behind a 50MB+ staged package. A create that
+      // cannot digest the mirror keeps the legacy manager path rather than
+      // stamping an unpinned msiSha256.
+      const hit = await resolveMirroredPackage(String(params.pkg));
       if (hit?.sha256) {
-        const origin = resolveServerUrl(req).replace(/\/$/, '');
-        params.msiUrl = `${origin}/api/v1/agent/packages/${hit.app}`;
+        params.msiUrl = `${artifactOrigin()}/api/v1/agent/packages/${hit.app}`;
         params.msiSha256 = hit.sha256;
       }
     } catch { /* mirror unavailable — legacy fallback path still applies */ }
   }
-  const data = await withDb(async () => {
+  // FE-002 fast path: refuse a second task for a finding that already has
+  // one open, or a terminal finding, BEFORE any of the work below (KB/mirror
+  // stamping, signing, the insert). The authoritative re-check runs inside
+  // the transaction at the insert, so a genuinely simultaneous pair cannot
+  // both slip through on the strength of this read.
+  if (await isDbAvailable()) {
+    const refusal = await duplicateTaskRefusal(prisma, findingId);
+    if (refusal) return res.status(refusal.status).json(refusal.body);
+  }
+  // A refusal, surfaced as a value rather than an exception: this block runs
+  // inside `withDbWrite`, which converts ANY throw into a retryable 503. An
+  // exception-thrown refusal here would be answered as an outage instead of as
+  // the decision it is.
+  // A holder, not a bare `let`: the assignment happens inside the withDbWrite
+  // callbacks, and control-flow narrowing would otherwise decide the
+  // variable is provably still `null` at the read below.
+  const outcomeState: { refused: DuplicateRefusal | null } = { refused: null };
+  // P1 Task 8: the required mutation boundary. This arm used `withDb`, so a
+  // primary outage created the task in the in-memory store and answered 201 —
+  // a queued patch the platform would never dispatch and would forget on
+  // restart, presented to the operator as queued work.
+  const data = await withDbWrite(async () => {
     // W2: stamp the TARGET device's tenant, not the platform default. The
     // old findFirst({name:'default'}) attributed tenant-B tasks to the
     // default tenant (invisible to B, visible to default-tenant operators).
@@ -942,31 +1503,75 @@ remediationRouter.post('/', async (req, res) => {
     }
     if (!tenantId) tenantId = 't_default';
     const isSqlite = isSqliteUrl();
-    const task: any = await prisma.remediationTask.create({
-      data: {
-        tenantId,
-        deviceId,
-        findingId,
-        action,
-        paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
-        ...taskIndexFields(params),
-        payloadHash,
-        signature,
-        status: 'pending_approval',
-        dryRun: !!dryRun,
-      } as any,
-    });
+    // FE-002: the guard and the insert are ONE call, in ONE transaction.
+    // Read-then-write outside a transaction is exactly how two tabs both saw
+    // "no open task"; and the answer is a discriminated union, so a refusal
+    // can never be mistaken for a created task.
+    //
+    // P1 Task 6 owns `boundFindingId`: the finding already proven to belong to
+    // THIS device and tenant. The guard therefore keys on the BOUND id, not the
+    // raw request value, so the duplicate check and the referential check are
+    // looking at the same finding. Deduplicating the raw value while writing the
+    // bound one would compare a string the caller sent against a row the server
+    // verified - two different things.
+    const outcome = await createTaskGuarded(prisma, boundFindingId, (tx) =>
+      tx.remediationTask.create({
+        data: {
+          tenantId,
+          deviceId,
+          findingId: boundFindingId,
+          action,
+          paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+          ...taskIndexFields(params),
+          payloadHash,
+          signature,
+          status: 'pending_approval',
+          dryRun: !!dryRun,
+        } as any,
+      })
+    );
+    if ('refusal' in outcome) { outcomeState.refused = outcome.refusal; return { task: null, source: 'refused' as const }; }
+    const task: any = outcome.created;
+    // AG-001: re-sign the canonical envelope AFTER enrichment (msu/msi stamping
+    // above) and stamp it back, so the stored row already carries the artifact
+    // array the agent will verify. The dispatch-time envelope re-signs with a
+    // reserved nonce attempt; this one is the queued intent.
+    try {
+      const createdEnvelope = await issueTaskCommand({ task, params, persistence: 'delivery', recordAttempt: false });
+      await stampTaskSignature(task.id, createdEnvelope);
+      payloadHash = createdEnvelope.payloadHash;
+      signature = createdEnvelope.signature;
+      task.payloadHash = payloadHash;
+      task.signature = signature;
+    } catch (e) {
+      warn('remediation create envelope', e, 200);
+    }
     const mapped = serializeTask(task);
     dispatch('remediation.created', { task: mapped });
     audit('remediation.created', mapped.id, { action, deviceId, signed: true });
     if (idemKey) await storeIdempotency(idemKey, req.body, { task: mapped, source: 'db' });
     return { task: mapped, source: 'db' };
   }, async () => {
+    // Demo mode ONLY (no DATABASE_URL). With a configured primary, withDbWrite
+    // never reaches this arm.
     (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
+    // FE-002: the same refusal, against the in-memory store. A DB outage is
+    // not a licence to queue a second patch attempt for a finding that
+    // already has one open in this process. Recorded as a value, never a
+    // response: this branch RETURNS to the route, which sends the answer.
+    if (findingId) {
+      const openMem = ((remediationRouter as any).memoryTasks as any[]).find(
+        (t) => t?.findingId === findingId && isOpenTaskStatus(t?.status),
+      );
+      if (openMem) {
+        outcomeState.refused = memoryDuplicateRefusal(String(findingId), openMem);
+        return { task: null, source: 'refused' as const };
+      }
+    }
     const task = {
       id: 't_' + Math.random().toString(36).slice(2,8),
       tenantId: 't_default',
-      deviceId, findingId, action,
+      deviceId, findingId: boundFindingId, action,
       paramsJson: params,
       payloadHash,
       signature,
@@ -983,6 +1588,10 @@ remediationRouter.post('/', async (req, res) => {
     if (idemKey) await storeIdempotency(idemKey, req.body, { task, source: 'fallback' });
     return { task, source: 'fallback' };
   });
+  // A refusal wins over everything: nothing was created, so there is no task
+  // to serialize, no envelope to stamp and no 201 to answer. Silence here is
+  // what made two patch attempts look like one success.
+  if (outcomeState.refused) return res.status(outcomeState.refused.status).json(outcomeState.refused.body);
   // Advisory finding suggestions (purely informational, never blocks creation).
   let suggestedFindingIds: string[] = [];
   try {
@@ -992,7 +1601,7 @@ remediationRouter.post('/', async (req, res) => {
     }
   } catch { suggestedFindingIds = []; }
   res.status(201).json({ ...data, suggestedFindingIds });
-});
+}));
 
 // F1 pre-approval readiness preview: run the schedule-time gates dry-run so
 // approvers see dispatch blockers BEFORE approval (live E2E: two humans
@@ -1224,7 +1833,7 @@ async function approveTaskByIdInner(id: string, user: any, body: any, headers: a
   // (finding/policy resolution above feeds the merge loop below.)
   // Approval complete (status moved out of pending_approval) -> finding shows
   // remediation_approved; re-approval of a pending task leaves it untouched.
-  if (String(newStatus) === 'scheduled') await promoteLinkedFinding(task.findingId, 'remediation_approved', ['open', 'triaged', 'failed']);
+  if (String(newStatus) === 'scheduled') await promoteLinkedFinding(task, 'remediation_approved', ['open', 'triaged', 'failed']);
   // Audit each approval (hash-chain)
   const actorForAudit = approverId;
   await audit('remediation.approved', task.id, { approverId: actorForAudit, approvals: evaluated.approvals, requiresTwo: evaluated.needsTwo, newStatus }, { status: 'pending_approval', approvals: existingApprovals });
@@ -1236,14 +1845,14 @@ async function approveTaskByIdInner(id: string, user: any, body: any, headers: a
   return ({ task: updated, approvals: evaluated.approvals, message: msg, requiresTwo: evaluated.needsTwo, reason: (evaluated as any).reason || null, gatePreview: await previewDispatchGates(task) });
 }
 
-remediationRouter.post('/:id/approve', async (req, res) => {
+remediationRouter.post('/:id/approve', asyncHandler(async (req, res) => {
   try {
     res.json(await approveTaskById(req.params.id, (req as any).user, req.body, req.headers));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
 // A scheduled task that was never dispatched (no windowId, no dispatchedAt,
 // no result) never left the queue — rejecting/deleting it is safe. Once the
@@ -1255,11 +1864,79 @@ remediationRouter.post('/:id/approve', async (req, res) => {
 // remediation_approved -> in_progress without opening the task. The `from`
 // list makes each transition explicit - operator terminal decisions
 // (dismissed / false_positive / risk_accepted) are never in any `from` list.
-export async function promoteLinkedFinding(findingId: string | null | undefined, to: string, from: string[]): Promise<void> {
+/**
+ * P1 Task 6: the ONE binding check between a remediation task and a finding.
+ *
+ * A task names exactly two identities - the host it runs on and the finding it
+ * remediates - and they must be the SAME identity. The `findingId` column is
+ * only a foreign key (the finding must exist); "same device as this task" and
+ * "same tenant as that device" are server-side invariants, because no column
+ * can express them. Three failures are refused here, all before any insert:
+ *
+ *  1. the finding does not exist            -> 404 (never a task pointing nowhere)
+ *  2. the finding is on ANOTHER device      -> 400 (a real cross-device binding
+ *     would make the whole task lifecycle drive a different host's queue)
+ *  3. the finding's tenant is not the target device's tenant -> 400. This is a
+ *     drifted/legacy row (finding.tenantId disagrees with finding.deviceId's
+ *     tenant); accepting it would attribute the remediation to a tenant that
+ *     does not own the host.
+ *
+ * Answering 404 (not 403) for a foreign finding keeps the "do not disclose
+ * cross-tenant existence" rule that every other guard in this file keeps.
+ * A task with no `findingId` at all is legitimate (proactive/offline work) and
+ * is deliberately not checked.
+ */
+export async function assertFindingBoundToTask(
+  input: { findingId: string; deviceId: string; targetTenantId?: string | null },
+): Promise<{ status: number; body?: any }> {
+  const finding: any = await prisma.finding.findUnique({
+    where: { id: input.findingId },
+    select: { id: true, deviceId: true, tenantId: true },
+  });
+  if (!finding) {
+    return { status: 404, body: { error: 'Finding not found', code: 'NOT_FOUND' } };
+  }
+  if (String(finding.deviceId) !== String(input.deviceId)) {
+    return {
+      status: 400,
+      body: {
+        error: 'findingId belongs to a different device than deviceId - a task remediates one host and one of its findings',
+        code: 'FINDING_DEVICE_MISMATCH',
+      },
+    };
+  }
+  const expectedTenant = String(input.targetTenantId || '');
+  if (expectedTenant && String(finding.tenantId) !== expectedTenant) {
+    return {
+      status: 400,
+      body: {
+        error: 'findingId is not owned by the target device\'s tenant - the finding row and its device disagree',
+        code: 'FINDING_TENANT_MISMATCH',
+      },
+    };
+  }
+  return { status: 201 };
+}
+
+/** The identity every finding promotion must prove it is acting on (P1 Task 6). */
+export interface LinkedFindingTarget {
+  findingId?: string | null;
+  deviceId?: string | null;
+}
+
+export async function promoteLinkedFinding(target: LinkedFindingTarget | null | undefined, to: string, from: string[]): Promise<void> {
+  const findingId = target?.findingId;
   if (!findingId) return;
+  // The device predicate is load-bearing, not decoration. A promotion keyed only
+  // by finding id flips whatever row that id names: a task bound to another
+  // device's finding would move THAT device's queue (approve/result/verify/
+  // rollback/reject/cancel/retry all reach here). A task with no device identity
+  // has no provable target either, so it is refused the same way.
+  const deviceId = target?.deviceId;
+  if (!deviceId) return;
   try {
     await prisma.finding.updateMany({
-      where: { id: findingId, status: { in: from } },
+      where: { id: findingId, deviceId, status: { in: from } },
       data: { status: to } as any,
     });
   } catch { /* finding may have been deleted mid-flight; never fail the task op */ }
@@ -1279,6 +1956,67 @@ export function wasNeverDispatched(task: any): boolean {
   if ((rj as any).exitCode !== undefined || (rj as any).stdout !== undefined) return false;
   if ((rj as any).timeout || (rj as any).receivedAt) return false;
   return true;
+}
+
+/**
+ * BE-015: the shared task-transition compare-and-set.
+ *
+ * The eligibility checks in this file are READS. `cancelTaskById` and
+ * `dispatchTaskCore` already turn their read into a conditional write; reject
+ * and delete did not, and neither did retry. So a dispatcher, an agent result,
+ * a timeout sweeper, or a second backend process could move the row between
+ * the read and the write and the write would land anyway - rejecting or
+ * deleting a task an agent was already holding a command for.
+ *
+ * What the predicate can name is the whole design. MEASURED 2026-09-28 on the
+ * provisioned SQLite database, and this is why the row says "no portable
+ * version/updatedAt predicate":
+ *
+ *   - `status` is a String column and compares EXACTLY. It is the arbiter.
+ *   - `updatedAt` equality DOES discriminate (a deliberately wrong value
+ *     matches 0 rows, not 1), so it is a real predicate - but Prisma's
+ *     `@updatedAt` writes `now()`, and a write issued in the SAME millisecond
+ *     as the previous one stores the same integer. A claim whose "new" value
+ *     can equal its "old" value does not fail when it should; the first
+ *     measurement of exactly that sequence read `1, 1` and a rerun read
+ *     `1, 0`. `nextVersionStamp` exists so no claim can ever be a no-op.
+ *
+ * The claim is `where: { id, status: <the status this request just validated
+ * and was about to act on> }`, so ANY writer that moved the row - whatever it
+ * moved it to - wins and this one is refused. A count of zero is never treated
+ * as success: it re-reads and answers an honest CONFLICT naming where the task
+ * actually is.
+ */
+export function nextVersionStamp(prev: unknown): Date {
+  const prevMs = prev instanceof Date ? prev.getTime() : new Date(String(prev ?? '')).getTime();
+  const base = Number.isFinite(prevMs) ? prevMs : 0;
+  return new Date(Math.max(Date.now(), base + 1));
+}
+
+/** BE-015: conditional status transition; returns null when the row moved. */
+async function casTaskStatus(
+  id: string,
+  expectedStatus: string,
+  data: Record<string, any>,
+): Promise<{ won: boolean; task: any | null }> {
+  const isSqlite = isSqliteUrl();
+  const r = await prisma.remediationTask.updateMany({
+    where: { id, status: expectedStatus },
+    data: { ...data, resultJson: (data.resultJson && isSqlite) ? JSON.stringify(data.resultJson) : data.resultJson, updatedAt: new Date() } as any,
+  });
+  if (r.count !== 1) return { won: false, task: null };
+  const t = await prisma.remediationTask.findUnique({ where: { id } });
+  return { won: true, task: t ? serializeTask(t) : null };
+}
+
+/** BE-015: the honest answer for a transition that lost its race. */
+async function casLostRace(id: string, from: string, verb: string): Promise<VmrError> {
+  const now = await loadTask(id);
+  const st = now ? String((now.task as any)?.status) : 'missing';
+  return new VmrError(
+    'CONFLICT',
+    `Cannot ${verb} from ${st} - the task left ${from} before the change was recorded (a dispatcher, an agent result, or another operator won); re-read the task and decide again`,
+  );
 }
 
 // Reject a pending remediation task (Operator+ via the global WRITE_ROLES gate).
@@ -1306,22 +2044,40 @@ export async function rejectTaskById(id: string, user: any, body: any) {
   if (!jwtActor) throw new VmrError('AUTH_REQUIRED', 'Authentication required to reject');
   const curResult: any = parseJsonField(task.resultJson) || {};
   const newResult = { ...curResult, rejected: true, rejectedBy: jwtActor, rejectedReason: reason, rejectedAt: new Date().toISOString() };
-  const updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
+  // BE-015: name the status this request validated. The old unconditional
+  // `updateTask(id, 'db', …)` wrote by primary key, so a task the dispatcher
+  // had already claimed in the window between the read above and this write was
+  // still marked rejected - an operator-visible terminal state for a command
+  // the agent was about to run.
+  let updated: any = null;
+  if (where === 'db' && await isDbAvailable()) {
+    const cas = await casTaskStatus(task.id, String(task.status), { status: 'rejected' as TaskStatus, resultJson: newResult });
+    if (!cas.won) throw await casLostRace(task.id, String(task.status), 'reject');
+    updated = cas.task;
+  } else {
+    updated = await updateTask(task.id, where, { status: 'rejected' as TaskStatus, resultJson: newResult });
+  }
+  if (!updated) throw await casLostRace(task.id, String(task.status), 'reject');
+  // BE-015: the audit is a `void` helper, so the winning transition is now
+  // named in the ledger with the status it actually came FROM. The old
+  // `beforeJson` was the read's status, which is only honest if the CAS won —
+  // and the CAS did not exist, so it was recorded over a task that had already
+  // moved. `rejectedFrom` is the value the predicate named, not a re-read.
   // Rejection before dispatch releases the finding back to the open queue.
-  await promoteLinkedFinding(task.findingId, 'open', ['remediation_approved']);
+  await promoteLinkedFinding(task, 'open', ['remediation_approved']);
   await audit('remediation.rejected', task.id, { rejectedBy: jwtActor, reason }, { status: task.status });
   dispatch('remediation.rejected', { task: updated, rejectedBy: jwtActor, reason });
   return ({ task: updated, message: `Rejected by ${jwtActor} — task is closed; create a new task if needed later` });
 }
 
-remediationRouter.post('/:id/reject', async (req, res) => {
+remediationRouter.post('/:id/reject', asyncHandler(async (req, res) => {
   try {
     res.json(await rejectTaskById(req.params.id, (req as any).user, req.body));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
 // Cancel a live remediation task (Operator+ via the global WRITE_ROLES gate).
 // Stops a queued task from ever reaching the agent (the heartbeat pull only
@@ -1386,20 +2142,20 @@ export async function cancelTaskById(id: string, user: any, body: any) {
   }
   // A cancelled stop is operator intent, not host failure: the finding goes
   // back to the open queue (never failed), and the breaker never sees it.
-  await promoteLinkedFinding(task.findingId, 'open', ['remediation_approved', 'in_progress']);
+  await promoteLinkedFinding(task, 'open', ['remediation_approved', 'in_progress']);
   await audit('remediation.cancelled', task.id, { cancelledBy: jwtActor, reason, from: task.status }, { status: task.status });
   dispatch('remediation.cancelled', { task: updated, cancelledBy: jwtActor, reason });
   return ({ task: updated, message: `Cancelled by ${jwtActor} — queued work will not start; work already on the host runs out (no remote abort). Create a new task if needed later` });
 }
 
-remediationRouter.post('/:id/cancel', async (req, res) => {
+remediationRouter.post('/:id/cancel', asyncHandler(async (req, res) => {
   try {
     res.json(await cancelTaskById(req.params.id, (req as any).user, req.body));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);
   }
-});
+}));
 
 // Terminal states a task may be deleted from. Live items (dispatched,
 // executing) and success (awaiting verify) must go through the flow, never
@@ -1421,11 +2177,20 @@ export async function deleteTaskById(id: string, actor: string, user: any) {
     throw new VmrError('CONFLICT', `Cannot delete ${task.status} task - only ${DELETABLE_TASK_STATUSES.join(', ')}`);
   }
   if (where === 'db') {
-    await prisma.remediationTask.delete({ where: { id } });
+    // BE-015: `delete({ where: { id } })` deletes by PRIMARY KEY, so the
+    // `deletable` check above was advisory. A task that left the deletable set
+    // between the read and this statement - a scheduler dispatching it, an
+    // agent result landing - was destroyed anyway: a dispatched command with a
+    // live agent holding it, and no row recording that it was ever queued.
+    // `deleteMany` takes the same status predicate the check used, and its
+    // count is the arbiter.
+    const r = await prisma.remediationTask.deleteMany({ where: { id, status: String(task.status) } });
+    if (r.count !== 1) throw await casLostRace(id, String(task.status), 'delete');
   } else {
     const mem: any[] = (remediationRouter as any).memoryTasks || [];
     const i = mem.findIndex((x: any) => x.id === id);
-    if (i >= 0) mem.splice(i, 1);
+    if (i < 0) throw await casLostRace(id, String(task.status), 'delete');
+    mem.splice(i, 1);
   }
   await audit('remediation.deleted', id, { action: task.action, deviceId: task.deviceId, findingId: task.findingId || null, status: task.status, actor });
   return { id, deleted: true };
@@ -1434,6 +2199,18 @@ export async function deleteTaskById(id: string, actor: string, user: any) {
 function bulkRoleOrder(role: string | null): number {
   const m: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
   return role ? (m[role] ?? -1) : -1;
+}
+
+/**
+ * AG-020: the operator-facing text for a refused per-host package dispatch.
+ *
+ * One derivation for both the advisory read and the transactional claim, so the
+ * two cannot drift into telling an operator two different things about the same
+ * refusal. The override hint names the ROLES that may do it, not the flag: the
+ * 409 used to advertise `ignoreMutex:true` to any caller who could read it.
+ */
+function packageMutexBusyMessage(busy: { id: string; action: string }): string {
+  return `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish; a SuperAdmin or TenantAdmin may override the mutex deliberately.`;
 }
 
 // Optimized batch ops: ONE request for up to 100 tasks (single HTTP
@@ -1459,11 +2236,24 @@ async function bulkDispatchOne(id: string, user: any, body: any): Promise<{ stat
   try {
     await dispatchTaskCore(req, res);
   } catch (e: any) {
+    // BE-066: a DELIBERATE refusal keeps its own status and code. The core sits
+    // on the read boundary now, so a configured database that could not be asked
+    // arrives here as `VmrError('DB_UNAVAILABLE')` — a condition a retry
+    // converges — and flattening it into `WORKER_CORE_THREW` answers "the
+    // platform has a code bug" instead. 503 is already in
+    // `RETRYABLE_DISPATCH_CODES`, so the per-item verdict marks the row busy
+    // (it stays scheduled for the next window or tick) instead of failed.
+    // Anything that is NOT a deliberate refusal is still a crash, and a crash is
+    // still a crash.
+    if (e instanceof VmrError) {
+      const eb = toErrorBody(e);
+      return { status: eb.status, body: eb.body };
+    }
     return { status: 500, body: { error: String(e?.message || e).slice(0, 200), code: 'WORKER_CORE_THREW' } };
   }
   return { status: res.statusCode, body: res.body };
 }
-remediationRouter.post('/bulk', async (req, res) => {
+remediationRouter.post('/bulk', asyncHandler(async (req, res) => {
   const user = (req as any).user;
   const role = user?.role || null;
   if (bulkRoleOrder(role) < 3) {
@@ -1498,7 +2288,11 @@ remediationRouter.post('/bulk', async (req, res) => {
           const entry: any = { id, ok: false, error: String(r.body?.error || `dispatch refused (${r.status})`).slice(0, 160), code, status: r.status };
           // Retryable-busy (row stays scheduled — next tick or retry the
           // batch) vs refused (terminal/gate — needs operator action).
-          if (r.status === 429 || RETRYABLE_DISPATCH_CODES.has(code)) entry.busy = true;
+          // P1 Task 12: a gate that publishes its own `retryable` verdict wins
+          // over this route's guess, so an AWX refusal that says "retrying may
+          // succeed" is not filed as one that needs an operator.
+          if (r.body?.awx?.retryable === true) entry.busy = true;
+          else if (r.status === 429 || RETRYABLE_DISPATCH_CODES.has(code)) entry.busy = true;
           results.push(entry);
         }
       } else {
@@ -1513,12 +2307,18 @@ remediationRouter.post('/bulk', async (req, res) => {
   const ok = results.filter((r: any) => r.ok).length;
   const busy = results.filter((r: any) => !r.ok && (r as any).busy).length;
   res.json({ results, ok, failed: results.length - ok, busy });
-});
+}));
 
+// P1 Task 12 (BE-019): `params.playbook` / `extraVars.playbook` are an
+// allow-listed HINT, never arbitrary playbook selection. An unlisted value is
+// ignored so the derivation falls through to the action's own mapping, and the
+// adapter refuses to forward it even if a caller passes it directly.
 export function getPlaybookForTask(task: any, extraVars?: any): string {
   const params = task.paramsJson || {};
-  if (params.playbook) return String(params.playbook);
-  if (extraVars?.playbook) return String(extraVars.playbook);
+  // Lazy import: the launch contract is a leaf module, so this stays a
+  // same-directory import and the router keeps one playbook derivation.
+  const hint = approvedPlaybookHint(params.playbook) || approvedPlaybookHint(extraVars?.playbook);
+  if (hint) return hint;
   const action = task.action as string;
   if (action === 'patch_install') {
     // Windows KB path (playbook choice is the same with or without a KB param)
@@ -1621,7 +2421,7 @@ export async function checkKbInstallable(task: any): Promise<{ ok: boolean; kb: 
 
 // Pre-dispatch package-manager capability gate: the pkg_update/-remove
 // mirror of the KB gate. The action needs an installer on the host
-// (Windows: any of winget/choco/dism for system packages; pip/npm actions
+// (Windows: any of winget/choco for system packages; pip/npm actions
 // need their own interpreters, reported the same way). Facts come from the
 // agent's collectors.managers, persisted per-Agent by inventory ingest.
 // Unknown (host never reported) means deployable — only a POSITIVE "all
@@ -1634,26 +2434,129 @@ export interface ManagerGateResult {
   message?: string;
   fixPath?: string;
 }
+
+/**
+ * AG-027: the ONE server-side manager-capability vocabulary.
+ *
+ * The row's root cause is that the vocabulary was RESTATED rather than
+ * generated, and this table is the generation. Before it, the required set was
+ * a literal ternary chain and the operator guidance was a SECOND, hand-written
+ * list of the same names in prose - and the two had already drifted, in two
+ * measured ways that were live on the platform the moment this was written:
+ *
+ *   1. The Linux system set is `apt, dpkg, yum, dnf, rpm, zypper, pacman, apk`
+ *      and the guidance prose listed seven of the eight. `rpm` was missing: a
+ *      host whose only manager is `rpm` was refused and then told to install
+ *      something else, by text the gate itself never consulted.
+ *   2. The guidance branched on the OS ALONE, so a `pip_update` refused for
+ *      having no pip told the operator to "ensure a system package manager
+ *      (apt/dpkg, ...)" - a key the gate does not even want - and a
+ *      `npm_update` on Windows told them to install winget. Following the
+ *      advice changes nothing and the refusal repeats forever.
+ *
+ * Every operator-visible string below is now BUILT from these rows, so the
+ * guidance cannot name a manager the verdict does not accept, and the
+ * exclusions carry their reason AS DATA rather than as a comment beside the
+ * list that can drift away from it.
+ *
+ * `platforms` is the set whose agent publishes the key, and it is what the
+ * cross-language contract guard checks: every key this gate can REQUIRE must be
+ * a key `managerCapabilities()` in `agent/supervisor/collectors.go` actually
+ * publishes on that platform. A gate that requires a key the agent never
+ * reports refuses every dispatch of the action, fleet-wide, for every host that
+ * reports at all - and that is the direction that stranded pip_update before.
+ *
+ * ONE LINE PER ROW, deliberately: `agent/supervisor/ag-027_test.go` reads this
+ * table out of the TypeScript source (a vitest process cannot execute Go, and
+ * this is a comparison of two DECLARATIONS, so the Go side reads the server's
+ * and the server side reads the agent's). The guard fails LOUDLY if the shape
+ * changes, so a reformat is a two-line fix rather than a silent zero-match.
+ */
+export type ManagerEcosystem = 'system' | 'pip' | 'npm';
+export type ManagerPlatform = 'windows' | 'posix';
+
+export interface ManagerCapability {
+  /** The key the agent publishes in `Agent.managersJson` (collectors.go). */
+  key: string;
+  /** Which action ecosystem this key can satisfy. */
+  ecosystem: ManagerEcosystem;
+  /** Platforms whose agent publishes this key. */
+  platforms: readonly ManagerPlatform[];
+  /** Operator-facing name, used to BUILD the refusal guidance. */
+  label: string;
+  /**
+   * Present when the agent publishes the key but the gate DELIBERATELY refuses
+   * to count it. The value is the reason, as data: a comment beside a list is
+   * a second thing that can disagree with the list, and this one already had.
+   */
+  gateExcluded?: string;
+}
+
+export const MANAGER_CAPABILITY_VOCABULARY: readonly ManagerCapability[] = [
+  { key: 'winget', ecosystem: 'system', platforms: ['windows'], label: 'winget (App Installer from the Microsoft Store)' },
+  { key: 'choco', ecosystem: 'system', platforms: ['windows'], label: 'Chocolatey' },
+  { key: 'dism', ecosystem: 'system', platforms: ['windows'], label: 'DISM', gateExcluded: 'services MSU packages only; the agent drives package actions exclusively through winget, and counting dism re-admits the exact Win10-1507 false-success class' },
+  { key: 'powershell', ecosystem: 'system', platforms: ['windows'], label: 'Windows PowerShell', gateExcluded: 'a shell, not a package manager: the agent never drives a pkg action through it' },
+  { key: 'apt', ecosystem: 'system', platforms: ['posix'], label: 'apt' },
+  { key: 'dpkg', ecosystem: 'system', platforms: ['posix'], label: 'dpkg' },
+  { key: 'yum', ecosystem: 'system', platforms: ['posix'], label: 'yum' },
+  { key: 'dnf', ecosystem: 'system', platforms: ['posix'], label: 'dnf' },
+  { key: 'rpm', ecosystem: 'system', platforms: ['posix'], label: 'rpm' },
+  { key: 'zypper', ecosystem: 'system', platforms: ['posix'], label: 'zypper' },
+  { key: 'pacman', ecosystem: 'system', platforms: ['posix'], label: 'pacman' },
+  { key: 'apk', ecosystem: 'system', platforms: ['posix'], label: 'apk' },
+  { key: 'pip', ecosystem: 'pip', platforms: ['windows', 'posix'], label: 'pip - a standalone pip, or any python that answers `python -m pip`' },
+  { key: 'python', ecosystem: 'pip', platforms: ['windows', 'posix'], label: 'python', gateExcluded: 'an interpreter is not a pip: the agent reports the pip fact from a real `<candidate> -m pip --version` probe, because PATH proves a binary exists and not that the interpreter carries a pip module' },
+  { key: 'npm', ecosystem: 'npm', platforms: ['windows', 'posix'], label: 'npm' },
+  { key: 'node', ecosystem: 'npm', platforms: ['windows', 'posix'], label: 'Node.js', gateExcluded: 'a JavaScript runtime is not the npm CLI, and the agent drives npm_update through the npm binary' },
+];
+
+/** The ecosystem an action belongs to. Everything that is not an ecosystem action drives a system package manager. */
+export function managerEcosystemForAction(action: string): ManagerEcosystem {
+  if (action === 'pip_update') return 'pip';
+  if (action === 'npm_update') return 'npm';
+  return 'system';
+}
+
+/** The gate-accepted capabilities for an action on a host, in table order. Pure. */
+export function managerGateKeys(os: string, action: string): ManagerCapability[] {
+  const platform: ManagerPlatform = String(os || '').toLowerCase().includes('win') ? 'windows' : 'posix';
+  const ecosystem = managerEcosystemForAction(action);
+  return MANAGER_CAPABILITY_VOCABULARY.filter((c) => c.ecosystem === ecosystem && c.platforms.includes(platform) && !c.gateExcluded);
+}
+
+/** Why the gate refuses a key the agent DID report, or '' when the key is accepted. */
+export function managerGateExclusion(key: string): string {
+  return String(MANAGER_CAPABILITY_VOCABULARY.find((c) => c.key === key)?.gateExcluded || '');
+}
+
 export function managerGateVerdict(os: string, action: string, have: Record<string, boolean> | null | undefined, reported: boolean): ManagerGateResult {
-  const windows = String(os || '').toLowerCase().includes('win');
-  // NOTE: dism is deliberately NOT sufficient for pkg_update/software_remove —
-  // the agent drives those exclusively through winget today (main.go), and
-  // dism only services MSU packages (the patch_install/DISM fallback path).
-  // Counting dism would re-admit the exact Win10-1507 false-success class.
-  const needed = action === 'pip_update' ? ['pip'] : action === 'npm_update' ? ['npm'] : windows ? ['winget', 'choco'] : ['apt', 'dpkg', 'yum', 'dnf', 'rpm', 'zypper', 'pacman', 'apk'];
+  // The required set and the guidance are now the SAME rows, so the two cannot
+  // disagree. See MANAGER_CAPABILITY_VOCABULARY for the two drifts this closed.
+  const keys = managerGateKeys(os, action);
+  const needed = keys.map((c) => c.key);
   if (!reported) return { ok: true, needed, have: {}, os };
   const present = needed.filter((m) => have?.[m] === true);
   if (present.length) return { ok: true, needed, have: have || {}, os };
   const haveList = Object.entries(have || {}).filter(([, v]) => v === true).map(([k]) => k);
+  // A key the agent REPORTED PRESENT and the gate still refused is the case an
+  // operator cannot otherwise explain, so the refusal names it and its reason.
+  // The reason is the same `gateExcluded` data the verdict is built from.
+  const refused = haveList.map((k) => ({ k, why: managerGateExclusion(k) })).filter((e) => e.why);
   return {
     ok: false,
     needed,
     have: have || {},
     os,
-    message: `${action} needs one of [${needed.join(', ')}] on this host, but the agent reported none of them${haveList.length ? ` (reported present: ${haveList.join(', ')})` : ' (nothing reported present)'}. Refusing a dispatch that would fail with command-not-found.`,
-    fixPath: windows
-      ? 'Install winget (App Installer from the Microsoft Store) or Chocolatey on the host so package actions have an installer — then re-dispatch. (If the agent just provisioned a manager from the server mirror, its facts refresh on the next result/inventory — retry dispatch then.)'
-      : 'Ensure a system package manager (apt/dpkg, yum/dnf, zypper, pacman or apk) is installed and reported by the agent — then re-dispatch.',
+    message: `${action} needs one of [${needed.join(', ')}] on this host, but the agent reported none of them${haveList.length ? ` (reported present: ${haveList.join(', ')})` : ' (nothing reported present)'}. Refusing a dispatch that would fail with command-not-found.${refused.length ? ` Reported but deliberately NOT accepted: ${refused.map((e) => `${e.k} (${e.why})`).join('; ')}.` : ''} Install one of them, and let the agent report it - its facts refresh on the next inventory or task result, so retry the dispatch after that.`,
+    // WHY fixPath IS THE SHORT ONE AND message IS THE LONG ONE. The console
+    // truncates `fixPath` at 160 characters (frontend/app/remediations/page.tsx,
+    // the MANAGER_MISSING / KB_NOT_CATALOGUED branch), so the sentence that must
+    // survive intact - the list of managers this gate will accept - goes here
+    // and everything else goes in the message, which is not truncated. Putting
+    // the retry guidance here instead would have made the console cut the list
+    // off mid-way on exactly the Linux host that has eight of them.
+    fixPath: `Install one of [${keys.map((c) => c.label).join(' | ')}] and re-dispatch.`,
   };
 }
 
@@ -1713,6 +2616,63 @@ export async function checkPkgManagerCapable(task: any): Promise<ManagerGateResu
     } catch { return { ok: true, needed: [], have: {}, os }; }
   }
   return managerGateVerdict(os, action, managers, reported);
+}
+
+/** Actions whose inverse is a version change, and therefore needs an OBSERVED
+ *  version to invert to. Everything else (KB install, service, firewall,
+ *  registry, config, reboot) is inverted by removing/restoring the thing the
+ *  action created, which the action's own params already name. */
+const VERSION_INVERSE_ACTIONS: ReadonlySet<string> = new Set(['pkg_update', 'pip_update', 'npm_update']);
+
+/**
+ * AG-018: the immutable pre-execution record a rollback inverts from.
+ *
+ * Read from the device's OWN software inventory (`Software` rows the agent
+ * ingested) at dispatch time - i.e. before anything has run on the host. It is
+ * the same read the verify path uses to decide a fix landed, so the baseline
+ * and the verdict are derived from one source rather than two that can
+ * disagree.
+ *
+ * WHY AN ABSENCE IS A VALUE AND NOT A DEFAULT. A device with no matching row
+ * produces `source:'none'`, never an invented version. The inverse derivation
+ * (`resolveRollbackBaseline`) refuses on that, which is the whole point: the
+ * old fallback filled the hole from the request and produced an inverse that
+ * reinstalled the remediation. `observedAt` is when the server READ the row;
+ * the `Software` model carries no per-row ingest timestamp, so a stale
+ * inventory is indistinguishable here from a fresh one - recorded as a
+ * known limit of the baseline rather than claimed to be fresh telemetry.
+ */
+export async function observedPreExecutionState(
+  deviceId: string,
+  action: string,
+  params: any,
+  now: Date = new Date(),
+): Promise<{
+  source: 'device-inventory' | 'none';
+  observedAt: string;
+  pkg?: string;
+  version?: string;
+  vendor?: string;
+  present?: boolean;
+}> {
+  const observedAt = now.toISOString();
+  const pkg = String(params?.pkg || params?.name || '').trim();
+  if (!pkg || !VERSION_INVERSE_ACTIONS.has(String(action))) return { source: 'none', observedAt };
+  if (!(await isDbAvailable())) return { source: 'none', observedAt, pkg };
+  try {
+    const row = await pickSoftwareRow(deviceId, pkg);
+    if (!row) return { source: 'none', observedAt, pkg, present: false };
+    return {
+      source: 'device-inventory',
+      observedAt,
+      pkg,
+      present: true,
+      version: String(row.version || ''),
+      ...(row.vendor ? { vendor: String(row.vendor) } : {}),
+    };
+  } catch {
+    return { source: 'none', observedAt, pkg };
+  }
 }
 
 // Exported as dispatchTaskCore (req/res shape preserved verbatim so the route
@@ -1809,23 +2769,70 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // --- Per-host package-operation mutex (live E2E 2026-09-14: two package
   // tasks dispatched together hit "Could not get lock /var/lib/apt/lists/
   // lock" — apt/dpkg/wusa cannot run concurrently on one host). One in-flight
-  // package op per device; ignoreMutex:true overrides deliberately. ---
-  const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'offline_pkg_install', 'patch_install', 'wua_update'];
-  if (PKG_MUTEX_ACTIONS.includes(task.action) && req.body?.ignoreMutex !== true) {
+  // package op per device.
+  //
+  // AG-020, PART 1 — THE FAMILY NOW MATCHES THE AGENT'S EXECUTION LEASE.
+  // This list omitted `rollback`, and `agent/supervisor/hostlease.go`
+  // (`packageFamilyActions`) includes it. The consequence was not theoretical:
+  // an INVERSE (a downgrade, a removal of an offline bundle) could be DISPATCHED
+  // while a forward install was in flight, and the only thing that stopped the
+  // two package managers from colliding was the agent-side lease wave 2 added.
+  // That is exactly the row's "the only thing that stops two package managers
+  // colliding is the agent lease". The two lists are now the same family, and
+  // `ag-020-server-mutex.test.ts` asserts the server set COVERS the agent's.
+  const PKG_MUTEX_ACTIONS = ['pkg_update', 'pip_update', 'npm_update', 'software_remove', 'offline_pkg_install', 'patch_install', 'wua_update', 'rollback'];
+  const PKG_MUTEX_INFLIGHT: string[] = ['dispatched', 'executing'];
+  // AG-020, PART 2 — `ignoreMutex` IS A BREAK-GLASS OVERRIDE AND IS AUTHORIZED.
+  //
+  // It used to be a bare `req.body` boolean with no role check and no record:
+  // any write role could set it, the 409s merely hinted that it existed, and it
+  // rode straight through the rollback/retry clone into a task nobody approved.
+  // An override of a per-host safety property is an administrative act, so it
+  // is restricted to the two admin roles and BOTH outcomes are audited - the
+  // grant names the task, the host, the actor and the role, and the refusal
+  // names the role that was asked. A refusal nobody can observe is not a
+  // safety property, and neither is a grant.
+  const PKG_MUTEX_BREAKGLASS_ROLES = ['SuperAdmin', 'TenantAdmin'];
+  const pkgMutexApplies = PKG_MUTEX_ACTIONS.includes(String(task.action));
+  let pkgMutexOverridden = false;
+  if (pkgMutexApplies && req.body?.ignoreMutex === true) {
+    const actorRole = String((req as any).user?.role || '');
+    if (!PKG_MUTEX_BREAKGLASS_ROLES.includes(actorRole)) {
+      await audit('remediation.package_mutex_override_denied', task.id, {
+        action: String(task.action),
+        deviceId: task.deviceId,
+        role: actorRole || null,
+        required: PKG_MUTEX_BREAKGLASS_ROLES,
+      });
+      return res.status(403).json({
+        error: `Overriding the per-host package-operation mutex requires ${PKG_MUTEX_BREAKGLASS_ROLES.join(' or ')} — this dispatch would put two package managers on one host, which is the lock contention that bricks apt/dpkg/wusa. Wait for the in-flight operation to finish, or escalate to a tenant administrator.`,
+        code: 'MUTEX_OVERRIDE_FORBIDDEN',
+        role: actorRole || null,
+      });
+    }
+    pkgMutexOverridden = true;
+    await audit('remediation.package_mutex_overridden', task.id, {
+      action: String(task.action),
+      deviceId: task.deviceId,
+      role: actorRole,
+      actor: (req as any).user?.sub || (req as any).user?.email || null,
+    });
+  }
+  if (pkgMutexApplies && !pkgMutexOverridden) {
     try {
       if (where === 'db') {
         const busy: any = await prisma.remediationTask.findFirst({
-          where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: ['dispatched', 'executing'] }, action: { in: PKG_MUTEX_ACTIONS } },
+          where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: PKG_MUTEX_INFLIGHT }, action: { in: PKG_MUTEX_ACTIONS } },
           select: { id: true, action: true },
         });
         if (busy) {
-          return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+          return res.status(409).json({ error: packageMutexBusyMessage(busy), code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id, busyAction: busy.action, overrideRequires: PKG_MUTEX_BREAKGLASS_ROLES });
         }
       } else {
         const mem: any[] = (remediationRouter as any).memoryTasks || [];
-        const busy = mem.find((x: any) => x.deviceId === task.deviceId && x.id !== task.id && ['dispatched', 'executing'].includes(String(x.status)) && PKG_MUTEX_ACTIONS.includes(String(x.action)));
+        const busy = mem.find((x: any) => x.deviceId === task.deviceId && x.id !== task.id && PKG_MUTEX_INFLIGHT.includes(String(x.status)) && PKG_MUTEX_ACTIONS.includes(String(x.action)));
         if (busy) {
-          return res.status(409).json({ error: `Another package operation (${busy.action}, task ${busy.id}) is in flight on this host — apt/dpkg/wusa serialize per host. Wait for it to finish, or pass ignoreMutex:true to override.`, code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id });
+          return res.status(409).json({ error: packageMutexBusyMessage(busy), code: 'PACKAGE_OP_BUSY', busyTaskId: busy.id, busyAction: busy.action, overrideRequires: PKG_MUTEX_BREAKGLASS_ROLES });
         }
       }
     } catch { /* mutex is advisory: a DB read miss must not block dispatch */ }
@@ -1837,49 +2844,110 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   let devTenantId: string | null = null;
   try { const dt: any = await prisma.device.findUnique({ where: { id: task.deviceId }, select: { tenantId: true } }); devTenantId = dt?.tenantId || null; } catch {}
   // --- F05 precheck: disk/connectivity/version before dispatch ---
-  // freeDiskMb resolution: explicit body/task-param override (labelled
-  // 'injected') > agent-reported free disk within 30min ('agent-reported') >
-  // legacy 2048MB default ('unverified-default'). The default is HONEST but
-  // COMPATIBLE: every dispatch response carries precheck.source plus an
-  // explicit unverified:true flag, and a `precheck_unverified` audit entry is
-  // appended — so no caller can mistake it for a verified disk reading — but
-  // scheduling is NOT refused. Refusing (409 park) broke the dispatch
-  // contract across the e2e gate (T04/T05/T06/T10) and suites whose fixtures
-  // legitimately lack disk facts. Unknown disk proceeds flagged; KNOWN
-  // insufficient disk (<500MB) still fails closed via runPrecheck → 423 below.
+  // freeDiskMb resolution, and the ORDER is the security property:
+  //
+  //   1. `req.body.freeDiskMb` — a LIVE claim by the caller of THIS request.
+  //      Honoured in full, both directions. It is an explicit, present-tense
+  //      assertion and the e2e gate (T08) and the AWX suite depend on it.
+  //   2. the host's own `diskJson` reading, when it is <30min old.
+  //   3. `task.paramsJson.freeDiskMb` — a value FROZEN INTO THE TASK ROW at
+  //      create time (`params` is `z.record(z.any())`, so any create caller can
+  //      put one there) and never re-measured. This used to rank SECOND, ABOVE
+  //      the host's own reading, which meant one number typed once at creation
+  //      decided the disk gate for every dispatch of that task forever, and a
+  //      stored 999999 beat a host reporting 100MB free. It is now a FLOOR: it
+  //      can only ever make the gate MORE conservative (a stored pessimistic
+  //      claim is safe to honour), never satisfy it on its own.
+  //   4. the legacy 2048MB default.
+  //
+  // The default is HONEST but COMPATIBLE: every dispatch response carries
+  // precheck.source plus an explicit unverified:true flag, and a
+  // `precheck_unverified` audit entry is appended — so no caller can mistake any
+  // non-measured figure for a host reading — but scheduling is NOT refused.
+  // Refusing (409 park) broke the dispatch contract across the e2e gate
+  // (T04/T05/T06/T10) and suites whose fixtures legitimately lack disk facts.
+  // Unknown disk proceeds flagged; KNOWN insufficient disk (<500MB) still fails
+  // closed via runPrecheck → 423 below.
   const minDiskMb = 500;
-  let freeDiskMb = 0;
-  let precheckSource: 'injected' | 'agent-reported' | 'unverified-default' = 'unverified-default';
+  let freeDiskMb = 0;  let precheckSource: 'injected' | 'agent-reported' | 'stored-claim' | 'unverified-default' = 'unverified-default';
+  // The stored claim, when present, and whether it was used. Reported either
+  // way: a stored claim that was IGNORED is exactly the thing nobody could see
+  // before, and a silent ignore is the same absence one level down.
+  let storedClaimMb: number | null = null;
+  let storedClaimUsed = false;
   if (req.body.freeDiskMb !== undefined) { freeDiskMb = Number(req.body.freeDiskMb); precheckSource = 'injected'; }
-  else if (task.paramsJson?.freeDiskMb !== undefined) { freeDiskMb = Number(task.paramsJson.freeDiskMb); precheckSource = 'injected'; }
-  else if (where === 'db') {
-    try {
-      const agentRow: any = await prisma.agent.findUnique({ where: { deviceId: task.deviceId } });
-      const dj = parseJsonField((agentRow as any)?.diskJson);
-      const at = dj?.at ? new Date(dj.at).getTime() : 0;
-      if (dj && typeof dj.freeMb === 'number' && Number.isFinite(dj.freeMb) && at > Date.now() - 30 * 60 * 1000) {
-        freeDiskMb = dj.freeMb; precheckSource = 'agent-reported';
-      }
-    } catch { /* stays unverified-default — flagged below */ }
+  else {
+    // Step 1: the host's own reading, when it is <30min old. Read BEFORE the
+    // stored claim so the measured figure is the baseline the claim is compared
+    // against, not the other way round.
+    let hostReportedMb: number | null = null;
+    if (where === 'db') {
+      try {
+        const agentRow: any = await prisma.agent.findUnique({ where: { deviceId: task.deviceId } });
+        const dj = parseJsonField((agentRow as any)?.diskJson);
+        const at = dj?.at ? new Date(dj.at).getTime() : 0;
+        if (dj && typeof dj.freeMb === 'number' && Number.isFinite(dj.freeMb) && at > Date.now() - 30 * 60 * 1000) {
+          hostReportedMb = dj.freeMb;
+        }
+      } catch { /* no usable reading — the floor/default path below applies */ }
+    }
+    // Step 2: the stored claim as a FLOOR against the figure the gate would
+    // otherwise use. A host measurement always outranks it; absent one, the
+    // baseline is the legacy 2048MB default, and the stored claim may only LOWER
+    // that. It can never be the reason a gate passed.
+    const rawStored = (task.paramsJson as any)?.freeDiskMb;
+    let storedValue: number | null = null;
+    if (rawStored !== undefined && rawStored !== null && Number.isFinite(Number(rawStored))) {
+      storedValue = Number(rawStored);
+      storedClaimMb = storedValue;
+    }
+    if (hostReportedMb !== null) {
+      freeDiskMb = hostReportedMb;
+      precheckSource = 'agent-reported';
+    } else if (storedValue !== null && storedValue < PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB) {
+      freeDiskMb = storedValue;
+      precheckSource = 'stored-claim';
+      storedClaimUsed = true;
+    } else {
+      freeDiskMb = PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB;
+      precheckSource = 'unverified-default';
+    }
   }
   if (precheckSource === 'unverified-default') {
-    // No agent-reported reading: fall back to the legacy 2048MB default AND
-    // flag it — the dispatch responses below surface source + unverified:true.
-    freeDiskMb = 2048;
+    // No agent-reported reading and no stored floor below it: the legacy 2048MB
+    // default stands AND is flagged — the dispatch responses below surface
+    // source + unverified:true.
     try {
       const { appendAudit } = await import('../audit/routes.js');
       await appendAudit({ action: 'remediation.precheck_unverified', targetType: 'remediation', targetId: task.id, afterJson: { deviceId: task.deviceId, reason: 'no agent-reported freeDiskMb within 30min — proceeding on legacy 2048MB default, flagged unverified', minDiskMb, proceeded: true } });
     } catch {}
   }
+  // A stored claim that could not satisfy the gate is REPORTED, never dropped.
+  if (storedClaimMb !== null && !storedClaimUsed) {
+    const reason = precheckSource === 'agent-reported'
+      ? `stored params.freeDiskMb=${storedClaimMb} ignored: the host reported ${freeDiskMb}MB free, which is the measured figure`
+      : `stored params.freeDiskMb=${storedClaimMb} ignored: it is not a measurement and would only have satisfied the gate on a claim nobody took (proceeding on the flagged ${freeDiskMb}MB default)`;
+    console.warn(`[remediation] precheck ${task.id}: ${reason}`);
+    try {
+      const { appendAudit } = await import('../audit/routes.js');
+      await appendAudit({ action: 'remediation.precheck_stored_claim_ignored', targetType: 'remediation', targetId: task.id, afterJson: { deviceId: task.deviceId, storedFreeDiskMb: storedClaimMb, effectiveFreeDiskMb: freeDiskMb, source: precheckSource, minDiskMb, reason } });
+    } catch {}
+  }
   const connectivity = req.body.connectivity !== undefined ? !!req.body.connectivity : (task.paramsJson?.connectivity !== undefined ? !!task.paramsJson.connectivity : true);
   const version = task.paramsJson?.targetVersion || task.paramsJson?.version || '1.0';
+  // `unverified` means "no host measurement backed this figure", which is true
+  // of an injected claim, a stored claim and the default alike. It is NOT
+  // derived from the source being one specific string, so a new source cannot
+  // silently inherit "verified". ONE view, used at every response site below, so
+  // the answers cannot disagree about where the figure came from.
   const pre = await runPrecheck({ deviceId: task.deviceId, freeDiskMb, connectivity, version }, { minDiskMb });
+  const precheckView = { ...pre.checks, source: precheckSource, unverified: precheckSource !== 'agent-reported', storedClaimMb, storedClaimUsed };
   if (!pre.ok) {
-    const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: { ...pre.checks, source: precheckSource }, reason: 'precheck.failed', at: new Date().toISOString() } });
-    await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
-    await audit('remediation.precheck_failed', task.id, { checks: pre.checks, source: precheckSource });
+    const failed = await updateTask(task.id, where, { status: 'failed', resultJson: { precheck: precheckView, reason: 'precheck.failed', at: new Date().toISOString() } });
+    await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
+    await audit('remediation.precheck_failed', task.id, { checks: pre.checks, source: precheckSource, storedClaimMb, storedClaimUsed });
     try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.precheck_failed', { task: failed, checks: pre.checks }); } catch {}
-    return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: { ...pre.checks, source: precheckSource }, task: failed });
+    return res.status(423).json({ error: 'Precheck failed', code: 'PRECHECK_FAILED', checks: precheckView, task: failed });
   }
   // Load real policies from DB (window check)
   let policies: any[] = [];
@@ -1952,28 +3020,76 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
         warn('remediation blast-radius', capErr, 150);
     }
   }
-  const rollbackJson = task.rollbackJson || { preState: { ...task.paramsJson, snapshotAt: new Date().toISOString() }, note: 'pre-snapshot stored at dispatch' };
+  // AG-018: the pre-snapshot is the OBSERVED pre-execution state, not a copy of
+  // the request. `{ ...task.paramsJson }` is a shallow copy of the task's own
+  // inputs, and for a `pkg_update` that bag carries `targetVersion` = the
+  // version being installed. `buildRollbackParams` then treated that field as
+  // the "previous version" and produced `apt install pkg=<what we just
+  // installed>` as the inverse of the install - a rollback that reinstalled the
+  // remediation and was audited as `remediation.rollback_dispatched`.
+  //
+  // The requested params are still recorded (a snapshot of intent is worth
+  // keeping, and the preHash/verify paths read it), but the version an inverse
+  // may target now comes only from `observed`, which is read from the device's
+  // OWN software inventory at dispatch - before anything has run. A device with
+  // no matching row yields `source:'none'`, and the inverse derivation refuses
+  // rather than guessing. Re-dispatch keeps the FIRST snapshot: an already-set
+  // `task.rollbackJson` is the earlier observation, and a later inventory row
+  // is post-mutation, not pre-execution.
+  const rollbackJson = task.rollbackJson || {
+    preState: {
+      ...task.paramsJson,
+      snapshotAt: new Date().toISOString(),
+      observed: await observedPreExecutionState(task.deviceId, String(task.action), task.paramsJson || {}),
+    },
+    note: 'pre-snapshot stored at dispatch',
+  };
   // Detect AWX orchestrator policy (F06): if configJson.orchestrator==="awx" trigger AWX else pushCommands
   let orchestratorPolicies: any[] = [];
   let awxPolicy: any = null;
   let useAwx = false;
+  // P1 Task 12: an UNREADABLE orchestrator policy is not the same answer as a
+  // tenant with no orchestrator policy. The old read swallowed a store error
+  // into an empty list, so a policy-store outage silently rerouted an
+  // AWX-governed remediation onto the agent path and the operator read
+  // `200 dispatched / orchestrator:'agent'` as their policy's decision. It now
+  // fails closed with a retryable 503, the same treatment the maintenance-window
+  // read above already gets.
+  let policyStoreUnavailable = false;
   try {
     if (await isDbAvailable()) {
-      try {
-          // QA F4.1: orchestrator (AWX) routing is PERMISSIVE (override mode) -
-          // only the device's own tenant's policies, never another tenant's
-          // AWX template/creds (routing a foreign tenant's hosts through an
-          // AWX job is a cross-tenant leak, not a safety net). Unresolved
-          // device tenant falls back to 'default' (= single-tenant behavior).
-          const effTenant = devTenantId || await (await import('../../lib/policy.js')).defaultTenantId();
-          // Tenant-pinned read through the scoped helper (never a raw global
-          // policy.findMany): only the device tenant's own policies route.
-          const allPols: any[] = await (await import('../../lib/policy.js')).policiesForTenant(effTenant);
+      // QA F4.1: orchestrator (AWX) routing is PERMISSIVE (override mode) -
+      // only the device's own tenant's policies, never another tenant's
+      // AWX template/creds (routing a foreign tenant's hosts through an
+      // AWX job is a cross-tenant leak, not a safety net).
+      const effTenant = devTenantId || (await (await import('../../lib/policy.js')).defaultTenantId());
+      if (!effTenant) {
+        // Unresolved device tenant: refuse rather than guess 'default'
+        // (P1 Task 5 made scope fail closed; `|| 't_default'` is lossy by design).
+        policyStoreUnavailable = true;
+      } else {
+        // Tenant-pinned read through the scoped helper (never a raw global
+        // policy.findMany): only the device tenant's own policies route. The
+        // STRICT variant so a store error cannot read as "no policy".
+        const allPols: any[] = await policiesForTenantStrict(effTenant);
         orchestratorPolicies = allPols.map((p: any) => ({ id: p.id, type: p.type, enabled: p.enabled, configJson: parseJsonField(p.configJson) }));
-      } catch {}
+      }
     } else {
       try { const pm: any = await import('../policy/routes.js'); orchestratorPolicies = pm.policies || []; } catch {}
     }
+  } catch (e: any) {
+    warn('remediation orchestrator policy read', e, 200);
+    policyStoreUnavailable = true;
+  }
+  if (policyStoreUnavailable) {
+    return res.status(503).json({
+      error: 'Policy store unavailable - the orchestrator policy for this device tenant could not be read, so dispatch refused rather than routed blind',
+      code: 'DB_UNAVAILABLE',
+      dispatched: false,
+      task: task.status,
+    });
+  }
+  try {
     awxPolicy = orchestratorPolicies.find((p: any) => {
       const cfg = p.configJson || {};
       return (typeof cfg.orchestrator === 'string' && cfg.orchestrator.toLowerCase() === 'awx') || cfg.orchestratorEnabled === true;
@@ -1993,29 +3109,123 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
   // H1 race: unconditional update here let a concurrent cancel lose — the
   // write below would stomp status back to 'dispatched'. CAS on non-terminal
   // only (re-dispatch of dispatched stays allowed; terminal/cancelled do not).
-  const DISPATCH_NON_TERMINAL = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
-  let updated: any = null;
-  if (where === 'db' && await isDbAvailable()) {
+  const DISPATCH_NON_TERMINAL: string[] = [...OPEN_TASK_STATUSES];
+  // AG-001: a task still in a dispatchable state goes through the FULL store
+  // sequence (reserve a nonce attempt, sign, persist the redacted projection,
+  // CAS the claim). A re-dispatch of an already-`dispatched`/`executing` row
+  // cannot claim again, so it is re-signed as a delivery envelope with a FRESH
+  // nonce - never a replay of the previous signature.
+  const CLAIMABLE_TASK_STATUSES = ['pending_approval', 'scheduled'];
+  const issuePersistence: 'task-attempt' | 'delivery' =
+    where === 'db' && CLAIMABLE_TASK_STATUSES.includes(String(task.status)) ? 'task-attempt' : 'delivery';
+  let issuedEnvelope: CommandEnvelopeV1 | null = null;
+  if (where === 'db' && issuePersistence === 'task-attempt') {
     try {
-      const isSqlite = isSqliteUrl();
-      const rollbackData = rollbackJson && typeof rollbackJson === 'object' && !(rollbackJson instanceof Date)
-        ? (isSqlite ? JSON.stringify(rollbackJson) : rollbackJson)
-        : rollbackJson;
-      const r = await prisma.remediationTask.updateMany({
-        where: { id: task.id, status: { in: DISPATCH_NON_TERMINAL } },
-        data: { windowId: effectiveWindowId, status: 'dispatched', rollbackJson: rollbackData, updatedAt: new Date() },
-      });
-      if (r.count === 1) {
-        updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+      issuedEnvelope = await issueTaskCommand({ task, params: parseJsonField(task.paramsJson) || {}, persistence: 'task-attempt' });
+    } catch (e: any) {
+      const code = String(e?.code || '');
+      if (code === 'COMMAND_TASK_CONFLICT' || code === 'COMMAND_ATTEMPT_ACTIVE') {
+        const now = await loadTask(task.id);
+        const st = now ? String((now.task as any)?.status) : 'missing';
+        audit('remediation.dispatch_conflict', task.id, { from: st, attempted: 'dispatched', reason: code });
+        return res.status(409).json({ error: `Cannot dispatch from ${st} — another dispatch already claimed this attempt`, code: 'CONFLICT', status: st });
       }
-    } catch { /* fall through to conflict re-read */ }
+      warn('remediation dispatch envelope', e, 200);
+    }
+  }
+  let updated: any = null;
+  let mutexClaimRefused: { id: string; action: string } | null = null;
+  let mutexSerializationLost = false;
+  if (where === 'db' && await isDbAvailable()) {
+    const isSqlite = isSqliteUrl();
+    const rollbackData = rollbackJson && typeof rollbackJson === 'object' && !(rollbackJson instanceof Date)
+      ? (isSqlite ? JSON.stringify(rollbackJson) : rollbackJson)
+      : rollbackJson;
+    const dispatchData = { windowId: effectiveWindowId, status: 'dispatched', rollbackJson: rollbackData, updatedAt: new Date() };
+    // AG-020, PART 3 — THE MUTEX IS DECIDED IN THE SAME TRANSACTION AS THE CLAIM.
+    //
+    // The advisory read above is ~300 lines and a dozen awaited queries away from
+    // the write that actually puts this task into `dispatched`, so two operators
+    // double-clicking (or the manual Schedule button racing
+    // `worker/auto-dispatch.ts`) could both read "nothing busy" and both proceed
+    // — which is the row's "best-effort database read". Here the busy read and
+    // the status CAS are ONE serializable transaction: on Postgres
+    // `Serializable` makes the second transaction fail with a serialization
+    // error rather than commit a second in-flight package op, and on SQLite the
+    // write lock upgrade fails closed the same way. Both outcomes are the same
+    // 409 the advisory read produces, so the operator contract is unchanged.
+    //
+    // A serialization loss is REPORTED as a busy host, not swallowed: the
+    // alternative - catching it and returning the generic "task left the live
+    // queue" 409 - would tell an operator their task vanished.
+    const findBusyPackageOp = (client: any) => client.remediationTask.findFirst({
+      where: { deviceId: task.deviceId, id: { not: task.id }, status: { in: PKG_MUTEX_INFLIGHT }, action: { in: PKG_MUTEX_ACTIONS } },
+      select: { id: true, action: true },
+    });
+    if (pkgMutexApplies && !pkgMutexOverridden) {
+      try {
+        const outcome: any = await prisma.$transaction(async (tx: any) => {
+          const busy = await findBusyPackageOp(tx);
+          if (busy) return { busy };
+          const r = await tx.remediationTask.updateMany({ where: { id: task.id, status: { in: DISPATCH_NON_TERMINAL } }, data: dispatchData });
+          if (r.count !== 1) return { lost: true };
+          const row = await tx.remediationTask.findUnique({ where: { id: task.id } });
+          return { updated: row ? serializeTask(row) : null };
+        }, { isolationLevel: 'Serializable' });
+        if (outcome?.busy) mutexClaimRefused = outcome.busy;
+        else if (outcome?.lost) updated = null;
+        else updated = outcome?.updated ?? null;
+      } catch (e: any) {
+        // Prisma surfaces a serialization failure as P2034. That means another
+        // dispatch on this host committed first, which is precisely the
+        // contention the mutex exists to serialize - so it is the busy answer,
+        // not an outage.
+        if (String((e as any)?.code || '') === 'P2034') {
+          mutexSerializationLost = true;
+        } else {
+          updated = null; // fall through to the conflict re-read
+        }
+      }
+    } else {
+      try {
+        const r = await prisma.remediationTask.updateMany({
+          where: { id: task.id, status: { in: DISPATCH_NON_TERMINAL } },
+          data: dispatchData,
+        });
+        if (r.count === 1) {
+          updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+        }
+      } catch { /* fall through to conflict re-read */ }
+    }
   } else if (where === 'memory') {
     const mem: any[] = (remediationRouter as any).memoryTasks || [];
     const m = mem.find((x: any) => x.id === task.id);
-    if (m && DISPATCH_NON_TERMINAL.includes(String(m.status))) {
+    if (m && isOpenTaskStatus(m.status)) {
       Object.assign(m, { windowId: effectiveWindowId, status: 'dispatched', rollbackJson, updatedAt: new Date().toISOString() });
       updated = m;
     }
+  }
+  // AG-020: the authoritative refusal, AFTER the transaction. The row was not
+  // moved, the envelope attempt above is unwound by the same path a terminal
+  // task takes, and the operator is told which host is busy.
+  if (mutexClaimRefused || mutexSerializationLost) {
+    const busy = mutexClaimRefused;
+    await audit('remediation.package_mutex_claim_refused', task.id, {
+      action: String(task.action),
+      deviceId: task.deviceId,
+      busyTaskId: busy ? busy.id : null,
+      busyAction: busy ? busy.action : null,
+      serializationLost: mutexSerializationLost,
+    });
+    return res.status(409).json({
+      error: busy
+        ? packageMutexBusyMessage(busy)
+        : `Another package operation claimed this host concurrently — apt/dpkg/wusa serialize per host, so only one may be in flight. Wait for it to finish, then re-dispatch.`,
+      code: 'PACKAGE_OP_BUSY',
+      busyTaskId: busy ? busy.id : null,
+      busyAction: busy ? busy.action : null,
+      overrideRequires: PKG_MUTEX_BREAKGLASS_ROLES,
+    });
   }
   if (!updated) {
     const now = await loadTask(task.id);
@@ -2023,65 +3233,323 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
     audit('remediation.dispatch_conflict', task.id, { from: st, attempted: 'dispatched' });
     return res.status(409).json({ error: `Cannot dispatch from ${st} — task left the live queue (cancelled or terminal); create a fresh task to retry`, code: 'CONFLICT', status: st });
   }
-  // Dispatched = work is on the wire -> finding reads in_progress.
-  await promoteLinkedFinding(task.findingId, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
-  audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: useAwx ? 'awx' : 'agent' });
+  // Redelivery / fallback / memory rows: sign here so the agent still receives a
+  // canonical envelope (the row was claimed by the block above, not by the store).
+  let envelopeFailure: unknown = null;
+  if (!issuedEnvelope) {
+    try {
+      issuedEnvelope = await issueTaskCommand({ task: { ...task, status: updated.status }, params: parseJsonField(task.paramsJson) || {}, persistence: 'delivery' });
+      await stampTaskSignature(task.id, issuedEnvelope);
+      updated = { ...(updated || {}), payloadHash: issuedEnvelope.payloadHash, signature: issuedEnvelope.signature };
+    } catch (e) {
+      envelopeFailure = e;
+      warn('remediation dispatch delivery envelope', e, 200);
+    }
+  }
+  if (!issuedEnvelope) {
+    // A 503 tells an operator that RETRYING may work. Some envelope failures are
+    // permanent and retrying can never clear them — a database behind its
+    // migration (CommandNonce/DeviceResultKey tables missing), missing or
+    // malformed trust material, or a structurally invalid envelope. Reporting
+    // those as "retry shortly" hides a broken deployment behind a transient
+    // error, which is exactly how this shipped undetected past a full unit
+    // suite. Classify, and fail loudly with the real cause.
+    if (isPermanentEnvelopeFailure(envelopeFailure)) {
+      const detail = String((envelopeFailure as any)?.message || envelopeFailure).split('\n')[0].slice(0, 200);
+      try { await audit('remediation.dispatch_envelope_permanent_failure', task.id, { reason: detail }); } catch {}
+      return res.status(500).json({
+        error: 'Command envelope could not be issued: the server is not correctly provisioned. This will not clear by retrying.',
+        code: 'COMMAND_ENVELOPE_PERMANENT_FAILURE',
+        detail,
+      });
+    }
+    return res.status(503).json({ error: 'Command envelope could not be issued — retry shortly', code: 'COMMAND_ENVELOPE_UNAVAILABLE' });
+  }
+  // AG-002: the ONE dry-run decision for this dispatch, read from the signed
+  // envelope. `task.dryRun` and any body/param flag are NOT consulted: the
+  // command store proved the envelope's outer signed field equals the task
+  // column at commit time, and the envelope is the value that was actually put
+  // on the wire.
+  const signedDryRun = issuedEnvelope.dryRun === true;
+  // Dispatched = work is on the wire -> finding reads in_progress. A signed dry
+  // run puts NOTHING in progress, so it must not claim the finding either.
+  if (!signedDryRun) {
+    await promoteLinkedFinding(task, 'in_progress', ['open', 'triaged', 'remediation_approved', 'failed']);
+  }
+  // P1 Task 12 (BE-020): `remediation.dispatched` is a CLAIM that work is on
+  // the wire. On the AWX path that claim only becomes true once AWX has
+  // returned a positive job id, so the event is emitted INSIDE the branch, after
+  // the receipt. Emitted up here it is the false audit entry BE-020 describes:
+  // a `dispatched` event for a launch that created no job, on a task row left
+  // `dispatched` waiting for a result that can never arrive.
+  if (!useAwx) audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: 'agent', dryRun: signedDryRun, simulated: signedDryRun });
+
+  /**
+   * P1 Task 12: release a dispatch that turned out NOT to put anything on the
+   * wire. The row was already CAS'd to `dispatched` before the launch, so a
+   * refused launch must put it back to `scheduled` (approved, queued, retryable)
+   * rather than leave it claiming to be in flight. The compare-and-set is on
+   * `status: 'dispatched'`, so a result that arrived in the meantime is never
+   * clobbered. `windowId` is deliberately kept: the task is still bound to the
+   * window it was scheduled for, and the blast-radius cap counts only
+   * dispatched/executing/terminal rows, which a `scheduled` row is not.
+   */
+  const releaseUnwiredDispatch = async (auditAction: string, detail: Record<string, unknown>): Promise<any> => {
+    let reverted: any = updated;
+    try {
+      if (where === 'db') {
+        const back = await prisma.remediationTask.updateMany({
+          where: { id: task.id, status: 'dispatched' },
+          data: { status: 'scheduled', updatedAt: new Date() },
+        });
+        if (back.count === 1) {
+          reverted = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then((t) => t && serializeTask(t));
+        }
+      } else if (where === 'memory') {
+        const mem: any[] = (remediationRouter as any).memoryTasks || [];
+        const m = mem.find((x: any) => x.id === task.id);
+        if (m && String(m.status) === 'dispatched') { m.status = 'scheduled'; reverted = m; }
+      }
+    } catch (e: any) {
+      warn('remediation release unwired dispatch', e, 200);
+    }
+    // The finding was promoted to in_progress on the assumption that work was
+    // starting. Nothing started, so it goes back to the state a scheduled task
+    // owns (the same target the approve path uses).
+    if (!signedDryRun) await promoteLinkedFinding(task, 'remediation_approved', ['in_progress']);
+    await audit(auditAction, task.id, { ...detail, releasedTo: String(reverted?.status || 'unknown') });
+    return reverted;
+  };
 
   if (useAwx) {
     // AWX bridge: launch job template with limit+extra_vars
+    let awxPolicyConfig: any = {};
+    let playbook = '';
+    let limitHost = task.deviceId;
     try {
       const { triggerAwxJob } = await import('./awx.js');
-      const extraVars = { ...task.paramsJson, ...(req.body.extraVars || {}), vmr_task_id: task.id, deviceId: task.deviceId, dryRun: !!task.dryRun };
-      const playbook = getPlaybookForTask(task, req.body.extraVars);
-      // Determine limit hostname: prefer device hostname, fallback deviceId, allow body limit override
-      let limitHost = task.deviceId;
-      if (req.body.limit) limitHost = String(req.body.limit);
-      else if (req.body.vmr_limit) limitHost = String(req.body.vmr_limit);
-      else if (await isDbAvailable()) {
+      // AG-001: the template, the target host, and the launch variables are all
+      // SERVER-owned here exactly as on the integration/policy routes. A
+      // body-supplied templateId/limit/extraVars is deliberately not read.
+      awxPolicyConfig = awxPolicy?.configJson || {};
+      const taskParams = parseJsonField(task.paramsJson) || {};
+      const policyVars = awxPolicyConfig.extraVars && typeof awxPolicyConfig.extraVars === 'object' && !Array.isArray(awxPolicyConfig.extraVars)
+        ? awxPolicyConfig.extraVars
+        : {};
+      // BE-019: the whole task params bag and the whole policy extraVars bag are
+      // merged here, and the ADAPTER projects the result onto the approved
+      // variable schema (`awx-receipt.ts`) - so a task param or a policy that
+      // carries `vmr_token`, `vmr_api`, `url` or a private key cannot inject it
+      // into a privileged template, and the dropped key NAMES are recorded.
+      const extraVars = { ...policyVars, ...taskParams, vmr_task_id: task.id, deviceId: task.deviceId, dryRun: signedDryRun };
+      playbook = getPlaybookForTask(task, awxPolicyConfig.extraVars);
+      // Target host: the task's own device. No body override.
+      if (await isDbAvailable()) {
         try {
           const dev: any = await prisma.device.findUnique({ where: { id: task.deviceId } });
           if (dev?.hostname) limitHost = dev.hostname;
         } catch {}
       }
-      const templateId = (awxPolicy?.configJson?.templateId) ?? req.body.templateId ?? process.env.AWX_TEMPLATE_ID ?? undefined;
-      const awxRes = await triggerAwxJob({ playbook, limit: limitHost, extraVars, templateId });
+      const templateId = awxPolicyConfig.templateId ?? process.env.AWX_TEMPLATE_ID;
+      const awxRes = await triggerAwxJob({ playbook, limit: limitHost, extraVars, templateId, dryRun: signedDryRun });
+      // P1 Task 12 (BE-020): the launch state decides the answer, and it is
+      // re-derived from the adapter's own fields (2xx + ok + a POSITIVE numeric
+      // job id) rather than read off an `ok` flag the route used to ignore.
+      const { classifyAwxLaunch, awxRefusalResponse } = await import('./awx-receipt.js');
+      const decision = classifyAwxLaunch(awxRes);
+      if (decision.outcome === 'simulated') {
+        // AG-002: a signed dry run records the local simulation only - no job id
+        // (none exists), no dispatched notification, and NO fallback agent
+        // command below, because "simulate through AWX" must never become "run
+        // it on the agent instead".
+        const withSim = await updateTask(task.id, where, {
+          resultJson: { simulated: true, dryRun: true, resultKind: 'dry_run', awxJobId: null, awxStub: true, awxUrl: null, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
+        });
+        audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: 'awx', dryRun: true, simulated: true });
+        audit('remediation.awx_dry_run', task.id, { playbook, limit: limitHost, simulated: true, receipt: awxRes.receipt });
+        return res.json(signedDryRunDispatchResponse({
+          task: withSim,
+          exitCode: 0,
+          orchestrator: 'awx',
+          extra: { playbook, limit: limitHost, window: win, precheck: precheckView, awx: { ...awxRes, jobId: null } },
+        }));
+      }
+      if (decision.outcome === 'refused') {
+        // Nothing is on the wire. Release the row, record the REFUSAL (never a
+        // `dispatched` event), and answer with the flat {error, code} envelope
+        // plus the `awx` discriminator. The task is left `scheduled`, so the
+        // operator can retry it once the orchestrator is fixed.
+        const reverted = await releaseUnwiredDispatch('remediation.awx_launch_refused', {
+          reason: decision.reason, awxStatus: decision.awxStatus, retryable: decision.retryable,
+          requestSent: decision.reason !== 'not-configured', templateId: decision.templateId || null,
+          limit: limitHost, jobId: null, droppedVarKeys: decision.droppedKeys,
+        });
+        const refusal = awxRefusalResponse(decision, {
+          task: reverted, taskStatus: String(reverted?.status || 'scheduled'),
+          orchestrator: 'awx', playbook, limit: limitHost, windowId: effectiveWindowId,
+        });
+        return res.status(refusal.status).json(refusal.body);
+      }
+      // Positive receipt: AWX returned 2xx, ok, and a positive numeric job id.
+      audit('remediation.dispatched', task.id, { windowId: effectiveWindowId, group, orchestrator: 'awx', dryRun: false, simulated: false, jobId: decision.jobId });
       // Persist AWX jobId into task resultJson for convergence (same POST /:id/result flow)
       const withAwx = await updateTask(task.id, where, {
-        resultJson: { awxJobId: awxRes.jobId, awxStub: awxRes.stub, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), extraVars },
+        resultJson: { awxJobId: decision.jobIdText, awxStub: false, awxUrl: awxRes.url, playbook, limit: limitHost, dispatchedAt: new Date().toISOString(), awxReceipt: awxRes.receipt, extraVars },
       });
-      audit('remediation.awx_dispatched', task.id, { jobId: awxRes.jobId, playbook, limit: limitHost, stub: awxRes.stub });
+      audit('remediation.awx_dispatched', task.id, { jobId: decision.jobId, jobIdText: decision.jobIdText, playbook, limit: limitHost, stub: false, receipt: awxRes.receipt });
       try { const d: any = await import('../integration/dispatcher.js'); await d.dispatch('remediation.awx_dispatched', { task: withAwx, awx: awxRes }); } catch {}
-      return res.json({ task: withAwx, dispatched: true, awx: awxRes, orchestrator: 'awx', playbook, limit: limitHost, window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
+      return res.json({
+        task: withAwx, dispatched: true, simulated: false, orchestrator: 'awx', playbook, limit: limitHost,
+        window: win, precheck: precheckView,
+        awx: { ...awxRes, jobId: decision.jobId, jobIdText: decision.jobIdText },
+        awxLaunch: { outcome: decision.outcome, reason: null, retryable: false, requestSent: true, awxStatus: decision.awxStatus, jobId: decision.jobId, templateId: decision.templateId || null, limit: decision.limit || null, extraVarsHash: decision.extraVarsHash, droppedVarKeys: decision.droppedKeys },
+      });
     } catch (e: any) {
-      // fallback to agent push if AWX launch throws (Task 6 Phase A: NATS-first, local fallback)
+      // AG-002: a signed dry run NEVER falls back to an agent command. The
+      // fallback exists to keep real work moving when the orchestrator is down;
+      // using it for a simulation would launch the very work that was asked to
+      // be simulated.
+      if (signedDryRun) {
+        audit('remediation.awx_dry_run_failed', task.id, { error: String(e).slice(0, 200) });
+        return res.status(DRY_RUN_UNAVAILABLE_STATUS).json(dryRunUnavailableResponse());
+      }
+      // P1 Task 12 step 3.4: the agent fallback runs ONLY when the persisted
+      // AWX policy explicitly authorizes it. It used to run unconditionally on a
+      // throw, so a policy that routes work through AWX could have it silently
+      // executed on the agent instead - the operator's routing decision replaced
+      // by the server's.
+      const allowAgentFallback = awxPolicyConfig?.allowAgentFallback === true;
+      if (!allowAgentFallback) {
+        const reverted = await releaseUnwiredDispatch('remediation.awx_launch_refused', {
+          reason: 'launch-attempt-threw', awxStatus: null, retryable: true, requestSent: false,
+          templateId: awxPolicyConfig?.templateId ?? process.env.AWX_TEMPLATE_ID ?? null,
+          limit: limitHost, jobId: null, agentFallbackAuthorized: false, error: String(e?.message || e).slice(0, 200),
+        });
+        return res.status(502).json({
+          error: 'The AWX launch could not be attempted and the policy does not authorize an agent fallback. No job was created and the task was not dispatched.',
+          code: 'AWX_LAUNCH_ATTEMPT_FAILED',
+          dispatched: false,
+          triggered: false,
+          task: reverted,
+          taskStatus: String(reverted?.status || 'scheduled'),
+          orchestrator: 'awx',
+          playbook,
+          limit: limitHost,
+          awx: { outcome: 'refused', reason: 'launch-attempt-threw', retryable: true, requestSent: false, awxStatus: null, jobId: null, agentFallbackAuthorized: false },
+        });
+      }
+      // fallback to agent push (authorized by the persisted policy)
+      let fallbackDelivery: { delivered: boolean; outcome: string } | null = null;
       try {
         const { publishCommand } = await import('../../worker/command-bus.js');
-        await publishCommand(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+        const published = await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope!)]);
+        fallbackDelivery = { delivered: published.delivered, outcome: published.outcome };
       } catch {}
-      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' }, awxError: String(e).slice(0, 200) });
+      return res.json({ task: updated, dispatched: true, orchestrator: 'agent-fallback', window: win, precheck: precheckView, awxError: String(e).slice(0, 200), ...(fallbackDelivery ? { commandDelivery: fallbackDelivery } : {}) });
     }
   }
 
   // Agent path (default): realtime push if the agent is long-polling
-  // (Task 6 Phase A: NATS-first via publishCommand, local fallback byte-identical)
+  // (P2 Task 22: local-first bus; `delivered` is the long-poll hand-off)
+  //
+  // The delivery verdict is reported in the body instead of being discarded.
+  // The task row is already durably `dispatched`, so `delivered:false` means
+  // the command is QUEUED and collectCommands re-delivers it on the agent's
+  // next heartbeat - a normal state, but one the console previously had no way
+  // to see, so `dispatched:true` read as "the agent has it".
+  let commandDelivery: { delivered: boolean; outcome: string } | null = null;
   try {
     const { publishCommand } = await import('../../worker/command-bus.js');
-    await publishCommand(task.deviceId, [{ id: task.id, action: task.action, params: task.paramsJson, payloadHash: task.payloadHash, signature: task.signature }]);
+    const published = await publishCommand(task.deviceId, [commandWireItem(issuedEnvelope)]);
+    commandDelivery = { delivered: published.delivered, outcome: published.outcome };
   } catch {}
-  res.json({ task: updated, dispatched: true, orchestrator: 'agent', window: win, precheck: { ...pre.checks, source: precheckSource, unverified: precheckSource === 'unverified-default' } });
+  res.json(agentDispatchResponse({
+    task: updated,
+    signedDryRun,
+    orchestrator: 'agent',
+    extra: { window: win, precheck: precheckView, ...(commandDelivery ? { commandDelivery } : {}) },
+  }));
 }
 
 // Thin route wrapper - all logic lives in dispatchTaskCore (shared with the
 // auto-dispatch worker; production readiness 2026-09-15 GAP1).
-remediationRouter.post('/:id/schedule', async (req, res) => dispatchTaskCore(req, res));
+remediationRouter.post('/:id/schedule', asyncHandler(async (req, res) => dispatchTaskCore(req, res)));
 
-remediationRouter.post('/:id/result', async (req, res) => {
-  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig'], objects: ['managers'] });
+/**
+ * AG-023: the rollout state AT THE MOMENT a self_update result is posted.
+ *
+ * A self_update result is a STAGING receipt and can never be a rollout receipt.
+ * `agent/supervisor/main.go` calls `reportCommandResult` BEFORE
+ * `performStagedSwap` and the result body carries no binary digest at all, so
+ * this route holds no evidence about which bytes the host is running. The only
+ * evidence that exists anywhere on the platform is the per-heartbeat
+ * `agentSha256`, and the ONE place that compares it is
+ * `maybeSelfUpdateCommand` (modules/inventory/routes.ts).
+ *
+ * The state below is therefore derived by the SAME exported `selfUpdateState`
+ * the heartbeat and the device read use - one derivation, three surfaces, never
+ * a second answer - with two inputs taken from facts this route actually has:
+ *
+ *   pushedAtMs       the command id is `selfupdate-<deviceId>-<ms>`, and that ms
+ *                    is the instant the heartbeat ISSUED the push. It is a fact
+ *                    read off the request, not a guess.
+ *   lastHeartbeatMs  `nowMs`. The device is TALKING to us right now - this very
+ *                    POST is the liveness proof - and `maybeSelfUpdateCommand`
+ *                    gives the same reason for not trusting the stored
+ *                    `Agent.lastHeartbeat` (which the beat that issued the push
+ *                    wrote a fraction of a millisecond earlier, so every push
+ *                    would be born looking like a restart).
+ *
+ * `reportedSha256` is null and is NOT a gap in the wiring: the platform does
+ * not persist the agent's reported binary hash, so no surface other than the
+ * heartbeat can speak about the running binary. With no hash and no silence the
+ * honest answer is `unknown` - and that IS the answer that matters, because a
+ * host which has just reported "success" is precisely the host whose rollout is
+ * still unproven.
+ *
+ * Never throws and never claims: a result post must be acknowledged even when
+ * the derivation cannot run, and a failed derivation must not degrade into a
+ * terminal answer.
+ */
+async function selfUpdateRolloutAt(deviceId: string, pushedAtMs: number): Promise<{ state: string; observed: boolean; expectedSha256: string | null; binaryFile: string | null; note: string }> {
+  const unclaimed = {
+    state: 'unknown',
+    observed: false,
+    expectedSha256: null as string | null,
+    binaryFile: null as string | null,
+    note: 'the rollout state could not be derived on the result path, so nothing is claimed in either direction',
+  };
+  try {
+    if (!(await isDbAvailable())) return unclaimed;
+    // Dynamic import, not a static one: modules/inventory/routes.ts imports
+    // THIS module, and `remediationRouter` already reaches inventory the same
+    // way a few hundred lines below.
+    const inv: any = await import('../inventory/routes.js');
+    if (typeof inv?.selfUpdateState !== 'function' || typeof inv?.selfUpdateExpectedSha !== 'function') return unclaimed;
+    const device: any = await prisma.device.findUnique({ where: { id: deviceId } });
+    if (!device) return unclaimed;
+    const nowMs = Date.now();
+    return inv.selfUpdateState({
+      reportedSha256: null,
+      expectedSha256: inv.selfUpdateExpectedSha(device),
+      binaryFile: typeof inv.agentBinaryFile === 'function' ? inv.agentBinaryFile(device) : null,
+      pushedAtMs: Number.isFinite(pushedAtMs) && pushedAtMs > 0 ? pushedAtMs : 0,
+      lastHeartbeatMs: nowMs,
+      nowMs,
+    });
+  } catch {
+    return unclaimed;
+  }
+}
+
+remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
+  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig', 'nonce', 'kernelState'], objects: ['managers', 'resultProof'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number', code: 'VALIDATION' });
-  // Attestation shape: devices hold RSA certs (not Ed25519 keys), so an agent
-  // attestation can never be cryptographically verified here — accept only a
-  // well-formed server-style sig or empty, and record provenance explicitly below.
+  // AG-003: provenance is now a DEVICE-SIGNED PROOF over the canonical result
+  // bytes, bound to one command nonce. `attestationSig` survives only as a
+  // legacy shape check: a well-formed string is not evidence, and this route no
+  // longer records one as an attestation of anything.
   const rawSig: unknown = req.body?.attestationSig;
   const sentSig = typeof rawSig === 'string' ? rawSig : '';
   if (sentSig !== '' && !/^ed25519:[A-Za-z0-9_-]+$/.test(sentSig)) {
@@ -2092,10 +3560,57 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // the audit chain and acknowledge, without touching remediation tables.
   const selfUpdate = /^selfupdate-(.+)-(\d+)$/.exec(req.params.id);
   if (selfUpdate) {
-    markAlive(selfUpdate[1]); // command result = liveness proof for the device
-    const ok = req.body.exitCode === 0;
-    audit(ok ? 'agent.self_update_succeeded' : 'agent.self_update_failed', req.params.id, { deviceId: selfUpdate[1], exitCode: req.body.exitCode, stdout: String(req.body.stdout || '').slice(0, 200) });
-    return res.json({ ok: true, kind: 'self_update' });
+    const deviceId = selfUpdate[1];
+    markAlive(deviceId); // command result = liveness proof for the device
+    // AG-023: an exit code is a STAGING receipt, not a rollout receipt, and
+    // this route must not turn one into the other.
+    //
+    // The agent reports the self_update result BEFORE `performStagedSwap` and
+    // the payload carries no binary digest, so `exitCode === 0` says the
+    // artifact was downloaded, hash-checked and staged - nothing about whether
+    // the swapped process is running. The event it used to write
+    // (`agent.self_update_succeeded`) was therefore a green an operator could
+    // read for a host that never swapped, and the row's rule is explicit:
+    // `verified` is the ONLY terminal state and the ONLY one that emits a
+    // success event, and that receipt belongs to the heartbeat that OBSERVES
+    // the expected `agentSha256`. This route now writes the staging receipt it
+    // can actually attest, and the response names the receipt that is still
+    // outstanding, so the absence of a green is a stated fact rather than a
+    // silence.
+    const staged = req.body.exitCode === 0;
+    const rollout = await selfUpdateRolloutAt(deviceId, Number(selfUpdate[2]));
+    audit(
+      staged ? 'agent.self_update_staged' : 'agent.self_update_failed',
+      req.params.id,
+      {
+        deviceId,
+        exitCode: req.body.exitCode,
+        // What the exit code actually attests, stated as data so a reader of
+        // the chain does not have to know the agent's report ordering.
+        staged,
+        // ...and what it does not attest, in the same record.
+        rolloutComplete: false,
+        rolloutState: rollout.state,
+        rolloutObserved: rollout.observed,
+        awaited: 'a heartbeat carrying agentSha256 equal to the expected digest, which is recorded as agent.self_update_verified',
+        expectedSha256: rollout.expectedSha256,
+        stdout: String(req.body.stdout || '').slice(0, 200),
+      },
+    );
+    // `ok: true` is the PROTOCOL acknowledgement - the result was accepted -
+    // and is deliberately kept: the agent treats a non-2xx as "post failed" and
+    // retries. The rollout verdict travels beside it, not inside it.
+    return res.json({
+      ok: true,
+      kind: 'self_update',
+      staged,
+      rolloutComplete: false,
+      rolloutState: rollout.state,
+      rolloutObserved: rollout.observed,
+      expectedSha256: rollout.expectedSha256,
+      awaited: 'agent.self_update_verified',
+      note: rollout.note,
+    });
   }
   const found = await loadTask(req.params.id);
   if (!found) {
@@ -2104,27 +3619,172 @@ remediationRouter.post('/:id/result', async (req, res) => {
     // resolve them here (posture module owns the lifecycle update).
     try {
       const pm = await import('../posture/routes.js');
-      const handled = await pm.handlePostureCommandResult(req.params.id, req.body);
+      const handled = await pm.handlePostureCommandResult(req.params.id, req.body, {
+        deviceIdentity: String((req.headers['x-vmr-cert-fingerprint'] || '')).trim() !== '',
+      });
+      if (handled && typeof handled === 'object' && (handled as any).refused) {
+        const refusal = (handled as any).refused;
+        return res.status(refusal.status).json({ error: refusal.error, code: refusal.code });
+      }
       if (handled) {
         const rj: any = req.body || {};
         return res.json({ ok: true, kind: 'posture', exitCode: rj.exitCode });
       }
-    } catch {}
+      // BE-067. This `catch {}` was the SAME defect one layer up, and fixing
+      // only `handlePostureCommandResult` would have left the 404 standing: the
+      // throw would have been swallowed here and the very next line would still
+      // have answered `404 NOT_FOUND` for a command that exists. A boundary can
+      // be correct while the read underneath it is still silent — this is the
+      // caller half of that sentence.
+      //
+      // A `VmrError` from the posture module is a DELIBERATE answer (a proof
+      // rejection, or the 503 `DB_UNAVAILABLE` its now-honest read raises), so
+      // it is re-thrown to the flat funnel rather than converted into an
+      // existence claim. Anything else is a bug in this module and is logged
+      // before it, because a bare `catch {}` here made an entire class of
+      // failures indistinguishable from an unknown command id.
+    } catch (e: any) {
+      if (e instanceof VmrError) throw e;
+      warn('posture result dispatch', e, 200);
+      throw e;
+    }
     return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   }
   const { task, where } = found;
   if (!(await assertTaskInTenant(task, req, res))) return;
-  markAlive(task.deviceId); // command result = liveness proof for the device
+  const { exitCode, stdout, preHash, postHash } = req.body;
+  // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
+  const parsedRollback: any = parseJsonField(task.rollbackJson);
+  const parsedParams: any = parseJsonField(task.paramsJson);
+  const preState = parsedRollback?.preState || parsedParams || {};
+  const correctPreHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(preState)).digest('hex');
+  const finalPreHash = correctPreHash;
+  const finalPostHash = postHash || ('sha256:' + crypto.createHash('sha256').update(stdout ? String(stdout) : JSON.stringify({ exitCode })).digest('hex').slice(0, 32));
+  // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
+  // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
+  const rebootRequired = exitCode === 3010;
+  const claimsSuccess = exitCode === 0 || rebootRequired;
+
+  // --- AG-003: the device-signed result gate -------------------------------
+  //
+  // This runs BEFORE every guard, every write and every status transition - and
+  // that ordering is the whole point: a refused result must leave task, finding,
+  // evidence, breaker and device state exactly as they were, including the
+  // `lateResult` forensics a cancelled/terminal task would otherwise absorb
+  // straight from an unverified caller.
+  //
+  //   device identity (cert fingerprint)  -> a fresh, command-bound,
+  //                                         device-signed proof is REQUIRED for
+  //                                         a success; a failure may be
+  //                                         reported unsigned (it fixes nothing)
+  //   write-role operator JWT             -> recorded as operator-claimed, never
+  //                                         as device evidence (the platform
+  //                                         cannot verify what a human typed)
+  //
+  // Anything that fails here is preserved as a diagnostic audit event and never
+  // relabelled as verified evidence.
+  const deviceIdentity = String((req.headers['x-vmr-cert-fingerprint'] || '')).trim() !== '';
+  const proofBody: any = (req.body?.resultProof && typeof req.body.resultProof === 'object' && !Array.isArray(req.body.resultProof)) ? req.body.resultProof : null;
+  const refuse = async (status: number, code: string, message: string, detail: any = {}) => {
+    try { await audit('remediation.result_proof_rejected', task.id, { code, deviceId: task.deviceId, action: task.action, exitCode, ...detail }); } catch {}
+    return res.status(status).json({ error: message, code, status: task.status, task: serializeTask(task) });
+  };
+  const purgeParams = (parsedParams as any)?.purge === true || (parsedParams as any)?.kernelPinned === true;
+  // AG-030: the kernel-purge rule, checked BEFORE the nonce is consumed. "I
+  // purged the kernel family" is only a fact when the device SIGNED that the
+  // purged family is not the kernel it is running. It has to precede the store
+  // call so a refused purge does not burn the device's one shot at that
+  // delivery.
+  //
+  // Two properties this block now guarantees:
+  //
+  //  1. The state it reads is the SIGNED one and nothing else. An unsigned
+  //     top-level `kernelState` in the body is never consulted - it is a caller
+  //     field an attacker can type, and reading it is what let a forged
+  //     "not-running" upgrade a claim the device never proved. The store then
+  //     verifies the signature over exactly the bytes this check read, so a
+  //     proof forged to slip past is refused one line later with no transition.
+  //  2. `not-running` is the ONLY state that can back a purge success. `unknown`
+  //     is unproven and gets its own stable 422; `running` (the purged family IS
+  //     the running one) and a missing or unrecognized state are unverified
+  //     claims. Accepting `running` is what let a purge success be recorded as a
+  //     fix while contradicting itself.
+  const signedKernelState = proofBody && typeof proofBody.kernelState === 'string' ? proofBody.kernelState : '';
+  let receipt: any = null;
+  let deviceProven = false;
+  if (purgeParams && claimsSuccess) {
+    if (signedKernelState === 'unknown') {
+      try { await audit('remediation.result_proof_rejected', task.id, { code: 'KERNEL_STATE_UNKNOWN', deviceId: task.deviceId, action: task.action, exitCode, kernelState: 'unknown' }); } catch {}
+      return res.status(422).json({ error: 'kernel state is unknown; purge refused', code: 'KERNEL_STATE_UNKNOWN' });
+    }
+    if (signedKernelState !== 'not-running') {
+      return refuse(409, 'KERNEL_STATE_UNVERIFIED', `Refusing a kernel-purge success: the device must sign kernelState:"not-running" to prove the running kernel is not the purged family (got ${signedKernelState || 'nothing signed'})`, { kernelState: signedKernelState || null });
+    }
+  }
+  if (deviceIdentity || proofBody) {
+    if (!proofBody) {
+      if (claimsSuccess) {
+        return refuse(401, 'RESULT_PROOF_REQUIRED', 'Device result claims success without a device-signed proof - the server never signs a result on a caller\'s behalf', { claimsSuccess: true });
+      }
+    } else {
+      const claimedNonce = typeof proofBody.nonce === 'string' ? proofBody.nonce : '';
+      const bodyNonce = typeof req.body?.nonce === 'string' ? req.body.nonce : '';
+      if (!claimedNonce) {
+        return refuse(400, 'RESULT_NONCE_REQUIRED', 'resultProof must name the command nonce it answers');
+      }
+      if (bodyNonce && bodyNonce !== claimedNonce) {
+        return refuse(400, 'RESULT_NONCE_MISMATCH', 'body nonce does not match the signed resultProof nonce');
+      }
+      try {
+        const accepted = await acceptCommandResult({
+          taskId: String(task.id),
+          deviceId: String(task.deviceId),
+          tenantId: task.tenantId ?? null,
+          action: String(task.action),
+          nonce: claimedNonce,
+          resultKind: String(proofBody.resultKind || (req.body?.resultKind === 'dry_run' ? 'dry_run' : 'execution')),
+          simulated: proofBody.simulated === true,
+          kernelState: proofBody.kernelState ?? null,
+          exitCode: Number(exitCode),
+          rawExitCode: proofBody.rawExitCode ?? null,
+          rebootRequired: proofBody.rebootRequired === true,
+          preHash: finalPreHash,
+          postHash: finalPostHash,
+          proof: proofBody,
+          attestation: 'device',
+          resultJson: { exitCode, stdout: redactPersistedStream(stdout, 'result.evidence', task.id), preHash: finalPreHash, postHash: finalPostHash },
+        }, {});
+        receipt = accepted.receipt;
+        deviceProven = true;
+        if (accepted.replay) {
+          // One nonce, one receipt: a replay returns the ORIGINAL receipt and
+          // performs no second state transition.
+          markAlive(task.deviceId);
+          try { await audit('remediation.result_replay', task.id, { deviceId: task.deviceId, receiptId: receipt?.id || null, exitCode }); } catch {}
+          return res.status(409).json({ error: 'This command delivery already carries a result receipt', code: 'RESULT_REPLAY', receiptId: receipt?.id || null, status: task.status, task: serializeTask(task) });
+        }
+      } catch (e: any) {
+        const code = String(e?.code || 'COMMAND_RESULT_PROOF_INVALID');
+        const status = Number(e?.status || 401);
+        return refuse(status, code, String(e?.message || 'result proof rejected'));
+      }
+    }
+  }
+  markAlive(task.deviceId); // a result that got this far is a real device check-in
   // Cancelled tasks never accept late results: work already on the host ran
   // out (no remote abort), but its outcome must not flip operator intent.
   // Keep the agent stdout for forensics, audit the attempt, answer 409.
   if (String((task as any)?.status) === 'cancelled') {
-    try {
-      const cur: any = parseJsonField((task as any)?.resultJson) || {};
-      const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
-      await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
-    } catch {}
-    try { await audit('remediation.result_after_cancel', task.id, { exitCode: req.body?.exitCode }); } catch {}
+    // Forensics from an UNPROVEN device result are still unproven: only an
+    // operator post or a verified receipt may write into the task row.
+    if (!deviceIdentity || deviceProven) {
+      try {
+        const cur: any = parseJsonField((task as any)?.resultJson) || {};
+        const late = { exitCode: req.body?.exitCode, stdout: redactPersistedStream(req.body?.stdout, 'result.late_after_cancel', task.id), receivedAt: new Date().toISOString(), attested: deviceProven };
+        await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
+      } catch {}
+    }
+    try { await audit('remediation.result_after_cancel', task.id, { exitCode: req.body?.exitCode, attested: deviceProven }); } catch {}
     return res.status(409).json({ error: 'Task was cancelled — late result kept for forensics only, task stays cancelled', code: 'CANCELLED' });
   }
   // M1: every other terminal status is also final. A late/duplicate result
@@ -2134,52 +3794,36 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // dispatched/executing/pending_approval) still accept the agent's result.
   const RESULT_TERMINAL = ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'rejected', 'verify_failed'];
   if (RESULT_TERMINAL.includes(String((task as any)?.status))) {
-    try {
-      const cur: any = parseJsonField((task as any)?.resultJson) || {};
-      const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
-      await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
-    } catch {}
-    try { await audit('remediation.result_after_terminal', task.id, { exitCode: req.body?.exitCode, status: task.status }); } catch {}
+    if (!deviceIdentity || deviceProven) {
+      try {
+        const cur: any = parseJsonField((task as any)?.resultJson) || {};
+        const late = { exitCode: req.body?.exitCode, stdout: redactPersistedStream(req.body?.stdout, 'result.late_after_terminal', task.id), receivedAt: new Date().toISOString(), attested: deviceProven };
+        await updateTask(task.id, where, { resultJson: { ...cur, lateResult: late } });
+      } catch {}
+    }
+    try { await audit('remediation.result_after_terminal', task.id, { exitCode: req.body?.exitCode, status: task.status, attested: deviceProven }); } catch {}
     return res.status(409).json({ error: `Task already ${task.status} — late result kept for forensics only, status stays ${task.status}`, code: 'CONFLICT', status: task.status });
   }
-  const { exitCode, stdout, preHash, postHash, attestationSig } = req.body;
-  // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
-  const parsedRollback: any = parseJsonField(task.rollbackJson);
-  const parsedParams: any = parseJsonField(task.paramsJson);
-  const preState = parsedRollback?.preState || parsedParams || {};
-  const correctPreHash = 'sha256:' + crypto.createHash('sha256').update(JSON.stringify(preState)).digest('hex');
-  const finalPreHash = correctPreHash;
-  const finalPostHash = postHash || ('sha256:' + crypto.createHash('sha256').update(stdout ? String(stdout) : JSON.stringify({ exitCode })).digest('hex').slice(0, 32));
-  // Provenance for honest UI display: 'agent' = agent-supplied sig (shape-checked
-  // only, NOT cryptographically verifiable — devices hold RSA certs);
-  // 'server' = server-signed fallback over the hash pair (same Ed25519 command
-  // key, verifiable via the server pubkey); 'none' = failed result with no agent
-  // sig (nothing to certify), or server signing unavailable.
-  let attestation: string;
-  let finalSig: any;
-  if (sentSig !== '') {
-    attestation = 'agent';
-    finalSig = sentSig;
-  } else if (exitCode === 0) {
-    // Server-signed fallback (report/evidence.ts signEvidencePair): the agent
-    // reported no signature, so the server signs the hash pair itself instead
-    // of storing a bare unverifiable claim.
-    try {
-      const { signEvidencePair } = await import('../report/evidence.js');
-      finalSig = signEvidencePair(finalPreHash, finalPostHash);
-      attestation = finalSig && finalSig !== 'unsigned' ? 'server' : 'none';
-    } catch {
-      finalSig = 'unsigned';
-      attestation = 'none';
-    }
-  } else {
-    attestation = 'none';
-    finalSig = attestationSig;
+  // Provenance is now honest by construction: a receipt means a verified DEVICE
+  // signature exists; an operator post says so; anything else certifies nothing.
+  // The old server-signed fallback (signEvidencePair over the hash pair) is gone:
+  // the server signing a caller's success is the exact hole AG-003 closes.
+  const attestation = attestationFor({ deviceProven, deviceIdentity });
+  const finalSig = deviceProven ? String(proofBody?.signature || '') : '';
+  const resultJson: any = {
+    exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation,
+    receivedAt: new Date().toISOString(),
+  };
+  if (receipt) {
+    resultJson.resultReceiptId = receipt.id || null;
+    resultJson.proofVerifiedAt = receipt.verifiedAt ? new Date(receipt.verifiedAt).toISOString() : null;
+    // The VERIFIED device proof travels with the row so downstream consumers -
+    // notably the evidence bundle, which has no access to the original request -
+    // can prove the result rather than re-assert it. It is present only when a
+    // receipt exists, i.e. only when the signature was actually checked.
+    resultJson.resultProof = proofBody ?? null;
   }
-  const resultJson: any = { exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation, receivedAt: new Date().toISOString() };
-  // wusa exit 3010 = installed + reboot required — a SUCCESS for OS patching
-  // (auto-rebooting fleet hosts is not the platform's call; operators reboot).
-  const rebootRequired = exitCode === 3010;
+
   // Server-side tool-missing guard (belt-and-braces with the agent wrapper):
   // an exit-0 result whose stdout proves the package manager never ran
   // ("winget not recognized", "command not found", "No such file or
@@ -2223,7 +3867,12 @@ remediationRouter.post('/:id/result', async (req, res) => {
           const fid = (task as any).findingId;
           if (fid && where === 'db' && await isDbAvailable()) {
             const frow: any = await prisma.finding.findUnique({ where: { id: fid } });
-            if (frow && ['open', 'triaged'].includes(String(frow.status))) {
+            // P1 Task 6: the auto-suppression is a finding STATE change, so it
+            // carries the task's target identity like every other promotion. A
+            // result from this host proving "KB not applicable" says nothing
+            // about a finding on a different host - suppressing that one would
+            // hide a live CVE in a fleet the operator never touched.
+            if (frow && String(frow.deviceId) === String(task.deviceId) && ['open', 'triaged'].includes(String(frow.status))) {
               const { triageFindingById } = await import('../vuln/routes.js');
               await triageFindingById(fid, {
                 role: 'SuperAdmin', actorId: null, status: 'dismissed',
@@ -2276,7 +3925,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // intent back to success/failed. A lost claim re-reads for an honest 409
   // with the late result kept for forensics; the winner's side effects
   // (finding promotion, breaker feed) already ran, so this path returns.
-  const RESULT_LIVE = ['pending_approval', 'scheduled', 'dispatched', 'executing'];
+  const RESULT_LIVE: string[] = [...OPEN_TASK_STATUSES];
   let updated: any = null;
   if (where === 'db' && await isDbAvailable()) {
     try {
@@ -2290,7 +3939,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   } else if (where === 'memory') {
     const mem: any[] = (remediationRouter as any).memoryTasks || [];
     const m = mem.find((x: any) => x.id === task.id);
-    if (m && RESULT_LIVE.includes(String(m.status))) {
+    if (m && isOpenTaskStatus(m.status)) {
       Object.assign(m, { resultJson, status, updatedAt: new Date().toISOString() });
       updated = m;
     }
@@ -2301,7 +3950,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
     try {
       if (now) {
         const cur: any = parseJsonField((now.task as any)?.resultJson) || {};
-        const late = { exitCode: req.body?.exitCode, stdout: String(req.body?.stdout || '').slice(0, 2000), receivedAt: new Date().toISOString() };
+        const late = { exitCode: req.body?.exitCode, stdout: redactPersistedStream(req.body?.stdout, 'result.late_after_lost_race', now.task?.id), receivedAt: new Date().toISOString() };
         await updateTask(task.id, now.where, { resultJson: { ...cur, lateResult: late } });
       }
     } catch {}
@@ -2315,7 +3964,7 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // NOT_APPLICABLE is excluded by contract: a build-mismatched update was never
   // an attempt on THIS finding - the finding keeps its state so another KB can
   // be picked (see not-applicable.test.ts).
-  if (status === 'failed' && resultJson.errorCode !== 'NOT_APPLICABLE') await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
+  if (status === 'failed' && resultJson.errorCode !== 'NOT_APPLICABLE') await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
   // R1 manager-capability feedback loop: the agent may carry fresh manager
   // facts in the result (it just mirror-provisioned a manager mid-task).
   // Reconcile them into Agent.managersJson so the NEXT schedule-gate read
@@ -2361,7 +4010,23 @@ remediationRouter.post('/:id/result', async (req, res) => {
   // uninstall_agent confirmed: the agent self-uninstalled — remove the device row now
   // (Prisma cascade drops agent/software/findings/scans/tasks). A failed uninstall
   // leaves the device in place so the operator can retry or force-delete.
-  if (task.action === 'uninstall_agent' && status === 'success') {
+  //
+  // AG-003: the deletion is gated on a VERIFIED DEVICE PROOF. An unsigned result
+  // (or an operator-claimed one) must never be able to remove a device row from
+  // the platform: uninstall is irreversible, and a forged "I uninstalled myself"
+  // is exactly the claim a receipt exists to rule out. Unverified → audited, kept.
+  if (task.action === 'uninstall_agent' && status === 'success' && !deviceProven) {
+    try {
+      await audit('remediation.uninstall_not_verified', task.id, {
+        deviceId: task.deviceId,
+        exitCode,
+        attestation,
+        reason: 'uninstall result carries no verified device proof - the device row was kept',
+      });
+    } catch {}
+    return res.json({ task: updated, uninstallVerified: false });
+  }
+  if (task.action === 'uninstall_agent' && status === 'success' && deviceProven) {
     try {
       const auditMod: any = await import('../audit/routes.js');
       const auditDevice = (afterJson: any) => auditMod.appendAudit({ action: 'device.deleted', targetType: 'device', targetId: task.deviceId, afterJson }).catch(() => {});
@@ -2380,9 +4045,9 @@ remediationRouter.post('/:id/result', async (req, res) => {
     }
   }
   res.json({ task: updated });
-});
+}));
 
-remediationRouter.post('/:id/rollback', async (req, res) => {
+remediationRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
   const bodyErr = validateBody(req.body, { strings: ['reason'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   const found = await loadTask(req.params.id);
@@ -2404,6 +4069,46 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   // automated inverse task).
   if (task.action === 'system_reboot' || task.action === 'snapshot_create') {
     return res.status(422).json({ error: `Action ${task.action} has no automated inverse — reboot completed / snapshot retained for manual restore`, code: 'PRECHECK_FAILED' });
+  }
+  // AG-018: derive the inverse BEFORE anything moves. The old order marked the
+  // original `rolled_back`, reopened the finding, audited the compensation and
+  // only then asked `buildRollbackParams` what to send - so a task whose
+  // baseline turned out to be nothing was left claiming a rollback that was
+  // never dispatched. The refusal now happens while the task is still intact,
+  // and it is AUDITED (`remediation.rollback_refused`) so a decline is visible
+  // rather than a 422 in a terminal nobody reads.
+  const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
+  if (!inverse.derivable) {
+    // AG-017: "no baseline" and "this family has no compensating operation at
+    // all" are DIFFERENT answers and the operator is told which one they got.
+    // Both used to answer `ROLLBACK_NO_BASELINE`, which sent a `registry_set`
+    // operator off to collect an inventory reading that would never help: the
+    // inverse does not exist because no inverse is defined for the family.
+    const noTypedInverse = inverse.compensation.reason === 'no-typed-inverse';
+    await audit('remediation.rollback_refused', task.id, {
+      action: task.action,
+      reason: noTypedInverse ? 'no-typed-inverse' : 'no-inverse-baseline',
+      compensation: inverse.compensation,
+      baseline: inverse.baseline,
+      detail: inverse.description,
+    });
+    return res.status(422).json({
+      error: inverse.description,
+      code: noTypedInverse ? 'ROLLBACK_UNSUPPORTED_ACTION' : 'ROLLBACK_NO_BASELINE',
+      action: task.action,
+      // The typed compensation, so a client can tell the families apart without
+      // parsing prose. `kind:'none'` is the whole point of AG-017: it is a
+      // value, not a missing field.
+      compensation: inverse.compensation,
+      // The provenance of the (missing) baseline is part of the answer: an
+      // operator reading "no observed pre-execution version" can go and collect
+      // one, while `preState-equals-target` tells them the snapshot they are
+      // holding is just the request restated.
+      baseline: inverse.baseline,
+      // A family with no inverse never becomes one, so say what the operator CAN
+      // do instead rather than leaving them to re-read the same refusal.
+      ...(noTypedInverse ? { remedy: 'Restore from the retained pre-execution snapshot by hand, or re-apply the change as a new task after review. This platform will not derive an inverse for this action family.' } : {}),
+    });
   }
   const pre = parsedRollback.preState;
   const rollbackJson = {
@@ -2447,14 +4152,39 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
   // A rollback returns the finding to open (verified/working states) - the fix
   // was reverted, so the vulnerability is live again (production readiness
   // 2026-09-15: before this, rollback left verified_fixed findings looking fixed).
-  await promoteLinkedFinding(task.findingId, 'open', [...FINDING_VERIFIED, 'in_progress', 'remediation_approved', 'failed']);
+  await promoteLinkedFinding(task, 'open', [...FINDING_VERIFIED, 'in_progress', 'remediation_approved', 'failed']);
   audit('remediation.rolled_back', task.id, { reason: rollbackJson.reason });
-  // --- Create new inverse rollback task (real wusa/yum/snap) ---
-  const inverse = buildRollbackParams({ action: task.action, paramsJson: parsedParams, rollbackJson: parsedRollback });
+  // --- Create the inverse compensating task (real wusa/yum/snap) ---
+  // (`inverse` was derived and proven derivable ABOVE, before anything moved.)
   const newParams = inverse.params;
   const payloadHash = hashPayload(newParams);
   const signature = signCommand(payloadHash);
   let rollbackTask: any;
+  // AG-001: the inverse is issued through the SAME producer seam and carries
+  // its OWN fresh nonce - the original task's signature is never copied onto
+  // the compensating task. The envelope is now issued by `dispatchTaskCore`
+  // below, which is the ONE producer for a dispatched task (AG-001); signing it
+  // here as well would mint a second nonce attempt for one task.
+  // AG-002: the inverse INHERITS the source task's signed dry-run value. A
+  // rollback of a simulated task must simulate too; hardcoding false here was a
+  // way to turn "show me what undoing this would do" into "undo it".
+  const inverseDryRun = !!task.dryRun;
+  // AG-017: the inverse is created SCHEDULED, not `dispatched`.
+  //
+  // The row used to be inserted with `status:'dispatched'` and its command
+  // published by hand, which is what let a compensating action run while
+  // skipping every gate that exists precisely because a duplicate or mistimed
+  // package operation bricks a host: the per-host package mutex (apt/dpkg/wusa
+  // serialize), the KB and package-manager capability gates, the disk precheck,
+  // the maintenance window, the change freeze, the window blast-radius cap and
+  // the orchestrator policy. The original task is ALREADY terminal by this
+  // point, so nothing downstream would ever have caught the bypass.
+  //
+  // Creating it `scheduled` and then driving it through `dispatchTaskCore` is
+  // the same path the manual Schedule button and the auto-dispatch worker take,
+  // so an inverse is refused exactly when a normal remediation would be - and
+  // the refusal is reported instead of being logged as a dispatched undo.
+  const INVERSE_CREATED_STATUS = 'scheduled';
   if (where === 'db') {
     try {
       const isSqlite = isSqliteUrl();
@@ -2463,22 +4193,19 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         data: {
           tenantId,
           deviceId: task.deviceId,
-          findingId: task.findingId || null,
+          // Same normalization as the retry clone: a blank id is "no finding".
+          findingId: String(task.findingId ?? '').trim() || null,
           action: inverse.action as any,
           paramsJson: (isSqlite ? JSON.stringify(newParams) : newParams) as any,
           ...taskIndexFields(newParams),
           payloadHash,
           signature,
-          status: 'dispatched',
-          dryRun: false,
-          rollbackJson: (isSqlite ? JSON.stringify({ preState: pre, inverseFrom: task.id, command: inverse.command }) : { preState: pre, inverseFrom: task.id, command: inverse.command }) as any,
+          status: INVERSE_CREATED_STATUS,
+          dryRun: inverseDryRun,
+          rollbackJson: (isSqlite ? JSON.stringify({ preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline }) : { preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline }) as any,
         } as any,
       });
       rollbackTask = serializeTask(created);
-      // The inverse compensating task is created ALREADY dispatched (it is
-      // live work on the same finding): reflect that on the finding status so
-      // the queue shows 'in progress' for the undo, not a stale 'open'.
-      await promoteLinkedFinding(task.findingId, 'in_progress', ['open']);
     } catch (e) {
       // fallback to memory if DB create fails
       (remediationRouter as any).memoryTasks = (remediationRouter as any).memoryTasks || [];
@@ -2491,9 +4218,9 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
         paramsJson: newParams,
         payloadHash,
         signature,
-        status: 'dispatched',
-        dryRun: false,
-        rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
+        status: INVERSE_CREATED_STATUS,
+        dryRun: inverseDryRun,
+        rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline },
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -2512,9 +4239,9 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
       paramsJson: newParams,
       payloadHash,
       signature,
-      status: 'dispatched',
-      dryRun: false,
-      rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command },
+      status: INVERSE_CREATED_STATUS,
+      dryRun: inverseDryRun,
+      rollbackJson: { preState: pre, inverseFrom: task.id, command: inverse.command, baseline: inverse.baseline },
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -2522,22 +4249,109 @@ remediationRouter.post('/:id/rollback', async (req, res) => {
     // Cap the fallback store (oldest dropped) — bounded memory during DB outage
     capArray((remediationRouter as any).memoryTasks);
   }
-  // Push rollback command to agent (real-time; Task 6 Phase A bus)
+  // AG-017: the inverse is DURABLY created above; only now is it dispatched,
+  // through the shared gate stack. `bulkDispatchOne` drives the same synthetic
+  // req/res shim for the same reason, and the operator's own `force` /
+  // `windowId` ride through, so an undo outside a window stays an explicit
+  // decision by a human rather than a silent one by the server.
+  //
+  // AG-020: `ignoreMutex` rides through too, and this used to be the hole the
+  // row names - the flag reached a CLONED task with no authorization of its own,
+  // because the only check was `req.body?.ignoreMutex !== true` in the core. It
+  // is now authorized in `dispatchTaskCore` against the ROLES on `user`, which
+  // is the same `user` the operator's own request carried, so an Operator
+  // cannot buy a mutex override by rolling back a task and an admin's override
+  // is still their own decision - audited on the CLONE, naming the clone.
+  const inverseReq: any = {
+    params: { id: rollbackTask.id },
+    body: {
+      ...(typeof req.body?.force === 'boolean' ? { force: req.body.force } : {}),
+      ...(typeof req.body?.windowId === 'string' ? { windowId: req.body.windowId } : {}),
+      ...(req.body?.ignoreMutex === true ? { ignoreMutex: true } : {}),
+    },
+    headers: req.headers || {},
+    user: (req as any).user,
+    authDeviceId: (req as any).authDeviceId ?? null,
+    get: () => undefined,
+    protocol: 'http',
+  };
+  const inverseRes: any = {
+    statusCode: 200,
+    body: null as any,
+    status(n: number) { this.statusCode = n; return this; },
+    json(b: any) { this.body = b; return this; },
+    send(b: any) { this.body = b; return this; },
+  };
+  let inverseThrew: unknown = null;
+  // BE-066: the core sits on the read boundary, so a configured database that
+  // could not be asked reaches this catch as a DELIBERATE 503 refusal. The
+  // pre-existing `inverseDispatched || inverseThrew ? null : ...` below reads a
+  // throw as "not a refusal", so a database outage would have been recorded in
+  // the hash chain as `remediation.rollback_dispatched` — an undo published to
+  // the wire that never left the server. A boundary refusal is therefore lifted
+  // out of the crash path and reported as the refusal it is.
+  let inverseBoundaryRefusal: { status: number; code: string; error: string } | null = null;
   try {
-    const { publishCommand } = await import('../../worker/command-bus.js');
-    await publishCommand(task.deviceId, [{ id: rollbackTask.id, action: rollbackTask.action, params: rollbackTask.paramsJson, payloadHash: rollbackTask.payloadHash, signature: rollbackTask.signature }]);
-  } catch {}
-  audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command });
-  dispatch('remediation.rollback_dispatched', { task: rollbackTask, from: task.id });
-  res.json({ task: updated, rollbackTask, inverse });
-});
+    await dispatchTaskCore(inverseReq, inverseRes);
+  } catch (e) {
+    inverseThrew = e;
+    warn('remediation rollback dispatch', e, 200);
+    const eb = toErrorBody(e);
+    if (eb.status >= 500 || eb.status === 429) {
+      inverseBoundaryRefusal = { status: eb.status, code: eb.body.code, error: String(eb.body.error).slice(0, 300) };
+    }
+  }
+  const inverseDispatched = String((inverseRes.body as any)?.task?.status || '') === 'dispatched';
+  // A refused gate is REPORTED, not swallowed. The row stays `scheduled` (the
+  // auto-dispatch worker and the next window pick it up) and the operator is
+  // told which gate said no, instead of reading a `rollback_dispatched` audit
+  // for an undo that never left the server.
+  const inverseRefusal = inverseBoundaryRefusal
+    || (inverseDispatched || inverseThrew ? null : {
+      status: Number(inverseRes.statusCode) || 409,
+      code: String((inverseRes.body as any)?.code || 'ROLLBACK_DISPATCH_REFUSED'),
+      error: String(
+        (inverseRes.body as any)?.error
+        || (inverseThrew ? String((inverseThrew as any)?.message || inverseThrew) : 'inverse was queued but not dispatched')
+      ).slice(0, 300),
+    });
+  if (inverseRefusal) {
+    audit('remediation.rollback_deferred', rollbackTask.id, {
+      from: task.id,
+      command: inverse.command,
+      code: inverseRefusal.code,
+      status: String((inverseRes.body as any)?.task?.status || INVERSE_CREATED_STATUS),
+    });
+  } else {
+    audit('remediation.rollback_dispatched', rollbackTask.id, { from: task.id, command: inverse.command, delivery: (inverseRes.body as any)?.commandDelivery?.outcome || 'queued' });
+  }
+  dispatch(inverseDispatched ? 'remediation.rollback_dispatched' : 'remediation.rollback_deferred', { task: (inverseRes.body as any)?.task || rollbackTask, from: task.id });
+  // The inverse is live work on the same finding only once it is really on the
+  // wire. A deferred or simulated inverse is not, and promoting the finding to
+  // `in_progress` for it would put the queue in a state nothing is working on.
+  if (inverseDispatched && !inverseDryRun) {
+    await promoteLinkedFinding(task, 'in_progress', ['open', 'remediation_approved']);
+  }
+  res.json({
+    task: updated,
+    rollbackTask: (inverseRes.body as any)?.task || rollbackTask,
+    inverse,
+    // AG-017: WHICH compensating operation was published. `inverse` already
+    // carries it, but a top-level `compensation` is what a client can branch on
+    // without reaching into a derivation blob - and it is the field the frontend
+    // would need to say "this undo is a downgrade, not a restore".
+    compensation: inverse.compensation,
+    dispatched: inverseDispatched,
+    ...(inverseDispatched ? {} : { deferred: inverseRefusal }),
+  });
+}));
 
 // F3 task-level retry: a terminal `failed` task with a retryable outcome
 // (TOOL_MISSING, generic failures, precheck failures) is cloned into a fresh
 // pending_approval task — terminal rows stay terminal (the schedule guard
 // forbids reuse). NOT_APPLICABLE is excluded: re-dispatching a
 // build-mismatched KB is doomed; pick a build-accurate KB instead.
-remediationRouter.post('/:id/retry', async (req, res) => {
+remediationRouter.post('/:id/retry', asyncHandler(async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
@@ -2552,23 +4366,101 @@ remediationRouter.post('/:id/retry', async (req, res) => {
   const params: any = parseJsonField((task as any).paramsJson) || {};
   const payloadHash = hashPayloadShort(params);
   const signature = signCommand(payloadHash);
+  // AG-002: a retry INHERITS the failed attempt's signed dry-run value. A
+  // simulation that silently became real on retry is the exact failure mode
+  // this closes.
+  const retryDryRun = !!task.dryRun;
   if (where === 'db' && await isDbAvailable()) {
     const isSqlite = isSqliteUrl();
+    // BE-015: the retry CLAIM, then the clone. The claim is a compare-and-set
+    // naming BOTH the status validated above and the row version read above.
+    // The old path created the clone with no claim at all, so two operators (or
+    // one operator double-clicking) each cloned the same failure and both
+    // clones sat in the approval queue — two patch attempts from one failure,
+    // which is the exact duplicate the create-side dedupe exists to prevent.
+    //
+    // `updatedAt` is the version half and it is load-bearing, not decoration:
+    // MEASURED, a deliberately wrong value matches zero rows while the value
+    // read from the row matches one, so it discriminates on both providers.
+    // What it cannot be is left to `Date.now()` — Prisma's `@updatedAt` can
+    // store the SAME millisecond as the value it is replacing, and a claim
+    // whose "new" version can equal its "old" one does not fail when it should
+    // (the first measurement of exactly that sequence read `1, 1`). Hence
+    // `nextVersionStamp`, which is strictly monotonic in the previous value.
+    //
+    // WHY THIS IS NOT WRITTEN AS AN INTERACTIVE TRANSACTION, which was the
+    // first attempt and which the suite caught. `async-handler.test.ts` pins
+    // that a `remediationTask.create` throw reaches the global funnel, and it
+    // injects that throw on the MODULE-LEVEL client. Inside `$transaction` the
+    // calls go through a different delegate, so the funnel contract became
+    // unobservable — and an unobservable funnel contract is the same defect one
+    // level down. The claim does not need the transaction to be the arbiter: it
+    // is a single conditional statement, and only the writer that matched the
+    // version read above goes on to create anything.
+    //
+    // HONEST RESIDUAL, stated rather than hidden: the claim and the insert are
+    // two statements, so a create that fails AFTER a won claim leaves the
+    // failure claimed with no clone. It converges — a later retry re-reads the
+    // bumped `updatedAt` and claims again — and the open-task rule below is
+    // re-evaluated on that pass. What the claim buys is the thing the row
+    // names: two concurrent retries of one failure cannot both create.
+    const claim = await prisma.remediationTask.updateMany({
+      where: { id: task.id, status: String(task.status), updatedAt: (task as any).updatedAt } as any,
+      data: { updatedAt: nextVersionStamp((task as any).updatedAt) },
+    });
+    if (claim.count !== 1) {
+      // Refuse HONESTLY and say which refusal it is: the failure was already
+      // claimed (a concurrent retry won), or it stopped being retryable. The
+      // old path answered 201 for both, because it never asked.
+      const now = await loadTask(task.id);
+      const st = now ? String((now.task as any)?.status) : 'missing';
+      return res.status(409).json({
+        error: `Cannot retry from ${st} - this failure was already claimed by another retry, or it is no longer retryable. The queue below is authoritative; do not retry blindly.`,
+        code: 'CONFLICT',
+        status: st,
+        retryOf: task.id,
+      });
+    }
+    // The open-task rule, now on the module client: a clone must not become a
+    // second patch attempt for a finding that is already queued. The create
+    // path's rule is `lib/remediation-dedupe`, and retry used to bypass it
+    // entirely. A refusal is answered in the create path's own shape, and it is
+    // a deliberate VmrError-equivalent rather than a swallowed fallback.
+    const retryRefusal = await duplicateTaskRefusal(prisma, String((task as any).findingId ?? '').trim() || null);
+    if (retryRefusal) {
+      try { await audit('remediation.retry_refused', task.id, { findingId: (task as any).findingId || null, code: retryRefusal.body.code }); } catch {}
+      return res.status(retryRefusal.status).json({ ...retryRefusal.body, retryOf: task.id });
+    }
     const clone: any = await prisma.remediationTask.create({
       data: {
         tenantId: (task as any).tenantId,
         deviceId: (task as any).deviceId,
-        findingId: (task as any).findingId ?? null,
+        // P1 Task 6: normalize a legacy blank id to NULL. The column is a real
+        // foreign key now, so copying a '' through would be a constraint
+        // violation on a clone of an already-terminal row.
+        findingId: String((task as any).findingId ?? '').trim() || null,
         action: (task as any).action,
         paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
         ...taskIndexFields(params),
         payloadHash,
         signature,
         status: 'pending_approval',
-        dryRun: false,
+        dryRun: retryDryRun,
       } as any,
     });
     const mapped = serializeTask(clone);
+    // AG-001: a retry is a NEW task with its own canonical envelope (and its own
+    // nonce at dispatch). The failed attempt's signature is never carried over.
+    try {
+      // Bookkeeping stamp on a still-pending clone: it is not delivered, so it
+      // records no attempt (AG-003) - the clone's dispatch mints the real one.
+      const retryEnvelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery', recordAttempt: false, dryRun: retryDryRun });
+      await stampTaskSignature(clone.id, retryEnvelope);
+      mapped.payloadHash = retryEnvelope.payloadHash;
+      mapped.signature = retryEnvelope.signature;
+    } catch (e) {
+      warn('remediation retry envelope', e, 200);
+    }
     dispatch('remediation.created', { task: mapped });
     audit('remediation.retry', mapped.id, { retryOf: task.id, action: mapped.action, deviceId: mapped.deviceId });
     return res.status(201).json({ task: mapped, retryOf: task.id });
@@ -2584,7 +4476,7 @@ remediationRouter.post('/:id/retry', async (req, res) => {
     payloadHash,
     signature,
     status: 'pending_approval',
-    dryRun: false,
+    dryRun: retryDryRun,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -2592,11 +4484,11 @@ remediationRouter.post('/:id/retry', async (req, res) => {
   capArray((remediationRouter as any).memoryTasks);
   audit('remediation.retry', mem.id, { retryOf: task.id, action: mem.action, deviceId: mem.deviceId });
   return res.status(201).json({ task: mem, retryOf: task.id });
-});
+}));
 
 // Verification: re-correlate the device's software against the fixed CVE — real check, not stub (F08)
 // Uses semantic version compare via version.ts isVersionLess, handles fixedVersion, and software-removed case
-remediationRouter.post('/:id/verify', async (req, res) => {
+remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
   const found = await loadTask(req.params.id);
   if (!found) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   const { task, where } = found;
@@ -2607,7 +4499,12 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   let evidence: any = { checkedAt: new Date().toISOString(), taskId: task.id, method: 're-correlation' };
   let findingRecord: any = null;
 
-  const data = await withDb(async () => {
+  // P1 Task 8: verification flips a task AND a finding to a terminal state, so
+  // it is a write on the fail-closed boundary. The old `withDb` let a primary
+  // outage answer 200 with an in-memory "verified" task the database still calls
+  // `success`-pending — an operator closing the loop on a remediation the
+  // platform has no record of having verified.
+  const data = await withDbWrite(async () => {
     if (task.action === 'self_update') {
       // Self-update has no finding to re-correlate: verify via agent
       // device-truth instead of failing with no-finding. A rollout is proven
@@ -2662,6 +4559,19 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     }
     const finding: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
     if (!finding) { evidence.method = 'finding-missing'; return { verified: false, finding: null }; }
+    // P1 Task 6: the finding must be the task's own device's finding. Everything
+    // below re-correlates the TASK's host software against the finding's fixed
+    // version, so a finding from another device would "verify" this host's
+    // package against a CVE that host's finding is not even about - and the
+    // verified_fixed flip below would move another host's queue. Fail closed
+    // and say so, rather than deriving a verdict across identities.
+    if (String(finding.deviceId) !== String(task.deviceId)) {
+      evidence.method = 'finding-device-mismatch';
+      evidence.findingDeviceId = String(finding.deviceId);
+      evidence.taskDeviceId = String(task.deviceId);
+      evidence.note = 'The linked finding belongs to a different device than this task targets - no verdict can be derived across identities.';
+      return { verified: false, finding: null };
+    }
     findingRecord = finding;
     evidence.cve = finding.vulnerability.cveId;
     const parsedParams = parseJsonField(task.paramsJson) || {};
@@ -2705,15 +4615,57 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       // lightweight KB proving the deployment path must NOT "fix" an unrelated
       // CVE — that would recreate the reporting mismatch this check exists for.
       if (verified) {
+        // BE-067. The substituted value was `null`, and the answer is: OMIT the
+        // key and name the gap explicitly. The three candidate answers were
+        // refuse, omit, or report-unverifiable, and they are not equally good:
+        //
+        //  * REFUSING is wrong. The KB install itself was already proven by the
+        //    agent's device-truth probe above (`kbPresent=true` + exit 0/3010);
+        //    the MSRC catalogue lookup only decides whether the LINKED FINDING
+        //    may be flipped. Refusing the whole verification would discard a
+        //    remediation the host genuinely performed because an unrelated
+        //    catalogue was unreachable — a second substituted value, in the
+        //    pessimistic direction.
+        //  * `null` IS the defect. `kbCveMatch: null` publishes a FIELD in a
+        //    verification evidence bundle whose entire purpose is to be a claim
+        //    about what was checked. The key is present, so any consumer asking
+        //    "was the KB→CVE coherence check performed?" reads yes; the value
+        //    says nothing about why it has no answer. It is the same shape as
+        //    every site this campaign has closed: an absence rendered as a fact.
+        //  * OMITTING is the precedent. `observedPreExecutionState` at line 2610
+        //    already does exactly this — a resolved-but-absent row sets
+        //    `present: false`, an unreadable one OMITS the key — and it is the
+        //    discipline to copy, because it is what makes "checked, and the
+        //    answer is no" distinguishable from "not checked".
+        //
+        // Omitting alone would make the gap invisible, and an invisible gap is
+        // not a safe answer either, so both halves are done: the key is omitted
+        // (so no consumer can read its presence as "the check ran") AND an
+        // explicit marker names it, so the condition is countable rather than
+        // something an auditor has to notice is missing.
+        //
+        // THE VERDICT IS UNCHANGED, and that is the part that matters most.
+        // `evidence.kbCveMatch === true` is false for an absent key exactly as
+        // it is false for `null`, so a lookup that could not be performed still
+        // refuses to flip the finding — this fails CLOSED and did before. Only
+        // the published shape changes. A lookup that RUNS and reports the KB
+        // does not target the CVE still publishes `kbCveMatch: false`
+        // unchanged; that arm is the query resolving, and it is pinned.
         try {
           const { lookupKbsCached } = await import('../intel/kb-lookup.js');
           const kbl = await lookupKbsCached(finding.vulnerability.cveId);
           evidence.kbCveMatch = kbl.kbs.includes(kb);
-        } catch { evidence.kbCveMatch = null; }
+        } catch (e: any) {
+          warn('remediation kb-cve coherence lookup', e, 200);
+          evidence.kbCveMatchUnavailable = true;
+          evidence.note = `The KB-to-CVE coherence check could not be performed for ${finding.vulnerability.cveId} (${String(e?.message || e).slice(0, 160)}), so the linked finding was NOT flipped to verified_fixed. Unrelated to the installed KB, which the agent's device-truth probe did verify.`;
+        }
         if (evidence.kbCveMatch === true) {
       // Operator terminal decisions stay: never flip dismissed/false_positive/
-      // risk_accepted rows to verified_fixed from a task verification.
-          const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
+      // risk_accepted rows to verified_fixed from a task verification. P1 Task 6
+      // also pins deviceId: the flip is this TASK's target host, by the same
+      // identity the create route validated, not just "a row with this id".
+          const flip = await prisma.finding.updateMany({ where: { id: finding.id, deviceId: task.deviceId, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
           // Response mirrors reality (QA LOW-17): an operator-closed row stays
           // closed and the payload says so - no ghost verified_fixed display.
           findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
@@ -2790,7 +4742,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       evidence.method = 'agent-attestation';
     }
     if (verified) {
-      const flip = await prisma.finding.updateMany({ where: { id: finding.id, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
+      const flip = await prisma.finding.updateMany({ where: { id: finding.id, deviceId: task.deviceId, status: { notIn: [...FINDING_OPERATOR_CLOSED] } }, data: { status: 'verified_fixed' } } as any);
       findingRecord = flip && flip.count ? { ...finding, status: 'verified_fixed' } : { ...finding, verifiedFixedSkipped: 'operator-closed' };
     }
     return { verified, finding: findingRecord };
@@ -2862,7 +4814,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   // in_progress/remediation_approved -> failed (reopenable) - round-5 A1:
   // without this, verify-failed tasks left findings promoted with no live
   // task, permanently invisible to the rescan-reopen path.
-  if (!verified && !verifyStale) await promoteLinkedFinding(task.findingId, 'failed', ['in_progress', 'remediation_approved']);
+  if (!verified && !verifyStale) await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
 
   // Evidence bundle — store pre.json/post.json/diff.json with preHash/postHash/changed/verified + S3 put (F08)
   try {
@@ -2872,12 +4824,21 @@ remediationRouter.post('/:id/verify', async (req, res) => {
     const postJson = { stdout: (parseJsonField(task.resultJson) || task.resultJson || {})?.stdout || (task as any).resultJson?.stdout, postHash: (parseJsonField(task.resultJson) || task.resultJson || {})?.postHash || (task as any).resultJson?.postHash, verification: evidence, verified };
     const preHash = (parseJsonField(task.resultJson) || task.resultJson || {})?.preHash || (task as any).resultJson?.preHash || 'sha256:unknown';
     const postHash = (parseJsonField(task.resultJson) || task.resultJson || {})?.postHash || (task as any).resultJson?.postHash || 'sha256:unknown';
-    const attestationSig = (parseJsonField(task.resultJson) || task.resultJson || {})?.attestationSig || (task as any).resultJson?.attestationSig;
+    const resultJson = (parseJsonField(task.resultJson) || task.resultJson || {}) as Record<string, any>;
+    const attestationSig = resultJson?.attestationSig || (task as any).resultJson?.attestationSig;
+    // AG-003: the evidence row's proof is the DEVICE-SIGNED result proof from
+    // the receipt-backed result, carried on resultJson. `attestationSig` is
+    // passed only as untrusted forensic input - it can no longer make the row
+    // verified, and neither can the server's own hash-pair marker.
+    const resultProof = resultJson?.resultProof ?? (task as any).resultJson?.resultProof ?? null;
     const changed = JSON.stringify(preJson) !== JSON.stringify(postJson) || preHash !== postHash;
     await ev.storeEvidence({
       deviceId: task.deviceId,
       findingId: task.findingId || 'unknown',
       taskId: task.id,
+      // The action is stated by the ROW, not read from the proof: it is the
+      // other half of the comparison that proves the proof belongs to this work.
+      action: String(task.action || ''),
       preJson,
       postJson,
       preHash,
@@ -2885,6 +4846,7 @@ remediationRouter.post('/:id/verify', async (req, res) => {
       verified,
       changed,
       attestationSig,
+      resultProof,
       createdAt: new Date().toISOString(),
     });
     if (findingRecord && verified) {
@@ -2898,14 +4860,37 @@ remediationRouter.post('/:id/verify', async (req, res) => {
   // ComplianceReport persistence on each verify (Task 8 F11 §22) + nightly cron in report/routes.ts
   try {
     const { persistComplianceSnapshot } = await import('../report/routes.js');
+    // P1 Task 14 made this scope-AWARE, and the default stayed ROLLUP_SCOPE for
+    // the scheduled platform-wide run. Calling it with no scope from a verify
+    // therefore fanned out ONE report per tenant on EVERY remediation verify:
+    // harmless at N=1 on single-tenant on-prem, but 50 tenants x 5 rollup
+    // queries per verify on a real install. A verify belongs to exactly one
+    // tenant - the task's own - so say so.
+    const snapshotScope = { kind: 'tenant' as const, tenantId: task.tenantId, reason: 'remediation verify' };
     // Persist 30d snapshot on every verify (best-effort, no await blocking response if DB down)
-    persistComplianceSnapshot('30d').catch(()=>{});
-    if (verified) persistComplianceSnapshot('7d').catch(()=>{});
+    persistComplianceSnapshot('30d', snapshotScope).catch(()=>{});
+    if (verified) persistComplianceSnapshot('7d', snapshotScope).catch(()=>{});
   } catch {}
-  // Return both task and finding for test expectations (finding.status===verified_fixed)
-  const updatedFinding = findingRecord ? { ...findingRecord, status: verified ? 'verified_fixed' : findingRecord.status } : null;
+  // BE-029: the response's finding status is the COMMITTED one. It used to be
+  // reconstructed as `verified ? 'verified_fixed' : findingRecord.status` from
+  // the local verdict boolean, which asserted a transition that the guarded
+  // update had just declined to make: `findingRecord.verifiedFixedSkipped` was
+  // set (honestly) one line above and then overwritten by the projection, so a
+  // `dismissed` / `false_positive` / `risk_accepted` row answered the console,
+  // the API and every evidence consumer as `verified_fixed` while the database
+  // still said `dismissed`. A guarded count of zero is a DECISION, so it has to
+  // reach the caller.
+  //
+  // The rule is "report the row", not "report the verdict": the flip is the
+  // only thing that may produce `verified_fixed` here, and a no-flip path
+  // (an unrelated KB, `kbCveMatch !== true`) leaves the finding at whatever it
+  // actually is rather than asserting a status nobody wrote.
+  const verifiedFixedCommitted = !!(findingRecord as any) && !(findingRecord as any).verifiedFixedSkipped;
+  const updatedFinding = findingRecord
+    ? { ...findingRecord, status: (verified && verifiedFixedCommitted) ? 'verified_fixed' : String((findingRecord as any).status ?? '') }
+    : null;
   res.json({ task: updated, verified, stale: verifyStale || undefined, evidence, finding: updatedFinding });
-});
+}));
 
 // --- Track C: server-side offline-package fallback (APPENDED — existing blocks untouched) ---
 // Contract with Track B: the agent implements `offline_pkg_install` consuming
@@ -2927,6 +4912,261 @@ async function offlinePkgBaseDir(): Promise<string> {
   const urlMod: any = await import('node:url');
   const here = urlMod.fileURLToPath((import.meta as any).url);
   return pathMod.resolve(pathMod.dirname(here), '..', '..', '..', 'data', 'offline-pkg');
+}
+
+/**
+ * WK-012: is the pinned bundle actually still ON DISK?
+ *
+ * `POST /:id/fallback-resolve` returns `offline_pkg_install` params and
+ * explicitly creates NO task; the operator reviews them and later
+ * `POST /remediations` creates the task that points at the bytes. Between those
+ * two calls `worker/offline-bundle-gc.ts` can read its reference set - built
+ * from non-terminal `offline_pkg_install` tasks, so a bundle nothing points at
+ * yet is invisible to it - and `rmSync` the directory. The task is then created
+ * against a sha whose bytes are gone, and the agent's fetch 404s
+ * (`PACKAGE_NOT_MIRRORED`) at the moment it tries to install.
+ *
+ * This is the half of that race the remediation module can close by itself: a
+ * task may only be created for a bundle this server can still serve. The OTHER
+ * half - the durable reservation - is `reserveResolvedOfflineBundle` below, which
+ * makes the RESOLVE create the task instead of leaving the window to the operator.
+ */
+export async function mirroredBundleOnDisk(sha256: unknown): Promise<{ present: boolean; sizeBytes?: number; file?: string }> {
+  const sha = String(sha256 || '').trim().toLowerCase();
+  if (!OFFLINE_PKG_SHA_RE.test(sha)) return { present: false };
+  const fsMod: any = await import('node:fs');
+  const pathMod: any = await import('node:path');
+  try {
+    const dir = pathMod.join(await offlinePkgBaseDir(), sha);
+    const names: string[] = fsMod.readdirSync(dir);
+    const bin = names.find((n) => /^package\./.test(n));
+    if (!bin) return { present: false };
+    const full = pathMod.join(dir, bin);
+    const st = fsMod.statSync(full);
+    // A zero-byte artifact is not a bundle: it would be served and installed.
+    if (!st.isFile() || !(st.size > 0)) return { present: false };
+    return { present: true, sizeBytes: st.size, file: full };
+  } catch {
+    return { present: false };
+  }
+}
+
+/**
+ * WK-012: THE RESOLVE CREATES THE TASK, so the sha is named by a row from the
+ * moment the operator receives the params.
+ *
+ * THE WINDOW THIS CLOSES. `worker/offline-bundle-gc.ts` builds its reference set
+ * from TASKS (`referencedBundleShas`), so an operator who has resolved a bundle
+ * and has not yet pressed a button is indistinguishable from one who never will:
+ *
+ *   resolver returns params and creates no task -> operator think-time (UNBOUNDED)
+ *   -> POST /remediations creates the task
+ *
+ * BOTH decision records agree the OUTPUT is what decides this.
+ * `docs/decisions/2026-09-29-wk008-auto-remediate-claim-release-point.md` states
+ * the discriminator - a claim closes a row when the operation's own output has its
+ * creation instant INSIDE the claimed window - and records that `WK-012`'s output
+ * was a bundle DIRECTORY, which is not something a row can hold.
+ * `docs/decisions/2026-09-29-wk012-no-output-inside-the-window.md` narrows that to
+ * a mismatch of MEDIA: the claim is read from a DATABASE ROW and the resolver's
+ * output was on the FILESYSTEM, so "the output exists" and "the claim holds" were
+ * two different facts about two different stores. Making the resolver write a
+ * `RemediationTask` puts the output back in the store the claim is read from, which
+ * flips the answer to YES and needs no migration. This is the operator's decision;
+ * this is its implementation.
+ *
+ * --------------------------------------------------------------------------------
+ * Q1. WHAT STATE THE TASK IS CREATED IN, AND WHY IT IS ONE THE SWEEPER READS.
+ *
+ * `pending_approval`. It is a member of `OPEN_TASK_STATUSES`
+ * (`lib/remediation-contract.ts`, re-exported by `lib/remediation-dedupe.ts`),
+ * which is the same set `offline-bundle-gc.ts` reads through
+ * `NON_TERMINAL_OFFLINE_TASK_STATUSES`. A task in a state the reference set does
+ * not read protects NOTHING, and that is this row's own failure mode one level
+ * down - so the state is chosen against the sweeper's predicate, not against what
+ * reads prettiest in a queue. It is also exactly what `POST /remediations`
+ * produces today, so the approval gate is unchanged: the task exists before a human
+ * approves it in both shapes. `scheduled`/`dispatched` would be resolvable by an
+ * accidental approve, which is a worse outcome than the race this closes.
+ *
+ * --------------------------------------------------------------------------------
+ * Q2. WHAT HAPPENS WHEN THE OPERATOR DECLINES, AND WHY THE COST IS VISIBLE.
+ *
+ * The decided cost is "an operator who resolves to look and then declines leaves a
+ * task to cancel". That is only honest if the task can be FOUND and can be CLOSED,
+ * so all three halves are wired:
+ *
+ *   reported  - the resolve response carries `reservation` (id, status, `reused`, and
+ *               the exact door to decline through). A field on a response, not a
+ *               sentence in a log line nobody reads.
+ *   audited   - `remediation.created` for the task, and `remediation.fallback_resolved`
+ *               naming `reservationTaskId`, so the queue and the trail agree about
+ *               what now exists.
+ *   releasable- `POST /api/v1/remediations/:id/reject` accepts `pending_approval` and
+ *               writes `rejected` (`rejectTaskById`), and `rejected` is in NEITHER
+ *               open set - so declining RELEASES the bundle for the next sweep
+ *               instead of pinning it forever. There is deliberately NO delete door
+ *               named in the response: `deleteTaskById` is reachable only through the
+ *               bulk route, so naming it would be pointing an operator at a door
+ *               that is not on the wall.
+ *
+ * A reservation nobody can observe is not a safety property, and a reservation
+ * nobody can release is a leak. The task's own lifecycle answers both, which is
+ * also why no lease and no releaser is needed anywhere.
+ *
+ * --------------------------------------------------------------------------------
+ * Q3. WHY AN EXISTING TASK IS RE-USED, AND WHY THE PREDICATE IS NOT A SECOND LIST.
+ *
+ * Re-use is decided by `(deviceId, action=offline_pkg_install, sha256, OPEN_TASK_STATUSES)`,
+ * read INSIDE the transaction that would otherwise create it - so a second resolve,
+ * or a resolve after the operator already queued the task by hand, mints nothing and
+ * reports the task that is already holding the bytes.
+ *
+ * The status vocabulary is `OPEN_TASK_STATUSES` IMPORTED from
+ * `lib/remediation-dedupe.ts`, never restated. A restated list is the defect this
+ * repository has shipped repeatedly: the sweeper would then read a set this writer
+ * does not write into, and the reservation would hold nothing.
+ *
+ * The predicate is deliberately NOT the finding-scoped one, and `createTaskGuarded`
+ * is called with a null finding id on purpose. A reservation is a statement about
+ * BYTES, not a remediation of a finding: `duplicateTaskRefusal` refuses a closed or
+ * verified finding, and refuses a finding that has ANY open task - including a
+ * `pkg_update` that names no sha at all. Either refusal would leave the bundle
+ * unpinned, which is the defect rather than a fix for it, and reporting the refused
+ * task as "the reservation" would name a task that does not hold these bytes.
+ * `createTaskGuarded` still earns its place: it is the ONE wrapper for "check and
+ * insert in a single transaction", and its discriminated union is what makes "did I
+ * create one, or did I re-use one" un-mis-answerable at the type level.
+ *
+ * `taskIndexFields` stamps `targetCve`/`targetPkg` exactly as `POST /remediations`
+ * does, so the denormalization invariant holds at this writer too.
+ */
+export type OfflineBundleReservation = {
+  /** The task naming these bytes, or null in demo mode - see the demo note below. */
+  task: any | null;
+  taskId: string | null;
+  status: string | null;
+  /** True when an OPEN task already named this sha, so nothing new was minted. */
+  reused: boolean;
+  /** The doors this task can be declined through, named exactly. */
+  decline: string | null;
+};
+
+/**
+ * The one derivation of "is some OPEN offline task already holding these bytes?".
+ *
+ * `paramsJson` is a `String` on sqlite and native `Json` on postgres, so the sha is
+ * compared in JS on rows the (indexed) device/action/status filter already narrowed.
+ * There is deliberately NO `take`: a capped read that silently drops the row holding
+ * the reference is the exact truncation defect `referencedBundleShas` was rewritten
+ * to remove, and a duplicate reservation is cheaper than an unpinned bundle.
+ */
+async function findOpenBundleReservation(db: any, deviceId: string, sha: string): Promise<{ id: string; status: string } | null> {
+  const rows: any[] = await db.remediationTask.findMany({
+    where: { deviceId, action: 'offline_pkg_install', status: { in: [...OPEN_TASK_STATUSES] } },
+    select: { id: true, status: true, paramsJson: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  for (const r of rows) {
+    let p: any = null;
+    try { p = typeof (r as any).paramsJson === 'string' ? JSON.parse((r as any).paramsJson) : (r as any).paramsJson; } catch { p = null; }
+    if (String(p?.sha256 || '').trim().toLowerCase() === sha) {
+      return { id: String((r as any).id), status: String((r as any).status || '') };
+    }
+  }
+  return null;
+}
+
+/**
+ * Create (or re-use) the `offline_pkg_install` task that pins `sha` for this device.
+ *
+ * DEMO MODE CREATES NOTHING, deliberately. With no `DATABASE_URL` there is no
+ * database for `referencedBundleShas()` to read, and it answers `null` for an
+ * unavailable one, so the sweeper deletes nothing and there is no race to protect.
+ * An in-memory "reservation" here would be a claim nothing can see, and the response
+ * says so with `taskId: null` rather than implying a task exists.
+ */
+export async function reserveResolvedOfflineBundle(input: {
+  sourceTask: any;
+  params: any;
+}): Promise<OfflineBundleReservation> {
+  const source = input.sourceTask as any;
+  const deviceId = String(source?.deviceId || '');
+  const tenantId = String(source?.tenantId || '') || 't_default';
+  const sha = String((input.params as any)?.sha256 || '').trim().toLowerCase();
+  const findingId = String(source?.findingId ?? '').trim() || null;
+  const none: OfflineBundleReservation = { task: null, taskId: null, status: null, reused: false, decline: null };
+
+  // An un-shapeable sha cannot be pinned by name, so there is nothing honest to
+  // create. The route has already refused such params (`offlineBundleParamsError`
+  // requires 64 hex), so this is a guard, not a new refusal.
+  if (!OFFLINE_PKG_SHA_RE.test(sha)) return none;
+
+  const isSqlite = isSqliteUrl();
+  const params = input.params;
+  let payloadHash = hashPayload(params);
+  let signature = signCommand(payloadHash);
+
+  const out = await withDbWrite(async () => {
+    // `null` finding id: see Q3 above. The check-and-insert transaction is what
+    // this call is here for, and the reuse decision is made inside it.
+    const outcome = await createTaskGuarded(prisma, null, async (tx: any) => {
+      const existing = await findOpenBundleReservation(tx, deviceId, sha);
+      if (existing) return { reused: true as const, row: existing };
+      const row: any = await tx.remediationTask.create({
+        data: {
+          tenantId,
+          deviceId,
+          findingId,
+          action: 'offline_pkg_install',
+          paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+          ...taskIndexFields(params),
+          payloadHash,
+          signature,
+          status: 'pending_approval',
+          dryRun: false,
+        } as any,
+      });
+      return { reused: false as const, row };
+    });
+    if ('refusal' in outcome) return { reserved: null, reused: false };
+    const { reused, row } = outcome.created as { reused: boolean; row: any };
+    // Re-read the committed row ONCE and use it for both the envelope and the
+    // response, so the signed envelope and the serialized task are the same row
+    // rather than two reads that can disagree under a concurrent transition.
+    let fresh: any = row;
+    try { fresh = (await prisma.remediationTask.findUnique({ where: { id: String(row.id) } })) ?? row; } catch { fresh = row; }
+    if (!reused) {
+      // AG-001, the same contract the create route uses: the queued intent is
+      // signed at create time and re-signed with a reserved nonce at dispatch. A
+      // failed re-sign must not lose the row that is now holding the bytes, so it
+      // is warned rather than thrown.
+      try {
+        const envelope = await issueTaskCommand({ task: fresh, params, persistence: 'delivery', recordAttempt: false });
+        await stampTaskSignature(String(fresh.id), envelope);
+        payloadHash = envelope.payloadHash;
+        signature = envelope.signature;
+      } catch (e) {
+        warn('fallback-resolve reservation envelope', e, 200);
+      }
+    }
+    const mapped = serializeTask(fresh);
+    if (!reused) dispatch('remediation.created', { task: mapped });
+    return { reserved: mapped, reused };
+  }, () => ({ reserved: null, reused: false }));
+
+  const reserved: any = out?.reserved ?? null;
+  if (!reserved || !reserved.id) {
+    return { task: null, taskId: null, status: null, reused: false, decline: null };
+  }
+  const id = String(reserved.id);
+  return {
+    task: reserved,
+    taskId: id,
+    status: String(reserved.status || 'pending_approval'),
+    reused: !!out.reused,
+    decline: `POST /api/v1/remediations/${id}/reject (reason >= 5 chars) - moves it to rejected, which releases this bundle for the next sweep`,
+  };
 }
 
 // A failed task qualifies for fallback only when its result proves a
@@ -3049,9 +5289,16 @@ async function checkOfflinePkgDownloadAuth(req: any, res: any): Promise<{ ok: tr
 
 // POST /remediations/:id/fallback-resolve — Operator+: pin a failed
 // locate/version task's package into a content-addressed bundle and return
-// offline_pkg_install params. Creates NO task (the operator dispatches the
-// returned params as a fresh task after review).
-remediationRouter.post('/:id/fallback-resolve', async (req: any, res) => {
+// offline_pkg_install params.
+//
+// WK-012: it CREATES the task, in `pending_approval`, and reports it as
+// `reservation` / `reservationTaskId`. It used to create NO task and return
+// params for an operator to press a button for, which left the sha named by
+// nothing while the operator thought - unbounded - and the GC's reference set
+// is built from tasks, so the bytes could be collected in that gap. The task IS
+// the reservation. See `reserveResolvedOfflineBundle` for the state, the decline
+// path and the re-use rule.
+remediationRouter.post('/:id/fallback-resolve', asyncHandler(async (req: any, res) => {
   const user = (req as any).user;
   if (!user) {
     const eb = toErrorBody(new VmrError('AUTH_REQUIRED', 'Unauthorized'));
@@ -3152,23 +5399,81 @@ remediationRouter.post('/:id/fallback-resolve', async (req: any, res) => {
       if (Number.isFinite(len) && len > maxBytes) {
         return res.status(502).json({ error: `upstream bundle is ${len} bytes (cap ${maxBytes})`, code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
       }
-      const ab = await (dl as any).arrayBuffer();
-      const bytes = Buffer.from(ab);
-      if (!bytes.length || bytes.length > maxBytes) {
-        return res.status(502).json({ error: 'upstream bundle empty or exceeds size cap', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
-      }
+      // BE-026 (the third named site): STAGE THE BUNDLE AS A STREAM.
+      //
+      // The shape that was here read the whole upstream artifact into this
+      // process before anything was written - `await res.arrayBuffer()` then
+      // `createHash().update(bytes)` then `writeFileSync(tmp, bytes)` - so a
+      // single fallback-resolve held the ENTIRE package in memory. The cap
+      // above is `OFFLINE_PKG_MAX_BYTES`, 512 MiB by default, and a real
+      // offline mirror serves a whole distro .deb/.rpm/.msi; the identical
+      // shape was already removed from the agent manifests in wave 3 and this
+      // is the last copy of it.
+      //
+      // The digest is now produced in the SAME pass as the write, from the
+      // chunks on their way to disk, so the artifact is never resident. That
+      // also makes the cap real rather than after-the-fact: the old code could
+      // only compare `bytes.length` once 512 MiB was already allocated, so an
+      // upstream that lied about (or omitted) content-length got its whole body
+      // buffered before the refusal. The meter aborts the stream the moment
+      // the cap is crossed, and says how far it got - a bound silently reached
+      // is the same defect one level down.
       const { default: cryptoMod } = await import('node:crypto');
-      const actual = cryptoMod.createHash('sha256').update(bytes).digest('hex');
-      if (actual.toLowerCase() !== sha) {
-        return res.status(502).json({ error: 'upstream bundle hash mismatch — mirror changed mid-resolve', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
-      }
+      const { Readable, Transform } = await import('node:stream');
+      const { pipeline } = await import('node:stream/promises');
       fsMod.mkdirSync(dir, { recursive: true });
-      const tmp = `${filePath}.tmp-${Date.now()}`;
-      fsMod.writeFileSync(tmp, bytes);
+      const tmp = `${filePath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const dropTmp = () => {
+        try { fsMod.rmSync(tmp, { force: true }); } catch { /* nothing staged */ }
+        // The directory was created by THIS call, moments ago, and a failed
+        // stage leaves it empty. `rmdirSync` refuses a non-empty directory, so
+        // this can only ever remove the husk this call made - it is not a
+        // delete of a bundle some other resolve owns. An empty husk is inert
+        // (`mirroredBundleOnDisk` needs a `package.*`), but it is a
+        // content-addressed directory that claims a sha exists, and the next
+        // resolve's `existsSync(metaPath)` would find nothing and simply
+        // restage. Removing it keeps "a sha directory exists" meaning "a
+        // bundle is there".
+        try { fsMod.rmdirSync(dir); } catch { /* not empty, or already gone */ }
+      };
+      const hash = cryptoMod.createHash('sha256');
+      let written = 0;
+      const meter = new Transform({
+        transform(chunk: any, _enc: string, cb: (e?: Error | null, c?: any) => void) {
+          written += chunk.length;
+          if (written > maxBytes) {
+            cb(new Error(`upstream bundle exceeds the ${maxBytes}-byte cap (read ${written} bytes before aborting)`));
+            return;
+          }
+          hash.update(chunk);
+          cb(null, chunk);
+        },
+      });
+      let actual = '';
+      try {
+        const body = (dl as any).body;
+        if (!body || typeof body.getReader !== 'function') throw new Error('upstream response carried no readable body stream');
+        await pipeline(Readable.fromWeb(body), meter, fsMod.createWriteStream(tmp));
+        if (!written) {
+          dropTmp();
+          return res.status(502).json({ error: 'upstream bundle empty or exceeds size cap', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin });
+        }
+        actual = hash.digest('hex');
+      } catch (e: any) {
+        // Every refusal leaves NO staged bytes behind: an aborted or failed
+        // stream must not leave a half-written .tmp that the next resolve
+        // would treat as a complete mirror.
+        dropTmp();
+        return res.status(502).json({ error: String((e as any)?.message || 'bundle download failed').slice(0, 200), code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin, bytesRead: written, cap: maxBytes });
+      }
+      if (actual.toLowerCase() !== sha) {
+        dropTmp();
+        return res.status(502).json({ error: 'upstream bundle hash mismatch — mirror changed mid-resolve', code: 'UPSTREAM_UNAVAILABLE', origin: resolved.origin, bytesRead: written });
+      }
       fsMod.renameSync(tmp, filePath);
       fsMod.writeFileSync(
         metaPath,
-        JSON.stringify({ pkg, targetVersion, distro: distroToken, arch: resolved.arch, kind: resolved.kind, origin: resolved.origin, upstreamUrl: resolved.url, sha256: sha, size: bytes.length, storedAt: new Date().toISOString() }),
+        JSON.stringify({ pkg, targetVersion, distro: distroToken, arch: resolved.arch, kind: resolved.kind, origin: resolved.origin, upstreamUrl: resolved.url, sha256: sha, size: written, storedAt: new Date().toISOString() }),
       );
     }
   } catch (e: any) {
@@ -3178,14 +5483,55 @@ remediationRouter.post('/:id/fallback-resolve', async (req: any, res) => {
   }
   const bundleUrl = `${resolveServerUrl(req).replace(/\/$/, '')}/api/v1/agent/offline-pkg/${sha}`;
   const agentParams = { pkg, kind: resolved.kind, sha256: sha, url: bundleUrl, targetVersion };
-  await audit('remediation.fallback_resolved', task.id, { url: bundleUrl, sha, origin: resolved.origin, pkg, targetVersion, kind: resolved.kind, deviceId: task.deviceId });
-  return res.json({ taskId: task.id, params: agentParams, bundle: { sha256: sha, size: resolved.size, origin: resolved.origin, url: bundleUrl, upstreamUrl: resolved.url } });
-});
+  // WK-012: the RESERVE. Until this call the sha was named by nothing anywhere, and
+  // `worker/offline-bundle-gc.ts` reads its reference set from tasks, so the bytes
+  // could be collected during exactly the unbounded think-time between this response
+  // and the operator's `POST /remediations`. Creating the task HERE makes the row the
+  // reservation: no lease, no releaser, no duration, and no migration. See
+  // `reserveResolvedOfflineBundle` for the three questions it answers.
+  //
+  // It THROWS rather than degrading: a resolve that cannot record a reservation must
+  // not answer 200 with params and an implied safety property it does not have.
+  // `withDbWrite` turns a failing primary into a retryable 503 DB_UNAVAILABLE, and a
+  // demo-mode resolve (no DATABASE_URL, so no sweeper can delete anything) reports
+  // `taskId: null` explicitly rather than pretending.
+  const reservation = await reserveResolvedOfflineBundle({ sourceTask: task, params: agentParams });
+  await audit('remediation.fallback_resolved', task.id, {
+    url: bundleUrl, sha, origin: resolved.origin, pkg, targetVersion, kind: resolved.kind, deviceId: task.deviceId,
+    // The two facts a reader of the trail needs and which used to be unfalsifiable:
+    // WHICH task now holds these bytes, and whether this call created it or re-used
+    // one that already did.
+    reservationTaskId: reservation.taskId,
+    reservationReused: reservation.reused,
+  });
+  return res.json({
+    taskId: task.id,
+    params: agentParams,
+    bundle: { sha256: sha, size: resolved.size, origin: resolved.origin, url: bundleUrl, upstreamUrl: resolved.url },
+    // WK-012: the DECIDED COST, made visible. `reservationTaskId` is the task that
+    // pins these bytes; `reused` says whether this call minted it; `decline` names
+    // the exact door for an operator who resolves to look and then decides against
+    // it. Without this the cost is a task nobody knows about, which sits in the
+    // queue forever and pins a bundle forever.
+    reservationTaskId: reservation.taskId,
+    reservation: {
+      taskId: reservation.taskId,
+      status: reservation.status,
+      action: 'offline_pkg_install',
+      deviceId: task.deviceId,
+      reused: reservation.reused,
+      decline: reservation.decline,
+      note: reservation.taskId
+        ? 'This task pins the bundle against worker/offline-bundle-gc until it reaches a terminal state. Approve it to install, or decline it through `decline` to release the bundle.'
+        : 'No task was created (no DATABASE_URL), so there is no sweeper reading a reference set and nothing to pin.',
+    },
+  });
+}));
 
 // GET /api/v1/agent/offline-pkg/:sha256 — stream a pinned bundle (mounted in
 // main.ts at /api/v1/agent/offline-pkg). Device-identity auth: enrolled
 // fingerprint pin or write-role JWT; read-only JWTs get 403.
-offlinePkgRouter.get('/:sha256', async (req: any, res) => {
+offlinePkgRouter.get('/:sha256', asyncHandler(async (req: any, res) => {
   const gate = await checkOfflinePkgDownloadAuth(req, res);
   if (!gate) return;
   const sha = String(req.params.sha256 || '').toLowerCase();
@@ -3224,4 +5570,4 @@ offlinePkgRouter.get('/:sha256', async (req: any, res) => {
   res.setHeader('X-Package-SHA256', sha);
   res.setHeader('Content-Disposition', `attachment; filename="${sha}.${ext}"`);
   return res.sendFile(servePath);
-});
+}));

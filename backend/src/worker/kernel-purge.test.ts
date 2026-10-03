@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { app } from "../main.js";
-import { prisma, isDbAvailable } from "../lib/prisma.js";
+import { prisma } from "../lib/prisma.js";
+import { requireDb } from '../../tests/require-db.js';
 import { sweepBacklogAutoRem } from "../worker/auto-dispatch.js";
 import { isKernelPinnedPkg } from "../lib/finding-index.js";
 
@@ -62,7 +63,7 @@ describe('kernel-pinned auto routing', () => {
   });
 
   it('allowActions:[software_remove] only REACHES the reroute (QA F1.1 - was dead code)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/kernel-purge.test.ts');
     const d = await linuxDevice();
     const pkg = 'linux-headers-5.15.0-46-generic';
     await prisma.software.create({ data: { deviceId: d.id, name: pkg, version: '5.15.0-46.49', vendor: 'debian' } as any });
@@ -77,7 +78,7 @@ describe('kernel-pinned auto routing', () => {
   }, 40000);
 
   it('sweep creates ONE software_remove purge task for the superseded package, not one per CVE', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/kernel-purge.test.ts');
     const d = await linuxDevice();
     const pkg = 'linux-headers-5.15.0-46-generic';
     await prisma.software.create({ data: { deviceId: d.id, name: pkg, version: '5.15.0-46.49', vendor: 'debian' } as any });
@@ -99,7 +100,7 @@ describe('kernel-pinned auto routing', () => {
   }, 40000);
 
   it('policy without software_remove suppresses instead of queueing a doomed pkg_update', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/kernel-purge.test.ts');
     const d = await linuxDevice();
     const pkg = 'linux-image-5.4.0-42-generic';
     await prisma.software.create({ data: { deviceId: d.id, name: pkg, version: '5.4.0-42.46', vendor: 'debian' } as any });
@@ -113,7 +114,7 @@ describe('kernel-pinned auto routing', () => {
   }, 40000);
 
   it('bulk-create routes kernel fan-out to ONE software_remove purge task (not one per finding)', async () => {
-    if (!(await isDbAvailable())) return;
+    await requireDb('worker/kernel-purge.test.ts');
     const d = await linuxDevice();
     const pkg = 'linux-headers-5.15.0-46-generic';
     await prisma.software.create({ data: { deviceId: d.id, name: pkg, version: '5.15.0-46.49', vendor: 'debian' } as any });
@@ -124,7 +125,7 @@ describe('kernel-pinned auto routing', () => {
       await arm(['pkg_update', 'software_remove']);
       const fs: any[] = [];
       for (const tag of ['X', 'Y', 'Z']) fs.push(await headerFinding(d, tag, pkg));
-      const token = jwt.sign({ sub: 'test-op-kp', email: 'op-kp@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+      const token = jwt.sign({ sub: 'test-op-kp', email: 'op-kp@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
       const res = await request(app).post('/api/v1/remediations/bulk-create').set('Authorization', `Bearer ${token}`).send({ findingIds: fs.map((f: any) => f.id) });
       expect(res.status).toBe(200);
       expect(res.body.created?.length).toBe(1);

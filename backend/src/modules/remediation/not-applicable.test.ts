@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { stdoutIndicatesNotApplicable, isNotApplicableExit } from '../../lib/auto-verify.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 /**
  * R3 MSU applicability classification: a patch_install whose host proves the
@@ -45,12 +46,12 @@ describe('not-applicable classifiers (pure)', () => {
 });
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 describe('NOT_APPLICABLE result ingest + finding suppression (integration)', () => {
   it('failed KB result with 0x80240017 classifies + dismisses the linked finding with audit note', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('not-applicable');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const tag = uid();
@@ -98,7 +99,7 @@ describe('NOT_APPLICABLE result ingest + finding suppression (integration)', () 
     }
   });
 
-  it('does not suppress verified_fixed findings on NOT_APPLICABLE', async () => {    if (!(await isDbAvailable())) return;
+  it('does not suppress verified_fixed findings on NOT_APPLICABLE', async () => {      await requireDb('not-applicable');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const tag = uid();
@@ -144,7 +145,7 @@ describe('NOT_APPLICABLE result ingest + finding suppression (integration)', () 
   });
 
   it('does not suppress in_progress findings on NOT_APPLICABLE (allowlist: open/triaged only)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('not-applicable');
     let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
     if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
     const tag = uid();

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const uid = () => Math.random().toString(36).slice(2, 8);
@@ -14,8 +15,8 @@ const fpFor = (tag: string) => crypto.createHash('sha256').update(`offline-fallb
 const isSqlite = () => (process.env.DATABASE_URL || '').startsWith('file:');
 
 function bearer(role: string, sub?: string) {
-  const s = sub || `test-${role.toLowerCase()}-${uid()}`;
-  return `Bearer ${jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+  const s = sub || `test-${role.toLowerCase()}`;
+  return `Bearer ${jwt.sign({ sub: s, email: `${s}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 }
 const op = () => bearer('Operator');
 const viewer = () => bearer('Viewer');
@@ -78,17 +79,25 @@ function stubGlobalFetch(bytes: string) {
   const g: any = globalThis as any;
   if (!g.__offlineOrigFetch) g.__offlineOrigFetch = g.fetch;
   const b = Buffer.from(bytes);
+  // BE-026: the bundle STAGING path is a STREAM, so the stub must hand the
+  // route a real body stream. A stub that only offered `arrayBuffer` would
+  // have exercised the whole-buffering shape it is supposed to be evidence
+  // against, which is how a test ends up passing for the wrong reason.
   g.fetch = async () => ({
     ok: true,
     status: 200,
+    url: 'https://deb.debian.org/debian/pool/x/x.deb',
     headers: { get: (n: string) => (String(n).toLowerCase() === 'content-length' ? String(b.length) : null) },
+    body: new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(b)); controller.close(); },
+    }),
     arrayBuffer: async () => b,
   });
 }
 
 describe('POST /remediations/:id/fallback-resolve auth + guards', () => {
   it('no-auth 401, viewer 403 (Operator+ only)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-fallback');
     const { tenant, dev } = await mkDevice('Ubuntu', '22.04');
     try {
       const task: any = await mkTask(dev.id, tenant.id);
@@ -103,7 +112,7 @@ describe('POST /remediations/:id/fallback-resolve auth + guards', () => {
   });
 
   it('failed-only guard: non-failed tasks get 409 and no bundle work happens', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-fallback');
     const { tenant, dev } = await mkDevice('Ubuntu', '22.04');
     try {
       const pending: any = await mkTask(dev.id, tenant.id, { status: 'pending_approval', result: {} });
@@ -116,7 +125,7 @@ describe('POST /remediations/:id/fallback-resolve auth + guards', () => {
   });
 
   it('locate/version guard: failed tasks without locate signals get 409', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-fallback');
     const { tenant, dev } = await mkDevice('Ubuntu', '22.04');
     try {
       const generic: any = await mkTask(dev.id, tenant.id, { result: { exitCode: 1, stdout: 'something else broke' } });
@@ -129,7 +138,7 @@ describe('POST /remediations/:id/fallback-resolve auth + guards', () => {
   });
 
   it('SLES returns honest SCC failure (UPSTREAM_UNAVAILABLE, explicit reason)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-fallback');
     const { tenant, dev } = await mkDevice('SLES', '15.5', 'x86_64');
     try {
       const task: any = await mkTask(dev.id, tenant.id, { result: { exitCode: 1, stdout: 'No match for argument: openssl' } });
@@ -146,7 +155,7 @@ describe('POST /remediations/:id/fallback-resolve auth + guards', () => {
   });
 
   it('Alpine pruned branch returns explicit PACKAGE_NOT_MIRRORED', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('offline-fallback');
     const { tenant, dev } = await mkDevice('Alpine', 'v3.12', 'x86_64');
     try {
       const task: any = await mkTask(dev.id, tenant.id, { result: { exitCode: 1, stdout: 'ERROR: unable to select packages: openssl (no such package)' } });
@@ -161,8 +170,8 @@ describe('POST /remediations/:id/fallback-resolve auth + guards', () => {
 });
 
 describe('fallback-resolve happy path + bundle delivery (stubbed fetch)', () => {
-  it('pins bytes content-addressed, returns offline_pkg_install params, serves via device identity; creates NO task', async () => {
-    if (!(await isDbAvailable())) return;
+  it('pins bytes content-addressed, returns offline_pkg_install params, serves via device identity; and CREATES the reservation task', async () => {
+        await requireDb('offline-fallback');
     const tag = uid();
     const { tenant, dev, fp } = await mkDevice('Ubuntu', '22.04', 'x64', tag);
     const pkg = `offlinepkg${tag.toLowerCase()}`;
@@ -181,8 +190,17 @@ describe('fallback-resolve happy path + bundle delivery (stubbed fetch)', () => 
       expect(String(r.body.params.url)).toContain(r.body.params.sha256);
       expect(r.body.bundle.origin).toBeTruthy();
       sha = String(r.body.params.sha256);
+      // WK-012, wave 8. This assertion used to be `expect(after).toBe(before)` and
+      // the case title said "creates NO task" - it PINNED the window the row is
+      // about, because a resolve that created nothing left the sha named by no row
+      // for as long as the operator thought, and the GC's reference set is built
+      // from tasks. The resolver now creates the `offline_pkg_install` task itself,
+      // so the row IS the reservation. The behavioural proof - the real sweeper
+      // keeping the bytes this resolve pinned - is
+      // src/modules/remediation/wk-012-resolve-reservation.test.ts.
       const after = await prisma.remediationTask.count({ where: { deviceId: dev.id } });
-      expect(after).toBe(before);
+      expect(after, 'the resolve created no task, so these bytes are named by nothing while the operator thinks').toBe(before + 1);
+      expect(r.body.reservationTaskId, 'the resolve did not report the task it created').toBeTruthy();
 
       const row: any = await prisma.auditEvent.findFirst({ where: { action: 'remediation.fallback_resolved', targetId: task.id }, orderBy: [{ createdAt: 'desc' }] });
       expect(row).toBeTruthy();

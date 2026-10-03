@@ -12,8 +12,10 @@ package main
 //   rotation attempts use a short client so a blackhole IP fails fast.
 // - On success via a non-first URL, the list is promoted (winner first) and
 //   persisted to the config file, so restarts start at the known-good URL.
-// - The server may advertise a refreshed list in the heartbeat response; the
-//   agent merges unknown URLs in (append-only) and persists.
+// - AG-007: the pool is built ONLY from operator/enrollment configuration
+//   (installer config.json, plus the operator-declared EST endpoint). The
+//   heartbeat response may ADVERTISE addresses, but an advertised entry can
+//   never add an origin - see serverPool.merge and isAllowedServerOrigin.
 
 import (
 	"bytes"
@@ -33,21 +35,105 @@ import (
 const (
 	failoverShortTimeout = 15 * time.Second
 	failoverLogPrefix    = "failover"
-	// maxServerURLs caps the merged failover list: a malicious server must not
-	// be able to grow it unboundedly (config.json bloat, endless rotation).
+	// maxServerURLs caps the failover list: a bad or hostile config must not be
+	// able to grow it unboundedly (config.json bloat, endless rotation).
 	maxServerURLs = 8
 )
 
 // validateServerURL admits only http/https URLs that parse cleanly — the
-// heartbeat-advertised serverUrls come from a server that could be rogue or
-// MITM'd, so file://, gopher://, data:, ftp: etc. must never enter the
-// rotation pool (a non-http scheme here redirects the whole report stream).
+// config file can be stale, hand-edited or replaced, so file://, gopher://,
+// data:, ftp: etc. must never enter the rotation pool (a non-http scheme here
+// redirects the whole report stream). Embedded credentials are refused for
+// the same reason: a base URL carrying userinfo puts a secret on the wire.
 func validateServerURL(s string) bool {
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.User != nil {
 		return false
 	}
 	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+// isAllowedServerOrigin is the ONE origin gate (AG-007). A candidate server
+// base URL is admitted only when ALL of these hold:
+//
+//   - it is a clean http(s) URL with no embedded credentials;
+//   - its EXACT origin (scheme + host + effective port) is present in
+//     configuredSet, the operator/enrollment allow-list; and
+//   - an https primary never admits an http candidate, so a TLS deployment can
+//     never be steered onto a plaintext LAN fallback.
+//
+// Origin comparison is never a string prefix: `https://vmr:8443.evil.com` and
+// `https://vmr:8443` are different origins, and default ports are normalized
+// so an explicit :443/:80 cannot dodge the comparison. The backend carries
+// the twin of this rule in backend/src/lib/net.ts; the two must never drift.
+func isAllowedServerOrigin(candidate string, configuredSet []string, primaryScheme string) bool {
+	cu, err := url.Parse(normBase(candidate))
+	if err != nil || cu.Host == "" || cu.User != nil {
+		return false
+	}
+	if !strings.EqualFold(cu.Scheme, "http") && !strings.EqualFold(cu.Scheme, "https") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(primaryScheme), "https") && !strings.EqualFold(cu.Scheme, "https") {
+		return false
+	}
+	for _, configured := range configuredSet {
+		su, serr := url.Parse(normBase(configured))
+		if serr != nil || su.Host == "" || su.User != nil {
+			continue
+		}
+		if strings.EqualFold(cu.Scheme, su.Scheme) &&
+			strings.EqualFold(cu.Hostname(), su.Hostname()) &&
+			serverURLPort(cu) == serverURLPort(su) {
+			return true
+		}
+	}
+	return false
+}
+
+// operatorServerURLs is the origin allow-list the OPERATOR configured: the
+// installer-baked serverUrls (ordered, primary first), the legacy serverUrl
+// primary, and the operator-declared EST endpoint. Nothing else — not a
+// heartbeat advertisement, not a redirect target — may become an origin.
+func operatorServerURLs(cfg Config) []string {
+	out := make([]string, 0, len(cfg.ServerURLs)+2)
+	for _, s := range cfg.ServerURLs {
+		if s = normBase(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	if s := normBase(cfg.ServerURL); s != "" {
+		out = append(out, s)
+	}
+	if isEstEnabled() {
+		if s := normBase(estEnrollURL()); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// primarySchemeOf is the scheme of the canonical primary (serverUrl), or of the
+// first usable configured entry when serverUrl is missing/garbage. Every pool
+// derivation reads this one value, so the TLS-primary rule cannot be restated.
+func primarySchemeOf(cfg Config) string {
+	if s := schemeOf(normBase(cfg.ServerURL)); s != "" {
+		return s
+	}
+	for _, s := range cfg.ServerURLs {
+		if sch := schemeOf(normBase(s)); sch != "" {
+			return sch
+		}
+	}
+	return ""
+}
+
+func schemeOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme)
 }
 
 // configFilePath is set once by main() from the -config flag; persistence
@@ -55,10 +141,16 @@ func validateServerURL(s string) bool {
 var configFilePath string
 
 type serverPool struct {
-	mu     sync.Mutex
-	list   []string
-	active int
-	init   bool
+	mu sync.Mutex
+	// list is the ordered rotation pool. authorized is the operator/enrollment
+	// origin allow-list it was built from; an advertised list is checked against
+	// authorized, never against list, so a server response can never widen the
+	// pool. primary is the primary's scheme (the TLS-primary rule).
+	list       []string
+	authorized []string
+	primary    string
+	active     int
+	init       bool
 }
 
 var defaultPool = &serverPool{}
@@ -68,23 +160,28 @@ func normBase(s string) string {
 	return strings.TrimRight(strings.TrimSpace(s), "/")
 }
 
-// effectiveServers returns the ordered, deduped, VALIDATED candidate list:
+// effectiveServers returns the ordered, deduped, ALLOWED candidate list:
 // explicit serverUrls first (installer-baked order), then serverUrl. Every
-// entry must pass validateServerURL — a rogue config line or an old file://
-// leftover must never enter the rotation pool (same bar as server-advertised
-// URLs in merge).
+// entry must pass validateServerURL (a rogue config line or an old file://
+// leftover must never enter the pool) AND isAllowedServerOrigin (an https
+// primary never produces an http candidate, and the port/scheme of the primary
+// is preserved rather than inferred). The list is capped at maxServerURLs so a
+// corrupt config.json cannot turn rotation into an unbounded dial loop.
 func effectiveServers(cfg Config) []string {
+	authorized := operatorServerURLs(cfg)
+	primary := primarySchemeOf(cfg)
 	seen := map[string]bool{}
 	out := []string{}
-	for _, s := range cfg.ServerURLs {
-		if s = normBase(s); s != "" && !seen[s] && validateServerURL(s) {
-			seen[s] = true
-			out = append(out, s)
+	for _, s := range authorized {
+		s = normBase(s)
+		if s == "" || seen[s] || !validateServerURL(s) || !isAllowedServerOrigin(s, authorized, primary) {
+			continue
 		}
-	}
-	if s := normBase(cfg.ServerURL); s != "" && !seen[s] && validateServerURL(s) {
 		seen[s] = true
 		out = append(out, s)
+		if len(out) >= maxServerURLs {
+			break
+		}
 	}
 	return out
 }
@@ -95,12 +192,24 @@ func (p *serverPool) ensure(cfg Config) {
 	if p.init {
 		return
 	}
+	p.authorized = operatorServerURLs(cfg)
+	p.primary = primarySchemeOf(cfg)
 	p.list = effectiveServers(cfg)
 	if len(p.list) == 0 {
-		p.list = []string{"http://localhost:3001"}
+		p.list = []string{loopbackFallback(p.primary)}
 	}
 	p.active = 0
 	p.init = true
+}
+
+// loopbackFallback keeps an agent with an unusable config talking to loopback
+// instead of dialing nothing, but it NEVER downgrades: a TLS primary gets an
+// https loopback, never a plaintext one.
+func loopbackFallback(primaryScheme string) string {
+	if strings.EqualFold(strings.TrimSpace(primaryScheme), "https") {
+		return "https://localhost:3001"
+	}
+	return "http://localhost:3001"
 }
 
 // order returns an active-first snapshot for attempt ordering.
@@ -149,21 +258,29 @@ func (p *serverPool) noteSuccess(base string) bool {
 	return changed
 }
 
-// merge appends unknown URLs (server-advertised refresh); returns true if
-// changed. Only http/https URLs passing validation are admitted, and the
-// merged list is capped at maxServerURLs — the original config order is kept
-// first, extras are dropped (and logged, so a redirect attempt is visible).
+// merge reconciles the pool with the heartbeat-ADVERTISED serverUrls list.
+// AG-007: an advertised entry may be honored only when its exact origin is
+// ALREADY in the operator/enrollment allow-list (p.authorized) and passes the
+// TLS-primary rule. A server response therefore can never add an origin: a
+// rogue or MITM'd server cannot point the agent's report stream (or the
+// X-VMR-Cert-Fingerprint identity header) at a host the operator did not
+// configure. Adding an origin now requires the operator — config.json /
+// installer — or an authorized signed configuration transition. Refusals are
+// logged so a steering attempt is visible in the field.
+// Returns true only when the stored order actually changed.
 func (p *serverPool) merge(fresh []string) bool {
 	p.mu.Lock()
 	changed := false
 	dropped := 0
+	refused := 0
 	for _, s := range fresh {
 		s = normBase(s)
 		if s == "" {
 			continue
 		}
-		if !validateServerURL(s) {
-			log.Printf("%s: ignoring server-advertised URL with disallowed scheme/host: %q", failoverLogPrefix, s)
+		if !validateServerURL(s) || !isAllowedServerOrigin(s, p.authorized, p.primary) {
+			refused++
+			log.Printf("%s: refusing server-advertised URL that is not operator-configured: %q", failoverLogPrefix, s)
 			continue
 		}
 		found := false
@@ -184,8 +301,11 @@ func (p *serverPool) merge(fresh []string) bool {
 		changed = true
 	}
 	p.mu.Unlock()
+	if refused > 0 {
+		log.Printf("%s: %d advertised address(es) refused (pool is operator-pinned)", failoverLogPrefix, refused)
+	}
 	if dropped > 0 {
-		log.Printf("%s: merged list full (%d) — dropped %d advertised URL(s)", failoverLogPrefix, maxServerURLs, dropped)
+		log.Printf("%s: list full (%d) — dropped %d advertised URL(s)", failoverLogPrefix, maxServerURLs, dropped)
 	}
 	if changed {
 		persistServerList()
@@ -295,6 +415,9 @@ func persistServerList() {
 // Heartbeats keep 120s on the first attempt (the long-poll needs room); bulk
 // inventory posts use 600s; all rotation attempts use the 15s client so a
 // blackhole IP fails fast instead of hanging a full cycle.
+// BOTH clients come from newAgentHTTPClient (the production factory), so a
+// privileged call is confined to its origin here exactly as it is on the
+// single-URL paths — including the redirect gate.
 func tryDoTimeout(cfg Config, method, path string, body []byte, firstTimeout time.Duration) (*http.Response, error) {
 	defaultPool.ensure(cfg)
 	order := defaultPool.order()
@@ -302,7 +425,7 @@ func tryDoTimeout(cfg Config, method, path string, body []byte, firstTimeout tim
 	for i, base := range order {
 		client := httpClientShort(cfg)
 		if i == 0 {
-			client = &http.Client{Timeout: firstTimeout, Transport: buildTransport(cfg)}
+			client = newAgentHTTPClientTimeout(cfg, firstTimeout)
 		}
 		var resp *http.Response
 		var err error

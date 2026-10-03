@@ -143,11 +143,11 @@ Expected: a clean working tree before ledger-only changes are committed, Node 20
 Run from `backend/`:
 
 ```powershell
-npx prisma generate
+npx prisma generate --schema=prisma/schema.sqlite.prisma
 npx vitest run src/lib/pg-parity.test.ts --fileParallelism false
 ```
 
-Expected: Prisma generation succeeds and the parity suite passes. If it fails, record the exact assertion and open a `BE` finding.
+Expected: the SQLite Prisma client generates and the parity suite passes. The default `npx prisma generate` resolves `schema.prisma` and creates a PostgreSQL client, which is invalid for the Windows test database. If the command fails, record the exact assertion and open a `BE` finding.
 
 - [ ] **Step 3: Run backend typecheck**
 
@@ -159,11 +159,13 @@ Expected: exit code 0. Record duration and any diagnostics.
 
 - [ ] **Step 4: Run the complete backend suite**
 
+The test setup copies the ignored `backend/prisma/dev.db` baseline into `test.db`, and the MSU integration suite also expects the ignored signed fixture under `agent/dist/msu/`. On a fresh worktree, hydrate those ignored assets from the primary checkout before the suite; do not track or modify the primary checkout's copies.
+
 ```powershell
 npx vitest run --fileParallelism false
 ```
 
-Expected: all backend test files pass. Record exact file/test totals and duration.
+Expected: all backend test files pass. Record exact file/test totals and duration. A failure caused by a missing ignored fixture is itself a baseline hermeticity finding.
 
 - [ ] **Step 5: Build backend production output**
 

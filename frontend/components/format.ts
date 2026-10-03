@@ -2,6 +2,11 @@
    Frozen exports — other agents import these by name. Do not rename. */
 
 import { derivePackageForAction, firstFixed } from "../lib/finding-package";
+// The audit window-scope predicate now lives with the audit page contract
+// (lib/audit-pagination) and is RE-EXPORTED here, so the import path other
+// pages already use keeps working while there is still exactly ONE
+// implementation of "should the window-scoped note be shown".
+export { shouldShowAuditWindowNote } from "../lib/audit-pagination";
 
 function capWord(w: string): string {
   if (!w) return w;
@@ -45,6 +50,13 @@ const STATUS_LABELS: Record<string, string> = {
   executing: "Executing",
   success: "Succeeded",
   failed: "Failed",
+  // A verification that ran and found the vulnerability STILL THERE. The
+  // backend sets it (statuses.ts verify_failed) and the Remediations page has
+  // its own tab for it; without a label it rendered as Title Case
+  // "Verify Failed" among sentence-case siblings.
+  verify_failed: "Verify failed",
+  // Same gap, same symptom: the merged dispatched+executing tab.
+  in_progress: "In progress",
   verified: "Verified",
   verified_fixed: "Verified fixed",
   rolled_back: "Rolled back",
@@ -287,16 +299,12 @@ export function shouldShowVerifiedOpenNote(findingStatus: unknown, linkedTasks: 
   });
 }
 
-/** Audit window-scope note condition: the list endpoint returns a
- * window-scoped `chainValid` (chainScope === "window") — when the analyst is
- * looking at a filtered query, say so explicitly to prevent tampering misreads. */
-export function shouldShowAuditWindowNote(
-  chainScope: unknown,
-  filtersActive: boolean,
-  chainValid: boolean | null,
-): boolean {
-  return chainScope === "window" && filtersActive && chainValid !== null;
-}
+/** Audit window-scope note condition: re-exported above from
+ *  lib/audit-pagination, where it now keys off the scope the SERVER states
+ *  (`chainValidOf: "page"`) rather than the old proxy "a filter is active".
+ *  That proxy went quiet on an unfiltered page — the exact case where a bare
+ *  CHAIN VALID badge reads as a verdict on the whole ledger. */
+
 
 /** Normalize a tier deep-link value ("4" → "T4", "t4" → "T4", passthrough). */
 export function normalizeTierParam(raw: string | null | undefined): string {

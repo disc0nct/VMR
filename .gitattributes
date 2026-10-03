@@ -1,0 +1,6 @@
+# Shell scripts must stay LF. backend/docker-entrypoint.sh is installed as the
+# container's ENTRYPOINT: a CRLF checkout turns `#!/bin/sh\r` into an
+# unexecutable shebang, and the container would die before the PostgreSQL
+# migration it exists to run. core.autocrlf=true is set on Windows checkouts and
+# there is no other .gitattributes, so this has to be stated.
+*.sh text eol=lf

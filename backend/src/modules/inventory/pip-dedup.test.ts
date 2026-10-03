@@ -4,9 +4,10 @@ import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { reconcileDuplicateSoftware, normalizeEcosystemName, isEcosystemRow } from './routes.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const bearer = (role = 'Operator') => `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const bearer = (role = 'Operator') => `Bearer ${jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function setup() {
@@ -40,7 +41,7 @@ describe('Pip case-insensitive dedup', () => {
   });
 
   it('ingest reconciles Django 2.2 + django 4.2.30 to one lowercase row (newest wins)', { timeout: 90000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('pip-dedup');
     const { dev } = await setup();
     try {
       const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set('Authorization', bearer()).send({
@@ -72,7 +73,7 @@ describe('Pip case-insensitive dedup', () => {
   });
 
   it('npm names also normalize to lowercase', { timeout: 90000 }, async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('pip-dedup');
     const { dev } = await setup();
     try {
       const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`).set('Authorization', bearer()).send({
@@ -88,7 +89,7 @@ describe('Pip case-insensitive dedup', () => {
   });
 
   it('one-shot reconciliation merges existing duplicates, keeps highest version', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('pip-dedup');
     const { dev } = await setup();
     try {
       await prisma.software.create({ data: { deviceId: dev.id, name: 'Django', version: '2.2', vendor: 'pip' } as any });

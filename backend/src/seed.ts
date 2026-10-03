@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { prisma, isDbAvailable } from './lib/prisma.js';
 import { findingIndexFields } from './lib/finding-index.js';
+import { bootstrapCredentials, formatBootstrapCredentials } from './lib/bootstrap-credentials.js';
 import bcrypt from 'bcryptjs';
 
 async function seed() {
@@ -21,14 +22,13 @@ async function seed() {
   try { const { invalidateTenantCache } = await import('./lib/tenant.js'); invalidateTenantCache(); } catch {}
   console.log(`[seed] tenant ${tenant.id} (${tenant.name})`);
 
-  const users = [
-    { email: 'admin@vmr.local', password: 'Admin123!', role: 'SuperAdmin' },
-    { email: 'analyst@vmr.local', password: 'Analyst123!', role: 'Analyst' },
-    { email: 'operator@vmr.local', password: 'Operator123!', role: 'Operator' },
-    { email: 'auditor@vmr.local', password: 'Auditor123!', role: 'Auditor' },
-    { email: 'viewer@vmr.local', password: 'Viewer123!', role: 'Viewer' },
-  ];
-  for (const u of users) {
+  // P1 Task 34: the credentials come from ONE derivation, and in a production
+  // deployment they are unique per run (or the operator's own strong
+  // VMR_BOOTSTRAP_PASSWORD) — never a value printed in this repository. See
+  // lib/bootstrap-credentials.ts. A weak supplied value throws here rather than
+  // seeding a SuperAdmin an attacker can guess.
+  const credentials = bootstrapCredentials();
+  for (const u of credentials.users) {
     // Create-only credentials: an unconditional upsert would silently revert
     // every operator password/role change to the weak defaults on each boot
     // (run-windows.ps1 seeds on every start). Existing rows are left untouched
@@ -48,16 +48,23 @@ async function seed() {
         else throw e;
       }
     } else if (process.env.RESET_DEFAULT_USERS === '1') {
+      // A reset restores the CREDENTIAL FOR THIS DEPLOYMENT MODE, never the
+      // published development values: in production that means fresh unique
+      // passwords (printed once below), in development the documented dev ones.
       const hash = bcrypt.hashSync(u.password, 10);
       await prisma.user.update({
         where: { email: u.email },
         data: { passwordHash: hash, role: u.role, tenantId: tenant.id },
       });
-      console.log(`[seed] user ${u.email} (${u.role}) RESET to defaults (RESET_DEFAULT_USERS=1)`);
+      console.log(`[seed] user ${u.email} (${u.role}) RESET (RESET_DEFAULT_USERS=1)`);
     } else {
       console.log(`[seed] user ${u.email} exists — credentials preserved (set RESET_DEFAULT_USERS=1 to reset)`);
     }
   }
+  // Printed once, and only for the credentials this run actually created. An
+  // existing account whose password the operator has since changed is never
+  // echoed back here.
+  if (credentials.production) console.log(formatBootstrapCredentials(credentials));
 
   // No demo devices by default — real hosts come from agent enrollment (like Wazuh)
   // To create demo data for testing, run: DEMO_SEED=1 npx tsx src/seed.ts
@@ -177,7 +184,11 @@ async function seed() {
     if (seededFindings > 0) console.log(`[seed] demo findings: ${seededFindings} (demo hosts only)`);
   }
 
-  console.log('[seed] Done. Default logins: admin/Analyst/Operator/Auditor/Viewer @ vmr.local / <Role>123!');
+  console.log(
+    credentials.production
+      ? '[seed] Done. No default logins exist in a production deployment: use the one-time bootstrap credentials printed above, then change them.'
+      : "[seed] Done. Development logins: admin/Analyst/Operator/Auditor/Viewer @ vmr.local / <Role>123! (development only).",
+  );
 }
 
 seed().catch((e) => { console.error(e); process.exit(1); }).finally(() => prisma.$disconnect());

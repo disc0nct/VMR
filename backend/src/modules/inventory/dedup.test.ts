@@ -6,6 +6,7 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 const DEVICE_ID = 'dev_dedup_race_test';
@@ -13,7 +14,7 @@ const CVE = 'CVE-2099-DDUP';
 const CVE2 = 'CVE-2099-DDU2';
 
 function bearer(role: string) {
-  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ sub: 'test-' + role.toLowerCase(), email: `${role.toLowerCase()}@test.local`, role, tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' });
   return `Bearer ${token}`;
 }
 
@@ -50,7 +51,7 @@ async function cleanup() {
 
 describe('finding dedup guarantee (unique deviceId+vulnerabilityId)', () => {
   beforeAll(async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('dedup');
     await cleanup();
     await ensureFixture();
   });
@@ -60,7 +61,7 @@ describe('finding dedup guarantee (unique deviceId+vulnerabilityId)', () => {
   });
 
   it('concurrent identical trivy ingests create exactly ONE finding per CVE', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('dedup');
     const payload = {
       hostname: 'dedup-race-host', os: 'Linux', osVersion: '1.0', arch: 'x64',
       collectors: {
@@ -87,7 +88,7 @@ describe('finding dedup guarantee (unique deviceId+vulnerabilityId)', () => {
   });
 
   it('kev:null trivy rows are accepted (schema allows nullable KEV)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('dedup');
     const r = await request(app)
       .post(`/api/v1/agents/${DEVICE_ID}/inventory`)
       .set('Authorization', bearer('Analyst'))

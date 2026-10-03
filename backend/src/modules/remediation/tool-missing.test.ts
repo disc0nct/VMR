@@ -4,9 +4,10 @@ import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { stdoutIndicatesMissingTool, isToolMissingExit } from '../../lib/auto-verify.js';
+import { requireDb } from '../../../tests/require-db.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
-const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' }, JWT_SECRET, { expiresIn: '1h' })}`;
+const op = () => `Bearer ${jwt.sign({ sub: 'test-operator', email: 'op@test.local', role: 'Operator', tenantId: 't_default' , ver: 1 }, JWT_SECRET, { expiresIn: '1h' })}`;
 const uid = () => Math.random().toString(36).slice(2, 8);
 
 async function setup() {
@@ -52,7 +53,7 @@ describe('TOOL_MISSING server guard', () => {
   });
 
   it('coerces exit-0 winget-missing stdout to failed + TOOL_MISSING (persisted + surfaced)', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tool-missing');
     const { dev } = await setup();
     try {
       const id = await mkDispatched(dev.id);
@@ -73,7 +74,7 @@ describe('TOOL_MISSING server guard', () => {
   });
 
   it('tags exit 127 as TOOL_MISSING even when already failed', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tool-missing');
     const { dev } = await setup();
     try {
       const id = await mkDispatched(dev.id);
@@ -89,7 +90,7 @@ describe('TOOL_MISSING server guard', () => {
   });
 
   it('tags No such file or directory for manager binary as TOOL_MISSING', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tool-missing');
     const { dev } = await setup();
     try {
       const id = await mkDispatched(dev.id);
@@ -105,7 +106,7 @@ describe('TOOL_MISSING server guard', () => {
   });
 
   it('does not flag genuine success stdout', async () => {
-    if (!(await isDbAvailable())) return;
+        await requireDb('tool-missing');
     const { dev } = await setup();
     try {
       const id = await mkDispatched(dev.id);

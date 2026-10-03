@@ -4,7 +4,8 @@ import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton, EmptyState } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
-import { useRole } from "../../components/rbac";
+import { useCapability, useRole, capabilityFor } from "../../components/rbac";
+import { unavailableAction, unavailableReason } from "../../lib/unavailable-action";
 import MaintenanceCalendar from "../../components/maintenance-calendar";
 import {
   Alert,
@@ -90,10 +91,31 @@ export default function PoliciesPage() {
     // Third click on the same column clears back to default order.
     setSortDescriptor((prev) => (prev && prev.column === d.column && prev.direction === "descending" ? undefined : d));
   }
-  const { can, role } = useRole();
-  const canCreate = can("create_policy");
-  const canDelete = can("delete_policy");
-  const roleLabel = role || "not signed in";
+  // Per-control capability, from the ONE permission table (PERM_MAP, via
+  // `useCapability`): the decision and the "Requires X role" sentence beside it
+  // are the same answer, so they cannot drift. This page used to hold
+  // `can("create_policy")` / `can("delete_policy")` for the gate and a separate
+  // `minRoleFor(...)` for the copy — the same question asked twice, and before
+  // that it hard-coded "Requires SuperAdmin role" for `delete_policy` while
+  // `can("delete_policy")` is Operator+, so an Operator who COULD delete was
+  // told they could not, and a SuperAdmin had no way to tell the copy from the
+  // gate.
+  //
+  // PATCH (the enable/disable Switch) is deliberately gated on `createPolicy`,
+  // not on a separate action: policy/routes.ts gives POST, PATCH and DELETE the
+  // SAME `requireRole('SuperAdmin','TenantAdmin','Operator')`, so a distinct
+  // action name would be a second role map answering a question the table
+  // already answers once.
+  /* FE-010: `useCapability` now composes the refusal sentence from
+     ACTION_LABEL + a CONSEQUENCE, so it names the action and what the action
+     would change instead of saying only "Requires Operator role". The
+     per-subject consequences below are the part no table can know: enabling or
+     deleting a policy affects that policy's scope, not "policies" in general. */
+  const { role } = useRole();
+  const createPolicy = useCapability("create_policy", "adds a policy that starts applying to every host in the fleet on the next evaluation");
+  const deletePolicy = useCapability("delete_policy");
+  const canCreate = createPolicy.allowed;
+  const canDelete = deletePolicy.allowed;
 
   function load() {
     setPoliciesLoading(true);
@@ -146,7 +168,7 @@ export default function PoliciesPage() {
 
   async function create(e: React.FormEvent) {
     e.preventDefault(); setMsg("");
-    if (!canCreate) { setMsg("Requires Operator"); return; }
+    if (!canCreate) { setMsg(`${createPolicy.reason}.`); return; }
     let cfg; try { cfg = JSON.parse(config); } catch { setMsg("Invalid JSON"); return; }
     // try/catch/finally (users-page pattern): a rejected fetch must surface
     // as a message, never brick the form with creating stuck on.
@@ -161,7 +183,7 @@ export default function PoliciesPage() {
     }
   }
   async function toggle(p: any) {
-    if (!canCreate) { setMsg(`Requires Operator role to toggle policies — you are ${roleLabel}`); return; }
+    if (!canCreate) { setMsg(createPolicy.reason); return; }
     try {
       await fetchApi(`/policies/${p.id}`, { method: "PATCH", json: { enabled: !p.enabled } });
       load();
@@ -172,7 +194,7 @@ export default function PoliciesPage() {
   }
   async function confirmDelete() {
     if (!pendingDelete) return;
-    if (!canDelete) { setMsg(`Requires SuperAdmin role to delete policies — you are ${roleLabel}`); setPendingDelete(null); return; }
+    if (!canDelete) { setMsg(deletePolicy.reason); setPendingDelete(null); return; }
     const { id, name } = pendingDelete;
     setDeleting(true);
     try {
@@ -281,15 +303,36 @@ export default function PoliciesPage() {
                 </Alert.Content>
               </Alert>
             )}
-            <Tooltip>
-              <Tooltip.Trigger>
-                <span>
-                  <Button variant="primary" loading={creating} disabled={!!configError || !canCreate} type="submit"><Plus size={14} className="shrink-0" />Create policy</Button>
-                </span>
-              </Tooltip.Trigger>
-              <Tooltip.Content>{canCreate ? "Create a new policy" : `Requires Operator role — you are ${roleLabel}`}</Tooltip.Content>
-            </Tooltip>
-            {!canCreate && <span className="text-2xs text-text-muted ml-2">Requires Operator role — you are {roleLabel}.</span>}
+            {/* FE-010, BOTH halves of the rule, and the second one is the
+                half that only shows up in the rendered tree.
+
+                It used to be `Tooltip.Trigger > span > Button`: a HeroUI
+                role="button" div wrapped around a real button, so two focus
+                stops and a phantom one that activated nothing.
+
+                Making the Button the Tooltip's own trigger (rule 1) fixes the
+                nesting and BREAKS the explanation the moment the button is
+                disabled — a disabled <button> fires no pointer event and takes
+                no focus, so HeroUI never opens the tooltip it is the trigger
+                for. A reader who is refused Create policy was shown a greyed
+                out button and a sentence on screen that no keyboard could
+                reach. So the disabled branch is `unavailableAction`: a real
+                disabled control beside ONE named, focusable reason target. */}
+            {canCreate ? (
+              <Tooltip>
+                <Button variant="primary" loading={creating} disabled={!!configError} type="submit"><Plus size={14} className="shrink-0" />Create policy</Button>
+                <Tooltip.Content>Create a new policy</Tooltip.Content>
+              </Tooltip>
+            ) : (
+              unavailableAction({
+                label: "Create policy",
+                reason: createPolicy,
+                variant: "primary",
+                icon: <Plus size={14} className="shrink-0" />,
+              })
+            )}
+            {configError && canCreate && <span className="text-2xs text-text-muted ml-2">Create policy: fix the JSON above — it does not parse, so there is nothing to save yet.</span>}
+            {!canCreate && <span className="text-2xs text-text-muted ml-2">{createPolicy.reason}</span>}
           </Form>
         </Card>
         <PopupToast message={msg} onClose={() => setMsg("")} />
@@ -335,11 +378,33 @@ export default function PoliciesPage() {
                         <Table.Cell>
                           {canCreate ? <Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled={!canCreate} aria-label={`Toggle policy ${p.name}`} size="sm">
                             <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-                          </Switch> : <Tooltip><Tooltip.Trigger><span><Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled={!canCreate} aria-label={`Toggle policy ${p.name}`} size="sm">
-                            <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
-                          </Switch></span></Tooltip.Trigger><Tooltip.Content>{`Requires Operator role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}
+                          </Switch> : (
+                            /* A disabled Switch leaves the tab order entirely, so
+                               the explanation needs a target of its own. It is a
+                               SIBLING of the switch (never an ancestor), and
+                               `unavailableReason` is the one place that
+                               "tell me more" affordance is built. The reason
+                               names the POLICY, which the switch's own
+                               aria-label already says and this no longer
+                               repeats. */
+                            <span className="inline-flex items-center gap-1.5">
+                              <Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled aria-label={`Toggle policy ${p.name}`} size="sm">
+                                <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
+                              </Switch>
+                              {unavailableReason(`Enable or disable policy ${p.name}`, createPolicy.reason)}
+                            </span>
+                          )}
                         </Table.Cell>
-                        <Table.Cell>{canDelete ? <Button variant="ghost" aria-label="Delete" onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button> : <Tooltip><Tooltip.Trigger><span><Button variant="ghost" aria-label="Delete" disabled className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button></span></Tooltip.Trigger><Tooltip.Content>{`Requires SuperAdmin role — you are ${roleLabel}`}</Tooltip.Content></Tooltip>}</Table.Cell>
+                        <Table.Cell>{canDelete
+                          ? <Button variant="ghost" aria-label={`Delete policy ${p.name}`} onClick={() => setPendingDelete({ id: p.id, name: p.name })} className="!text-danger"><Trash2 size={14} className="shrink-0" /></Button>
+                          : unavailableAction({
+                              label: "Delete policy",
+                              subject: p.name,
+                              reason: capabilityFor(role, "delete_policy", `removes "${p.name}", so the fleet stops obeying it on the next evaluation`),
+                              variant: "ghost",
+                              iconOnly: true,
+                              icon: <Trash2 size={14} className="shrink-0" />,
+                            })}</Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>

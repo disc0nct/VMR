@@ -10,6 +10,7 @@ package main
 
 import (
 	"net/http"
+	"path/filepath"
 	"net/http/httptest"
 	"runtime"
 	"strings"
@@ -54,20 +55,43 @@ func TestAllDistroOfflineKindsAccept(t *testing.T) {
 
 // --- B1: staged extensions ---
 
+// The staged name still carries the kind's extension and the digest prefix, so
+// a staging path in a log identifies its artifact - but it is now built INSIDE
+// a caller-supplied private directory, and an empty directory is REFUSED rather
+// than falling back to the shared temp dir. The old signature derived the path
+// from os.TempDir(), which is the AG-011 defect this ledger row closes.
 func TestAllDistroOfflineStagedPath(t *testing.T) {
 	sha := strings.Repeat("e", 64)
-	if p := offlineStagedPath(sha, "apk"); !strings.HasSuffix(p, ".apk") || !strings.Contains(p, sha[:16]) {
-		t.Fatalf("apk staged path wrong: %q", p)
+	dir := filepath.Join(t.TempDir(), "vmr-priv-fixed")
+	p := func(kind string) string {
+		got, err := offlineStagedPath(dir, sha, kind)
+		if err != nil {
+			t.Fatalf("offlineStagedPath(%q): %v", kind, err)
+		}
+		return got
 	}
-	if p := offlineStagedPath(sha, "arch"); !strings.HasSuffix(p, ".pkg.tar.zst") || !strings.Contains(p, sha[:16]) {
-		t.Fatalf("arch staged path wrong: %q", p)
+	if v := p("apk"); !strings.HasSuffix(v, ".apk") || !strings.Contains(v, sha[:16]) {
+		t.Fatalf("apk staged path wrong: %q", v)
+	}
+	if v := p("arch"); !strings.HasSuffix(v, ".pkg.tar.zst") || !strings.Contains(v, sha[:16]) {
+		t.Fatalf("arch staged path wrong: %q", v)
 	}
 	// deb/rpm unchanged.
-	if p := offlineStagedPath(sha, "deb"); !strings.HasSuffix(p, ".deb") {
-		t.Fatalf("deb staged path regressed: %q", p)
+	if v := p("deb"); !strings.HasSuffix(v, ".deb") {
+		t.Fatalf("deb staged path regressed: %q", v)
 	}
-	if p := offlineStagedPath(sha, "rpm"); !strings.HasSuffix(p, ".rpm") {
-		t.Fatalf("rpm staged path regressed: %q", p)
+	if v := p("rpm"); !strings.HasSuffix(v, ".rpm") {
+		t.Fatalf("rpm staged path regressed: %q", v)
+	}
+	// Every kind lands INSIDE the private directory, not beside it.
+	for _, kind := range []string{"apk", "arch", "deb", "rpm"} {
+		if got := filepath.Dir(p(kind)); got != dir {
+			t.Fatalf("kind %s staged outside the private dir: %q vs %q", kind, p(kind), dir)
+		}
+	}
+	// No staging directory at all is a refusal, not a shared-temp fallback.
+	if _, err := offlineStagedPath("", sha, "deb"); err == nil {
+		t.Fatal("an empty staging directory must be refused, not replaced with os.TempDir()")
 	}
 }
 
@@ -203,13 +227,37 @@ func TestAllDistroDpkgParsingUnchanged(t *testing.T) {
 // --- B2: apk capability probe ---
 
 func TestAllDistroManagerCapsIncludeApk(t *testing.T) {
-	// Source-level: linux branch must probe apk (behavioral caps check only
-	// runs on linux; on windows managerCapabilities returns the windows set).
-	body := funcBody(t, "collectors.go", "managerCapabilities")
-	if !strings.Contains(body, `probe("apk", "apk")`) {
-		t.Fatalf("managerCapabilities linux branch must probe apk, got body without it")
+	// THE ASSERTION IS NOW ON THE COMPILED VOCABULARY, not on collectors.go's text.
+	//
+	// This used to read the source of `managerCapabilities` and require the
+	// literal `probe("apk", "apk")` in it, with a comment admitting it was
+	// "source-level" because the behavioural check only runs on Linux. That is
+	// the source-text trap this repository has already paid for once, and it is
+	// how AG-027's own vocabulary guard ended up with a `[a-z_]` character class
+	// that matched nothing. It also broke the moment the probe lists were moved
+	// into a declared table (which is the row's whole fix): the row the apk
+	// fallback was filed for had been closed by turning the list into DATA, and
+	// the check reported the closure as a defect.
+	//
+	// The declaration is now the artifact, so it is the artifact that is checked -
+	// on every platform, not only the one the suite happens to run on.
+	for _, key := range []string{"apk", "pacman", "apt", "dpkg", "yum", "dnf", "rpm", "zypper"} {
+		if _, ok := agentPublishedVocabulary(platformPosix)[key]; !ok {
+			t.Fatalf("the agent's declared posix capability vocabulary has no %q key (declared: %v). "+
+				"The apk/dpkg/apt fallback is the row's subject and a missing key is a host the "+
+				"server's gate cannot drive.", key, sortedAgentVocabularyKeys(platformPosix))
+		}
+	}
+	// A declared key that can never answer is indistinguishable from a host that
+	// lacks the manager, which is the false positive AG-027 exists to remove.
+	for _, d := range managerCapabilityVocabulary {
+		if d.Key == "apk" && len(d.Probe) == 0 && d.Derived == nil {
+			t.Fatalf("apk is declared but has neither a probe list nor a derived source, so it " +
+				"can only ever report false")
+		}
 	}
 	if runtime.GOOS == "windows" {
+		// The remaining assertions below read the WINDOWS report, which has no apk.
 		return
 	}
 	caps := managerCapabilities()

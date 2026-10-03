@@ -15,7 +15,7 @@ import { app } from "../src/main.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "dev_only_change_me_32_chars_min";
 function bearer(role = "Operator") {
-  return `Bearer ${jwt.sign({ sub: "surf-op", email: "surf-op@test.local", role, tenantId: "t_default" }, JWT_SECRET, { expiresIn: "1h" })}`;
+  return `Bearer ${jwt.sign({ sub: "surf-op", email: "surf-op@test.local", role, tenantId: "t_default" , ver: 1 }, JWT_SECRET, { expiresIn: "1h" })}`;
 }
 
 describe("agent distribution surface (H5/H6)", () => {

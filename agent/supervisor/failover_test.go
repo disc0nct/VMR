@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -36,17 +37,28 @@ func TestEffectiveServersLegacyFallback(t *testing.T) {
 	}
 }
 
-func TestMergeAppendsUnknowns(t *testing.T) {
+// Security (AG-007): the heartbeat-ADVERTISED list can never add an origin.
+// A server response is attacker-controlled data (rogue or MITM'd), so it may
+// only confirm what the operator already configured.
+func TestMergeIgnoresUnauthorizedAdvertisedURLs(t *testing.T) {
+	oldPath := configFilePath
+	configFilePath = ""
+	defer func() { configFilePath = oldPath }()
+
 	p := &serverPool{}
 	p.ensure(Config{ServerURL: "http://a:3001"})
-	if !p.merge([]string{"http://b:3001", "http://a:3001/", ""}) {
-		t.Fatal("expected merge to report change")
+	if p.merge([]string{"http://b:3001", "http://a:3001/", ""}) {
+		t.Fatal("server-advertised list must not add an origin")
 	}
-	if p.merge([]string{"http://b:3001"}) {
-		t.Fatal("expected merge to report no change on dupes")
+	if got := p.snapshot(); len(got) != 1 || got[0] != "http://a:3001" {
+		t.Fatalf("advertised origin entered the pool: %v", got)
 	}
-	if got := p.snapshot(); len(got) != 2 || got[0] != "http://a:3001" || got[1] != "http://b:3001" {
-		t.Fatalf("bad merged order: %v", got)
+	// An operator-configured entry that the pool has not seen yet (e.g. a
+	// config that grew between restarts) may still be reconciled.
+	p2 := &serverPool{}
+	p2.ensure(Config{ServerURL: "http://a:3001", ServerURLs: []string{"http://a:3001", "http://b:3001"}})
+	if got := p2.snapshot(); len(got) != 2 {
+		t.Fatalf("operator-configured failover list broken: %v", got)
 	}
 }
 
@@ -82,25 +94,26 @@ func TestValidateServerURL(t *testing.T) {
 }
 
 func TestMergeRejectsBadSchemes(t *testing.T) {
+	oldPath := configFilePath
+	configFilePath = ""
+	defer func() { configFilePath = oldPath }()
+
 	p := &serverPool{}
 	p.ensure(Config{ServerURL: "http://a:3001"})
-	if p.merge([]string{"file:///C:/Windows", "gopher://b:70"}) {
-		t.Fatal("merge must not change when every advertised URL is rejected")
+	// A disallowed scheme is refused for the obvious reason; a well-formed
+	// https URL is refused for the AG-007 reason - it is not operator-configured.
+	if p.merge([]string{"file:///C:/Windows", "gopher://b:70", "https://b:3001"}) {
+		t.Fatal("merge must not change when every advertised URL is unauthorized")
 	}
 	if got := p.snapshot(); len(got) != 1 || got[0] != "http://a:3001" {
-		t.Fatalf("disallowed schemes leaked into pool: %v", got)
-	}
-	if !p.merge([]string{"https://b:3001"}) {
-		t.Fatal("valid https URL should still merge")
-	}
-	if got := p.snapshot(); len(got) != 2 || got[1] != "https://b:3001" {
-		t.Fatalf("https merge broken: %v", got)
+		t.Fatalf("unauthorized origin leaked into pool: %v", got)
 	}
 }
 
-// Security: the merged list is capped — a hostile server advertising hundreds
-// of URLs must not grow config.json unboundedly. Config order is kept first,
-// extras are dropped, and an already-full pool appends nothing.
+// Security: the pool is bounded and operator-owned. A hostile server
+// advertising hundreds of URLs must not grow config.json unboundedly — and
+// under AG-007 it may not grow it at all, so both the cap and the pin are
+// asserted here.
 func TestMergeCapsList(t *testing.T) {
 	oldPath := configFilePath
 	configFilePath = ""
@@ -112,28 +125,29 @@ func TestMergeCapsList(t *testing.T) {
 	for i := 0; i < 9; i++ {
 		fresh = append(fresh, fmt.Sprintf("http://fresh-%d:3001", i))
 	}
-	if !p.merge(fresh) {
-		t.Fatal("expected merge to report change")
+	if p.merge(fresh) {
+		t.Fatal("advertised list must not report change")
 	}
 	got := p.snapshot()
-	if len(got) != maxServerURLs {
-		t.Fatalf("cap failed: got %d entries, want %d", len(got), maxServerURLs)
+	if len(got) != 1 || got[0] != "http://seed:3001" {
+		t.Fatalf("advertised origins entered the pool: %v", got)
 	}
-	if got[0] != "http://seed:3001" {
-		t.Fatalf("config order not kept first: %v", got)
-	}
-	for i := 0; i < maxServerURLs-1; i++ {
-		if got[i+1] != fmt.Sprintf("http://fresh-%d:3001", i) {
-			t.Fatalf("unexpected tail entries: %v", got)
-		}
+	if len(got) > maxServerURLs {
+		t.Fatalf("pool exceeded the cap: %v", got)
 	}
 
-	// Pool already full: further advertised URLs are dropped, no change.
-	if p.merge([]string{"http://fresh-99:3001"}) {
-		t.Fatal("full pool must not report change")
+	// An operator-configured list is still bounded and order-preserving: the
+	// cap is a config-hygiene guard, not an authorization mechanism.
+	cfg := Config{ServerURL: "http://seed:3001"}
+	for i := 0; i < maxServerURLs+4; i++ {
+		cfg.ServerURLs = append(cfg.ServerURLs, fmt.Sprintf("http://cfg-%d:3001", i))
 	}
-	if len(p.snapshot()) != maxServerURLs {
-		t.Fatalf("full pool grew beyond cap: %v", p.snapshot())
+	list := effectiveServers(cfg)
+	if len(list) != maxServerURLs {
+		t.Fatalf("operator list not bounded at %d: got %d", maxServerURLs, len(list))
+	}
+	if list[0] != "http://cfg-0:3001" {
+		t.Fatalf("installer order not kept first: %v", list)
 	}
 }
 
@@ -240,6 +254,172 @@ func TestFailoverAllDead(t *testing.T) {
 	}
 }
 
+// --- AG-007: redirects and failover origins are pinned ---
+
+// TestCrossOriginRedirectNeverLeaksIdentityOrBody (production transport):
+// a 301/302/307/308 that points at a DIFFERENT origin must never be followed.
+// The privileged half of the request - the X-VMR-Cert-Fingerprint device
+// identity and the remediation-result body - must not reach that origin, and
+// the request must surface as a transport error so the caller does not treat
+// the bounce as a delivered result. The fingerprint RoundTripper re-injects
+// the identity header on EVERY hop, so a followed redirect leaks it even
+// though net/http strips only Authorization/Cookie.
+func TestCrossOriginRedirectNeverLeaksIdentityOrBody(t *testing.T) {
+	for _, code := range []int{301, 302, 307, 308} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			secondHits := 0
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				secondHits++
+				// t.Errorf (not Fatalf): this runs on the server goroutine.
+				if r.Header.Get("X-VMR-Cert-Fingerprint") != "" {
+					t.Errorf("privileged identity crossed origin: fingerprint=%q", r.Header.Get("X-VMR-Cert-Fingerprint"))
+				}
+				if r.ContentLength > 0 {
+					t.Errorf("privileged body crossed origin: %d bytes", r.ContentLength)
+				}
+			}))
+			defer second.Close()
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, second.URL+"/next", code)
+			}))
+			defer first.Close()
+			cfg := Config{ServerURL: first.URL, ServerURLs: []string{first.URL}, DataDir: t.TempDir()}
+			// The PRODUCTION factory — the same constructor httpClient,
+			// httpClientShort and tryDoTimeout use. Not a bespoke client.
+			client := newAgentHTTPClient(cfg)
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, first.URL+"/api/v1/agents/device-1/result", strings.NewReader(`{"exitCode":0}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("X-VMR-Cert-Fingerprint", "device-fingerprint")
+			response, err := client.Do(req)
+			if response != nil {
+				_ = response.Body.Close()
+			}
+			if err == nil {
+				t.Fatal("production transport followed a cross-origin redirect")
+			}
+			if secondHits != 0 {
+				t.Fatalf("second origin received %d requests", secondHits)
+			}
+		})
+	}
+}
+
+// TestFailoverAdvertisedOriginCannotEnterPool: a heartbeat-ADVERTISED
+// serverUrls entry is attacker-controlled data from a server that may be
+// rogue or MITM'd. It may never add an origin the operator did not configure.
+func TestFailoverAdvertisedOriginCannotEnterPool(t *testing.T) {
+	oldPath := configFilePath
+	configFilePath = ""
+	defer func() { configFilePath = oldPath }()
+
+	p := &serverPool{}
+	p.ensure(Config{ServerURL: "https://vmr.example.com:8443", ServerURLs: []string{"https://vmr.example.com:8443"}})
+	if p.merge([]string{"https://evil.example:8443", "http://vmr.example.com:8443", "https://vmr.example.com:9443"}) {
+		t.Fatal("server-advertised list must not change the pool")
+	}
+	got := p.snapshot()
+	if len(got) != 1 || got[0] != "https://vmr.example.com:8443" {
+		t.Fatalf("advertised origin entered the pool: %v", got)
+	}
+}
+
+// TestTLSPrimaryNeverAcceptsHTTP: a TLS primary produces TLS candidates only,
+// and every candidate keeps the exact port it was configured with (nothing is
+// re-derived or rewritten to the primary's port). An http LAN entry behind an
+// https primary is exactly the downgrade this finding closes.
+func TestTLSPrimaryNeverAcceptsHTTP(t *testing.T) {
+	cfg := Config{
+		ServerURL: "https://vmr.example.com:8443",
+		ServerURLs: []string{
+			"https://vmr.example.com:8443",
+			"http://192.168.1.10:3001",
+			"https://backup.example.com:8443",
+			"https://vmr.example.com:9443",
+		},
+	}
+	got := effectiveServers(cfg)
+	want := []string{"https://vmr.example.com:8443", "https://backup.example.com:8443", "https://vmr.example.com:9443"}
+	if len(got) != len(want) {
+		t.Fatalf("TLS primary pool = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("TLS primary pool = %v, want %v (a candidate must keep its own port)", got, want)
+		}
+	}
+	for _, s := range got {
+		if !strings.HasPrefix(s, "https://") {
+			t.Fatalf("TLS primary produced an HTTP candidate: %q", s)
+		}
+	}
+	// An http primary keeps the historical http LAN failover (dev/lab only).
+	if got := effectiveServers(Config{ServerURL: "http://192.168.1.10:3001", ServerURLs: []string{"http://192.168.1.10:3001", "http://192.168.1.11:3001"}}); len(got) != 2 {
+		t.Fatalf("http primary failover broken: %v", got)
+	}
+}
+
+// TestSameOriginRedirectIsFollowed: the gate is a confinement rule, not a
+// "break every redirect" switch. A relative (exact same-origin) redirect on
+// the configured origin must still work, or a server that mounts an endpoint
+// at a different path would look like a dead agent. The identity header KEEPS
+// riding on that hop — it is the same operator-configured origin, which is
+// exactly what the cross-origin test proves is not.
+func TestSameOriginRedirectIsFollowed(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "device_fingerprint"), []byte("same-origin-pin"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var finalHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/agents/d/result" {
+			http.Redirect(w, r, "/api/v1/agents/d/result/v2", http.StatusTemporaryRedirect)
+			return
+		}
+		finalHits++
+		if got := r.Header.Get("X-VMR-Cert-Fingerprint"); got != "same-origin-pin" {
+			t.Errorf("same-origin hop must keep the device identity, got %q", got)
+		}
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	cfg := Config{ServerURL: srv.URL, ServerURLs: []string{srv.URL}, DataDir: dir}
+	client := newAgentHTTPClient(cfg)
+	resp, err := client.Post(srv.URL+"/api/v1/agents/d/result", "application/json", strings.NewReader(`{"exitCode":0}`))
+	if err != nil {
+		t.Fatalf("same-origin redirect must be followed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	if finalHits != 1 {
+		t.Fatalf("final handler hit %d times, want 1", finalHits)
+	}
+}
+
+// TestProductionClientsAllCarryTheRedirectGate: every constructor the agent
+// uses for a privileged VMR-server call must go through the factory, so a new
+// call site cannot silently opt out of the redirect gate.
+func TestProductionClientsAllCarryTheRedirectGate(t *testing.T) {
+	cfg := Config{ServerURL: "https://vmr.example.com:8443", DataDir: t.TempDir()}
+	for name, c := range map[string]*http.Client{
+		"newAgentHTTPClient":  newAgentHTTPClient(cfg),
+		"httpClient":          httpClient(cfg),
+		"httpClientShort":     httpClientShort(cfg),
+		"pinnedMirrorClient":  pinnedMirrorClient(cfg, 20*time.Second),
+		"firstAttemptTimeout": newAgentHTTPClientTimeout(cfg, 10*time.Minute),
+	} {
+		if c.CheckRedirect == nil {
+			t.Errorf("%s must carry the production redirect gate", name)
+		}
+		if _, ok := c.Transport.(*fingerprintRoundTripper); !ok {
+			t.Errorf("%s must ride the pinned transport, got %T", name, c.Transport)
+		}
+	}
+}
+
 // TestUnknownDeviceReenroll: 3 consecutive device-scoped 404s wipe the stale
 // identity and signal exit; other paths/statuses never trigger it.
 func TestUnknownDeviceReenroll(t *testing.T) {
@@ -271,4 +451,3 @@ func TestUnknownDeviceReenroll(t *testing.T) {
 		}
 	}
 }
-

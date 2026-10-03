@@ -11,6 +11,7 @@
 //     window fires agent.offline once per device per ALERT_COOLDOWN (in-memory
 //     dedupe; a restart may re-alert once - acceptable, this is a nudge).
 import { prisma, isDbAvailable } from '../lib/prisma.js';
+import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
 
 export const SCAN_BUDGET_MS = 30 * 60 * 1000;
 export const OFFLINE_ALERT_AFTER_MS = 10 * 60 * 1000;
@@ -25,6 +26,7 @@ let watchdogRunning = false;
 
 export async function sweepScanWatchdog(now: number = Date.now()): Promise<{ scansFailed: number; offlineAlerts: number }> {
   const out = { scansFailed: 0, offlineAlerts: 0 };
+  if (shuttingDown) return out;
   if (watchdogRunning) return out;
   watchdogRunning = true;
   try {
@@ -98,8 +100,22 @@ async function sweepScanWatchdogInner(now: number, out: { scansFailed: number; o
   return out;
 }
 
+// P2 Task 24: armed through the worker registry, and latched by its stop hook.
+// The latch is load-bearing for the `scansFailed` counter: this worker's
+// `updateMany` already fails closed (a throw is treated as "not claimed", so
+// the count stays honest), but the offline-alert arm has no such guard — it
+// stamps an in-memory dedupe entry and dispatches a webhook, so a tick that
+// runs after `$disconnect` can raise `agent.offline` for a host that is merely
+// unreachable because the backend is going down.
+let shuttingDown = false;
+/** Test-only reader; production has no way to clear the latch. */
+export function scanWatchdogShuttingDown(): boolean { return shuttingDown; }
+
 if (process.env.NODE_ENV !== 'test') {
   const run = () => sweepScanWatchdog().catch((e) => console.warn('[scan-watchdog] sweep failed', String(e).slice(0, 200)));
-  setTimeout(run, 120 * 1000);
-  setInterval(run, 5 * 60 * 1000);
+  registerWorker({
+    name: 'scan-watchdog',
+    stop: () => { shuttingDown = true; },
+    timers: scheduleWorkerTick('scan-watchdog', run, { firstDelayMs: 120 * 1000, intervalMs: 5 * 60 * 1000 }),
+  });
 }
