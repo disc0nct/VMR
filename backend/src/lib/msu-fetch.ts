@@ -387,7 +387,14 @@ export function sweepMsuTempFiles(): string[] {
     for (const f of fs.readdirSync(msuDir())) {
       if (f.endsWith('.part')) { try { fs.unlinkSync(path.join(msuDir(), f)); removed.push(f); } catch { /* keep going */ } }
     }
-  } catch { /* MSU dir unreadable — GET /msu/:kb already degrades; don't crash boot */ }
+  } catch (e) {
+    // BE-068: the boot-time orphan sweep reporting `[]` for an MSU directory it
+    // could not list is the same clean zero as any other - and this one runs at
+    // MODULE IMPORT, so its return value is discarded by the caller and this log
+    // is the only trace that the sweep did not run. Not crashing boot stays
+    // right: GET /msu/:kb already degrades.
+    console.warn(`[msu-fetch] .part orphan sweep SKIPPED - ${msuDir()} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
+  }
   return removed;
 }
 sweepMsuTempFiles();

@@ -234,7 +234,12 @@ export function reapTombstones(
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(grave, { withFileTypes: true });
-  } catch {
+  } catch (e) {
+    // BE-068: an unreadable tombstone directory is not an empty one. Reporting
+    // `{reaped: 0, pending: 0}` for it is the same "a clean zero" the lease sweep
+    // reported for a queue it could not read; the bound is still there, so the
+    // distinction is the operator's only way to see it not being applied.
+    console.warn(`[offline-bundle-gc] tombstone reap SKIPPED - ${grave} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
     return out; // no tombstone directory yet - nothing to do
   }
   for (const e of entries) {
@@ -353,7 +358,11 @@ export async function sweepOfflineBundles(
   let entries: any[];
   try {
     entries = fs.readdirSync(baseDir, { withFileTypes: true });
-  } catch {
+  } catch (e) {
+    // BE-068: same rule as the tombstone arm above. `out` already carries what
+    // this pass did, so returning it is right - what was missing is that the
+    // store it could not read looked exactly like a store with nothing in it.
+    console.warn(`[offline-bundle-gc] store sweep SKIPPED - ${baseDir} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
     return out; // missing/unreadable store - nothing to do
   }
   for (const e of entries) {
