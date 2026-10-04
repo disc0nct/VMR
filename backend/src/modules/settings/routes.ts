@@ -297,6 +297,52 @@ settingsRouter.get('/trivy/install/status', asyncHandler(async (_req: any, res) 
   res.json(getTrivyInstallStatus());
 }));
 
+// --- Posture auditing tools: the same two acts as the trivy engine ----------
+//
+// Lynis and Apotrope are mirrored the way the trivy engine is: a check that
+// answers "is there a newer release?" and installs nothing, and a separate,
+// explicitly-invoked install that reports progress. Before this the console drew a
+// hardcoded `auto-install` chip for both and never showed a version, so "is this
+// current?" had no answer on screen at all.
+
+/** GET /settings/posture - staged vs latest for each mirrored posture tool. */
+settingsRouter.get('/posture', asyncHandler(async (_req: any, res) => {
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Settings require DB', code: 'DB_UNAVAILABLE' });
+  const { checkPostureRelease } = await import('../../worker/posture-release.js');
+  res.json(await checkPostureRelease());
+}));
+
+/**
+ * POST /settings/posture/install - install ONE tool at ONE version.
+ *
+ * 202 as soon as the run has STARTED. Apotrope is a ~21 MB binary and Lynis a
+ * source tarball, but holding a request open for a download is still what the
+ * progress poll exists to avoid.
+ *
+ * The 4xx bodies are refusals with a reason: an unknown tool or a version that is
+ * not a version are validation (400); "not newer" and "already running" are
+ * conflicts with current state (409).
+ */
+settingsRouter.post('/posture/install', requireRole('SuperAdmin'), asyncHandler(async (req: any, res) => {
+  const { installPostureTool } = await import('../../worker/posture-release.js');
+  const start = await installPostureTool(req.body?.tool, req.body?.version);
+  if (!start.started) {
+    const status = start.reason === 'unknown-tool' || start.reason === 'invalid-version' ? 400 : 409;
+    return res.status(status).json({
+      error: start.message,
+      code: start.reason === 'busy' ? 'POSTURE_INSTALL_BUSY' : start.reason === 'not-newer' ? 'POSTURE_NOT_NEWER' : 'VALIDATION',
+      reason: start.reason,
+    });
+  }
+  return res.status(202).json({ started: true, tool: start.tool, version: start.version });
+}));
+
+/** GET /settings/posture/install/status - polled by the console. */
+settingsRouter.get('/posture/install/status', asyncHandler(async (_req: any, res) => {
+  const { getPostureInstallStatus } = await import('../../worker/posture-release.js');
+  res.json(getPostureInstallStatus());
+}));
+
 // --- Fleet-data reset (Settings Danger Zone) ---
 // Router is mounted at /api/v1/settings (see main.ts) →
 //   GET  /api/v1/settings/reset-preview

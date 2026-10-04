@@ -1125,6 +1125,13 @@ describe('the classified mutation surface has no unwritten route', () => {
     // route writes no platform row of its own; the negative-cache durability is
     // P1 Task 20's subject.
     ['POST /api/v1/settings/trivy/check', 'queries upstream and drives the release worker; the route writes no platform row of its own, and the negative-cache durability is P1 Task 20'],
+    // Stages engine BYTES into the filesystem mirror. Same shape as
+    // /settings/packages/stage above, one release newer.
+    ['POST /api/v1/settings/trivy/install', 'the mutation is FILESYSTEM state — the engine binary and trivy-meta.json — published by a DETACHED job this request answers 202 for, so no database transaction can share its fate. The route refuses BEFORE touching anything (unknown tool, unparseable version, a version that is not newer, an install already in flight), the publish is a single atomic rename, and an agent therefore never reads a half-staged engine. trivy_meta is a file, not a row'],
+    // Same shape as the trivy install above, but PER TOOL: one of two
+    // independently versioned auditors at a time, and Apotrope bytes are published
+    // only after matching the release SHA256SUMS manifest.
+    ['POST /api/v1/settings/posture/install', 'the mutation is FILESYSTEM state (a Lynis tarball or apotrope.exe, plus posture-meta.json), published by a DETACHED job this request answers 202 for, so no database transaction can share its fate. It installs ONE tool at a time and refuses before touching anything (unknown tool, unparseable version, a version that is not newer, a tool already in flight); Apotrope bytes are published only after matching the release SHA256SUMS manifest; the superseded Lynis tarball is reaped by exact `lynis-<semver>.tar.gz` shape and only after both the new file and the new meta are published. posture_meta is a file, not a row'],
     // BE-013: drives the MSRC CVE->KB mapping worker and reports its counters.
     ['POST /api/v1/lifecycle/msrc/refresh', 'drives the MSRC CVE->KB mapping worker and reports its counters; the route writes no row and the worker owns the claim rows it creates'],
     // BE-013: asks for an MSU file to be fetched by a DETACHED job.

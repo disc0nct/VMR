@@ -15,6 +15,7 @@ import { signArtifactManifest, verifyArtifactManifest, verifyArtifactManifestMet
 // derived from it that used to live in this file are gone: five restatements of
 // one path, with the trivy copy duplicated verbatim in two other modules.
 import { msuDir as storeMsuDir, msuCatalogPath as storeMsuCatalogPath, managersDir as mirrorManagersDir, packagesDir as mirrorPackagesDir, postureDir as mirrorPostureDir, trivyDir as mirrorTrivyDir, agentBinaryDir } from '../../lib/agent-mirror.js';
+import { readPostureMeta } from '../../lib/posture-meta.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 // AG-029: the ONE pin-acceptance decision, shared with main.ts's device-identity
 // gate and both EST routes, so an agent path, the acknowledgement path and the
@@ -1028,9 +1029,10 @@ async function artifactFacts(p: string): Promise<{ sizeBytes: number; sha256: st
 // sha256/sizeBytes are computed server-side over the exact mirrored bytes
 // (never trusted from the meta file) — the same fail-closed model as trivy.
 function postureMeta(): Record<string, any> {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(mirrorPostureDir(), 'posture-meta.json'), 'utf8'));
-  } catch { return {}; }
+  // The reader moved to lib/posture-meta.ts so the posture WORKER and this route
+  // share ONE derivation of the contract instead of each parsing the file and
+  // drifting. See that file for why a second copy was not acceptable here.
+  return readPostureMeta() as Record<string, any>;
 }
 
 export async function postureArtifact(kind: 'lynis' | 'apotrope'): Promise<{ file: string; sizeBytes: number; sha256: string } | null> {

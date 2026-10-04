@@ -26,6 +26,22 @@ function fmtBytes(n: number): string {
 }
 
 /**
+ * The mirrored posture auditors, as this card presents them.
+ *
+ * DISPLAY strings live here and not in the API response: the label, the
+ * description and the on-disk artifact are console copy, and the server should
+ * not be asked to render prose for a web page. What the server DOES own is the
+ * version state, and that arrives under `posture.tools[kind]`.
+ *
+ * `kind` is the wire name and must match `PostureToolKind` in the backend - it
+ * is what POST /settings/posture/install is called with.
+ */
+const POSTURE_ROWS = [
+  { kind: "lynis", name: "Lynis", desc: "Read-only Linux hardening audits (score + CIS-mapped findings), mirrored on this server", artifact: "agent/dist/posture/lynis-*.tar.gz" },
+  { kind: "apotrope", name: "Apotrope", desc: "Read-only Windows hardening audits, 21H2+ only, mirrored on this server", artifact: "agent/dist/posture/apotrope.exe" },
+] as const;
+
+/**
  * The one report channel for a settings mutation.
  *
  * `ActionResult` is the typed contract (P1 Task 8's vocabulary, consumed here as
@@ -239,6 +255,13 @@ export default function SettingsPage() {
   // console never decides that on its own.
   const [trivyInstall, setTrivyInstall] = useState<any | null>(null);
   const [trivyInstalling, setTrivyInstalling] = useState(false);
+  // Lynis + Apotrope: the same two acts, one row each. `posture` is the server's
+  // answer about both tools; the console never derives a version of its own.
+  const [posture, setPosture] = useState<any | null>(null);
+  const [postureChecking, setPostureChecking] = useState(false);
+  const [postureInstall, setPostureInstall] = useState<any | null>(null);
+  const [postureStarting, setPostureStarting] = useState<string | null>(null);
+  const [postureResult, setPostureResult] = useState("");
 
   // --- Package + manager mirrors (v2, live state) ---
   const [managers, setManagers] = useState<any | null>(null);
@@ -385,6 +408,76 @@ export default function SettingsPage() {
     } catch (err: any) {
       setTrivyInstalling(false);
       setTrivyCheckResult(err?.status === 403 ? `Requires ${manageSettings.needs} permissions.` : (err?.message ? `Install not started: ${err.message}` : "Could not reach the server to start the install."));
+    }
+  }
+
+  // --- Lynis + Apotrope: check, then install, then watch ---------------------
+
+  const readPostureStatus = async (): Promise<any | null> => {
+    try {
+      const s = await fetchApi("/settings/posture/install/status");
+      setPostureInstall(s);
+      return s as any;
+    } catch {
+      // A status read that fails is not an install that failed.
+      return null;
+    }
+  };
+
+  const loadPosture = async () => {
+    try { setPosture(await fetchApi("/settings/posture")); }
+    catch { setPosture(null); }
+  };
+
+  useEffect(() => {
+    void loadPosture();
+    void readPostureStatus();
+  }, []);
+
+  const posturePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stopPosturePoll = () => {
+    if (posturePollRef.current !== null) { clearInterval(posturePollRef.current); posturePollRef.current = null; }
+  };
+  useEffect(() => () => stopPosturePoll(), []);
+
+  async function checkPostureUpdates() {
+    setPostureChecking(true);
+    setPostureResult("");
+    try {
+      const j = await fetchApi("/settings/posture");
+      setPosture(j);
+      // Name the per-tool answers rather than a single verdict: with two tools,
+      // "up to date" is a statement about which one.
+      const parts = Object.values<any>(j.tools || {}).map((t: any) =>
+        t.error ? `${t.label}: could not reach upstream (${t.error})` : t.updateAvailable ? `${t.label} ${t.latest} available (staged ${t.staged})` : `${t.label} up to date (${t.staged ?? "not mirrored"})`
+      );
+      setPostureResult(parts.join(" · "));
+    } catch (err: any) {
+      setPostureResult(err?.status === 403 ? `Requires ${manageSettings.needs} permissions.` : (err?.message ? `Check failed: ${err.message}` : "Could not reach the server to check for posture updates."));
+    }
+    setPostureChecking(false);
+    setTimeout(() => setPostureResult(""), 15000);
+  }
+
+  async function installPostureTool(kind: string, version: string) {
+    setPostureStarting(kind);
+    setPostureResult("");
+    try {
+      await fetchApi("/settings/posture/install", { method: "POST", json: { tool: kind, version } });
+      setPostureResult(`Installing ${version}. Agents keep using the staged copy until it is replaced.`);
+      await readPostureStatus();
+      stopPosturePoll();
+      posturePollRef.current = setInterval(async () => {
+        const s = await readPostureStatus();
+        if (!s || s.state === "running") return;
+        stopPosturePoll();
+        setPostureStarting(null);
+        void loadPosture();
+        setPostureResult(s.message || (s.state === "done" ? `Installed ${s.tool} ${s.version}.` : "Install failed."));
+      }, 900);
+    } catch (err: any) {
+      setPostureStarting(null);
+      setPostureResult(err?.status === 403 ? `Requires ${manageSettings.needs} permissions.` : (err?.message ? `Install not started: ${err.message}` : "Could not reach the server to start the install."));
     }
   }
 
@@ -1076,8 +1169,6 @@ export default function SettingsPage() {
                 {[
                   ["Trivy", "Full filesystem vulnerability scanner", "winget install aquasecurity.trivy / apt install trivy", "trivy"],
                   ["osquery", "SQL-based inventory (packages, ports, services, users)", "winget install osquery.osquery / apt install osquery", "osqueryi"],
-                  ["Lynis", "Read-only Linux hardening audits (score + CIS-mapped findings), mirrored on this server", "agent/dist/posture/lynis-*.tar.gz", "lynis"],
-                  ["Apotrope", "Read-only Windows hardening audits, 21H2+ only, mirrored on this server", "agent/dist/posture/apotrope.exe", "apotrope.exe"],
                   ["winget", "Windows package manager, auto-provisioned from this server on 21H2+", "agent/dist/managers/winget-*.msixbundle", "winget"],
                   ["Chocolatey", "Windows package manager fallback, auto-provisioned on all builds incl. 1507/Win7", "agent/dist/managers/chocolatey-*.nupkg", "choco"],
                 ].map(([name, desc, install]) => (
@@ -1091,6 +1182,106 @@ export default function SettingsPage() {
                     <Chip color="accent" variant="soft" size="sm">auto-install</Chip>
                   </div>
                 ))}
+
+                {/* Lynis + Apotrope are MIRRORED, so they carry the real state and
+                    the same two acts the trivy engine has. They are drawn apart
+                    from the four above because a hardcoded `auto-install` chip on
+                    a tool this server actually versions answers nothing: it reads
+                    identically whether the mirror is current or three releases
+                    behind. */}
+                {POSTURE_ROWS.map(({ kind, name, desc, artifact }) => {
+                  const t: any = posture?.tools?.[kind];
+                  const running = postureInstall?.state === "running" && postureInstall?.tool === kind;
+                  const justInstalled = postureInstall?.state === "done" && postureInstall?.tool === kind;
+                  return (
+                    <div key={kind} className="flex items-start justify-between gap-4 py-2 border-b border-[var(--border-default)] last:border-0">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-medium text-text-primary">{name}</span>
+                          {t?.staged ? <span className="text-2xs font-mono text-text-muted">staged {t.staged}</span> : null}
+                        </div>
+                        <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
+                        <div className="text-xs font-mono text-text-muted mt-1">{artifact}</div>
+
+                        {/* Determinate only when the server declared a
+                            Content-Length. totalBytes is null otherwise, and an
+                            indeterminate bar is the honest answer - a bar computed
+                            from a null total is a confident 0% that never moves. */}
+                        {running && postureInstall.progress && (
+                          <div className="mt-2 w-full max-w-sm">
+                            <ProgressBar
+                              aria-label={`Installing ${name} ${postureInstall.version || ""}`}
+                              size="sm"
+                              isIndeterminate={!postureInstall.progress.totalBytes}
+                              value={postureInstall.progress.totalBytes ? Math.min(100, Math.round((postureInstall.progress.receivedBytes || 0) / postureInstall.progress.totalBytes * 100)) : 0}
+                            >
+                              <ProgressBar.Track>
+                                <ProgressBar.Fill />
+                              </ProgressBar.Track>
+                            </ProgressBar>
+                            <div className="mt-1 flex items-baseline justify-between gap-2 text-2xs text-text-muted">
+                              <span>{postureInstall.progress.message}</span>
+                              {postureInstall.progress.totalBytes ? (
+                                <span className="tabular-nums shrink-0">
+                                  {fmtBytes(postureInstall.progress.receivedBytes || 0)} / {fmtBytes(postureInstall.progress.totalBytes)}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+                        {running ? (
+                          <HeroButton variant="secondary" isDisabled>
+                            <Download size={14} className="shrink-0" />
+                            Installing…
+                          </HeroButton>
+                        ) : t?.updateAvailable && t?.latest ? (
+                          <HeroButton
+                            variant="primary"
+                            isPending={postureStarting === kind}
+                            onPress={() => installPostureTool(kind, t.latest)}
+                          >
+                            <Download size={14} className="shrink-0" />
+                            {postureStarting === kind ? "Starting…" : `Download & Install ${t.latest}`}
+                          </HeroButton>
+                        ) : t?.error ? (
+                          <Chip color="danger" variant="soft" size="sm">unreachable</Chip>
+                        ) : justInstalled ? (
+                          <Chip color="success" variant="soft" size="sm">installed</Chip>
+                        ) : t?.staged ? (
+                          <Chip color="success" variant="soft" size="sm">up to date</Chip>
+                        ) : t ? (
+                          <Chip color="default" variant="soft" size="sm">not mirrored</Chip>
+                        ) : (
+                          <Chip color="accent" variant="soft" size="sm">auto-install</Chip>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* One check covers both tools, and it makes the same promise as
+                    the trivy card's: it CHANGES NOTHING. The install is the button
+                    on whichever row has an update. */}
+                <div className="flex items-center gap-3 flex-wrap pt-1">
+                  {!canManageSettings ? (
+                    unavailableAction({
+                      label: "Check Lynis & Apotrope",
+                      reason: refuses("asks upstream whether a newer Lynis or Apotrope release exists"),
+                      icon: <RefreshCw size={14} className="shrink-0" />,
+                    })
+                  ) : (
+                    <Button variant="secondary" onClick={checkPostureUpdates} disabled={postureChecking}>
+                      <RefreshCw size={14} className={`shrink-0 ${postureChecking ? "animate-spin" : ""}`} />
+                      {postureChecking ? "Checking…" : "Check Lynis & Apotrope"}
+                    </Button>
+                  )}
+                  {postureResult && (
+                    <span className={`text-xs ${/fail|Cannot|Network|not started/i.test(postureResult) ? "text-vermelion" : "text-text-secondary"}`}>{postureResult}</span>
+                  )}
+                </div>
               </div>
             </Card>
             </div>

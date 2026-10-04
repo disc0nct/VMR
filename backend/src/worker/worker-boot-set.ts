@@ -78,6 +78,8 @@ export const NON_REGISTERING_WORKER_MODULES: Readonly<Record<string, string>> = 
     'Stable keyset paging primitives shared by the workers that walk a mutable candidate set. No scheduler of its own.',
   'lifecycle-feed-status.ts':
     'Feed-status derivation and durable status persistence, split out of lifecycle-feed.ts so it is unit-testable. lifecycle-feed.ts is the worker.',
+  'posture-release.ts':
+    'The Lynis/Apotrope MIRROR: check, install, per-tool digest verification, progress and the atomic publish. It schedules NOTHING - there is no interval to clear and no registry name to take - so it is drained by not existing rather than by being switched off. Contrast trivy-release.ts, which IS in the derived set because main.ts starts its release watcher explicitly and both harnesses boot and register it.',
   'worker-boot-set.ts': 'This module. The derivation, not a worker.',
   'worker-registry.ts':
     'The registry itself. The harnesses import it directly to READ and to DRAIN; it registers nothing, which is the point of it.',
