@@ -245,6 +245,36 @@ describe('GET /api/v1/agent/trivy/* (publication boundary)', () => {
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null;
   }
 
+  it('an unmirrored DB names the writer that CAN seed it, not a script that cannot', async () => {
+    // POSITIVE CONTROL, in this same test. The seed is really stageable and
+    // really served, so the 404 below is the missing-artifact branch of a
+    // route that EXISTS. Without it, every assertion about the hint would also
+    // pass against a route deleted outright - the "no hint" shape of an
+    // unfailable test.
+    stageTrivy({ 'trivy-db.tar.gz': DECOY_DB });
+    const served = await request(app).get('/api/v1/agent/trivy/db').set('Authorization', authedHelper());
+    expect(served.status).toBe(200);
+    expect(Buffer.from(served.body).equals(Buffer.from(DECOY_DB))).toBe(true);
+
+    // Now take it away. Same route, same auth, one artifact missing.
+    fs.rmSync(path.join(trivyDir(), 'trivy-db.tar.gz'), { force: true });
+    const r = await request(app).get('/api/v1/agent/trivy/db').set('Authorization', authedHelper());
+    expect(r.status).toBe(404);
+    expect(r.body.code).toBe('TRIVY_DB_SEED_NOT_MIRRORED');
+    // The hint must name the route that actually seeds the DB
+    // (settings/trivy/check -> syncTrivyDbIfStale).
+    expect(r.body.hint).toContain('/settings/trivy/check');
+    // And must NOT send an operator to scripts/sync-trivy.ps1. That script's
+    // trivy-db URL is a hard 404 for every version (the trivy-db repo's newest
+    // release is v1-end-of-support, 2023, zero assets), so a hint naming it
+    // sends the operator to re-run a command that cannot fix this. This is the
+    // assertion that goes red if the stale hint ever comes back.
+    expect(r.body.hint).not.toContain('sync-trivy');
+    // The preconditions are part of the remedy, not decoration: the worker's
+    // refreshDbSeed REFUSES without a staged engine.
+    expect(r.body.hint).toContain('trivy_auto_update_db');
+  });
+
   it('resolves a traversal-shaped platform to the fixed mirrored filename, never to a path', async () => {
     // Empty mirror: a hostile arch that resolved onto a real file would answer
     // 200 and hide the very fact being asserted, that the name is derived.

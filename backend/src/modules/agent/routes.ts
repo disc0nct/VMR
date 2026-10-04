@@ -830,11 +830,18 @@ agentRouter.get('/health', (req, res) => {
 // --- Trivy distribution from the SERVER (air-gapped-safe) ---
 // Agents pull the trivy binary + initial vulnerability DB from this server
 // (operator mirrors agent/dist/trivy/), never from the public internet.
-// Layout (see scripts/sync-trivy.ps1):
+// Layout (engines see scripts/sync-trivy.ps1; the DB seed does NOT):
 //   agent/dist/trivy/trivy-windows-amd64.exe   (pe binary)
 //   agent/dist/trivy/trivy-linux-amd64[.exe]   (elf binary, no suffix required)
 //   agent/dist/trivy/trivy-linux-arm64
-//   agent/dist/trivy/trivy-db.tar.gz           (optional `trivy image --download-db-only` cache)
+//   agent/dist/trivy/trivy-db.tar.gz           (WORKER-owned: refreshDbSeed() runs
+//                                               the staged engine with
+//                                               `image --download-db-only` and tars
+//                                               its cache dir. NOT sync-trivy.ps1 --
+//                                               that script's db.tar.gz URL is a hard
+//                                               404 and cannot be repointed, because
+//                                               trivy-db is now an OCI artifact tagged
+//                                               by schema version, not a release asset)
 //   agent/dist/trivy/trivy-meta.json           (optional {version, sha256...})
 // The directory itself is resolved per call by lib/agent-mirror.ts (never a
 // module constant: a constant would freeze the test seam at import time and
@@ -949,7 +956,20 @@ agentRouter.get('/trivy/binary', asyncHandler(async (req, res) => {
 // GET /agent/trivy/db — stream the trivy-db seed archive (trivy --download-db-only cache).
 agentRouter.get('/trivy/db', (_req, res) => {
   const p = path.join(mirrorTrivyDir(), 'trivy-db.tar.gz');
-  if (!fs.existsSync(p)) return res.status(404).json({ error: 'trivy-db seed not mirrored', hint: 'scripts/sync-trivy.ps1' });
+  if (!fs.existsSync(p)) {
+    // The hint names the writer that CAN produce this file. It used to name
+    // scripts/sync-trivy.ps1, which cannot: its db.tar.gz URL 404s for every
+    // version (the trivy-db repo's newest release is v1-end-of-support, 2023,
+    // zero assets), so an operator following it would re-run a failing script
+    // and learn nothing. The seed is WORKER-owned: `POST /api/v1/settings/trivy/check`
+    // runs syncTrivyDbIfStale(), which drives the staged engine to fetch it,
+    // and which needs a staged engine plus trivy_auto_update_db=ON to succeed.
+    return res.status(404).json({
+      error: 'trivy-db seed not mirrored',
+      code: 'TRIVY_DB_SEED_NOT_MIRRORED',
+      hint: 'POST /api/v1/settings/trivy/check (SuperAdmin) - the seed is worker-managed; requires a staged trivy-windows-amd64.exe and trivy_auto_update_db=ON',
+    });
+  }
   res.setHeader('Content-Type', 'application/gzip');
   res.setHeader('Content-Disposition', 'attachment; filename="trivy-db.tar.gz"');
   return res.sendFile(p);
