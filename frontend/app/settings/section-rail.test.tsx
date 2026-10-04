@@ -109,11 +109,10 @@ describe("which section the reader is in", () => {
     expect(pickActiveSection(tops, 96, false)).toBe(SECTIONS[0].id);
   });
 
-  it("is the LAST section whose top has reached the line, not the nearest", () => {
-    // Two sections are at/above the line. Nearest-to-the-line would answer
-    // "Scanning"; the rule answers the one the reader is actually inside, which
-    // is what stops a tall section from flipping back to the previous one while
-    // it is being read.
+  it("is the LAST section whose top has reached the line, not the first", () => {
+    // Two sections are at/above the line. This input discriminates LAST from
+    // FIRST: a first-match rule stops at "Automation" while the rule under test
+    // carries on to the one the reader is actually inside.
     const tops = [
       { id: "automation", top: -800 },
       { id: "scanning", top: -120 },
@@ -122,6 +121,31 @@ describe("which section the reader is in", () => {
       { id: "danger", top: 1900 },
     ];
     expect(pickActiveSection(tops, 96, false)).toBe("scanning");
+  });
+
+  it("is the section being READ, not the one NEAREST the line", () => {
+    // A SEPARATE case, because the one above does not pin this. Measured against
+    // the input it uses, a nearest-to-the-line rule answers "scanning" too — so
+    // that test passed against a nearest implementation while claiming not to.
+    //
+    // Here every section except the first is clustered just BELOW the line, so
+    // "nearest to the line" picks "scanning" (97, one pixel away) while the rule
+    // under test answers "automation" — the only one actually reached. This is
+    // the case that matters in practice: it is what stops the rail flipping to
+    // the section you are only about to enter, which is what makes a fast
+    // flick-scroll strobe through every label on the page.
+    const tops = [
+      { id: "automation", top: -1000 },
+      { id: "scanning", top: 97 },
+      { id: "mirrors", top: 98 },
+      { id: "platform", top: 99 },
+      { id: "danger", top: 100 },
+    ];
+    // Sanity-check the premise in the test itself, so a future edit to the rule
+    // cannot quietly make this case stop discriminating and leave it passing.
+    const nearest = tops.reduce((a, b) => (Math.abs(b.top - 96) < Math.abs(a.top - 96) ? b : a));
+    expect(nearest.id, "this input must actually distinguish the two rules").toBe("scanning");
+    expect(pickActiveSection(tops, 96, false)).toBe("automation");
   });
 
   it("a section exactly ON the line counts as reached", () => {
@@ -214,7 +238,7 @@ describe("the rail marks where the reader is", () => {
     const host = createHookHost(SettingsPage, {});
     hosts.push(host);
     await pump(host);
-    // The rail is hidden below `lg`, so the chip row is the only navigation a
+    // The rail is hidden below `xl`, so the chip row is the only navigation a
     // phone has. Removing it would be a silent regression on the small screens
     // where the rail cannot be seen at all.
     const compact = findNode(host.tree(), (e) => e?.props?.["aria-label"] === "Settings sections (compact)");
@@ -303,8 +327,21 @@ describe("reaching the bottom is a position, not an arithmetic accident", () => 
     expect(isAtBottom({ ...page, scrollTop: 3899.5 }, 0)).toBe(false);
   });
 
-  it("does not report the bottom on a page that is one pixel from fitting", () => {
-    // Exactly at the slack boundary: still "fits", so still no bottom.
+  it("does not report the bottom on a page only a couple of pixels taller than the scrollport", () => {
+    // 902 against a clientHeight of 900 is TWO pixels over, which is within the
+    // slack on both sides of the guard - so this still counts as "fits", and a
+    // container that fits has no bottom to reach.
     expect(isAtBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 902 })).toBe(false);
+    // And the genuinely-scrollable side of the same boundary, to show the guard is
+    // not simply refusing everything near it. With scrollHeight 903 and
+    // clientHeight 900 the maximum REACHABLE scrollTop is 3, so that is the only
+    // value a real scroll can reach here: at 0 the reader has not arrived, at 3
+    // they have.
+    expect(isAtBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 903 })).toBe(false);
+    expect(isAtBottom({ scrollTop: 3, clientHeight: 900, scrollHeight: 903 })).toBe(true);
+    // Below the guard, "at the bottom" keeps meaning the end of a real scroll
+    // range rather than anything at or past the content.
+    expect(isAtBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 9030 })).toBe(false);
+    expect(isAtBottom({ scrollTop: 8130, clientHeight: 900, scrollHeight: 9030 })).toBe(true);
   });
 });

@@ -168,16 +168,26 @@ export const SECTIONS = [
 /**
  * How far below the top of the scroll container a section counts as "reached".
  *
- * This is ACTIVATION LAG, not header clearance. The page header is a SIBLING of
- * `main` (components/shell.tsx), not an overlay on top of it, so
- * `scroller.getBoundingClientRect().top` already sits below the header and a
- * section only needs to clear the scrollport's own edge. The extra 96px is the
- * deliberate part: it means a section is announced once its heading is properly
- * in view rather than the instant its first pixel crosses the top edge, which
+ * There are TWO different headers in this shell and conflating them is what makes
+ * this number look wrong:
+ *
+ *  - The Shell's TopBar (`h-14`, components/shell.tsx:316) is a SIBLING of `main`
+ *    in a `h-screen` flex column. It does not scroll and it is not sticky, so it
+ *    is already excluded from `scroller.getBoundingClientRect().top`. It has no
+ *    bearing on this number at all.
+ *  - The page's own `PageHeader` is passed to `Shell` as CHILDREN and is rendered
+ *    INSIDE `main` (components/shell.tsx:344-346), so it IS part of the scrolled
+ *    content. With `Content`'s `lg:p-6` top padding that is roughly 56 + 24 = 80px
+ *    of this page's own chrome sitting at the top of the scrollport.
+ *
+ * So 96 is that chrome (~80px) plus a little deliberate lag: a section is
+ * announced once its heading has cleared the page's own header and padding rather
+ * than the instant its first pixel crosses the scrollport edge, which is what
  * stops the rail flickering through every section on a fast flick-scroll.
  *
- * Do not "correct" this to 0 on the reasoning that the header is already
- * excluded — that reasoning was wrong here once and would be wrong again.
+ * The do-not-set-this-to-0 guard that used to sit here was justified by a claim
+ * that was simply false ("the header is already excluded"). It is restated above
+ * in terms that are checkable against shell.tsx instead.
  */
 const SECTION_ACTIVATION_OFFSET_PX = 96;
 
