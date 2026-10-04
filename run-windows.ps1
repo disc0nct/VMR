@@ -59,41 +59,14 @@ $ForbiddenProductionSecrets = @(
   'change_me_enroll_secret_32_chars'
 )
 
-# Read backend/.env into a hashtable. Used only for configuration the launcher
-# itself must validate; the backend still loads that file itself.
-function Read-DotEnv($path) {
-  $values = @{}
-  if (-not (Test-Path -LiteralPath $path)) { return $values }
-  foreach ($line in [System.IO.File]::ReadAllLines($path)) {
-    $trimmed = $line.Trim()
-    if ($trimmed -eq '' -or $trimmed.StartsWith('#')) { continue }
-    if ($trimmed.StartsWith('export ')) { $trimmed = $trimmed.Substring(7).Trim() }
-    $eq = $trimmed.IndexOf('=')
-    if ($eq -lt 1) { continue }
-    $key = $trimmed.Substring(0, $eq).Trim()
-    $val = $trimmed.Substring($eq + 1).Trim()
-    if (($val.StartsWith('"') -and $val.EndsWith('"') -and $val.Length -ge 2) -or
-        ($val.StartsWith("'") -and $val.EndsWith("'") -and $val.Length -ge 2)) {
-      $val = $val.Substring(1, $val.Length - 2)
-    }
-    if ($key -ne '') { $values[$key] = $val }
-  }
-  return $values
-}
+# Read-DotEnv / Get-VmrSetting / Resolve-ConsoleApiBase live in ONE place, shared
+# with scripts\rebuild.ps1 - see scripts\lib\vmr-console-env.ps1 for why a second
+# copy of this derivation is the defect rather than the price of avoiding it.
+# Dot-sourced so `$DotEnv` and `Get-VmrSetting` stay unqualified at every call
+# site below, exactly as before this moved.
+. (Join-Path $PSScriptRoot 'scripts\lib\vmr-console-env.ps1')
 
 $DotEnv = Read-DotEnv (Join-Path $VmrRoot "backend\.env")
-
-# Effective value of a setting: the live environment wins over backend/.env,
-# exactly as dotenv behaves for the backend process.
-function Get-VmrSetting($name) {
-  $fromEnv = [Environment]::GetEnvironmentVariable($name)
-  if (-not [string]::IsNullOrWhiteSpace($fromEnv)) { return $fromEnv.Trim() }
-  if ($DotEnv.ContainsKey($name)) {
-    $v = [string]$DotEnv[$name]
-    if (-not [string]::IsNullOrWhiteSpace($v)) { return $v.Trim() }
-  }
-  return ''
-}
 
 function Test-ProductionSecret($name) {
   $value = Get-VmrSetting $name
@@ -395,11 +368,12 @@ if ($Production) {
 #
 # A pre-set value wins, matching the dotenv-parity rule the rest of this launcher
 # follows: a pre-set variable is a decision, not an oversight.
-$apiBase = Get-VmrSetting 'NEXT_PUBLIC_API_URL'
+$apiBase = Resolve-ConsoleApiBase
 if ([string]::IsNullOrWhiteSpace($apiBase)) {
-  # The API is the thing agents already connect to, so the pinned public origin
-  # IS the API origin. Deriving it here means the two can never drift.
-  $apiBase = "$($env:VMR_PUBLIC_URL)/api/v1"
+  # REFUSE rather than build a console that cannot reach its own API. See
+  # Resolve-ConsoleApiBase: an unresolved base means `connect-src 'self'`, which
+  # silently blocks every request the page makes.
+  throw "Cannot determine the console's API base. Set NEXT_PUBLIC_API_URL, or VMR_PUBLIC_URL so it can be derived from that."
 }
 Set-Item -Path 'Env:NEXT_PUBLIC_API_URL' -Value $apiBase
 Write-Host "  NEXT_PUBLIC_API_URL=$apiBase (baked into the console build; also sets its connect-src)" -ForegroundColor Gray

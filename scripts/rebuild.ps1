@@ -208,6 +208,24 @@ if ($Backend) {
 
 if ($Frontend) {
   Write-Host "[frontend] building (next build)..."
+  # NEXT_PUBLIC_API_URL is read at BUILD time and decides both the fetch() base and
+  # the console's CSP `connect-src`. Without it the built policy collapses to
+  # `connect-src 'self'` - and because the console (:3000) and the API (:3001) are
+  # DIFFERENT origins, the browser then blocks every API call while the backend is
+  # up and answering 200. That is a silent, expensive failure: the build succeeds,
+  # the restart succeeds, the readiness gate passes, and the console reports its
+  # settings as unreadable, which reads as "my change did not take".
+  #
+  # This is the SAME derivation run-windows.ps1 uses, not a second copy of it -
+  # see scripts\lib\vmr-console-env.ps1.
+  . (Join-Path $repoRoot 'scripts\lib\vmr-console-env.ps1')
+  $DotEnv = Read-DotEnv (Join-Path $repoRoot 'backend\.env')
+  $apiBase = Resolve-ConsoleApiBase
+  if ([string]::IsNullOrWhiteSpace($apiBase)) {
+    Fail "cannot determine the console's API base - a build without it is blocked by its own CSP. Set NEXT_PUBLIC_API_URL or VMR_PUBLIC_URL."
+  }
+  Set-Item -Path 'Env:NEXT_PUBLIC_API_URL' -Value $apiBase
+  Write-Host "  NEXT_PUBLIC_API_URL=$apiBase (baked into the console build; also sets its connect-src)" -ForegroundColor Gray
   Push-Location (Join-Path $repoRoot "frontend")
   try {
     $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"

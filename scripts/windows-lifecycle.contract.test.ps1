@@ -47,6 +47,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $RealStop = Join-Path $RepoRoot 'stop-windows.ps1'
 $RealRun = Join-Path $RepoRoot 'run-windows.ps1'
 $RealRebuild = Join-Path $RepoRoot 'scripts\rebuild.ps1'
+$RealConsoleEnvLib = Join-Path $RepoRoot 'scripts\lib\vmr-console-env.ps1'
 $RealNodeModules = Join-Path $RepoRoot 'node_modules'
 
 $script:Started = @()      # every process this suite launched, for the invariant check
@@ -216,6 +217,18 @@ function New-FakeRoot([string]$Name) {
     throw 'the fake root rebuild.ps1 is not the shipped file (hash mismatch)'
   }
 
+  # The shared settings lib that the shipped rebuild.ps1 dot-sources, copied byte
+  # for byte and hash-verified the same way rebuild.ps1 itself is. Without it
+  # every case below fails at rebuild.ps1's dot-source rather than at the
+  # behaviour under test - which is how three of these tests were briefly
+  # reporting a verdict about a missing file instead of about an exit code.
+  New-Item -ItemType Directory -Path (Join-Path $root 'scripts\lib') -Force | Out-Null
+  [System.IO.File]::Copy($RealConsoleEnvLib, (Join-Path $root 'scripts\lib\vmr-console-env.ps1'), $true)
+  if ((Get-FileHash -LiteralPath (Join-Path $root 'scripts\lib\vmr-console-env.ps1') -Algorithm SHA256).Hash -ne
+      (Get-FileHash -LiteralPath $RealConsoleEnvLib -Algorithm SHA256).Hash) {
+    throw 'the fake root vmr-console-env.ps1 is not the shipped file (hash mismatch)'
+  }
+
   # A tsconfig that really compiles, over one file that really typechecks.
   $tsconfig = '{ "compilerOptions": { "outDir": "dist", "rootDir": ".", "module": "commonjs", "target": "es2020", "moduleResolution": "node", "esModuleInterop": true, "skipLibCheck": true, "strict": false }, "include": ["noop.ts"] }'
   [System.IO.File]::WriteAllText((Join-Path $root 'backend\tsconfig.json'), $tsconfig, [System.Text.Encoding]::ASCII)
@@ -378,9 +391,15 @@ $prelude = [regex]::Replace($prelude, '(?s)\A.*?param\(\s*\[switch\]\$Production
 $prelude = [regex]::Replace($prelude, '(?m)^\s*Set-Location \$PSScriptRoot\s*$', '')
 $prelude = [regex]::Replace($prelude, '(?m)^\s*\$VmrRoot = \$PSScriptRoot\s*$', '')
 $prelude = [regex]::Replace($prelude, '(?m)^\s*\$DotEnv = Read-DotEnv .*$', '')
+# The shared settings lib is dot-sourced BY PATH, which is empty in a bare
+# scriptblock - the same reason as the four lines above. Loaded from the REAL file
+# immediately after, so the gate functions below run against the shipped
+# Get-VmrSetting rather than a paraphrase of it.
+$prelude = [regex]::Replace($prelude, '(?m)^\s*\. \(Join-Path \$PSScriptRoot .*$', '')
 . ([scriptblock]::Create($prelude))
 $VmrRoot = $RepoRoot
 $DotEnv = @{}
+. (Join-Path $RepoRoot 'scripts\lib\vmr-console-env.ps1')
 foreach ($fn in @('Get-VmrPortOwner', 'Test-VmrPortFree', 'Wait-VmrPortReleased', 'Test-VmrHttpReady', 'Wait-VmrStartup')) {
   if (-not (Get-Command $fn -ErrorAction SilentlyContinue)) {
     Write-Host "PREFLIGHT FAILURE: run-windows.ps1 does not define $fn - the readiness gate is missing." -ForegroundColor Red
@@ -524,6 +543,35 @@ Describe 'rebuild.ps1 proves the port was released and that ITS OWN service answ
       $r.Out | Should Match 'REBUILD FAILED'
       $r.Out | Should Match 'frontend next build failed'
       $r.Out | Should Not Match 'frontend build OK'
+    } finally { Cleanup-FakeRoot $root }
+  }
+
+  It 'pins the console API base BEFORE building, so the built CSP can reach the API' {
+    # The second defect in this script, found while proving the first one fixed.
+    # NEXT_PUBLIC_API_URL is read at BUILD time and decides the console's CSP
+    # `connect-src`. rebuild.ps1 did not set it, so every frontend rebuild
+    # produced a console whose policy collapsed to `connect-src 'self'` - the
+    # console on :3000 and the API on :3001 are different origins, so the browser
+    # blocked every API call while the backend answered 200. Silent: the build
+    # succeeded, the restart succeeded, the readiness gate passed, and the console
+    # reported its settings as unreadable.
+    $root = New-FakeFrontendRoot 'rebuild-csp-pin'
+    try {
+      # VMR_PUBLIC_URL is what the base is DERIVED from when nothing is configured,
+      # and the dev launcher pins it to the API origin. Set here so the derivation
+      # has something true to work from, exactly as it does in a real dev session.
+      $had = $null -ne $env:VMR_PUBLIC_URL
+      $previous = $env:VMR_PUBLIC_URL
+      try {
+        $env:VMR_PUBLIC_URL = 'http://127.0.0.1:3999'
+        $r = Invoke-FakeFrontendRebuild $root '0'
+        $r.Code | Should Be 0
+        # The value is echoed, and it carries the /api/v1 path the backend mounts
+        # under - it is the full base, not an origin.
+        $r.Out | Should Match 'NEXT_PUBLIC_API_URL=http://127\.0\.0\.1:3999/api/v1'
+      } finally {
+        if ($had) { $env:VMR_PUBLIC_URL = $previous } else { Remove-Item Env:VMR_PUBLIC_URL -ErrorAction SilentlyContinue }
+      }
     } finally { Cleanup-FakeRoot $root }
   }
 

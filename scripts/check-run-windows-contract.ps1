@@ -83,10 +83,16 @@ $prelude = [regex]::Replace($prelude, '(?s)\A.*?param\(\s*\[switch\]\$Production
 $prelude = [regex]::Replace($prelude, '(?m)^\s*Set-Location \$PSScriptRoot\s*$', '')
 $prelude = [regex]::Replace($prelude, '(?m)^\s*\$VmrRoot = \$PSScriptRoot\s*$', '')
 $prelude = [regex]::Replace($prelude, '(?m)^\s*\$DotEnv = Read-DotEnv .*$', '')
+# The shared settings lib is dot-sourced BY PATH, which is empty in a bare
+# scriptblock - the same reason as the three lines above. It is loaded from the REAL
+# file just below, so the gate functions are exercised against the shipped
+# Get-VmrSetting rather than a paraphrase of it.
+$prelude = [regex]::Replace($prelude, '(?m)^\s*\. \(Join-Path \$PSScriptRoot .*$', '')
 . ([scriptblock]::Create($prelude))
 # Stand in for the launcher's own repo-root/bootstrap bindings.
 $VmrRoot = $repo
 $DotEnv = @{}
+. (Join-Path $repo 'scripts\lib\vmr-console-env.ps1')
 
 # --- Behavioral contract -----------------------------------------------------
 $ManagedKeys = @('VMR_PUBLIC_URL','SERVER_URL','JWT_SECRET','ENROLL_TOKEN_SECRET','TLS_CERT_PATH','TLS_KEY_PATH','VMR_CA_DIR','NODE_ENV')

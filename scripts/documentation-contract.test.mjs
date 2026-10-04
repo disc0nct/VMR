@@ -324,6 +324,17 @@ async function runProductionLauncher() {
   const harness = join(root, 'harness.ps1');
   try {
     copyFileSync(join(repo, 'run-windows.ps1'), join(root, 'run-windows.ps1'));
+    // The launcher dot-sources scripts\lib\vmr-console-env.ps1 near its top, so
+    // that file travels with it. Without this the launcher aborts on a missing
+    // path - and because this case asserts a NONZERO exit, it would still pass,
+    // while proving nothing: the refusal under test is the production gate's,
+    // not a CommandNotFoundException. A test that cannot fail for the right
+    // reason is worse than no test, because it is reported as evidence.
+    mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(
+      join(repo, 'scripts', 'lib', 'vmr-console-env.ps1'),
+      join(root, 'scripts', 'lib', 'vmr-console-env.ps1'),
+    );
     const stub = join(root, 'stubbin');
     mkdirSync(stub);
     for (const tool of ['npm', 'npx', 'go']) {
@@ -415,9 +426,13 @@ test(
       [],
       `a refused production boot still ran ${[...new Set(toolsRan)].join(', ')} — the configuration gate does not run before the install/build`,
     );
+    // Everything the HARNESS placed, and nothing else. The launcher dot-sources
+    // scripts\lib\vmr-console-env.ps1, so the harness copies it in beside
+    // run-windows.ps1; listing it here keeps the assertion about what the refused
+    // boot CREATED rather than about what the harness provided.
     assert.deepEqual(
       tree,
-      ['run-windows.ps1'],
+      ['run-windows.ps1', 'scripts', 'scripts/lib', 'scripts/lib/vmr-console-env.ps1'],
       'a refused production boot touched something else in the working directory',
     );
   },
