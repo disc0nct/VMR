@@ -755,6 +755,30 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
         } catch {}
       }
     }
+    if (!updateAvailable) {
+      // RETRACT. This row used to be write-only, which made it a latch rather
+      // than a fact: it recorded that an update had once been pending and stayed
+      // that way after the operator synced, so the console showed "update
+      // available" for a version already staged. Measured 2026-10-04: the row
+      // still read {"latest":"0.75.0","staged":"0.74.0"} two days after the
+      // mirror reached 0.75.0.
+      //
+      // Deleting rather than writing a `false` marker: an absent row and a
+      // present-but-false row are two spellings of one fact, and only one of
+      // them has to stay correct. The read side no longer trusts this row to
+      // decide the badge - it recomputes from the live mirror - so this is about
+      // the stored state not misleading the next reader, not about the UI.
+      try {
+        const existing = await prisma.platformSetting.findUnique({ where: { key: SETTING_KEY } });
+        if (existing) {
+          await prisma.platformSetting.delete({ where: { key: SETTING_KEY } });
+          try {
+            const { appendAudit } = await import('../modules/audit/routes.js');
+            await appendAudit({ action: 'trivy.update_resolved', targetType: 'platform', targetId: 'trivy', afterJson: { latest, staged, seenAt: new Date().toISOString() } });
+          } catch {}
+        }
+      } catch { /* DB down: next tick retries; the read side is unaffected */ }
+    }
     return { latest, staged, updateAvailable };
   } catch (e: any) {
     return { latest: null, staged, updateAvailable: false, error: String(e?.message || e).slice(0, 120) };

@@ -13,6 +13,11 @@ import { streamedFileDigest } from '../../lib/file-digest.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '../../lib/agent-mirror.js';
+// The canonical version comparison. Deliberately NOT importing compareSemver
+// from worker/trivy-release.ts: a route reaching into a worker module for a pure
+// function couples the request path to a module whose job is scheduling, and the
+// dialect-aware comparison has exactly one home.
+import { compareVersions } from '../../lib/version.js';
 import { breakerConfigSubstitutions } from '../remediation/breaker-instance.js';
 
 export const settingsRouter = Router();
@@ -193,10 +198,29 @@ settingsRouter.get('/trivy', asyncHandler(async (_req: any, res) => {
   for (const r of rows) map[r.key] = r.value;
   let updateInfo: any = null;
   try { updateInfo = map.trivy_update_available ? JSON.parse(map.trivy_update_available) : null; } catch {}
+  const status = trivyStatusPayload();
+  const latest = updateInfo?.latest ?? null;
+  // `updateAvailable` is DERIVED FROM THE LIVE MIRROR, never from the existence of
+  // the `trivy_update_available` row.
+  //
+  // That row is one-way: checkTrivyRelease() writes it only when an update IS
+  // available and used to never retract it, so it recorded "an update was once
+  // pending" and the console reported that forever after the operator acted on
+  // it. Measured on 2026-10-04 with staged and latest BOTH 0.75.0: the row still
+  // read {"latest":"0.75.0","staged":"0.74.0"} from 2026-10-02, and the card
+  // rendered "0.75.0 - 0.75.0" under an "update available" chip. The arrow from a
+  // version to itself is the tell.
+  //
+  // The same fact the row was written to record is recomputed here from the two
+  // values that are actually true now, through the ONE canonical comparison
+  // (lib/version.ts compareVersions, the function compareSemver delegates to), so
+  // a stale row cannot make this read lie again. Comparing the row's own `staged`
+  // would NOT be safe: that value is a snapshot of a mirror that has since moved.
+  const updateAvailable = !!(latest && status.stagedVersion && compareVersions(latest, status.stagedVersion, 'npm') > 0);
   res.json({
-    ...trivyStatusPayload(),
-    latest: updateInfo?.latest ?? null,
-    updateAvailable: !!updateInfo,
+    ...status,
+    latest,
+    updateAvailable,
     lastChecked: map.trivy_last_checked ?? null,
     autoUpdateEngine: map.trivy_auto_update_engine ? map.trivy_auto_update_engine !== 'false' : true,
     autoUpdateDb: map.trivy_auto_update_db ? map.trivy_auto_update_db !== 'false' : true,
