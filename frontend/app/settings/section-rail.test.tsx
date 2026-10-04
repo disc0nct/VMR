@@ -24,7 +24,7 @@
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createHookHost, findNode, installDomStub, nodeText, walk } from "../../lib/hook-host";
-import SettingsPage, { pickActiveSection, SECTIONS } from "./page";
+import SettingsPage, { pickActiveSection, resolveScroller, isAtBottom, SECTIONS } from "./page";
 
 const USER = vi.hoisted(() => ({ current: { email: "admin@vmr.local", role: "SuperAdmin" } }));
 vi.mock("../../components/auth", () => ({
@@ -127,7 +127,17 @@ describe("which section the reader is in", () => {
   it("a section exactly ON the line counts as reached", () => {
     // An off-by-one here shows up as a section that only lights up after you have
     // already scrolled past its heading, which reads as a stuck rail.
-    expect(pickActiveSection([{ id: "a", top: 96 }, { id: "b", top: 97 }], 96, false)).toBe("a");
+    //
+    // THE INPUT IS THE TEST. An earlier version of this case used
+    // `[{a:96},{b:97}]`, which does NOT discriminate: `a` is the seed value, so
+    // `<=` reaching `a` and `<` skipping everything both answer "a" and the case
+    // passed against either operator. It only discriminates when the section ON the
+    // line is NOT the first — here `b` sits exactly on the line while `a` is still
+    // below it, so `<=` must answer "b" and `<` must answer "a".
+    const tops = [{ id: "a", top: 200 }, { id: "b", top: 96 }];
+    expect(pickActiveSection(tops, 96, false)).toBe("b");
+    // And the paired case: one pixel lower is not reached.
+    expect(pickActiveSection([{ id: "a", top: 200 }, { id: "b", top: 97 }], 96, false)).toBe("a");
   });
 
   it("reaches the LAST section at the bottom of the page even if its top never arrives", () => {
@@ -223,11 +233,78 @@ describe("the rail marks where the reader is", () => {
     const host = createHookHost(SettingsPage, {});
     hosts.push(host);
     await pump(host);
+    const items = railItems(host);
+    // The length guard is the whole test. `railItems` collects by `onClick`, so a
+    // rail of anchors — a plausible "improvement" to in-page nav, and one that
+    // would move keyboard activation onto a bare fragment link — yields an EMPTY
+    // list, and a `for` loop over nothing asserts nothing and passes. Establish
+    // that there is something to check before checking it.
+    expect(items.length, "nothing to assert about an empty rail").toBeGreaterThan(0);
     // A rail item that is a div with onClick is clickable and unreachable by
     // keyboard, which is the failure this asserts against.
-    for (const item of railItems(host)) {
+    for (const item of items) {
       expect(item.type, `rail item "${nodeText(item).trim()}" must be a <button>`).toBe("button");
       expect(item.props.type).toBe("button");
     }
+  });
+});
+
+describe("the scroll container is the one the app actually scrolls", () => {
+  it("resolves the Shell's <main>, not the window and not any div", () => {
+    // THE load-bearing one-liner. The app scrolls a `main` with `overflow-y-auto`,
+    // so the difference between asking for "main" and asking for "div" is a working
+    // scroll-spy versus one that is silently dead with every other test still green.
+    // A stub stands in for the element because the hooks host has no layout.
+    const scroller = { id: "the-main" };
+    const asked: string[] = [];
+    const fake = {
+      closest: (sel: string) => {
+        asked.push(sel);
+        return sel === "main" ? scroller : null;
+      },
+    } as unknown as Element;
+    expect(resolveScroller(fake)).toBe(scroller);
+    // And it asked for exactly the one thing — a `closest("div")` would return some
+    // nearer wrapper and never reach the scroller.
+    expect(asked).toEqual(["main"]);
+  });
+
+  it("answers null rather than guessing when there is no scroll container", () => {
+    expect(resolveScroller(null)).toBeNull();
+    const notInMain = { closest: () => null } as unknown as Element;
+    // Guessing here would attach a listener to something that does not scroll.
+    expect(resolveScroller(notInMain)).toBeNull();
+  });
+});
+
+describe("reaching the bottom is a position, not an arithmetic accident", () => {
+  it("is FALSE on a page too short to scroll, however the numbers land", () => {
+    // The bug this guards: `scrollTop + clientHeight >= scrollHeight` is trivially
+    // true at `scrollTop === 0` when the content is shorter than the scrollport, so
+    // without the scrollability guard a short page reported "at the bottom" on first
+    // paint and the rail opened claiming the reader was in the LAST section.
+    expect(isAtBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 880 })).toBe(false);
+    expect(isAtBottom({ scrollTop: 0, clientHeight: 500, scrollHeight: 500 })).toBe(false);
+  });
+
+  it("is TRUE only once a scrollable page has actually been scrolled to its end", () => {
+    const page = { clientHeight: 900, scrollHeight: 4800 };
+    expect(isAtBottom({ ...page, scrollTop: 0 })).toBe(false);
+    expect(isAtBottom({ ...page, scrollTop: 3000 })).toBe(false);
+    expect(isAtBottom({ ...page, scrollTop: 3900 })).toBe(true);
+  });
+
+  it("absorbs the sub-pixel residue a fractional scrollTop leaves behind", () => {
+    const page = { clientHeight: 900, scrollHeight: 4800 };
+    // scrollHeight/clientHeight are rounded integers; only scrollTop can be
+    // fractional. Without the slack the final resting position misses by a
+    // fraction and the last section never lights up.
+    expect(isAtBottom({ ...page, scrollTop: 3899.5 })).toBe(true);
+    expect(isAtBottom({ ...page, scrollTop: 3899.5 }, 0)).toBe(false);
+  });
+
+  it("does not report the bottom on a page that is one pixel from fitting", () => {
+    // Exactly at the slack boundary: still "fits", so still no bottom.
+    expect(isAtBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 902 })).toBe(false);
   });
 });

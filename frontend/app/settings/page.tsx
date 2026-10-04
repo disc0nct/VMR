@@ -168,11 +168,56 @@ export const SECTIONS = [
 /**
  * How far below the top of the scroll container a section counts as "reached".
  *
- * Matches the height the sticky page header occupies, so a section is only lit up
- * once its own heading has actually cleared the header instead of being announced
- * while still hidden behind it.
+ * This is ACTIVATION LAG, not header clearance. The page header is a SIBLING of
+ * `main` (components/shell.tsx), not an overlay on top of it, so
+ * `scroller.getBoundingClientRect().top` already sits below the header and a
+ * section only needs to clear the scrollport's own edge. The extra 96px is the
+ * deliberate part: it means a section is announced once its heading is properly
+ * in view rather than the instant its first pixel crosses the top edge, which
+ * stops the rail flickering through every section on a fast flick-scroll.
+ *
+ * Do not "correct" this to 0 on the reasoning that the header is already
+ * excluded — that reasoning was wrong here once and would be wrong again.
  */
 const SECTION_ACTIVATION_OFFSET_PX = 96;
+
+/**
+ * The element whose scroll position decides the answer: the Shell's `main`, which
+ * is `flex-1 overflow-y-auto` (components/shell.tsx).
+ *
+ * PURE, and exported for the same reason `pickActiveSection` is. It looks like a
+ * one-liner with nothing to get wrong, which is exactly why it needs a test: the
+ * app scrolls an inner element rather than the window, so the difference between
+ * this returning the scroller and returning `null` is the difference between a
+ * working scroll-spy and one that is silently dead while every other test in the
+ * suite stays green. A `window` listener — or no listener at all — produces no
+ * test failure anywhere else, so this is where that claim is pinned.
+ */
+export function resolveScroller(el: Element | null): Element | null {
+  return el?.closest("main") ?? null;
+}
+
+/**
+ * Whether the reader has genuinely reached the end of the content.
+ *
+ * The scrollability check is load-bearing, not defensive noise. `scrollTop + height
+ * >= scrollHeight` is trivially TRUE at `scrollTop === 0` whenever the content is
+ * not taller than the scrollport — so without this guard a short page (a tall
+ * display, an aggressive browser zoom, a card that renders shorter than it used
+ * to) would report "at the bottom" on first paint and the rail would open
+ * claiming the reader was in the LAST section, having read none of them.
+ *
+ * `slack` absorbs the sub-pixel residue between the rounded `scrollHeight` /
+ * `clientHeight` and a fractional `scrollTop`; only `scrollTop` can be
+ * fractional, so the residual is under 1px and 2 is ample.
+ */
+export function isAtBottom(
+  m: { scrollTop: number; clientHeight: number; scrollHeight: number },
+  slack = 2,
+): boolean {
+  if (m.scrollHeight <= m.clientHeight + slack) return false; // not scrollable: "bottom" is not a position
+  return m.scrollTop + m.clientHeight >= m.scrollHeight - slack;
+}
 
 /**
  * Which section the reader is in, as a PURE decision over measured positions.
@@ -893,12 +938,21 @@ export default function SettingsPage() {
   // Scroll-spy. The one non-obvious thing here is WHICH element to listen to: the
   // app scrolls a `main` with `overflow-y-auto` (components/shell.tsx), so a
   // `window` scroll listener would never fire and the rail would sit on
-  // "Automation" forever while the reader moved through the page. The listener is
-  // therefore attached to the scroll parent of this page's own content, resolved
-  // per effect, and removed on cleanup along with the resize pass that re-measures
-  // after a viewport change.
+  // "Automation" forever while the reader moved through the page. The container is
+  // therefore resolved per effect through `resolveScroller`, which is unit-tested
+  // precisely because getting it wrong is invisible from every other test here.
+  //
+  // WHY THE ONLY DEP IS `loading`, which looks wrong and is not: the content div
+  // this ref points at is rendered by the `loading ? skeletons : ...` branch, so
+  // while `loading` is true the ref is null and the effect cannot attach. `loading`
+  // flipping to false is the moment the ref becomes populated, which makes it the
+  // one signal that the container exists. Nothing else about this effect depends
+  // on it - `SECTIONS` is module scope and `measure` reads live geometry - so
+  // adding a dep here without also moving the ref out of that branch would
+  // re-attach on unrelated renders, and REMOVING `loading` would silently kill the
+  // spy with the whole suite still green.
   useEffect(() => {
-    const scroller = scrollRootRef.current?.closest("main");
+    const scroller = resolveScroller(scrollRootRef.current);
     if (!scroller) return; // no layout (hooks host), or unmounted before layout
     const elements = SECTIONS
       .map((s) => document.getElementById(s.id))
@@ -908,10 +962,7 @@ export default function SettingsPage() {
     const measure = () => {
       const rect = scroller.getBoundingClientRect();
       const line = rect.top + SECTION_ACTIVATION_OFFSET_PX;
-      // 2px of slack: `scrollTop + clientHeight === scrollHeight` misses by a
-      // fraction on fractional-DPI viewports, and that miss is the difference
-      // between the Danger zone lighting up and never lighting up.
-      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+      const atBottom = isAtBottom(scroller);
       const next = pickActiveSection(elements.map((el) => ({ id: el.id, top: el.getBoundingClientRect().top })), line, atBottom);
       if (next) setActiveSection(next);
     };
@@ -937,11 +988,18 @@ export default function SettingsPage() {
              A sticky element only stays put while its containing block scrolls
              with it — wrapping the whole page in the sticky div is the one
              arrangement that silently produces a rail that scrolls away. */
-          <div className="lg:flex lg:items-start lg:gap-8">
-            {/* Desktop: a sticky rail. `top` clears the Shell's own header. */}
+          <div className="xl:flex xl:items-start xl:gap-8">
+            {/* Desktop: a sticky rail. `top` clears the Shell's own header.
+                The rail starts at `xl`, NOT `lg`, and that is a width budget
+                rather than a preference: at `lg` (768px) the expanded sidebar
+                (232px) plus the rail (192px) plus the gap (32px) plus the
+                content gutters (48px) leaves the cards roughly 264px, which
+                squeezes the mirror's long artifact paths into wrapping and can
+                push unbreakable strings onto a page-level horizontal scrollbar.
+                Between 768 and 1280 the compact row is the better answer. */}
             <nav
               aria-label="Settings sections"
-              className="hidden lg:block lg:w-48 lg:shrink-0 lg:sticky lg:top-4"
+              className="hidden xl:block xl:w-48 xl:shrink-0 xl:sticky xl:top-4"
             >
               <ul className="space-y-0.5 border-l border-[var(--border-default)]">
                 {SECTIONS.map((s) => {
@@ -972,7 +1030,7 @@ export default function SettingsPage() {
                 dropped — hiding navigation on small screens would be a regression,
                 and these now carry the active state too so the two presentations
                 cannot disagree about where the reader is. */}
-            <div className="lg:hidden flex flex-wrap gap-2" role="navigation" aria-label="Settings sections (compact)">
+            <div className="xl:hidden flex flex-wrap gap-2" role="navigation" aria-label="Settings sections (compact)">
               {SECTIONS.map((s) => (
                 <HeroButton
                   key={s.id}
