@@ -142,6 +142,74 @@ function settingSuccessMessage(key: string, serverValue: string): string {
   return `${label} is now ${serverValue}.`;
 }
 
+/**
+ * The page's anchored sections — the ONE list the rail, the mobile chips and the
+ * scroll-spy all read.
+ *
+ * Module scope, not component scope: the scroll-spy effect closes over this, and a
+ * list rebuilt on every render would give that effect a new identity each pass.
+ * It was already the single source for the old button row ("rendered from this
+ * list ... so sections stay in sync with navigation by construction"); the rail
+ * inherits that guarantee rather than restating the five names.
+ *
+ * EXPORTED for the same reason `Toggle` is: the hooks host cannot mount child
+ * components, so a test of the rail's active section has no other way to learn
+ * how many sections there should be — and a rail that silently dropped one would
+ * otherwise be indistinguishable from a rail that worked.
+ */
+export const SECTIONS = [
+  { id: "automation", label: "Automation" },
+  { id: "scanning", label: "Scanning" },
+  { id: "mirrors", label: "Mirrors" },
+  { id: "platform", label: "Platform" },
+  { id: "danger", label: "Danger zone" },
+] as const;
+
+/**
+ * How far below the top of the scroll container a section counts as "reached".
+ *
+ * Matches the height the sticky page header occupies, so a section is only lit up
+ * once its own heading has actually cleared the header instead of being announced
+ * while still hidden behind it.
+ */
+const SECTION_ACTIVATION_OFFSET_PX = 96;
+
+/**
+ * Which section the reader is in, as a PURE decision over measured positions.
+ *
+ * WHY THIS IS NOT IN THE EFFECT. The interesting part of a scroll-spy is not the
+ * listener, it is the rule for "which section am I in", and that rule is exactly
+ * what cannot be observed in this repository's test environment: the app's scroll
+ * container is a real element with real layout, so under the node-based hooks host
+ * every `getBoundingClientRect()` is zeros and any DOM-level assertion about the
+ * active section would pass or fail for reasons that have nothing to do with this
+ * code. Extracting the rule makes the part worth testing testable, and leaves the
+ * effect as nothing but measurement and cleanup.
+ *
+ * THE RULE. The active section is the LAST one whose top has reached the
+ * activation line — not the first, and not the nearest. Nearest-centre flips while
+ * a tall section is being read, which is precisely when the answer should be
+ * stable.
+ *
+ * `atBottom` is a separate input, not a special case folded into the loop: the
+ * last section is often short enough that its top NEVER reaches the line, so
+ * scrolling to the very end would otherwise leave the rail highlighting
+ * "Platform" while the reader is looking at the Danger zone.
+ */
+export function pickActiveSection(
+  tops: readonly { id: string; top: number }[],
+  line: number,
+  atBottom: boolean,
+): string | null {
+  if (tops.length === 0) return null;
+  if (atBottom) return tops[tops.length - 1]!.id;
+  let current = tops[0]!.id;
+  for (const s of tops) {
+    if (s.top <= line) current = s.id;
+  }
+  return current;
+}
+
 // Module-scope Toggle (hoisted out of SettingsPage so it is not re-created on
 // every render). `k` is the platform-setting key — kept for readability, not
 // used in the render body. `on === null` is the third state: UNKNOWN, meaning
@@ -801,20 +869,61 @@ export default function SettingsPage() {
   // Nested-component note: Toggle now lives at module scope (it was
   // re-created on every render when declared inside SettingsPage).
 
-  // Section registry: the page is organized into five anchored groups and
-  // the nav below is rendered from this list (HeroUI-only controls), so
-  // sections stay in sync with navigation by construction.
-  const SECTIONS = [
-    { id: "automation", label: "Automation" },
-    { id: "scanning", label: "Scanning" },
-    { id: "mirrors", label: "Mirrors" },
-    { id: "platform", label: "Platform" },
-    { id: "danger", label: "Danger zone" },
-  ];
+  // Section registry lives at module scope (see SECTIONS) so the rail, the mobile
+  // chips and the scroll-spy below all read one list and the effect that closes
+  // over it does not get a new identity on every render.
+  const scrollRootRef = useRef<HTMLDivElement | null>(null);
+  const [activeSection, setActiveSection] = useState<string>(SECTIONS[0].id);
 
   function scrollToSection(id: string) {
-    try { document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }); } catch {}
+    // State first, scroll second. The rail is stating where the reader asked to
+    // go; leaving it on the old section because the smooth scroll threw would
+    // make the rail contradict the very click that caused it.
+    setActiveSection(id);
+    try {
+      // The scroll container is the Shell's <main>, NOT the window — see the
+      // effect below. `scrollIntoView` still lands correctly because it walks the
+      // real scroll parent.
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch {
+      /* no such section - the nav cannot drift, but a stale id must not throw */
+    }
   }
+
+  // Scroll-spy. The one non-obvious thing here is WHICH element to listen to: the
+  // app scrolls a `main` with `overflow-y-auto` (components/shell.tsx), so a
+  // `window` scroll listener would never fire and the rail would sit on
+  // "Automation" forever while the reader moved through the page. The listener is
+  // therefore attached to the scroll parent of this page's own content, resolved
+  // per effect, and removed on cleanup along with the resize pass that re-measures
+  // after a viewport change.
+  useEffect(() => {
+    const scroller = scrollRootRef.current?.closest("main");
+    if (!scroller) return; // no layout (hooks host), or unmounted before layout
+    const elements = SECTIONS
+      .map((s) => document.getElementById(s.id))
+      .filter((el): el is HTMLElement => el !== null);
+    if (elements.length === 0) return;
+
+    const measure = () => {
+      const rect = scroller.getBoundingClientRect();
+      const line = rect.top + SECTION_ACTIVATION_OFFSET_PX;
+      // 2px of slack: `scrollTop + clientHeight === scrollHeight` misses by a
+      // fraction on fractional-DPI viewports, and that miss is the difference
+      // between the Danger zone lighting up and never lighting up.
+      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+      const next = pickActiveSection(elements.map((el) => ({ id: el.id, top: el.getBoundingClientRect().top })), line, atBottom);
+      if (next) setActiveSection(next);
+    };
+
+    measure();
+    scroller.addEventListener("scroll", measure, { passive: true });
+    window.addEventListener("resize", measure);
+    return () => {
+      scroller.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+    };
+  }, [loading]);
 
   return (
     <Shell active="/settings">
@@ -824,11 +933,54 @@ export default function SettingsPage() {
       <PopupToast message={notice?.message ?? null} status={notice?.status} onClose={() => setNotice(null)} />
       <Content>
         {loading ? <div className="space-y-4"><Skeleton className="h-20" /><Skeleton className="h-20" /><Skeleton className="h-20" /></div> : (
-          <div className="space-y-5 max-w-3xl">
-            {/* Section nav — rendered from SECTIONS so it can't drift */}
-            <div className="flex flex-wrap gap-2" role="navigation" aria-label="Settings sections">
+          /* The rail is a sibling of the content column, NOT a wrapper around it.
+             A sticky element only stays put while its containing block scrolls
+             with it — wrapping the whole page in the sticky div is the one
+             arrangement that silently produces a rail that scrolls away. */
+          <div className="lg:flex lg:items-start lg:gap-8">
+            {/* Desktop: a sticky rail. `top` clears the Shell's own header. */}
+            <nav
+              aria-label="Settings sections"
+              className="hidden lg:block lg:w-48 lg:shrink-0 lg:sticky lg:top-4"
+            >
+              <ul className="space-y-0.5 border-l border-[var(--border-default)]">
+                {SECTIONS.map((s) => {
+                  const active = activeSection === s.id;
+                  return (
+                    <li key={s.id}>
+                      <button
+                        type="button"
+                        onClick={() => scrollToSection(s.id)}
+                        aria-current={active ? "true" : undefined}
+                        className={[
+                          "w-full text-left px-3 py-1.5 text-sm -ml-px border-l-2 transition-colors",
+                          active
+                            ? "border-l-[var(--accent)] text-text-primary font-medium"
+                            : "border-l-transparent text-text-secondary hover:text-text-primary hover:border-l-[var(--border-strong)]",
+                        ].join(" ")}
+                      >
+                        {s.label}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </nav>
+
+            <div ref={scrollRootRef} className="min-w-0 flex-1 space-y-5 max-w-3xl">
+            {/* Mobile / tablet: the same five targets as chips. Kept rather than
+                dropped — hiding navigation on small screens would be a regression,
+                and these now carry the active state too so the two presentations
+                cannot disagree about where the reader is. */}
+            <div className="lg:hidden flex flex-wrap gap-2" role="navigation" aria-label="Settings sections (compact)">
               {SECTIONS.map((s) => (
-                <HeroButton key={s.id} variant="outline" size="sm" onPress={() => scrollToSection(s.id)} aria-label={`Go to ${s.label}`}>
+                <HeroButton
+                  key={s.id}
+                  variant={activeSection === s.id ? "secondary" : "outline"}
+                  size="sm"
+                  onPress={() => scrollToSection(s.id)}
+                  aria-label={`Go to ${s.label}`}
+                >
                   {s.label}
                 </HeroButton>
               ))}
@@ -1452,6 +1604,7 @@ export default function SettingsPage() {
               </div>
             </Card>
             </div>
+          </div>
           </div>
         )}
         {/* WARNING alert dialog for danger-zone actions (requires explicit action) */}
