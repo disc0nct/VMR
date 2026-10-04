@@ -71,6 +71,37 @@ New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 # run completed, so it is initialised outside the try on purpose.
 $staged = $false
 
+# Publish one extracted engine into the mirror ATOMICALLY.
+#
+# The defect this closes: Copy-Item straight to the final published name means
+# a killed or timed-out copy leaves a TRUNCATED trivy-windows-amd64.exe under
+# a name that looks complete. The server's only floor is
+# MIN_USABLE_TRIVY_ENGINE_BYTES (1 MiB) and artifactFacts hashes whatever is on
+# disk, so a 90 MB partial of a 176 MB engine is handed to the agent with a
+# sha256 computed over those same partial bytes: the download matches its own
+# pin, the agent reports its scanner ready, and the host scans with no scanner.
+# That is precisely the capability-reported-as-healthy lie that
+# MIN_USABLE_TRIVY_ENGINE_BYTES exists to prevent, and a 1 MiB floor cannot
+# catch a 90 MB partial.
+#
+# So: copy to a sibling .tmp in the SAME directory (same volume, so the
+# publish is a rename), verify the byte count, then Move-Item over the final
+# name. A failure at any point leaves the previous COMPLETE engine in place,
+# and the .tmp is the exact shape the finally-block reap already collects.
+function Publish-Engine([string]$Source, [string]$Name) {
+  $final = Join-Path $dest $Name
+  $part = "$final.tmp"
+  $want = (Get-Item -LiteralPath $Source).Length
+  if ($want -le 0) { throw "refusing to publish an empty $Name from $Source" }
+  Copy-Item -LiteralPath $Source -Destination $part -Force
+  # Same-volume copy: the length must match exactly. A mismatch is a partial
+  # write, and it is caught HERE while the previous complete engine is still
+  # published, rather than by an agent three weeks later.
+  $got = (Get-Item -LiteralPath $part).Length
+  if ($got -ne $want) { throw "partial copy of $Name : staged $got bytes, expected $want" }
+  Move-Item -LiteralPath $part -Destination $final -Force
+}
+
 try {
   foreach ($t in $targets) {
     $url = "$base/$($t.asset)"
@@ -81,12 +112,12 @@ try {
       Expand-Archive -Path $archive -DestinationPath $tmp -Force
       $exe = Join-Path $tmp "trivy.exe"
       if (-not (Test-Path $exe)) { throw "trivy.exe not found in $($t.asset)" }
-      Copy-Item $exe (Join-Path $dest $t.out) -Force
+      Publish-Engine $exe $t.out
     } else {
       tar -xzf $archive -C $tmp
       $bin = Join-Path $tmp "trivy"
       if (-not (Test-Path $bin)) { throw "trivy binary not found in $($t.asset)" }
-      Copy-Item $bin (Join-Path $dest $t.out) -Force
+      Publish-Engine $bin $t.out
       Remove-Item $bin -Force
     }
     Write-Host "  staged $($t.out)"

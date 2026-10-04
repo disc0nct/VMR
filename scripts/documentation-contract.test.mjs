@@ -732,17 +732,18 @@ const runSteps = (job) => (job?.steps ?? []).map((s) => String(s.run ?? ''));
 test('the CI workflow runs every contract suite AGENTS.md says runs there, with the guards it claims', (t) => {
   const ci = workflow('ci.yml');
   const job = ci?.jobs?.['e2e-contract'];
-  assert.ok(job, 'ci.yml has no e2e-contract job — AGENTS.md documents three PowerShell contract suites in it');
+  assert.ok(job, 'ci.yml has no e2e-contract job — AGENTS.md documents the PowerShell contract suites in it');
   assert.equal(job['runs-on'], 'windows-latest', 'the e2e-contract job no longer runs on windows-latest');
 
   const steps = runSteps(job);
-  assert.ok(steps.length >= 4, `the e2e-contract job has ${steps.length} step(s); the documented suites cannot all be there`);
+  assert.ok(steps.length >= 5, `the e2e-contract job has ${steps.length} step(s); the documented suites cannot all be there`);
   const all = steps.join('\n');
 
   for (const suite of [
     'backend\\e2e-test.contract.test.ps1',
     'backend\\scripts\\backup-restore.contract.test.ps1',
     'scripts\\build-agents.contract.test.ps1',
+    'scripts\\sync-trivy.contract.test.ps1',
     'scripts\\windows-lifecycle.contract.test.ps1',
   ]) {
     const step = steps.find((s) => s.includes(suite));

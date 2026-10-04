@@ -9253,6 +9253,15 @@ func ensureAptToolsWith(trivyFound, osqueryFound bool, env aptToolEnv) (bool, bo
 		// than substituting an unvalidated string, and the pinned default
 		// stands. The validation is the load-bearing half: without it the same
 		// log line stays reachable with any future parse.
+		// This default is REACHABLE and it is NOT signature-bound, unlike the Windows
+		// no-winget/choco pin further down. It is what an air-gapped or
+		// API-unreachable host falls back to, and the download below still goes
+		// through publicFallbackPermit/AcceptVerified, so an operator running
+		// the public-fallback gate at all must have this exact URL pinned. Bumping
+		// it here therefore has the same coupling as that one - see the comment
+		// there - with the added twist that this value is only a DEFAULT, so a
+		// reachable GitHub silently overrides it and an operator may never notice
+		// a re-sign is needed until their network is cut.
 		trivyVer := "0.74.0"
 		verOut, verCode := runCmd(15*time.Second, "wget", "-qO", "-", "https://api.github.com/repos/aquasecurity/trivy/releases/latest")
 		if verCode == 0 {
@@ -10404,6 +10413,25 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) { // winget is the primar
 			if runtime.GOARCH == "arm64" {
 				archStr = "arm64"
 			}
+			// This pin CANNOT be bumped on its own. publicFallbackPermit below
+			// refuses before the first byte moves unless the operator's signed
+			// manifest (VMR_AGENT_PUBLIC_FALLBACK_MANIFEST) approves THIS EXACT
+			// URL, and publicFallbackAcceptVerified then refuses unless the bytes
+			// hash to a digest approved for that same URL. Changing the literal
+			// changes the URL, so an operator who has not re-signed gets a
+			// REFUSAL - not a stale download and not a fallback, a refusal.
+			//
+			// The repository ships no manifest: the pin list and its ed25519 key
+			// are operator local state and the private half is never shipped to
+			// enrolled hosts, so there is nothing here to update in lockstep.
+			//
+			// Bumping this means: pick the version, fetch the asset, compute its
+			// sha256, add that exact URL + digest to the operator's manifest, and
+			// RE-SIGN it with their key. Until an operator does that, 0.74.0 is
+			// the version that can actually be verified - which is why it reads
+			// as stale beside a mirror running 0.75.0. The two are independent on
+			// purpose: the mirror serves whatever the operator staged, and this is
+			// the internet path used only when that mirror has nothing.
 			trivyVer := "0.74.0"
 			dlURL := fmt.Sprintf("https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_Windows-%s.zip", trivyVer, trivyVer, archStr)
 			// AG-009: the switch, the signed manifest, and the accounting, on the

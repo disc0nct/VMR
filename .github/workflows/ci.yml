@@ -304,6 +304,35 @@ jobs:
           if ($r.TotalCount -eq 0) { throw 'AGENT BUILD SUITE DISCOVERED NO TESTS' }
           if ($r.SkippedCount -gt 0) { throw "AGENT BUILD SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
           if ($r.FailedCount -gt 0) { throw "AGENT BUILD SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+      # The trivy mirror staging contract. Guards the DECISION that the
+      # vulnerability DB seed is worker-owned (refreshDbSeed drives the staged
+      # engine with `image --download-db-only`) and that scripts/sync-trivy.ps1
+      # must never fetch one: the trivy-db tarball URL it used is a hard 404 for
+      # every version, that repo's newest release being v1-end-of-support (2023)
+      # with zero assets, so every run of the script died at the DB step - which
+      # sat BEFORE the meta write and so also stopped trivy-meta.json ever
+      # advancing again.
+      #
+      # The assertions are BEHAVIOURAL, not greps of the script: the harness runs
+      # the SHIPPED script out of a disposable fake root in TEMP with the network
+      # call shadowed, and checks which URLs it requested and what it left on
+      # disk. So a differently-spelled db URL still trips the guard, and deleting
+      # the step entirely keeps it green - it forbids the regression without
+      # demanding any particular implementation.
+      #
+      # Windows-only like the other suites (a .ps1 matches no vitest include
+      # pattern), and needs no port, no service, no database and no network: the
+      # fixtures are byte-forged archives Expand-Archive and tar can really open.
+      # Placed before the lifecycle suite, which must stay last.
+      - name: run the trivy mirror staging contract suite
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $r = Invoke-Pester -Path scripts\sync-trivy.contract.test.ps1 -Show Summary -PassThru
+          "total=$($r.TotalCount) passed=$($r.PassedCount) failed=$($r.FailedCount) skipped=$($r.SkippedCount) time=$($r.Time)"
+          if ($r.TotalCount -eq 0) { throw 'TRIVY SYNC SUITE DISCOVERED NO TESTS' }
+          if ($r.SkippedCount -gt 0) { throw "TRIVY SYNC SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
+          if ($r.FailedCount -gt 0) { throw "TRIVY SYNC SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
       # The Windows lifecycle contract (P2 Task 30). Covers the failure claims,
       # not just the happy path: rebuild.ps1 losing the port bind race and
       # reporting the PREVIOUS process's /health as its own success, and
