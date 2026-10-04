@@ -1,17 +1,29 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { Check, Radar, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { Check, Download, Radar, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button, Skeleton } from "../../components/ui";
 import { PopupToast } from "../../components/toast";
 import { useAuth } from "../../components/auth";
 import { useCapability, capabilityFor } from "../../components/rbac";
-import { AlertDialog, Alert, Chip, Input, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
+import { AlertDialog, Alert, Chip, Input, ProgressBar, Switch, Tooltip, Button as HeroButton } from "@heroui/react";
 import { fetchApi, fetchRaw, getApiBase } from "../../components/api";
 import { actionResultFromError, actionResultFromResponse, type ActionResult } from "../../lib/action-result";
 import { unavailableAction, unavailableReason, reasonText } from "../../lib/unavailable-action";
 import { API_CONTRACT_ERROR_CODE } from "../../components/api";
+
+/**
+ * Bytes as MB, for the install progress readout.
+ *
+ * Deliberately the same unit the card already prints the DB seed in
+ * (`(sizeBytes / 1048576).toFixed(0)} MB`), because two different scales on one
+ * card is how "12 MB downloaded" ends up next to "120 MB" and reads as a bug.
+ */
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "-";
+  return `${(n / 1048576).toFixed(0)} MB`;
+}
 
 /**
  * The one report channel for a settings mutation.
@@ -222,6 +234,11 @@ export default function SettingsPage() {
   const [trivyRead, setTrivyRead] = useState<"loading" | "ok" | "failed">("loading");
   const [trivyChecking, setTrivyChecking] = useState(false);
   const [trivyCheckResult, setTrivyCheckResult] = useState("");
+  // The explicit install, and its progress. `null` until the server has been
+  // asked; the server is the authority on whether an install is running, so the
+  // console never decides that on its own.
+  const [trivyInstall, setTrivyInstall] = useState<any | null>(null);
+  const [trivyInstalling, setTrivyInstalling] = useState(false);
 
   // --- Package + manager mirrors (v2, live state) ---
   const [managers, setManagers] = useState<any | null>(null);
@@ -297,7 +314,7 @@ export default function SettingsPage() {
       const j = await fetchApi("/settings/trivy/check", { method: "POST", json: {} });
       const e = j.engine || {};
       if (e.error) setTrivyCheckResult(`Engine check failed: ${e.error}`);
-      else if (e.updateAvailable) setTrivyCheckResult(`New engine version ${e.latest} available${j.engine?.autoSynced ? "" : " — enable auto-update or run scripts/sync-trivy.ps1"}.`);
+      else if (e.updateAvailable) setTrivyCheckResult(`New engine version ${e.latest} available. Review it, then install it below.`);
       else setTrivyCheckResult(`Engine up to date (${e.staged}) · DB ${j.db?.ok ? "re-synced" : (j.db?.skipped || j.db?.error || "current")}.`);
       loadTrivy();
     } catch (err: any) {
@@ -305,6 +322,70 @@ export default function SettingsPage() {
     }
     setTrivyChecking(false);
     setTimeout(() => setTrivyCheckResult(""), 12000);
+  }
+
+  /**
+   * Follow an explicit install to completion.
+   *
+   * The POST answers 202 as soon as the download has STARTED, so the outcome can
+   * only arrive by polling. The poll is torn down on unmount AND the moment the
+   * run reaches a terminal state: a timer left running after an install finishes
+   * is how a Settings page ends up re-fetching forever after the operator closed
+   * it. `readInstallStatus` never throws - a status read that fails is not an
+   * install that failed, and conflating them would show a red bar for a download
+   * that is still going.
+   */
+  const installPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stopInstallPoll = () => {
+    if (installPollRef.current !== null) { clearInterval(installPollRef.current); installPollRef.current = null; }
+  };
+  useEffect(() => () => stopInstallPoll(), []);
+
+  const readInstallStatus = async (): Promise<any | null> => {
+    try {
+      const s = await fetchApi("/settings/trivy/install/status");
+      setTrivyInstall(s);
+      return s as any;
+    } catch {
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    // On mount: is an install already running? An operator who closed the tab
+    // mid-download must come back to a LIVE bar, not a button that starts a
+    // second download the backend would then refuse as busy.
+    void readInstallStatus();
+  }, []);
+
+  async function installTrivyUpdate() {
+    const version = trivy?.latest;
+    if (!version) { setTrivyCheckResult("No update version known - run a check first."); return; }
+    setTrivyInstalling(true);
+    setTrivyCheckResult("");
+    try {
+      await fetchApi("/settings/trivy/install", { method: "POST", json: { version } });
+      setTrivyCheckResult(`Installing trivy ${version}. This downloads about 500 MB; agents keep using the staged engine until it is replaced.`);
+      await readInstallStatus();
+      stopInstallPoll();
+      installPollRef.current = setInterval(async () => {
+        const s = await readInstallStatus();
+        if (!s || s.state === "running") return;
+        stopInstallPoll();
+        setTrivyInstalling(false);
+        loadTrivy();
+        if (s.state === "done") {
+          setTrivyCheckResult(`Installed trivy ${version}. ${s.result?.db?.ok ? "The DB seed was refreshed too." : `The DB seed was NOT refreshed (${s.result?.db?.error || "unknown"}).`}`);
+        } else if (s.state === "declined") {
+          setTrivyCheckResult(s.progress?.message || "Install declined.");
+        } else {
+          setTrivyCheckResult(s.progress?.message || `Install of trivy ${version} failed.`);
+        }
+      }, 900);
+    } catch (err: any) {
+      setTrivyInstalling(false);
+      setTrivyCheckResult(err?.status === 403 ? `Requires ${manageSettings.needs} permissions.` : (err?.message ? `Install not started: ${err.message}` : "Could not reach the server to start the install."));
+    }
   }
 
   /**
@@ -906,7 +987,11 @@ export default function SettingsPage() {
                   </div>
                 </div>
 
-                {/* Unified check button */}
+                {/* Check / install. TWO buttons, never one that does both: the server used to
+                    install the engine from the CHECK route, so a button labelled
+                    "Check for Updates" replaced the engine on the fleet while
+                    reporting only that a check had run. Checking is now free of
+                    consequence, and installing is a separate, named act. */}
                 <div className="flex items-center gap-3 flex-wrap">
                   {/* FE-010: a THIRD disabled-with-no-reachable-reason control
                       this page had. The visible sentence beside it is not
@@ -916,9 +1001,22 @@ export default function SettingsPage() {
                   {!canManageSettings ? (
                     unavailableAction({
                       label: "Check for Updates",
-                      reason: refuses("asks the Trivy mirror for a newer engine release and stages it on this server"),
+                      reason: refuses("asks the Trivy mirror whether a newer engine release exists, and stages it on this server"),
                       icon: <RefreshCw size={14} className="shrink-0" />,
                     })
+                  ) : trivyInstall?.state === "running" ? (
+                    /* A running install owns the row: there is nothing to click,
+                       and offering "Check" mid-download would invite a second run
+                       the backend refuses as busy. */
+                    <HeroButton variant="secondary" isDisabled>
+                      <Download size={14} className="shrink-0" />
+                      Installing…
+                    </HeroButton>
+                  ) : trivy?.updateAvailable && trivy?.latest ? (
+                    <HeroButton variant="primary" onPress={installTrivyUpdate} isPending={trivyInstalling}>
+                      <Download size={14} className="shrink-0" />
+                      {trivyInstalling ? "Starting…" : `Download & Install ${trivy.latest}`}
+                    </HeroButton>
                   ) : (
                     <Button variant="secondary" onClick={checkTrivyUpdates} disabled={trivyChecking}>
                       <RefreshCw size={14} className={`shrink-0 ${trivyChecking ? "animate-spin" : ""}`} />
@@ -927,9 +1025,36 @@ export default function SettingsPage() {
                   )}
                   {!canManageSettings && <span className="text-2xs text-text-muted">{manageSettings.reason}</span>}
                   {trivyCheckResult && (
-                    <span className={`text-xs ${/error|fail|Cannot|Network/i.test(trivyCheckResult) ? "text-vermilion" : "text-text-secondary"}`}>{trivyCheckResult}</span>
+                    <span className={`text-xs ${/error|fail|Cannot|Network|not started/i.test(trivyCheckResult) ? "text-vermilion" : "text-text-secondary"}`}>{trivyCheckResult}</span>
                   )}
                 </div>
+
+                {/* Install progress. Determinate ONLY when the server sent a
+                    Content-Length: totalBytes is null otherwise, and a bar
+                    computed from a null total renders as a confident 0% that never
+                    moves, which is worse than saying "working on it". */}
+                {trivyInstall?.state === "running" && trivyInstall.progress && (
+                  <div className="w-full max-w-md">
+                    <ProgressBar
+                      aria-label={`Installing trivy ${trivyInstall.version || ""}`}
+                      size="sm"
+                      isIndeterminate={!trivyInstall.progress.totalBytes}
+                      value={trivyInstall.progress.totalBytes ? Math.min(100, Math.round((trivyInstall.progress.receivedBytes || 0) / trivyInstall.progress.totalBytes * 100)) : 0}
+                    >
+                      <ProgressBar.Track>
+                        <ProgressBar.Fill />
+                      </ProgressBar.Track>
+                    </ProgressBar>
+                    <div className="mt-1 flex items-baseline justify-between gap-2 text-2xs text-text-muted">
+                      <span>{trivyInstall.progress.message}</span>
+                      {trivyInstall.progress.totalBytes ? (
+                        <span className="tabular-nums shrink-0">
+                          {fmtBytes(trivyInstall.progress.receivedBytes || 0)} / {fmtBytes(trivyInstall.progress.totalBytes)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
 
                 {/* Granular auto-update toggles */}
                 <Toggle k="trivy_auto_update_engine" label="Auto-update engine binary"

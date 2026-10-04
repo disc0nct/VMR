@@ -144,7 +144,10 @@ export async function isDbAutoUpdateEnabled(): Promise<boolean> {
 // could update one directory and serve another. One derivation, joined off the
 // one root, resolved per call (a module constant would freeze the test seam).
 
-function stagedVersion(): string | null {
+// Exported because it is a FACT other code needs, not an internal detail: the
+// install gate refuses a version that is not newer than this, and the console's
+// version compare is only meaningful against it.
+export function stagedVersion(): string | null {
   try {
     const meta = JSON.parse(fs.readFileSync(path.join(trivyDir(), 'trivy-meta.json'), 'utf8'));
     return String(meta.version || '') || null;
@@ -388,9 +391,41 @@ export interface TrivyAuditEvent {
  * unchanged by the existence of the seam — and a test never has to write into
  * agent/dist to drive the worker.
  */
+/**
+ * One observable step of a mirror install.
+ *
+ * `phase` is the contract; the byte fields are best-effort enrichment. A consumer
+ * that only knows `phase` still renders something true.
+ */
+export interface TrivyInstallProgress {
+  phase: 'starting' | 'manifest' | 'download' | 'verify' | 'extract' | 'publish' | 'db' | 'done' | 'failed' | 'declined';
+  /** Human sentence for the console. Never contains a filesystem path. */
+  message: string;
+  /** The release version being installed, once known. */
+  version?: string | null;
+  /** Asset currently in flight, e.g. `trivy_0.76.0_Windows-64bit.zip`. */
+  asset?: string | null;
+  receivedBytes?: number | null;
+  /** null when upstream declared no Content-Length: NOT zero. */
+  totalBytes?: number | null;
+  /** 0-100 across the whole install, or null when it cannot be computed. */
+  percent?: number | null;
+}
+
 export interface TrivySyncEnv {
   /** Mirror root. Defaults to the resolved agent/dist/trivy. */
   dir?: string;
+  /**
+   * Progress, for an operator who is watching. Called with monotonic values and
+   * never awaited, so a slow or throwing reporter cannot stall or fail a sync.
+   *
+   * It is a REPORTING seam, not a control one: nothing in this worker branches on
+   * whether a reporter is attached, so installing with no observer and installing
+   * with one produce the same mirror. `totalBytes` is null whenever upstream sent
+   * no Content-Length, and a consumer must treat that as "indeterminate" rather
+   * than as zero - a fake 0% is worse than no bar.
+   */
+  onProgress?: (p: TrivyInstallProgress) => void;
   /** Trivy's own local cache. Defaults to %LOCALAPPDATA%/trivy. */
   cacheDir?: string;
   exec?: TrivyExecFile;
@@ -440,6 +475,24 @@ function childFail(stage: string, prefix: string, outcome: ChildOutcome): TrivyF
   return fail(stage, `${prefix}: ${outcome.error}`, outcome.childCode);
 }
 
+/** Minimum gap between two download progress events, in ms. */
+const PROGRESS_EMIT_MS = 150;
+
+/**
+ * Report progress without ever being able to break the run it is watching.
+ *
+ * Two failure modes are handled here rather than at 20 call sites: a reporter
+ * that throws, and a reporter that is simply absent. Both must be invisible to
+ * the sync. Progress is the one thing in this worker that is allowed to fail
+ * silently, because the alternative is a download that dies because a progress
+ * bar threw.
+ */
+function reportProgress(env: TrivySyncEnv | undefined, p: TrivyInstallProgress): void {
+  const cb = env?.onProgress;
+  if (!cb) return;
+  try { cb(p); } catch { /* a reporter must never fail the install */ }
+}
+
 function resolveEnv(env?: TrivySyncEnv) {
   const now = env?.now ?? (() => Date.now());
   const store = env?.store ?? platformStateStore();
@@ -452,6 +505,10 @@ function resolveEnv(env?: TrivySyncEnv) {
     exec: env?.exec ?? (execFile as unknown as TrivyExecFile),
     fetch: env?.fetch ?? fetch,
     audit: env?.audit ?? defaultAudit,
+    // The reporter is resolved ONCE and carried on `e`, so every helper below
+    // reports without threading the raw env (and its optional callback) through
+    // its own signature.
+    report: (p: TrivyInstallProgress) => reportProgress(env, p),
     now,
     store,
     backoff,
@@ -683,10 +740,33 @@ export interface TrivyCheckResult {
   staged: string | null;
   updateAvailable: boolean;
   error?: string;
+  /**
+   * Whether this check was allowed to INSTALL. False when the caller only asked
+   * whether an update exists, and the console renders a different button because
+   * of it.
+   */
+  mayInstall?: boolean;
+}
+
+/**
+ * Options for one check.
+ *
+ * `install` exists because a check and an install are different acts and the
+ * console now offers them as different buttons. It defaults to TRUE so the
+ * background watcher keeps its governed auto-update behaviour unchanged: an
+ * operator who left `trivy_auto_update_engine` ON still gets the engine staged
+ * on the tick. What changed is the MANUAL path - `POST /settings/trivy/check`
+ * passes `install: false`, so the button that says "Check for Updates" can no
+ * longer quietly pull ~500 MB and replace the mirror.
+ */
+export interface TrivyCheckOptions {
+  /** false = answer "is there an update?" and touch nothing else. */
+  install?: boolean;
 }
 
 /** One check. Network errors resolve with error set (never throw). */
-export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
+export async function checkTrivyRelease(opts: TrivyCheckOptions = {}): Promise<TrivyCheckResult> {
+  const mayInstall = opts.install !== false;
   const staged = stagedVersion();
   try {
     // lastChecked stamp (shown on Settings page regardless of outcome)
@@ -730,7 +810,13 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
       // Granular auto-update: if the engine toggle is ON, upgrade the staged
       // mirror to the new version (agents pick it up on next provisioning /
       // via their own update flow). Failures land in the audit chain.
-      if (await isEngineAutoUpdateEnabled()) {
+      //
+      // GATED ON `mayInstall`. A caller that only asked whether an update exists
+      // must not have one installed as a side effect: the console's "Check for
+      // Updates" button and its "Download & Install" button are the two halves of
+      // that decision, and before this the first one silently did the second one's
+      // work while reporting only that a check had run.
+      if (mayInstall && await isEngineAutoUpdateEnabled()) {
         try {
           const r = await syncTrivyMirror(latest);
           try {
@@ -779,7 +865,7 @@ export async function checkTrivyRelease(): Promise<TrivyCheckResult> {
         }
       } catch { /* DB down: next tick retries; the read side is unaffected */ }
     }
-    return { latest, staged, updateAvailable };
+    return { latest, staged, updateAvailable, mayInstall };
   } catch (e: any) {
     return { latest: null, staged, updateAvailable: false, error: String(e?.message || e).slice(0, 120) };
   }
@@ -999,6 +1085,160 @@ export async function refreshDbSeed(env?: TrivySyncEnv, claim?: TrivyMirrorClaim
 // Engine mirror sync
 // ---------------------------------------------------------------------------
 
+/**
+ * What an operator watching an install is told.
+ *
+ * `state` is the part a UI branches on; the rest is display. `idle` is the
+ * resting state and is NOT an error - it is also what a backend that restarted
+ * mid-install reports, because a restart kills the download anyway and a
+ * resurrected progress bar would be theatre.
+ */
+export interface TrivyInstallStatus {
+  state: 'idle' | 'running' | 'done' | 'failed' | 'declined';
+  version: string | null;
+  progress: TrivyInstallProgress | null;
+  /** Set on done/failed so the console can explain itself after the fact. */
+  result?: TrivyMirrorResult | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+let installStatus: TrivyInstallStatus = {
+  state: 'idle',
+  version: null,
+  progress: null,
+  result: null,
+  startedAt: null,
+  finishedAt: null,
+};
+
+/** The current install status. A snapshot, so a caller cannot mutate the worker's. */
+export function getTrivyInstallStatus(): TrivyInstallStatus {
+  return { ...installStatus, progress: installStatus.progress ? { ...installStatus.progress } : null };
+}
+
+export interface TrivyInstallStart {
+  started: boolean;
+  /** Why not, when `started` is false. Never a bare false. */
+  reason?: 'busy' | 'not-newer' | 'invalid-version' | 'no-update';
+  message?: string;
+  version?: string | null;
+}
+
+/** `v`-prefixed or bare, digits and dots only, no path characters. */
+function isPlausibleVersion(v: unknown): v is string {
+  return typeof v === 'string' && /^\d+\.\d+\.\d+$/.test(v.trim());
+}
+
+/**
+ * Start an EXPLICIT install of `version`, from the console's "Download & Install"
+ * button.
+ *
+ * Deliberately not a thin wrapper over `syncTrivyMirror`, because three things
+ * have to be true before a download of half a gigabyte starts:
+ *
+ *   1. the version is syntactically a version - it is interpolated into a
+ *      download URL, so this is a boundary, not a nicety;
+ *   2. it is genuinely NEWER than what is staged - otherwise the button can be
+ *      used to reinstall, or worse to DOWNGRADE, the engine on a fleet; and
+ *   3. no other sync is running - `syncTrivyMirror` returns the in-flight
+ *      promise and IGNORES the env it was handed, so attaching a reporter to a
+ *      sync somebody else started would leave this caller's progress bar at 0%
+ *      forever. That is reported as `busy` rather than pretended away.
+ *
+ * Returns as soon as the run has STARTED. The result arrives through
+ * `getTrivyInstallStatus()`; awaiting the download inside an HTTP request is
+ * what a progress bar exists to avoid.
+ */
+export async function installTrivyEngine(version: unknown): Promise<TrivyInstallStart> {
+  if (!isPlausibleVersion(version)) {
+    return { started: false, reason: 'invalid-version', message: `"${String(version)}" is not a trivy version (expected digits and dots, e.g. 0.75.0)` };
+  }
+  const target = version.trim();
+  const staged = stagedVersion();
+  if (staged && compareSemver(target, staged) <= 0) {
+    return {
+      started: false,
+      reason: 'not-newer',
+      message: staged === target
+        ? `trivy ${target} is already the staged engine`
+        : `refusing to install trivy ${target}: the mirror has ${staged}, which is not older`,
+      version: staged,
+    };
+  }
+  if (mirrorInFlight) {
+    return {
+      started: false,
+      reason: 'busy',
+      message: 'another trivy mirror sync is already running; wait for it to finish and try again',
+    };
+  }
+
+  installStatus = {
+    state: 'running',
+    version: target,
+    progress: { phase: 'starting', message: `Starting install of trivy ${target}`, version: target, percent: 0 },
+    result: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+  };
+
+  void syncTrivyMirror(target, {
+    onProgress: (p) => {
+      // Guard against a late event from a run we already finished reporting.
+      if (installStatus.state !== 'running') return;
+      installStatus = { ...installStatus, progress: p };
+    },
+  }).then((r) => {
+    installStatus = {
+      ...installStatus,
+      state: r.skipped ? 'declined' : r.ok ? 'done' : 'failed',
+      result: r,
+      finishedAt: new Date().toISOString(),
+      progress: {
+        phase: r.skipped ? 'declined' : r.ok ? 'done' : 'failed',
+        message: r.skipped
+          ? `Install declined: ${r.skipped}`
+          : r.ok ? `Installed trivy ${target}` : `Install failed: ${r.error ?? 'unknown error'}`,
+        version: target,
+        percent: r.ok ? 100 : null,
+      },
+    };
+  }).catch((e: any) => {
+    // syncTrivyMirror resolves rather than throws, so this is a belt-and-braces
+    // path; without it a throw here would leave the bar spinning forever.
+    installStatus = {
+      ...installStatus,
+      state: 'failed',
+      finishedAt: new Date().toISOString(),
+      progress: { phase: 'failed', message: `Install failed: ${String(e?.message || e).slice(0, 160)}`, version: target, percent: null },
+    };
+  });
+
+  return { started: true, version: target };
+}
+
+/** True while a mirror sync holds the module. */
+export function trivyMirrorBusy(): boolean {
+  return mirrorInFlight !== null;
+}
+
+/**
+ * Resolves when no mirror sync is in flight, following a chain of them.
+ *
+ * `syncTrivyMirror` returns the in-flight promise and IGNORES the env it was
+ * handed when one is already running - which is correct for production (one
+ * mirror, one writer) and a trap for a test: a suite that starts a real sync and
+ * then calls it again gets the FIRST run's promise back, so a reporter passed by
+ * the second caller never fires and every progress assertion fails for a reason
+ * that has nothing to do with progress. This is the seam that lets a caller - a
+ * test, or a shutdown path - wait for the writer to actually be free.
+ */
+export function whenTrivyMirrorIdle(): Promise<void> {
+  if (!mirrorInFlight) return Promise.resolve();
+  return mirrorInFlight.then(() => undefined, () => undefined).then(() => whenTrivyMirrorIdle());
+}
+
 export interface TrivyMirrorDbResult {
   ok: boolean;
   error?: string;
@@ -1143,6 +1383,7 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
     // match, is never extracted and never published.
     // ------------------------------------------------------------------
     const manifestName = `trivy_${version}_checksums.txt`;
+    e.report({ phase: 'manifest', message: `Fetching the release checksum manifest`, version, percent: null });
     const manifestRes = await fetchPinned(e, `${base}/${manifestName}`, manifestName);
     if (!manifestRes.ok) return await noteFailure({ ...manifestRes, version });
     if (!manifestRes.res.ok || !manifestRes.res.body) {
@@ -1160,6 +1401,7 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
       const assetTmp = path.join(stage, `${t.out}${t.isExe ? '.zip' : '.tar.gz'}`);
       const dl = await downloadAsset(e, `${base}/${t.asset}`, assetTmp, t.asset);
       if (!dl.ok) return await noteFailure({ ...dl, version });
+      e.report({ phase: 'verify', message: `Verifying ${t.out}`, version, asset: t.asset, receivedBytes: null, totalBytes: null, percent: null });
 
       // The comparison. A MISSING entry is a refusal, not a pass: "we did not
       // look it up" and "it matched" are the two answers a naive
@@ -1214,6 +1456,7 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
       }
 
       const extractDir = path.join(stage, `x-${t.out}`);
+      e.report({ phase: 'extract', message: `Unpacking ${t.out}`, version, asset: t.asset, percent: null });
       fs.mkdirSync(extractDir, { recursive: true });
       const ex = t.isExe
         ? await extractZip(e.exec, assetTmp, extractDir)
@@ -1242,11 +1485,13 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
     const trivyExe = path.join(e.dir, 'trivy-windows-amd64.exe');
     let db: TrivyMirrorDbResult = { ok: false, error: 'staged trivy binary missing — db seed not refreshed', stage: 'engine' };
     if (artifactSize(trivyExe) !== null) {
+      e.report({ phase: 'db', message: 'Refreshing the vulnerability DB seed', version, percent: null });
       const r = await refreshDbSeed({ ...env, dir: e.dir, cacheDir: e.cacheDir, exec: e.exec, audit: e.audit, now: e.now, maxAssetBytes: e.maxAssetBytes }, claim);
       db = r.ok ? { ok: true } : { ok: false, error: r.error, childCode: r.childCode, stage: r.stage };
     }
     trivyNoteSuccess(state);
     if (!env?.backoff) await persistState(e.store);
+    e.report({ phase: 'done', message: `Installed trivy ${version}`, version, percent: 100 });
     return { ok: true, version, db, signature: signatureRun() };
   } catch (err: any) {
     const text = String(err?.message || err).slice(0, 160);
@@ -1266,6 +1511,14 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
   async function noteFailure(result: TrivyMirrorResult): Promise<TrivyMirrorResult> {
     trivyNoteFailure(state, e.now(), `${result.stage}: ${result.error}`);
     if (!env?.backoff) await persistState(e.store);
+    // A declined sync is NOT a failed one, and the console says so differently:
+    // "another operation owns the mirror" is a scheduling answer, not an outage.
+    e.report({
+      phase: result.skipped ? 'declined' : 'failed',
+      message: result.skipped ? `Install declined: ${result.skipped}` : `Install failed: ${result.error ?? 'unknown error'}`,
+      version: result.version ?? null,
+      percent: null,
+    });
     // Every failure leaves with the provenance decision attached, including the
     // ones that happened before any asset was downloaded. A caller reading a
     // failed result can then always answer "was a signature checked?" — and
@@ -1311,10 +1564,26 @@ async function downloadAsset(e: ReturnType<typeof resolveEnv>, url: string, dest
     return fail('download', `${asset}: declared ${declared} bytes exceeds the ${e.maxAssetBytes} byte cap`);
   }
   let seen = 0;
+  let lastEmit = 0;
   const meter = new Transform({
     transform(chunk: Buffer, _enc, cb) {
       seen += chunk.length;
       if (seen > e.maxAssetBytes) return cb(new Error(`exceeded the ${e.maxAssetBytes} byte cap after ${seen} bytes`));
+      // Throttled, not per-chunk: a 170 MB asset arrives as thousands of chunks
+      // and the console cannot paint that many frames. ~150 ms is faster than a
+      // person can read and far cheaper than a JSON round trip per event.
+      const t = e.now();
+      if (t - lastEmit >= PROGRESS_EMIT_MS || seen === declared) {
+        lastEmit = t;
+        e.report({
+          phase: 'download',
+          message: `Downloading ${asset}`,
+          asset,
+          receivedBytes: seen,
+          totalBytes: Number.isFinite(declared) && declared > 0 ? declared : null,
+          percent: null,
+        });
+      }
       cb(null, chunk);
     },
   });

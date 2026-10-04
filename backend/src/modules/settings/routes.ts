@@ -228,17 +228,73 @@ settingsRouter.get('/trivy', asyncHandler(async (_req: any, res) => {
 }));
 
 settingsRouter.post('/trivy/check', requireRole('SuperAdmin'), asyncHandler(async (_req: any, res) => {
-  // Unified update check: queries upstream for the engine release AND runs
-  // the db freshness check (which re-syncs when the db toggle is ON and the
-  // seed is stale). Reports both results.
+  // Unified update CHECK: queries upstream for the engine release AND runs the
+  // db freshness check (which re-syncs when the db toggle is ON and the seed is
+  // stale). Reports both results.
+  //
+  // `install: false` is the whole point of this parameter. This route backs the
+  // console's "Check for Updates" button, and it used to call checkTrivyRelease()
+  // with no arguments, which - because the engine auto-update toggle defaults ON -
+  // quietly downloaded ~500 MB and replaced the mirror while the console reported
+  // only that a check had run. Checking and installing are separate acts and the
+  // console now offers them as two buttons; this one only answers the question.
+  // The BACKGROUND watcher tick still auto-installs, because that is what the
+  // toggle says it does.
   const { checkTrivyRelease, syncTrivyDbIfStale } = await import('../../worker/trivy-release.js');
-  const engine = await checkTrivyRelease();
+  const engine = await checkTrivyRelease({ install: false });
   const db = await syncTrivyDbIfStale();
   try {
     const a: any = await import('../audit/routes.js');
     await a.appendAudit({ action: 'trivy.manual_check', targetType: 'platform', targetId: 'trivy', afterJson: { engine, db } });
   } catch {}
   res.json({ engine, db, ...trivyStatusPayload(), lastChecked: new Date().toISOString() });
+}));
+
+// --- Explicit engine install (the console's "Download & Install") -----------
+
+/**
+ * POST /settings/trivy/install - start installing a specific engine version.
+ *
+ * Answers 202 as soon as the run has STARTED, not when it finishes. A trivy
+ * engine is ~500 MB across three assets; holding an HTTP request open for that
+ * is what a progress bar exists to avoid, and a proxy in front of this would
+ * time the request out long before the download did. The outcome arrives through
+ * GET /settings/trivy/install/status.
+ *
+ * The 4xx cases are refusals with a reason, never a bare failure: a version that
+ * is not newer than what is staged is the operator's mistake and deserves to be
+ * named, and "busy" is a scheduling answer rather than an error.
+ */
+settingsRouter.post('/trivy/install', requireRole('SuperAdmin'), asyncHandler(async (req: any, res) => {
+  const { installTrivyEngine } = await import('../../worker/trivy-release.js');
+  const start = await installTrivyEngine(req.body?.version);
+  if (!start.started) {
+    // 409 for "busy" and "not-newer" (both are conflicts with current state),
+    // 400 for a version that is not a version at all.
+    const status = start.reason === 'invalid-version' ? 400 : 409;
+    return res.status(status).json({
+      error: start.message,
+      code: start.reason === 'busy' ? 'TRIVY_INSTALL_BUSY' : start.reason === 'invalid-version' ? 'VALIDATION' : 'TRIVY_NOT_NEWER',
+      reason: start.reason,
+    });
+  }
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({ action: 'trivy.engine_install_requested', targetType: 'platform', targetId: 'trivy', afterJson: { version: start.version } });
+  } catch {}
+  return res.status(202).json({ started: true, version: start.version });
+}));
+
+/**
+ * GET /settings/trivy/install/status - what the install is doing.
+ *
+ * Polled by the console. `idle` is a legitimate resting answer and not an error:
+ * nothing has been started, or the backend restarted mid-download (which kills
+ * the download anyway, so a resurrected progress bar would be theatre).
+ */
+settingsRouter.get('/trivy/install/status', asyncHandler(async (_req: any, res) => {
+  const { getTrivyInstallStatus } = await import('../../worker/trivy-release.js');
+  res.json(getTrivyInstallStatus());
 }));
 
 // --- Fleet-data reset (Settings Danger Zone) ---
