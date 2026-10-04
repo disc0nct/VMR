@@ -29,6 +29,21 @@ Assert-Match 'dev mode warns it is not a boundary'       'DEVELOPMENT MODE - NOT
 Assert-Match 'dev mode pins a deterministic origin'      'http://localhost:3001'
 Assert-Match 'production sets NODE_ENV=production'       'env:NODE_ENV = "production"'
 Assert-Match 'gate runs before install/build/launch'     '(?s)# Resolve the boot mode.*?exit 1.*?npm install'
+# The console's API base is BAKED at build time, and it decides two things that
+# must agree: the base every fetch() uses (frontend/components/api.ts) and the
+# console's own connect-src (frontend/next.config.js apiOrigin()). The launcher
+# serves the console on :3000 and the API on :3001 - different origins - so with
+# this unset the served policy is `connect-src 'self'`, the browser blocks every
+# API call, and login reports "Network error - is the backend running on :3001?"
+# against a backend that is up and answering 200. The readiness check cannot see
+# it, because it probes the backend directly and never asks the browser.
+#
+# Two assertions, not one: the pin must EXIST, and it must land BEFORE
+# `next build` reads it. An order assertion is the only kind that catches the pin
+# drifting below the build, which is the same shape as the gate-order assertion
+# above.
+Assert-Match 'pins the console API base'                  "Env:NEXT_PUBLIC_API_URL"
+Assert-Match 'pins the console API base BEFORE the build' '(?s)Env:NEXT_PUBLIC_API_URL.*?npm run build'
 
 # The development branch must never claim production. Extract the else block and
 # prove it does not set NODE_ENV, so the default launcher can never be mistaken

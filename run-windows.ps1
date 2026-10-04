@@ -371,6 +371,39 @@ if ($Production) {
   Write-Host ""
 }
 
+# --- The console's API base, pinned BEFORE `next build` ---------------------
+#
+# NEXT_PUBLIC_API_URL is read at BUILD time, not at request time, and it decides
+# TWO things that must agree:
+#
+#   1. the base every fetch() uses (frontend/components/api.ts getApiBase()), and
+#   2. the console's own Content-Security-Policy `connect-src`
+#      (frontend/next.config.js apiOrigin()).
+#
+# With it unset, apiOrigin() returns null and the served policy collapses to
+# `connect-src 'self'`. The launcher serves the console on :3000 and the API on
+# :3001 - DIFFERENT origins - so the browser blocks every API call, fetch()
+# rejects with an opaque TypeError, and the login page reports
+# "Network error - is the backend running on :3001?" while the backend is up and
+# answering 200. That message blames the wrong component, and the launcher's own
+# readiness check passes, because it probes the backend directly and never asks
+# the browser anything.
+#
+# The value MUST carry the /api/v1 path the backend mounts under: it is the full
+# base, not an origin. next.config.js strips the path for the CSP via
+# new URL(...).origin, so one value satisfies both consumers.
+#
+# A pre-set value wins, matching the dotenv-parity rule the rest of this launcher
+# follows: a pre-set variable is a decision, not an oversight.
+$apiBase = Get-VmrSetting 'NEXT_PUBLIC_API_URL'
+if ([string]::IsNullOrWhiteSpace($apiBase)) {
+  # The API is the thing agents already connect to, so the pinned public origin
+  # IS the API origin. Deriving it here means the two can never drift.
+  $apiBase = "$($env:VMR_PUBLIC_URL)/api/v1"
+}
+Set-Item -Path 'Env:NEXT_PUBLIC_API_URL' -Value $apiBase
+Write-Host "  NEXT_PUBLIC_API_URL=$apiBase (baked into the console build; also sets its connect-src)" -ForegroundColor Gray
+
 function Test-Cmd($name) {
   try { Get-Command $name -ErrorAction Stop | Out-Null; return $true } catch { return $false }
 }
