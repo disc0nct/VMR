@@ -460,6 +460,73 @@ Describe 'rebuild.ps1 proves the port was released and that ITS OWN service answ
     }
   }
 
+  # A FRONTEND side for the fake root: a `build` script that behaves the way
+  # `next build` actually behaves - it can print a diagnostic to STDERR and still
+  # exit 0. `T30_BUILD_EXIT` decides the verdict, so one stub serves both the
+  # passing and the failing case.
+  #
+  # This exists because of a real defect: rebuild.ps1 ran under
+  # `$ErrorActionPreference = "Stop"`, so `2>&1` turned next build's harmless
+  # "Unrecognized key(s): CSP_DIRECTIVES" warning into a TERMINATING error. The
+  # script reported a failed build, skipped the restart, and left the previous
+  # frontend serving - so a build that had in fact succeeded read as a failure and
+  # the change appeared not to take.
+  $BuildStubJs = @'
+  // stderr, exactly as next build does for an unrecognized config key.
+  process.stderr.write("warning - Unrecognized key(s) in object: 'CSP_DIRECTIVES'\n");
+  process.stdout.write("Compiled successfully\n");
+  process.exit(Number(process.env.T30_BUILD_EXIT || "0"));
+'@
+
+  function New-FakeFrontendRoot([string]$Name) {
+    $root = New-FakeRoot $Name
+    New-Item -ItemType Directory -Path (Join-Path $root 'frontend') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $root 'frontend\build-stub.js'), $BuildStubJs, [System.Text.Encoding]::ASCII)
+    $pkg = '{ "name": "t30-fake-frontend", "version": "1.0.0", "private": true, "scripts": { "build": "node build-stub.js" } }'
+    [System.IO.File]::WriteAllText((Join-Path $root 'frontend\package.json'), $pkg, [System.Text.Encoding]::ASCII)
+    return $root
+  }
+
+  function Invoke-FakeFrontendRebuild($Root, [string]$BuildExit = '0') {
+    $had = $null -ne $env:T30_BUILD_EXIT
+    $previous = $env:T30_BUILD_EXIT
+    try {
+      $env:T30_BUILD_EXIT = $BuildExit
+      $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Root 'scripts\rebuild.ps1'), '-Frontend', '-BuildOnly')
+      return Invoke-ChildPowerShell $argv
+    } finally {
+      if ($had) { $env:T30_BUILD_EXIT = $previous } else { Remove-Item Env:T30_BUILD_EXIT -ErrorAction SilentlyContinue }
+    }
+  }
+
+  It 'reports a build that WARNS on stderr and exits 0 as a SUCCESS' {
+    # The regression, stated as behaviour.
+    $root = New-FakeFrontendRoot 'rebuild-stderr-warning'
+    try {
+      $r = Invoke-FakeFrontendRebuild $root '0'
+      $r.Code | Should Be 0
+      $r.Out | Should Match 'frontend build OK'
+      # The warning is still VISIBLE - the fix suppresses the false FAILURE, not
+      # the diagnostic. A fix that silenced the output would be its own defect.
+      $r.Out | Should Match 'CSP_DIRECTIVES'
+      $r.Out | Should Not Match 'REBUILD FAILED'
+    } finally { Cleanup-FakeRoot $root }
+  }
+
+  It 'still reports a build that genuinely fails, exit code and all' {
+    # The control for the case above, and the reason that one is not "fixed" by
+    # ignoring the verdict. Without this, tolerating stderr could be satisfied by
+    # never failing anything.
+    $root = New-FakeFrontendRoot 'rebuild-real-failure'
+    try {
+      $r = Invoke-FakeFrontendRebuild $root '2'
+      $r.Code | Should Not Be 0
+      $r.Out | Should Match 'REBUILD FAILED'
+      $r.Out | Should Match 'frontend next build failed'
+      $r.Out | Should Not Match 'frontend build OK'
+    } finally { Cleanup-FakeRoot $root }
+  }
+
   It 'still builds and starts NOTHING under -BuildOnly' {
     # backend\e2e-test.contract.test.ps1 already asserts the -BuildOnly switch
     # against the shipped file; this asserts the same switch in the fake root

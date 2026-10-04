@@ -35,6 +35,34 @@ Set-Location $repoRoot
 
 function Fail($msg) { Write-Host "REBUILD FAILED: $msg" -ForegroundColor Red; exit 1 }
 
+# Run a native build command, echo the tail of its output, write a full log, and
+# return that command's REAL exit code.
+#
+# WHY THIS IS NOT JUST `cmd 2>&1 | ... ; if ($LASTEXITCODE -ne 0)`. This script
+# runs under `$ErrorActionPreference = "Stop"`, and redirecting a native command's
+# stderr into the PowerShell pipeline with `2>&1` turns those lines into ERROR
+# RECORDS - which `Stop` promotes to a terminating error on the spot. The script
+# therefore died on a DIAGNOSTIC LINE and never reached its own exit-code check.
+#
+# That is not hypothetical. `next build` prints
+#   warning - Unrecognized key(s) in object: 'CSP_DIRECTIVES'
+# to stderr and exits 0. rebuild.ps1 reported that successful build as a failed
+# one, skipped the restart, and left the previous frontend serving - so a change
+# appeared not to take, and the next person rebuilt again.
+#
+# A native command's stderr is DIAGNOSTIC OUTPUT, not a PowerShell error. The exit
+# code is the verdict; whether the build chattered on stderr is not a failure.
+# `2>&1` is kept because the log genuinely wants stderr in it, but the preference
+# is relaxed across the call so those records stay text.
+function Invoke-Build([string]$File, [string[]]$BuildArgs, [string]$LogPath) {
+  $previous = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & $File @BuildArgs 2>&1 | Tee-Object -FilePath $LogPath | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" }
+    return $LASTEXITCODE
+  } finally { $ErrorActionPreference = $previous }
+}
+
 # --- P2 Task 30: the shared lifecycle postconditions -------------------------
 # Deliberately duplicated rather than dot-sourced from stop-windows.ps1:
 # backend\e2e-test.contract.test.ps1 copies THIS file byte for byte into a
@@ -159,9 +187,9 @@ if ($Backend) {
   try {
     $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $LogFile = Join-Path $LogDir "rebuild-backend-$Stamp.log"
-    npx tsc -p tsconfig.json 2>&1 | Tee-Object -FilePath $LogFile | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" }
+    $BuildCode = Invoke-Build "npx" @("tsc", "-p", "tsconfig.json") $LogFile
     Write-Host "  full log: $LogFile" -ForegroundColor Gray
-    if ($LASTEXITCODE -ne 0) { Fail "backend tsc build failed - old instance left running (log: $LogFile)" }
+    if ($BuildCode -ne 0) { Fail "backend tsc build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  backend build OK" -ForegroundColor Green
   if ($BuildOnly) {
@@ -184,9 +212,9 @@ if ($Frontend) {
   try {
     $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $LogFile = Join-Path $LogDir "rebuild-frontend-$Stamp.log"
-    npm run build 2>&1 | Tee-Object -FilePath $LogFile | Select-Object -Last 5 | ForEach-Object { Write-Host "  $_" }
+    $BuildCode = Invoke-Build "npm" @("run", "build") $LogFile
     Write-Host "  full log: $LogFile" -ForegroundColor Gray
-    if ($LASTEXITCODE -ne 0) { Fail "frontend next build failed - old instance left running (log: $LogFile)" }
+    if ($BuildCode -ne 0) { Fail "frontend next build failed - old instance left running (log: $LogFile)" }
   } finally { Pop-Location }
   Write-Host "  frontend build OK" -ForegroundColor Green
   if ($BuildOnly) {
