@@ -4,7 +4,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { getLanUrls, agentServerOrigins, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
+import { getLanUrls, enrollmentPayload, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
 import { getOrCreateSigningKey, serverKeyFingerprint, serverKeyId } from '../../lib/pki.js';
 import { registerDeviceResultKey } from '../../lib/command-store.js';
 import { streamedFileDigest } from '../../lib/file-digest.js';
@@ -629,16 +629,24 @@ agentRouter.get('/install.sh', (req, res) => { void sendInstaller(req, res, 'lin
 
 // Server base URLs for THIS host (console enrollment wizard). Agents on other
 // machines must use one of these — never localhost.
-agentRouter.get('/server-urls', (_req, res) => {
-  // AG-007: the same pinned seam the heartbeat advertises. In production an
-  // unconfigured origin fails closed instead of listing plaintext LAN
-  // addresses an agent would then persist as its failover pool.
-  const urls = agentServerOrigins();
-  if (urls.length === 0) {
-    return res.status(503).json({ error: 'server origin is not configured', code: 'BOOTSTRAP_ORIGIN_UNCONFIGURED', urls: [], primary: '', port: backendPort() });
+agentRouter.get('/server-urls', asyncHandler(async (_req, res) => {
+  // AG-007: in production this is the same pinned seam the heartbeat
+  // advertises, and an unconfigured origin fails closed instead of listing
+  // plaintext LAN addresses an agent would persist as its failover pool.
+  // OUTSIDE production the console may offer discovered LAN addresses
+  // alongside the configured origin (enrollmentServerUrls documents the
+  // bounds): a pinned `SERVER_URL` left over from a previous network otherwise
+  // strands every install after an Ethernet -> Wi-Fi move.
+  // The default-route probe only ORDERS the list: it answers "which of my
+  // adapters is the machine actually using right now". `enrollmentPayload`
+  // owns that whole decision (and skips the probe in production), so this
+  // handler cannot forget to pass the answer through.
+  const payload = await enrollmentPayload();
+  if (payload.addresses.length === 0) {
+    return res.status(503).json({ error: 'server origin is not configured', code: 'BOOTSTRAP_ORIGIN_UNCONFIGURED', urls: [], addresses: [], primary: '', widening: payload.widening, port: backendPort() });
   }
-  return res.json({ urls, primary: urls[0], port: backendPort() });
-});
+  return res.json({ ...payload, port: backendPort() });
+}));
 
 // Serve collector.py directly (for install scripts to download) — Windows native, no WSL
 agentRouter.get('/collector.py', (req, res) => {

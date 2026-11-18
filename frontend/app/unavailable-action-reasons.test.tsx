@@ -1075,6 +1075,140 @@ describe("FE-010 — the enrollment wizard's New token says what minting a token
   });
 });
 
+/**
+ * The server address the operator picks must reach the SCRIPT, not just the
+ * command's host. The wizard used to build `.../install.ps1` with no query, so
+ * the installer fell back to the server's configured origin: on this box a
+ * leftover `SERVER_URL=http://192.168.1.130:3001` (the previous Ethernet lease)
+ * rewrote every install after a move to Wi-Fi, and the agent enrolled against
+ * an address the host no longer had. `?serverUrl=` is the operator's explicit
+ * choice and outranks the configured origin.
+ */
+describe("enrollment wizard — the picked address is what the installer bakes", () => {
+  afterEach(() => { try { localStorage.removeItem("vmr-server-url"); } catch {} });
+
+  it("carries ?serverUrl= for the chosen LAN address in the Windows command", async () => {
+    // Windows only: install-win7.ps1 and install.sh interpolate the SAME
+    // `bakeParam` constant but are not painted under the default platform tab,
+    // so a claim about them from this tree would be a claim about nothing.
+    try { localStorage.removeItem("vmr-server-url"); } catch {}
+    const wifi = "http://172.20.10.3:3001";
+    api.mockImplementation(async (p: string) => {
+      if (String(p) === "/agent/server-urls") {
+        return {
+          urls: [wifi, "http://192.168.1.130:3001"],
+          addresses: [
+            { url: wifi, ip: "172.20.10.3", iface: "Wi-Fi" },
+            { url: "http://192.168.1.130:3001", ip: "192.168.1.130", iface: "configured" },
+          ],
+          primary: wifi,
+          widening: true,
+          port: 3001,
+        };
+      }
+      if (String(p) === "/auth/enroll-token") return { enrollToken: "tok-abc" };
+      return {};
+    });
+    USER.current = { email: "op@vmr.local", role: "Operator" };
+    const host = mount(EnrollWizard, { compact: true });
+    await pump(host);
+
+    const tree = host.tree();
+    // POSITIVE CONTROL: the option the operator sees is LABELLED. The old
+    // defect rendered `()` here because the wizard read `ip`/`iface` off plain
+    // strings; the address regex alone would pass from the install URL, so the
+    // label itself is what this asserts.
+    expect(treeHasText(tree, /172\.20\.10\.3 \(Wi-Fi\)/), "the picker drew an unlabelled address option").toBe(true);
+    expect(treeHasText(tree, /install\.ps1/), "the wizard painted no install command").toBe(true);
+    // The token renders MASKED by design, so the command's own presence is the
+    // control here, plus the detected address below.
+
+    const encoded = encodeURIComponent(wifi);
+    expect(treeHasText(tree, new RegExp(`install\\.ps1\\?serverUrl=${encoded.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)),
+      "the windows command does not pass the picked server address to the installer").toBe(true);
+
+    USER.current = { email: "viewer@vmr.local", role: "Viewer" };
+  });
+
+  it("does not re-select the stale configured address a previous visit stored", async () => {
+    // The reported scenario, second half: the operator opened the wizard BEFORE
+    // the Ethernet -> Wi-Fi move, so `vmr-server-url` holds the old lease. That
+    // address is still IN the list (as the pinned `configured` entry), so a
+    // "still valid" check keeps it and re-bakes the dead address — the symptom
+    // reproduces for the one user who reported it.
+    const wifi = "http://172.20.10.3:3001";
+    const stale = "http://192.168.1.130:3001";
+    try { localStorage.setItem("vmr-server-url", stale); } catch {}
+    api.mockImplementation(async (p: string) => {
+      if (String(p) === "/agent/server-urls") {
+        return {
+          urls: [wifi, stale],
+          addresses: [
+            { url: wifi, ip: "172.20.10.3", iface: "Wi-Fi" },
+            { url: stale, ip: "192.168.1.130", iface: "configured" },
+          ],
+          primary: wifi,
+          widening: true,
+          port: 3001,
+        };
+      }
+      if (String(p) === "/auth/enroll-token") return { enrollToken: "tok-abc" };
+      return {};
+    });
+    USER.current = { email: "op@vmr.local", role: "Operator" };
+    const host = mount(EnrollWizard, { compact: true });
+    await pump(host);
+
+    const tree = host.tree();
+    // POSITIVE CONTROL: the command was painted at all, so the absence below is
+    // an absence inside a rendered one-liner rather than an empty tree.
+    expect(treeHasText(tree, /install\.ps1/), "the wizard painted no install command").toBe(true);
+    expect(treeHasText(tree, new RegExp(`install\\.ps1\\?serverUrl=${encodeURIComponent(wifi).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)),
+      "the command did not carry the live Wi-Fi address").toBe(true);
+    expect(treeHasText(tree, new RegExp(`serverUrl=${encodeURIComponent(stale).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)),
+      "the command still bakes the stale configured lease").toBe(false);
+
+    USER.current = { email: "viewer@vmr.local", role: "Viewer" };
+  });
+
+  it("a pinned deployment offers no custom address and bakes only its own origin", async () => {
+    // `widening:false` + a single `configured` entry is what a production
+    // deployment answers. Offering "Other… (type manually)" there invites a
+    // submission the backend refuses with `400 BOOTSTRAP_ORIGIN_CONFLICT`.
+    try { localStorage.removeItem("vmr-server-url"); } catch {}
+    const pinned = "https://vmr.example.com:8443";
+    api.mockImplementation(async (p: string) => {
+      if (String(p) === "/agent/server-urls") {
+        return {
+          urls: [pinned],
+          addresses: [{ url: pinned, ip: "vmr.example.com", iface: "configured" }],
+          primary: pinned,
+          widening: false,
+          port: 3001,
+        };
+      }
+      if (String(p) === "/auth/enroll-token") return { enrollToken: "tok-abc" };
+      return {};
+    });
+    USER.current = { email: "op@vmr.local", role: "Operator" };
+    const host = mount(EnrollWizard, { compact: true });
+    await pump(host);
+
+    const tree = host.tree();
+    // POSITIVE CONTROL: the pinned origin and a command were both painted, so
+    // the absence below is an absence inside a rendered picker — not an empty
+    // tree where nothing could have appeared either way.
+    expect(treeHasText(tree, /vmr\.example\.com:8443/), "the wizard painted no pinned origin").toBe(true);
+    expect(treeHasText(tree, /install\.ps1/), "the wizard painted no install command").toBe(true);
+    expect(treeHasText(tree, /Other… \(type manually\)/), "a pinned deployment still offers a custom address").toBe(false);
+    const encoded = encodeURIComponent(pinned).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    expect(treeHasText(tree, new RegExp(`install\\.ps1\\?serverUrl=${encoded}`)),
+      "the command did not bake the pinned origin").toBe(true);
+
+    USER.current = { email: "viewer@vmr.local", role: "Viewer" };
+  });
+});
+
 describe("FE-010 — the delete-device dialog's two buttons are one focus stop each", () => {
   it("and the trigger is not wrapped in a phantom button", async () => {
     USER.current = { email: "operator@vmr.local", role: "Operator" };

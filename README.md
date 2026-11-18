@@ -2,6 +2,7 @@
 
 **Single-tenant, air-gapped capable, mTLS + RBAC + hash-chained audit. Hybrid design docs in `docs/superpowers/specs/`.**
 **Windows-native — no WSL, no Linux, no Docker required (SQLite fallback).**
+**How it is built — stack, mounts, data flows, and the invariants that hold them: `docs/architecture.md`.**
 
 ## Quick start — Windows (no WSL, no Docker) — RECOMMENDED FOR WINDOWS
 **You are on Windows. All commands below are Windows-native (PowerShell or CMD). No WSL/Linux.**

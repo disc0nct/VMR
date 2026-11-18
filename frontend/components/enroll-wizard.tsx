@@ -10,6 +10,120 @@ import { API, fetchApi } from "./api";
 const TOKEN_TTL_S = 15 * 60; // installer tokens are valid 15 min server-side
 
 type Platform = "windows" | "legacy" | "linux";
+type ServerAddress = { url: string; ip: string; iface: string };
+
+/**
+ * Normalize `/agent/server-urls` into addressed entries.
+ *
+ * The endpoint answers `urls: string[]` (the AG-007 origin allow-list) plus
+ * `addresses: {url,ip,iface}[]`. This wizard used to read `ip`/`iface` off the
+ * bare strings, so every option rendered as "()" and the select never matched
+ * the value it had just picked — which is exactly how a Wi-Fi move looked like
+ * "no IP detected". Accept either shape, and derive the host when only a URL
+ * string is available, so a contract change can never blank the list again.
+ */
+function normalizeServerAddresses(payload: any): ServerAddress[] {
+  const raw: any[] = Array.isArray(payload?.addresses) && payload.addresses.length
+    ? payload.addresses
+    : Array.isArray(payload?.urls) ? payload.urls : [];
+  const out: ServerAddress[] = [];
+  for (const entry of raw) {
+    const url = String(typeof entry === "string" ? entry : entry?.url ?? "").trim();
+    if (!url) continue;
+    let ip = typeof entry === "string" ? "" : String(entry?.ip ?? "").trim();
+    const iface = typeof entry === "string" ? "" : String(entry?.iface ?? "").trim();
+    if (!ip) {
+      try { ip = new URL(url).hostname.replace(/^\[|\]$/g, ""); } catch { ip = url; }
+    }
+    out.push({ url, ip, iface });
+  }
+  return out;
+}
+
+function addressLabel(a: ServerAddress): string {
+  return a.iface ? `${a.ip} (${a.iface})` : a.ip;
+}
+
+/**
+ * Decide, from the server's OWN statement, what the operator may choose and
+ * what the one-liner may pass.
+ *
+ * `widening` comes from the payload (`/agent/server-urls` reports it). It is
+ * deliberately NOT inferred from the `iface` labels: a payload without
+ * `addresses` (the tolerated legacy shape) has `iface: ""`, and reading that as
+ * "widened" is how the wizard appends a `?serverUrl=` that a pinned deployment
+ * answers with `400 BOOTSTRAP_ORIGIN_CONFLICT` — the installer then executes
+ * the JSON error body as a script. `undefined` (older backend) means "unknown",
+ * which is treated as NOT widening: no parameter, no refusal message.
+ */
+export function enrollAddressPolicy(
+  serverUrl: string,
+  serverUrls: ServerAddress[],
+  wideningFlag: unknown,
+): { widening: boolean; pinnedOnly: boolean; sanctioned: boolean; bakeParam: string } {
+  const widening = wideningFlag === true;
+  // One `configured` entry and no widening is a pinned deployment: the backend
+  // refuses any other `?serverUrl=`.
+  const pinnedOnly = wideningFlag === false && serverUrls.length === 1 && serverUrls[0]?.iface === "configured";
+  const sanctioned = serverUrls.some(u => u.url === serverUrl);
+  const bakeParam = serverUrl && (sanctioned || widening) ? `?serverUrl=${encodeURIComponent(serverUrl)}` : "";
+  return { widening, pinnedOnly, sanctioned, bakeParam };
+}
+
+/**
+ * Validate the hand-typed address. Returns the ORIGIN to use, or a sentence
+ * saying why it was refused.
+ *
+ * Origin-only is not pedantry: the value is interpolated into three copy-paste
+ * one-liners as `${serverUrl}/api/v1/agent/install.sh`, UNQUOTED inside a
+ * PowerShell double-quoted `-Command "..."` and inside a single-quoted
+ * PowerShell literal on the Windows 7 line, and as a bare word before `|` in
+ * the Linux one. So the checks are:
+ *  - an absolute http(s) URL (`new URL`);
+ *  - no path/query/fragment/credentials, checked structurally so any spelling
+ *    the parser accepts (uppercase scheme, default port, trailing slash)
+ *    normalises to the same origin instead of being refused;
+ *  - a hostname made of characters a shell cannot act on. `new URL` happily
+ *    accepts `http://a$(calc):3001` (hostname `a$(calc)`) and decodes
+ *    `%24` to `$`, and the origin is then pasted raw into those one-liners —
+ *    so `$(calc)` would run on paste, and a `'` would break out of the Windows 7
+ *    literal. Operator-typed only, but the wizard is where it can be stopped.
+ * `new URL().origin` also normalises case and the port spelling, which the
+ * deployment contract's exact-origin comparison needs.
+ */
+export function validateCustomOrigin(
+  raw: string,
+  serverUrls: ServerAddress[],
+  pinnedOnly: boolean,
+): { origin: string } | { error: string } {
+  const v = raw.trim().replace(/\/+$/, "");
+  if (!v) return { error: "Enter a server URL, for example http://192.168.1.20:3001" };
+  // Mirrors the backend's `invalidServerUrl` ceiling; also bounds what a pasted
+  // command can grow to.
+  if (v.length > 2048) return { error: "That address is too long to be a server origin" };
+  let parsed: URL;
+  try { parsed = new URL(v); } catch {
+    return { error: "Enter a full URL, for example http://192.168.1.20:3001" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { error: "The server address must start with http:// or https://" };
+  }
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash || parsed.username || parsed.password) {
+    return { error: `Enter the server ORIGIN only (no path), for example ${parsed.origin}` };
+  }
+  // A dotted IPv4, a bracketed IPv6 literal, or a DNS name. Everything a shell
+  // would act on ($, backtick, quote, parentheses, whitespace, ;, &) is outside
+  // this set. `parsed.hostname` keeps the brackets around an IPv6 literal.
+  const hostnameOk = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$/.test(parsed.hostname);
+  if (!hostnameOk) {
+    return { error: "Enter a server address with a plain host name or IP, for example http://192.168.1.20:3001" };
+  }
+  const origin = parsed.origin;
+  if (pinnedOnly && !serverUrls.some(u => u.url === origin)) {
+    return { error: `This deployment pins the server origin to ${serverUrls[0]?.url ?? "(none)"} — the agent must use it.` };
+  }
+  return { origin };
+}
 
 /**
  * Shared enrollment wizard: server-address picker (LAN IPs that agents on
@@ -32,11 +146,20 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
      minting a token would actually do. */
   const tokenRefusal = capabilityFor(role, "dispatch", "mints an enrollment token that lets a new host join this console for the next 15 minutes");
   const [enrollToken, setEnrollToken] = useState("");
-  const [serverUrls, setServerUrls] = useState<{ url: string; ip: string; iface: string }[]>([]);
+  const [serverUrls, setServerUrls] = useState<ServerAddress[]>([]);
   const [serverUrl, setServerUrl] = useState(API.replace("/api/v1", ""));
+  // What the degraded (no-list) field shows. Kept separate from `serverUrl` so
+  // a half-typed value stays visible without being committed into a command: the
+  // same string is interpolated into three one-liners.
+  const [manualUrl, setManualUrl] = useState(() => API.replace("/api/v1", ""));
   const [urlsFailed, setUrlsFailed] = useState(false);
+  // The server's own statement that it will honour an explicit `?serverUrl=`
+  // other than the configured origin. `null` = an older backend that did not
+  // say, which is treated as "no widening".
+  const [wideningFlag, setWideningFlag] = useState<boolean | null>(null);
   const [showCustomUrl, setShowCustomUrl] = useState(false);
   const [customUrl, setCustomUrl] = useState("");
+  const [customUrlError, setCustomUrlError] = useState("");
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenMsg, setTokenMsg] = useState("");
   const [platform, setPlatform] = useState<Platform>("windows");
@@ -104,10 +227,26 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   useEffect(() => {
     const saved = (() => { try { return localStorage.getItem("vmr-server-url") || ""; } catch { return ""; } })();
     fetchApi("/agent/server-urls").then(d => {
-      const list = Array.isArray(d.urls) ? d.urls : [];
+      const list = normalizeServerAddresses(d);
       setServerUrls(list);
-      const stillValid = saved && list.some((u: any) => u.url === saved);
-      const pick = stillValid ? saved : (d.primary || (list[0]?.url ?? ""));
+      // The server states whether it will honour an unlisted origin; never
+      // infer it from the labels (a legacy `{urls: string[]}` payload carries
+      // no labels at all and would read as "widened").
+      setWideningFlag(typeof d?.widening === "boolean" ? d.widening : null);
+      const primary = typeof d?.primary === "string" ? d.primary : "";
+      // A remembered value that now exists ONLY as the pinned `configured`
+      // entry is the address this host WORE, not the one it has: the server
+      // ordered a discovered (live) address first, so take that. Keeping the
+      // saved value here re-baked the dead Ethernet lease after a move to
+      // Wi-Fi — the exact symptom this fix is for.
+      const savedEntry = list.find(u => u.url === saved);
+      const primaryEntry = list.find(u => u.url === primary);
+      const staleConfigured = !!savedEntry && savedEntry.iface === "configured"
+        && !!primaryEntry && primaryEntry.iface !== "configured";
+      const keepSaved = !!savedEntry && !staleConfigured;
+      // `list[0]` outranks `saved` in the fallback: the list is already ordered
+      // by the server, and in this branch `saved` is not in it at all.
+      const pick = keepSaved ? saved : (primary || list[0]?.url || saved || "");
       if (pick) {
         setServerUrl(pick);
         try { localStorage.setItem("vmr-server-url", pick); } catch {}
@@ -122,9 +261,10 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
 
   function submitCustomUrl(e?: React.FormEvent) {
     e?.preventDefault();
-    const v = customUrl.trim().replace(/\/$/, "");
-    if (!v) return;
-    pickServerUrl(v);
+    const verdict = validateCustomOrigin(customUrl, serverUrls, pinnedOnly);
+    if ("error" in verdict) { setCustomUrlError(verdict.error); return; }
+    setCustomUrlError("");
+    pickServerUrl(verdict.origin);
     setShowCustomUrl(false);
     setCustomUrl("");
   }
@@ -136,14 +276,27 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
   // export the env var first. Child processes inherit it, so the nested
   // powershell/sudo invocations below see it too (install.sh needs sudo -E
   // to keep it).
-  const winCmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1 -OutFile install.ps1; .\\install.ps1"`;
+  // The chosen address must also be what the SCRIPT bakes. Without it the
+  // installer resolves the origin from the server's own config
+  // (`SERVER_URL`/`VMR_PUBLIC_URL`), so a `SERVER_URL` left over from a previous
+  // network silently rewrote every install back to the dead address — the
+  // command said 172.20.10.3 and the script printed 192.168.1.130. An explicit
+  // `?serverUrl=` is the operator's choice and wins over the configured origin.
+  //
+  // Whether an unlisted origin is honoured comes from the SERVER (`widening`),
+  // never from the labels: a pinned deployment REJECTS a different
+  // `?serverUrl=` with `400 BOOTSTRAP_ORIGIN_CONFLICT`, and appending one would
+  // download that JSON error body as `install.sh|ps1` and execute it.
+  // `enrollAddressPolicy` holds the rule and is unit-tested.
+  const { pinnedOnly, bakeParam } = enrollAddressPolicy(serverUrl, serverUrls, wideningFlag);
+  const winCmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; powershell -ExecutionPolicy Bypass -Command "iwr -Uri ${serverUrl}/api/v1/agent/install.ps1${bakeParam} -OutFile install.ps1; .\\install.ps1"`;
   // Windows 7 / Server 2008 R2 ship PowerShell 2.0: no Invoke-WebRequest, so use
   // the .NET WebClient. Pasted directly at a PS prompt (no outer -Command), so
   // the $env: assignment runs literally in the same shell the script reads.
   // Semicolon-separated single line: survives copy/paste paths that strip line
   // breaks (multi-line paste broke real installs).
-  const win7Cmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; Set-ExecutionPolicy Bypass -Scope Process -Force; (New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1', 'install-win7.ps1'); .\\install-win7.ps1`;
-  const linuxCmd = `export VMR_ENROLL_TOKEN='${enrollToken}'; curl -s ${serverUrl}/api/v1/agent/install.sh | sudo -E bash`;
+  const win7Cmd = `$env:VMR_ENROLL_TOKEN='${enrollToken}'; Set-ExecutionPolicy Bypass -Scope Process -Force; (New-Object Net.WebClient).DownloadFile('${serverUrl}/api/v1/agent/install-win7.ps1${bakeParam}', 'install-win7.ps1'); .\\install-win7.ps1`;
+  const linuxCmd = `export VMR_ENROLL_TOKEN='${enrollToken}'; curl -s ${serverUrl}/api/v1/agent/install.sh${bakeParam} | sudo -E bash`;
 
   const fullCmd = platform === "linux" ? linuxCmd : platform === "legacy" ? win7Cmd : winCmd;
   const deckFile = platform === "linux" ? "install.sh" : platform === "legacy" ? "install-win7.ps1" : "install.ps1";
@@ -170,11 +323,14 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
         {serverUrls.length ? (
           <>
             <Select
-              value={serverUrls.some((u: any) => u.url === serverUrl) ? serverUrl : "__other__"}
+              value={serverUrls.some((u: ServerAddress) => u.url === serverUrl) ? serverUrl : "__other__"}
               onChange={v => {
                 const key = v == null ? "" : String(v);
                 if (key === "__other__") setShowCustomUrl(true);
-                else { setShowCustomUrl(false); pickServerUrl(key); }
+                // Clearing the field's error as it is hidden: an old refusal
+                // reappearing when the operator opens the field again reads as
+                // a refusal of the address they just picked successfully.
+                else { setShowCustomUrl(false); setCustomUrlError(""); pickServerUrl(key); }
               }}
               aria-label="Server address"
               className="w-full max-w-md"
@@ -185,27 +341,34 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
               </Select.Trigger>
               <Select.Popover>
                 <ListBox>
-                  {serverUrls.map((u: any) => (
-                    <ListBox.Item key={u.url} id={u.url} textValue={`${u.ip} (${u.iface})`}>
-                      {u.ip} ({u.iface})
+                  {serverUrls.map((u: ServerAddress) => (
+                    <ListBox.Item key={u.url} id={u.url} textValue={addressLabel(u)}>
+                      {addressLabel(u)}
                       <ListBox.ItemIndicator />
                     </ListBox.Item>
                   ))}
-                  <ListBox.Item id="__other__" textValue="Other… (type manually)">
-                    Other… (type manually)
-                    <ListBox.ItemIndicator />
-                  </ListBox.Item>
+                  {/* A pinned deployment refuses every other origin, so offering
+                      the field would only invite an action that must fail. */}
+                  {!pinnedOnly && (
+                    <ListBox.Item id="__other__" textValue="Other… (type manually)">
+                      Other… (type manually)
+                      <ListBox.ItemIndicator />
+                    </ListBox.Item>
+                  )}
                 </ListBox>
               </Select.Popover>
             </Select>
             {showCustomUrl && (
               <Form onSubmit={submitCustomUrl} className="flex gap-2 mt-2 max-w-md">
-                <TextField value={customUrl} onChange={setCustomUrl} className="flex-1">
+                <TextField value={customUrl} onChange={v => { setCustomUrl(v); if (customUrlError) setCustomUrlError(""); }} className="flex-1">
                   <Input placeholder="http://192.168.1.20:3001"
                     className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm mono text-text-primary placeholder:text-text-muted focus:border-accent outline-none" />
                 </TextField>
                 <Button variant="secondary" type="submit"><Check size={14} className="shrink-0" />Use</Button>
               </Form>
+            )}
+            {showCustomUrl && customUrlError && (
+              <div className="text-2xs text-danger mt-1.5 max-w-md" role="alert">{customUrlError}</div>
             )}
           </>
         ) : (
@@ -213,7 +376,15 @@ export function EnrollWizard({ compact = false }: { compact?: boolean }) {
           // input keeps enrollment usable instead of a dead read-only div.
           <div className="space-y-2 max-w-md">
             <div className="flex gap-2">
-              <TextField value={serverUrl} onChange={v => pickServerUrl(v.trim().replace(/\/$/, ""))} className="flex-1">
+              <TextField value={manualUrl} onChange={v => {
+                setManualUrl(v);
+                // Commit only what the shells can survive. This field feeds the
+                // same one-liners as the picker above, and it used to persist
+                // every keystroke — path, query, credentials and all — into the
+                // command and into localStorage.
+                const verdict = validateCustomOrigin(v, [], false);
+                if ("origin" in verdict) pickServerUrl(verdict.origin);
+              }} className="flex-1">
                 <Input placeholder="http://192.168.1.20:3001"
                   className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-3 py-2 text-sm mono text-text-primary placeholder:text-text-muted focus:border-accent outline-none" />
               </TextField>

@@ -1,9 +1,17 @@
 import os from 'node:os';
+import dgram from 'node:dgram';
+
+interface RouteProbeCache { ip: string | null; at: number }
+const ROUTE_PROBE_TTL_MS = 15_000;
+let routeProbe: RouteProbeCache | null = null;
 
 export interface LanUrl {
   url: string;
   ip: string;
   iface: string;
+  /** True for host-only/virtual switches; used for ranking and to keep the
+   *  console list to adapters a real target host can reach. */
+  virtual?: boolean;
 }
 
 function isPrivateIpv4(ip: string): boolean {
@@ -41,8 +49,18 @@ function isVirtualNic(name: string, mac: string): boolean {
  * LAN-reachable base URLs for THIS host (what agents on other machines must use).
  * Skips loopback, internal, link-local (169.254/16) and non-IPv4. Private-range
  * addresses sort first; result is deterministic. Inject `ifaces` in tests.
+ *
+ * `preferredIp` is ORDERING ONLY, never membership: it names the address the
+ * operating system currently routes through, so a host that just moved from
+ * Ethernet to Wi-Fi lists the Wi-Fi address first instead of a stale static
+ * lease on the unplugged adapter. A caller that passes an unknown address
+ * changes nothing.
  */
-export function getLanUrls(port: number, ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): { urls: LanUrl[]; primary: string } {
+export function getLanUrls(
+  port: number,
+  ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  preferredIp?: string | null,
+): { urls: LanUrl[]; primary: string } {
   const nets = ifaces ?? os.networkInterfaces();
   const seen = new Set<string>();
   const urls: LanUrl[] = [];
@@ -55,15 +73,78 @@ export function getLanUrls(port: number, ifaces?: NodeJS.Dict<os.NetworkInterfac
       if (seen.has(ip)) continue;
       seen.add(ip);
       if (!virtual.has(ip)) virtual.set(ip, isVirtualNic(name, (a as any).mac || ''));
-      urls.push({ url: `http://${ip}:${port}`, ip, iface: name });
+      urls.push({ url: `http://${ip}:${port}`, ip, iface: name, virtual: virtual.get(ip) });
     }
   }
-  // Rank: physical NICs first (agents live on real LANs, not host-only/virtual
-  // switches), then private-range addresses. Stable otherwise.
-  const rank = (u: LanUrl) => (virtual.get(u.ip) ? 0 : 2) + (isPrivateIpv4(u.ip) ? 1 : 0);
+  // Rank: the default-route address first (it dominates every other term), then
+  // physical NICs (agents live on real LANs, not host-only/virtual switches),
+  // then private-range addresses. Stable otherwise.
+  //
+  // The preferred term is gated on !virtual: a full-tunnel VPN (Tailscale,
+  // WireGuard) makes the tunnel the default route, and promoting that source
+  // address would hand the fleet an origin nothing on the LAN can reach — the
+  // exact failure this ranking exists to avoid.
+  const preferred = (preferredIp || '').trim();
+  const rank = (u: LanUrl) =>
+    (preferred && u.ip === preferred && !virtual.get(u.ip) ? 4 : 0) + (virtual.get(u.ip) ? 0 : 2) + (isPrivateIpv4(u.ip) ? 1 : 0);
   urls.sort((x, y) => rank(y) - rank(x));
   const primary = urls[0]?.url || `http://localhost:${port}`;
   return { urls, primary };
+}
+
+/**
+ * The local IPv4 the kernel would use for an outbound datagram: the address of
+ * the interface that owns the default route.
+ *
+ * `connect()` on a UDP socket only records the peer in the kernel — nothing is
+ * sent — and `address()` then reports the source address the route table would
+ * pick. That is the ONE piece of information `os.networkInterfaces()` does not
+ * give us, and it is exactly what changes when an operator unplugs Ethernet and
+ * moves to Wi-Fi while a static lease stays behind on the dead adapter.
+ *
+ * Offline, firewalled or exotic stacks simply answer null and the caller keeps
+ * its existing ranking. Cached briefly so a console page load is not a probe
+ * per request.
+ */
+export function probeDefaultRouteAddress(timeoutMs = 750): Promise<string | null> {
+  const now = Date.now();
+  if (routeProbe && now - routeProbe.at < ROUTE_PROBE_TTL_MS) return Promise.resolve(routeProbe.ip);
+  return new Promise<string | null>(resolve => {
+    let settled = false;
+    // `createSocket` itself can throw synchronously (EAFNOSUPPORT on a host with
+    // no IPv4 stack, EMFILE under fd pressure). It is created inside the guarded
+    // region so this function can only ever RESOLVE — a rejection from a probe
+    // whose whole contract is "answers null when it cannot know" would be a trap
+    // for the next caller.
+    let sock: ReturnType<typeof dgram.createSocket> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (ip: string | null) => {
+      if (settled) return;
+      settled = true;
+      routeProbe = { ip, at: Date.now() };
+      if (timer) clearTimeout(timer);
+      try { sock?.close(); } catch { /* already closed */ }
+      resolve(ip);
+    };
+    try {
+      sock = dgram.createSocket('udp4');
+      // `on`, not `once`: a second error event after close would otherwise have
+      // no listener and become an uncaught emitter error on the process.
+      sock.on('error', () => finish(null));
+      timer = setTimeout(() => finish(null), timeoutMs);
+      timer.unref?.();
+      sock.connect(53, '1.1.1.1', () => {
+        let ip: string | null = null;
+        try {
+          const a = sock?.address();
+          ip = typeof a === 'string' || !a ? null : (a.address || null);
+        } catch { ip = null; }
+        finish(ip);
+      });
+    } catch {
+      finish(null);
+    }
+  });
 }
 
 export function backendPort(): number {
@@ -74,7 +155,9 @@ export function backendPort(): number {
 /**
  * The server origins an agent may be told about (AG-007). This is ONE seam for
  * every place that hands an origin to a fleet: the heartbeat `serverUrls`
- * advertisement, `GET /agent/server-urls`, and the installer failover list.
+ * advertisement and the installer failover list. (The console enrollment list
+ * is deliberately NOT a consumer — see `enrollmentAddresses`, which is the one
+ * place allowed to widen, and only outside production.)
  *
  * The list is pinned, never discovered-plus-pinned: a configured origin is an
  * allow-list of ONE. Mixing a discovered `http://192.168.x.x:3001` LAN address
@@ -87,13 +170,183 @@ export function backendPort(): number {
  * `ifaces` is a test seam, mirroring getLanUrls.
  */
 export function agentServerOrigins(port?: number, ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string[] {
+  return agentServerAddresses(port, ifaces).map(a => a.url);
+}
+
+/**
+ * The ADDRESSED form of `agentServerOrigins`: the same origins, each carrying
+ * the interface it came from. `agentServerOrigins` is derived from this
+ * function, so there is still one seam deciding what an agent may be told.
+ *
+ * The console enrollment wizard needs the interface label ("Wi-Fi" versus
+ * "Ethernet") to let an operator pick the NIC the target host can actually
+ * reach; a bare URL string cannot say which adapter it is. The label is
+ * presentation only — it never widens the allow-list.
+ *
+ * `preferredIp` only reorders (see getLanUrls); membership is decided here.
+ */
+export function agentServerAddresses(
+  port?: number,
+  ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  preferredIp?: string | null,
+): LanUrl[] {
   const configured = configuredPublicUrl();
-  if (configured) return [configured];
+  if (configured) {
+    let host = configured;
+    try { host = new URL(configured).hostname.replace(/^\[|\]$/g, ''); } catch { /* already validated */ }
+    return [{ url: configured, ip: host, iface: 'configured' }];
+  }
   if (process.env.NODE_ENV === 'production') return [];
-  const { urls, primary } = getLanUrls(port ?? backendPort(), ifaces);
+  const { urls, primary } = getLanUrls(port ?? backendPort(), ifaces, preferredIp);
   // Dev/lab only: a loopback-only host still answers with the loopback
   // fallback so the console enrollment wizard keeps working.
-  return urls.length > 0 ? urls.map(u => u.url) : [primary];
+  return urls.length > 0 ? urls : [{ url: primary, ip: 'localhost', iface: 'loopback' }];
+}
+
+/**
+ * ONE predicate for "this server honours an explicit `?serverUrl=` that is not
+ * the configured origin".
+ *
+ * It is read twice — to decide the widened list and to publish the `widening`
+ * fact — so it must be the SAME read. Two independent `NODE_ENV` checks agree
+ * today and drift the day the list rule grows a second condition, at which
+ * point `widening` lies and the wizard bakes a parameter a pinned deployment
+ * answers `400 BOOTSTRAP_ORIGIN_CONFLICT` to.
+ *
+ * Production is the only place that refuses; unset/staging/test widen, matching
+ * `resolveServerUrl`'s treatment of an explicit `?serverUrl=`.
+ */
+function widensOrigin(): boolean {
+  return process.env.NODE_ENV !== 'production';
+}
+
+/**
+ * The address list the CONSOLE enrollment wizard offers — deliberately NOT the
+ * agent-facing allow-list above.
+ *
+ * Why this is a separate function: `SERVER_URL=http://192.168.1.130:3001` in
+ * `backend/.env` pins the agent-facing list to one origin, which is correct and
+ * stays correct. But an operator whose host moved from Ethernet to Wi-Fi then
+ * sees only the dead adapter's lease, so an install can never be completed —
+ * the console must be able to say "this machine is now on 172.20.10.3 (Wi-Fi)".
+ *
+ * The widening is bounded:
+ *  - PRODUCTION never widens at all: configured-only, or empty (fail closed).
+ *    The predicate is `NODE_ENV !== 'production'`, not `=== 'development'`, so
+ *    an unset or staging environment widens too — the same reading
+ *    `resolveServerUrl` already applies to an explicit `?serverUrl=`;
+ *  - an https configured origin never gains plaintext LAN entries, so the
+ *    downgrade AG-007 closes cannot reappear here either;
+ *  - the extra entries are ORDERED by the default route, so the address the
+ *    host is actually using comes first, and a stale configured lease sinks;
+ *  - host-only/virtual switches (VMware, VirtualBox, Hyper-V) are hidden while a
+ *    physical adapter is present, because five options where two are real is
+ *    how the operator picks the wrong one.
+ *
+ * Nothing in the agent path reads this: `agentServerOrigins` (heartbeat
+ * advertisement, installer failover list) remains the pinned list.
+ */
+export function enrollmentAddresses(
+  port?: number,
+  ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  preferredIp?: string | null,
+): LanUrl[] {
+  const configured = configuredPublicUrl();
+  if (!widensOrigin()) return agentServerAddresses(port, ifaces, preferredIp);
+  const { urls: discovered, primary } = getLanUrls(port ?? backendPort(), ifaces, preferredIp);
+  const lan = discovered.some(a => !a.virtual) ? discovered.filter(a => !a.virtual) : discovered;
+  if (!configured) return lan.length > 0 ? lan : [{ url: primary, ip: 'localhost', iface: 'loopback' }];
+  let host = configured;
+  try { host = new URL(configured).hostname.replace(/^\[|\]$/g, ''); } catch { /* already validated */ }
+  const entry: LanUrl = { url: configured, ip: host, iface: 'configured' };
+  const extras = configured.startsWith('https://') ? [] : lan.filter(a => a.url !== configured);
+  const list = [entry, ...extras];
+  // getLanUrls already ranked the discovered entries; lift the default-route
+  // address above the configured one so a stale lease is never the default —
+  // but never a virtual one: a full-tunnel VPN owns the default route and its
+  // source address is not something a LAN target can reach.
+  const preferred = (preferredIp || '').trim();
+  if (preferred) {
+    const idx = list.findIndex(a => a.ip === preferred);
+    if (idx > 0 && !list[idx].virtual) list.unshift(...list.splice(idx, 1));
+  }
+  return list;
+}
+
+/**
+ * The HTTP payload for `GET /agent/server-urls`.
+ *
+ * `urls` stays a plain string list (the AG-007 test and every existing consumer
+ * read it that way); `addresses` carries the interface label the wizard shows.
+ * Both are views of ONE ordering decision, so they cannot disagree.
+ *
+ * `widening` is the fact the wizard would otherwise have to INFER from those
+ * labels: "this server will honour an explicit `?serverUrl=` that is not the
+ * configured origin". It is the same predicate `enrollmentAddresses` widens on
+ * and `resolveServerUrl` honours, stated once here rather than reconstructed
+ * from `iface` on the client — a client that guessed it from the labels reads a
+ * payload WITHOUT `addresses` (the tolerated legacy shape, `iface: ''`) as
+ * "widening", which is how it ends up appending a parameter that a pinned
+ * deployment answers with `400 BOOTSTRAP_ORIGIN_CONFLICT`.
+ */
+export function enrollmentServerUrls(
+  port?: number,
+  ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  preferredIp?: string | null,
+): { urls: string[]; addresses: LanUrl[]; primary: string; widening: boolean } {
+  const addresses = enrollmentAddresses(port, ifaces, preferredIp);
+  return {
+    urls: addresses.map(a => a.url),
+    addresses,
+    primary: addresses[0]?.url ?? '',
+    widening: widensOrigin(),
+  };
+}
+
+/**
+ * Test-only seam for the route → payload probe wiring.
+ *
+ * The injectable `probe` below covers the function, but the ROUTE has no
+ * argument to inject into: deleting the probe argument at the route level left
+ * every suite green, so the one line that makes the reported symptom disappear
+ * had no test. Honoured only under `NODE_ENV=test`, exactly like
+ * `VMR_TEST_MSU_ROOT` and `VMR_TEST_AGENT_MIRROR` — setting it in production is
+ * a no-op, not a redirection.
+ */
+function probeOverrideForTest(): string | null {
+  if (process.env.NODE_ENV !== 'test') return null;
+  const v = (process.env.VMR_TEST_ROUTE_PROBE_IP || '').trim();
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(v) ? v : null;
+}
+
+/**
+ * The route's whole decision, in one place: ask the OS which adapter it is
+ * actually using, then build the payload.
+ *
+ * This exists so the wiring cannot be half-wired. The route used to read
+ * `enrollmentServerUrls(undefined, undefined, await probeDefaultRouteAddress())`
+ * — and deleting that third argument (the entire feature) left every test
+ * green, because the ordering function and the route were each covered and the
+ * line between them was not. `probe` is injectable for exactly that reason: a
+ * test can hand it an answer and assert the ordering used it, with no module
+ * mocking and no booted app. The route itself takes no arguments, so
+ * `probeOverrideForTest` is what lets a route-level test do the same.
+ *
+ * In production the list is a list of one, so the probe cannot reorder anything
+ * and is not run at all.
+ */
+export async function enrollmentPayload(opts?: {
+  port?: number;
+  ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  probe?: () => Promise<string | null>;
+}): Promise<{ urls: string[]; addresses: LanUrl[]; primary: string; widening: boolean }> {
+  const override = probeOverrideForTest();
+  let preferred: string | null = null;
+  if (widensOrigin()) {
+    const probe = opts?.probe ?? (override ? async () => override : probeDefaultRouteAddress);
+    try { preferred = await probe(); } catch { preferred = null; }
+  }
+  return enrollmentServerUrls(opts?.port, opts?.ifaces, preferred);
 }
 
 /** scheme://host:effectivePort for an absolute http(s) URL, else null. */

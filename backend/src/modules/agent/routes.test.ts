@@ -41,6 +41,17 @@ describe("agent install + heartbeat failover contract", () => {
     expect(Array.isArray(r.body.urls)).toBe(true);
     expect(typeof r.body.primary).toBe("string");
     expect(r.body.primary.startsWith("http")).toBe(true);
+    // The enrollment wizard renders `addresses`, not `urls`: an entry with an
+    // empty ip/iface is the "()" option operators saw after moving to Wi-Fi.
+    expect(Array.isArray(r.body.addresses)).toBe(true);
+    expect(r.body.addresses.length).toBeGreaterThan(0);
+    for (const a of r.body.addresses) {
+      expect(typeof a.url).toBe("string");
+      expect(a.ip.trim()).not.toBe("");
+      expect(a.iface.trim()).not.toBe("");
+    }
+    expect(r.body.urls).toContain(r.body.primary);
+    expect(r.body.primary).toBe(r.body.addresses[0].url);
   });
 
   it("install.sh bakes serverUrls failover list into config (no localhost default)", async () => {
@@ -61,6 +72,34 @@ describe("agent install + heartbeat failover contract", () => {
     // SERVER_URL is baked at the top; config.json references it at install time
     expect(r.text).toContain('SERVER_URL="http://10.9.9.9:3001"');
     expect(r.text).toContain("FAILOVER_JSON='[\"http://10.9.9.9:3001\"");
+  });
+
+  // The wizard now always sends the address the operator picked. Without that,
+  // a `SERVER_URL` left over from a previous network won: the command said
+  // 172.20.10.3 (Wi-Fi) and the script still printed 192.168.1.130 (the dead
+  // Ethernet lease), so the agent enrolled against an unreachable host.
+  it("explicit ?serverUrl= overrides a stale configured SERVER_URL on every installer", async () => {
+    const prev = process.env.SERVER_URL;
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    try {
+      const picked = encodeURIComponent("http://172.20.10.3:3001");
+      const sh = await request(app).get("/api/v1/agent/install.sh?serverUrl=" + picked);
+      expect(sh.status).toBe(200);
+      expect(sh.text).toContain('SERVER_URL="http://172.20.10.3:3001"');
+      expect(sh.text).not.toContain("192.168.1.130");
+
+      const ps = await request(app).get("/api/v1/agent/install.ps1?serverUrl=" + picked);
+      expect(ps.status).toBe(200);
+      expect(ps.text).toContain('$ServerUrl = "http://172.20.10.3:3001"');
+
+      const win7 = await request(app).get("/api/v1/agent/install-win7.ps1?serverUrl=" + picked);
+      expect(win7.status).toBe(200);
+      // win7 builds its config by concatenating $ServerUrl (PS 2.0 has no JSON cmdlet)
+      expect(win7.text).toContain('$ServerUrl = "http://172.20.10.3:3001"');
+      expect(win7.text).not.toContain("192.168.1.130");
+    } finally {
+      if (prev === undefined) delete process.env.SERVER_URL; else process.env.SERVER_URL = prev;
+    }
   });
 
   it("install.ps1 bakes serverUrls failover list", async () => {
@@ -389,3 +428,107 @@ describe("AG-007: server origins handed to agents stay pinned", () => {
     }
   });
 });
+
+// The console list is the one place that may widen, and only outside
+// production. This exercises the ROUTE, not just the library.
+describe("enrollment widening reaches the /server-urls route", () => {
+  const savedPublic = process.env.VMR_PUBLIC_URL;
+  const savedServer = process.env.SERVER_URL;
+  const savedNodeEnv = process.env.NODE_ENV;
+  const savedProbe = process.env.VMR_TEST_ROUTE_PROBE_IP;
+  afterEach(() => {
+    if (savedPublic === undefined) delete process.env.VMR_PUBLIC_URL; else process.env.VMR_PUBLIC_URL = savedPublic;
+    if (savedServer === undefined) delete process.env.SERVER_URL; else process.env.SERVER_URL = savedServer;
+    if (savedNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = savedNodeEnv;
+    if (savedProbe === undefined) delete process.env.VMR_TEST_ROUTE_PROBE_IP; else process.env.VMR_TEST_ROUTE_PROBE_IP = savedProbe;
+  });
+
+  it("a configured http origin is offered as `configured` and discovered LAN addresses are appended", async () => {
+    process.env.NODE_ENV = "development";
+    delete process.env.VMR_PUBLIC_URL;
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", authed());
+    expect(r.status).toBe(200);
+    // The fact the wizard's safety decision rests on. It only comes from
+    // `enrollmentServerUrls`, so a route that bypassed it (or that stopped
+    // publishing it) fails here even when the list itself looks right.
+    expect(r.body.widening).toBe(true);
+    const configuredEntries = r.body.addresses.filter((a: any) => a.iface === "configured");
+    expect(configuredEntries).toHaveLength(1);
+    expect(configuredEntries[0].url).toBe("http://192.168.1.130:3001");
+    expect(r.body.urls.filter((u: string) => u === "http://192.168.1.130:3001")).toHaveLength(1);
+
+    // Membership of the extras depends on the machine's adapters (virtual
+    // switches are filtered out), so this half states a property: every
+    // non-configured entry must name a REAL interface of this host and carry
+    // one of that interface's addresses. A route that fabricated labels, or
+    // that reused the pinned string list as if it were addressed entries,
+    // fails here.
+    const ifaces = os.networkInterfaces();
+    for (const a of r.body.addresses.filter((x: any) => x.iface !== "configured" && x.iface !== "loopback")) {
+      const addrs = ifaces[a.iface];
+      expect(addrs, `interface ${a.iface} does not exist on this host`).toBeDefined();
+      expect(addrs!.map(x => x.address)).toContain(a.ip);
+      expect(a.url).toBe(`http://${a.ip}:${r.body.port}`);
+    }
+  });
+
+  it("puts the probed adapter first — the wiring, not just the ordering function", async () => {
+    // The injectable `probe` covers `enrollmentPayload`; the ROUTE has no
+    // argument to inject into, so deleting the probe argument at the call site
+    // left every suite green. This uses the test-only seam instead: pick an
+    // address the server actually offers (whatever this host's NICs are), pin a
+    // DIFFERENT configured origin, then require the route to put the probed one
+    // first. Without the wiring, the configured origin stays primary.
+    process.env.NODE_ENV = "test"; // widens (anything but production), and arms the seam
+    delete process.env.VMR_PUBLIC_URL;
+    process.env.SERVER_URL = "http://10.9.9.9:3001"; // not an address of this host
+    const probeTarget = await (async () => {
+      const { enrollmentServerUrls } = await import("../../lib/net.js");
+      const list = enrollmentServerUrls(3001, undefined, null);
+      return list.addresses.find(a => a.iface !== "configured")?.ip ?? null;
+    })();
+    expect(probeTarget, "this host offers no non-configured address to probe for").toBeTruthy();
+    process.env.VMR_TEST_ROUTE_PROBE_IP = probeTarget!;
+
+    const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", authed());
+    expect(r.status).toBe(200);
+    // POSITIVE CONTROL: the configured origin is still in the list, so "first"
+    // is a claim about order rather than about a list of one.
+    expect(r.body.urls).toContain("http://10.9.9.9:3001");
+    expect(r.body.primary).toBe(`http://${probeTarget}:3001`);
+    expect(r.body.primary).not.toBe("http://10.9.9.9:3001");
+  });
+
+  it("production is pinned even when SERVER_URL is a plaintext LAN address", async () => {
+    // The widening is a console convenience, never a trust decision: in
+    // production the same env answers with nothing rather than handing an
+    // operator a plaintext origin (agentServerAddresses owns that rule).
+    process.env.NODE_ENV = "production";
+    delete process.env.VMR_PUBLIC_URL;
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const savedSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = "ag007_production_probe_secret_0123456789abcdef";
+    try {
+      const { prisma } = await import("../../lib/prisma.js");
+      const tenant = await prisma.tenant.findFirst({ where: { name: "default" } });
+      await prisma.user.upsert({
+        where: { id: "ag007w" },
+        update: { role: "Operator", enabled: true, sessionVersion: 1 },
+        create: { id: "ag007w", email: "ag007w@test.local", passwordHash: "fixture", role: "Operator", tenantId: tenant?.id || "t_default", enabled: true, sessionVersion: 1 },
+      });
+      const token = jwt.sign({ sub: "ag007w", email: "ag007w@test.local", role: "Operator", tenantId: "t_default", ver: 1 }, process.env.JWT_SECRET, { expiresIn: "1h" });
+      const r = await request(app).get("/api/v1/agent/server-urls").set("Authorization", `Bearer ${token}`);
+      expect(r.status).toBe(503);
+      // The wizard reads this to decide whether a hand-typed origin may be
+      // passed to the installer; a 503 that omitted or inverted it would let the
+      // console append a parameter this deployment refuses.
+      expect(r.body.widening).toBe(false);
+      expect(r.body.urls).toEqual([]);
+      expect(r.body.addresses).toEqual([]);
+    } finally {
+      if (savedSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = savedSecret;
+    }
+  });
+});
+

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, afterAll } from "vitest";
-import { getLanUrls, resolveServerUrl, backendPort, configuredPublicUrl, agentServerOrigins, isAllowedServerOrigin } from "./net.js";
+import { getLanUrls, resolveServerUrl, backendPort, configuredPublicUrl, agentServerOrigins, agentServerAddresses, enrollmentAddresses, enrollmentServerUrls, enrollmentPayload, probeDefaultRouteAddress, isAllowedServerOrigin } from "./net.js";
 import type { NetworkInterfaceInfo } from "node:os";
 
 // .env (SERVER_URL=http://192.168.1.130:3001) leaks into process.env when any
@@ -42,6 +42,46 @@ describe("getLanUrls", () => {
     expect(urls.find(u => u.ip === "192.168.1.17")!.iface).toBe("eth0");
   });
 
+  it("the default-route address ranks first even when a virtual switch is present", () => {
+    // The operator's real case: an unplugged Ethernet adapter keeps its static
+    // lease, a VMware switch keeps another, and the live link is Wi-Fi. Without
+    // the hint the stale static address is primary and the installer bakes an
+    // address the target host cannot reach.
+    const ifaces = {
+      lo: [nic("127.0.0.1", "IPv4", true)],
+      eth0: [nic("192.168.1.130")],
+      "VMware Network Adapter VMnet8": [nic("192.168.194.1")],
+      "Wi-Fi": [nic("172.20.10.3")],
+    } as any;
+    const noHint = getLanUrls(3001, ifaces);
+    expect(noHint.primary).toBe("http://192.168.1.130:3001");
+    const hinted = getLanUrls(3001, ifaces, "172.20.10.3");
+    expect(hinted.primary).toBe("http://172.20.10.3:3001");
+    expect(hinted.urls.map(u => u.ip)).toEqual(["172.20.10.3", "192.168.1.130", "192.168.194.1"]);
+    // ordering only — membership is identical
+    expect(hinted.urls.map(u => u.ip).sort()).toEqual(noHint.urls.map(u => u.ip).sort());
+  });
+
+  it("an unknown or absent default-route hint changes nothing", () => {
+    const ifaces = { eth0: [nic("192.168.1.17")], wifi: [nic("10.0.0.9")] } as any;
+    const base = getLanUrls(3001, ifaces).urls.map(u => u.ip);
+    expect(getLanUrls(3001, ifaces, "203.0.113.9").urls.map(u => u.ip)).toEqual(base);
+    expect(getLanUrls(3001, ifaces, null).urls.map(u => u.ip)).toEqual(base);
+    expect(getLanUrls(3001, ifaces, "").urls.map(u => u.ip)).toEqual(base);
+  });
+
+  it("a virtual adapter that owns the default route is never promoted", () => {
+    // Full-tunnel VPN (Tailscale/WireGuard) makes the tunnel the default route.
+    // Promoting that source address would hand the fleet an origin no LAN host
+    // can reach — the same class of failure the ranking exists to avoid.
+    const ifaces = {
+      "Tailscale": [nic("100.101.102.103", "IPv4", false, { mac: "00:00:00:00:00:00" })],
+      "Wi-Fi": [nic("192.168.1.14")],
+    } as any;
+    const hinted = getLanUrls(3001, ifaces, "100.101.102.103");
+    expect(hinted.primary).toBe("http://192.168.1.14:3001");
+  });
+
   it("falls back to localhost when no usable interface", () => {
     const { urls, primary } = getLanUrls(3001, { lo: [nic("127.0.0.1", "IPv4", true)] } as any);
     expect(urls).toEqual([]);
@@ -57,6 +97,19 @@ describe("getLanUrls", () => {
     } as any);
     expect(urls.map(u => u.ip)).toEqual(["192.168.1.14", "192.168.56.1", "172.20.16.1"]);
     expect(primary).toBe("http://192.168.1.14:3001");
+  });
+});
+
+// The probe is a separate concern from LAN enumeration: it answers "which of my
+// adapters is the machine actually using", and its contract is that it can only
+// ever RESOLVE (null when it cannot know). A rejection here would be a trap for
+// the caller that feeds the ordering.
+describe("probeDefaultRouteAddress", () => {
+  it("settles within its budget and resolves either a dotted IPv4 or null", async () => {
+    const t0 = Date.now();
+    const ip = await probeDefaultRouteAddress(500);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    if (ip !== null) expect(ip).toMatch(/^\d{1,3}(\.\d{1,3}){3}$/);
   });
 });
 
@@ -174,6 +227,234 @@ describe("agentServerOrigins (AG-007: the origin list an agent may be told about
     process.env.NODE_ENV = "production";
     try {
       expect(agentServerOrigins(3001, lanIfaces)).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev;
+    }
+  });
+});
+
+// The enrollment wizard needs the ADDRESSED form (ip + interface) to show an
+// operator which NIC a target host can reach. It reads `addresses`, so an entry
+// with an empty label is the "()" bug that made a Wi-Fi move look like no IP
+// was detected. These assertions are deliberately about the LABEL being
+// non-empty, because an empty one is what the UI rendered.
+describe("agentServerAddresses (the addressed form the wizard renders)", () => {
+  const lanIfaces = {
+    lo: [nic("127.0.0.1", "IPv4", true)],
+    eth0: [nic("192.168.1.17")],
+  } as any;
+  it("every discovered entry carries a non-empty ip and iface label", () => {
+    const got = agentServerAddresses(3001, lanIfaces);
+    expect(got.length).toBeGreaterThan(0);
+    for (const a of got) {
+      expect(a.url.startsWith("http://")).toBe(true);
+      expect(a.ip).toBe("192.168.1.17");
+      expect(a.iface).toBe("eth0");
+    }
+  });
+  it("agrees with agentServerOrigins entry for entry (one seam, two shapes)", () => {
+    expect(agentServerAddresses(3001, lanIfaces).map(a => a.url)).toEqual(agentServerOrigins(3001, lanIfaces));
+  });
+  it("a configured origin is labelled with its hostname, never a blank string", () => {
+    process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+    try {
+      const got = agentServerAddresses(3001, lanIfaces);
+      expect(got).toEqual([{ url: "https://vmr.example.com:8443", ip: "vmr.example.com", iface: "configured" }]);
+    } finally {
+      delete process.env.VMR_PUBLIC_URL;
+    }
+  });
+  it("a loopback-only host labels the fallback instead of leaving it blank", () => {
+    const bare = agentServerAddresses(3001, { lo: [nic("127.0.0.1", "IPv4", true)] } as any);
+    expect(bare).toEqual([{ url: "http://localhost:3001", ip: "localhost", iface: "loopback" }]);
+  });
+});
+
+// The console enrollment list is NOT the agent allow-list: it may include
+// discovered LAN addresses in development (a pinned SERVER_URL from a previous
+// network otherwise strands installs after an Ethernet -> Wi-Fi move), but the
+// bounds must hold: production never widens, an https origin never gains http.
+describe("enrollmentAddresses (what the wizard may offer, and its bounds)", () => {
+  const ifaces = {
+    lo: [nic("127.0.0.1", "IPv4", true)],
+    Ethernet: [nic("192.168.1.130")],
+    "Wi-Fi": [nic("172.20.10.3")],
+    "VMware Network Adapter VMnet8": [nic("192.168.194.1")],
+  } as any;
+
+  it("development offers the configured origin AND the discovered addresses", () => {
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const got = enrollmentAddresses(3001, ifaces);
+    const urls = got.map(a => a.url);
+    expect(urls[0]).toBe("http://192.168.1.130:3001"); // no route hint: configured stays first
+    expect(urls).toContain("http://172.20.10.3:3001");  // Wi-Fi is offerable
+    expect(got.find(a => a.url === "http://192.168.1.130:3001")!.iface).toBe("configured");
+    expect(got.find(a => a.url === "http://172.20.10.3:3001")!.iface).toBe("Wi-Fi");
+    expect(new Set(urls).size).toBe(urls.length); // configured address is not duplicated
+  });
+
+  it("a stale configured lease sinks below the default-route address", () => {
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const got = enrollmentAddresses(3001, ifaces, "172.20.10.3");
+    expect(got[0].url).toBe("http://172.20.10.3:3001");
+    expect(got[1].url).toBe("http://192.168.1.130:3001");
+  });
+
+  it("an https configured origin never gains plaintext LAN entries", () => {
+    // Pin the environment: on a runner whose ambient NODE_ENV=production the
+    // production branch returns the same single entry, so the https guard could
+    // be deleted and this assertion would still pass.
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "development";
+    try {
+      process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+      expect(enrollmentAddresses(3001, ifaces).map(a => a.url)).toEqual(["https://vmr.example.com:8443"]);
+    } finally {
+      if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev;
+    }
+  });
+
+  it("hides host-only/virtual switches while a physical adapter is present", () => {
+    // Five options where two are real is how the operator picks the wrong one.
+    const got = enrollmentAddresses(3001, ifaces).map(a => a.url);
+    expect(got).toContain("http://172.20.10.3:3001");
+    expect(got).not.toContain("http://192.168.194.1:3001"); // VMnet8
+  });
+
+  it("keeps a virtual adapter when it is the only one there is", () => {
+    const onlyVirtual = {
+      lo: [nic("127.0.0.1", "IPv4", true)],
+      "VMware Network Adapter VMnet8": [nic("192.168.194.1")],
+    } as any;
+    // Hiding the last remaining entry would leave the wizard with nothing to
+    // offer, which is worse than offering an imperfect one.
+    expect(enrollmentAddresses(3001, onlyVirtual).map(a => a.url)).toEqual(["http://192.168.194.1:3001"]);
+  });
+
+  it("production is the pinned list (no widening, fail closed when unset)", () => {
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+      expect(enrollmentAddresses(3001, ifaces).map(a => a.url)).toEqual(["https://vmr.example.com:8443"]);
+      delete process.env.VMR_PUBLIC_URL;
+      delete process.env.SERVER_URL;
+      expect(enrollmentAddresses(3001, ifaces)).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev;
+    }
+  });
+
+  it("without a configured origin it is the discovered list, minus hidden virtual switches", () => {
+    // No pinned origin: the widening list IS the LAN discovery. Virtual
+    // switches are dropped only when a physical adapter exists (asserted above),
+    // so compare against that filtered view rather than the raw enumeration.
+    const physicalOnly = {
+      lo: [nic("127.0.0.1", "IPv4", true)],
+      Ethernet: [nic("192.168.1.130")],
+      "Wi-Fi": [nic("172.20.10.3")],
+    } as any;
+    expect(enrollmentAddresses(3001, physicalOnly).map(a => a.url))
+      .toEqual(agentServerAddresses(3001, physicalOnly).map(a => a.url));
+    expect(enrollmentAddresses(3001, ifaces).map(a => a.url)).not.toContain("http://192.168.194.1:3001");
+  });
+});
+
+// The HTTP payload is ONE ordering decision rendered two ways: `addresses` for
+// the wizard, `urls` for every existing consumer. A regression that drops the
+// preferred hint (which is the whole point of the hotfix) must fail here — the
+// function-level tests above alone would not catch a route that forgets to pass
+// the probe result through.
+describe("enrollmentServerUrls (the /agent/server-urls payload)", () => {
+  const ifaces = {
+    lo: [nic("127.0.0.1", "IPv4", true)],
+    Ethernet: [nic("192.168.1.130")],
+    "Wi-Fi": [nic("172.20.10.3")],
+  } as any;
+
+  it("a preferred address moves primary, and urls/addresses agree", () => {
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const stale = enrollmentServerUrls(3001, ifaces, null);
+    expect(stale.primary).toBe("http://192.168.1.130:3001"); // configured first without a hint
+
+    const live = enrollmentServerUrls(3001, ifaces, "172.20.10.3");
+    expect(live.primary).toBe("http://172.20.10.3:3001");
+    expect(live.urls[0]).toBe(live.primary);
+    expect(live.addresses.map(a => a.url)).toEqual(live.urls);
+    expect(live.urls).toContain("http://192.168.1.130:3001"); // stale lease still offered, just not primary
+  });
+
+  it("states `widening` itself, so the client never infers it from labels", () => {
+    // The wizard must not decide "this server honours a custom origin" by
+    // reading `iface`: a legacy `{urls: string[]}` payload has no labels, and
+    // guessing there appends a parameter a pinned deployment answers 400 to.
+    process.env.SERVER_URL = "http://192.168.1.130:3001";
+    const prev = process.env.NODE_ENV;
+    try {
+      delete process.env.NODE_ENV;               // unset is NOT production
+      expect(enrollmentServerUrls(3001, ifaces, null).widening).toBe(true);
+      process.env.NODE_ENV = "development";
+      expect(enrollmentServerUrls(3001, ifaces, null).widening).toBe(true);
+      process.env.NODE_ENV = "production";
+      expect(enrollmentServerUrls(3001, ifaces, null).widening).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev;
+    }
+  });
+
+  it("an empty list answers an empty primary rather than throwing", () => {
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      delete process.env.VMR_PUBLIC_URL;
+      delete process.env.SERVER_URL;
+      const r = enrollmentServerUrls(3001, ifaces, null);
+      expect(r).toEqual({ urls: [], addresses: [], primary: "", widening: false });
+    } finally {
+      if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev;
+    }
+  });
+});
+
+// The route's whole decision. Before this function existed, the handler called
+// `enrollmentServerUrls(..., await probeDefaultRouteAddress())` and DELETING the
+// probe argument — the entire ordering feature — left every test green: the
+// ordering function and the route were each covered, the line between them was
+// not. The injectable probe is what makes that line testable without booting the
+// app or mocking modules.
+describe("enrollmentPayload (probe answer -> ordered payload)", () => {
+  const ifaces = {
+    lo: [nic("127.0.0.1", "IPv4", true)],
+    Ethernet: [nic("10.7.7.7")],
+    Wired: [nic("10.8.8.8")],
+  } as any;
+
+  it("orders the list by what the probe answers", async () => {
+    process.env.SERVER_URL = "http://10.8.8.8:3001";
+    const payload = await enrollmentPayload({ port: 3001, ifaces, probe: async () => "10.7.7.7" });
+    // POSITIVE CONTROL: both entries are present, so "first" is about order.
+    expect(payload.urls).toContain("http://10.8.8.8:3001");
+    expect(payload.urls).toContain("http://10.7.7.7:3001");
+    expect(payload.primary).toBe("http://10.7.7.7:3001");
+    expect(payload.addresses[0].iface).toBe("Ethernet");
+  });
+
+  it("a probe that fails leaves the server's own order intact", async () => {
+    process.env.SERVER_URL = "http://10.8.8.8:3001";
+    const payload = await enrollmentPayload({ port: 3001, ifaces, probe: async () => { throw new Error("no route"); } });
+    expect(payload.primary).toBe("http://10.8.8.8:3001");
+  });
+
+  it("production never runs the probe (there is one entry to order)", async () => {
+    const prev = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      process.env.VMR_PUBLIC_URL = "https://vmr.example.com:8443";
+      let called = false;
+      const payload = await enrollmentPayload({ port: 3001, ifaces, probe: async () => { called = true; return "10.7.7.7"; } });
+      expect(called, "the probe ran in production where it cannot change anything").toBe(false);
+      expect(payload.urls).toEqual(["https://vmr.example.com:8443"]);
+      expect(payload.widening).toBe(false);
     } finally {
       if (prev === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prev;
     }
