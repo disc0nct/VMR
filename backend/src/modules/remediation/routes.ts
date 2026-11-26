@@ -4674,6 +4674,14 @@ remediationRouter.post('/:id/retry', asyncHandler(async (req, res) => {
   if (!['failed', 'verify_failed'].includes(String(task.status))) {
     return res.status(409).json({ error: `Only failed or verification-inconclusive tasks can be retried (status is ${task.status}) — create a fresh task instead`, code: 'CONFLICT', status: task.status });
   }
+  if ((task as any).retryClaimedAt) {
+    return res.status(409).json({
+      error: 'This failure was already used for a retry. Work the clone in the queue, or create a fresh task.',
+      code: 'CONFLICT',
+      status: task.status,
+      retryOf: task.id,
+    });
+  }
   const prevResult: any = parseJsonField((task as any).resultJson) || {};
   if (String(prevResult.errorCode || '') === 'NOT_APPLICABLE') {
     return res.status(409).json({ error: 'This task failed as NOT_APPLICABLE (update not applicable to the host build) — retrying the same KB is doomed; pick a build-accurate KB instead', code: 'NOT_APPLICABLE' });
@@ -4687,41 +4695,14 @@ remediationRouter.post('/:id/retry', asyncHandler(async (req, res) => {
   const retryDryRun = !!task.dryRun;
   if (where === 'db' && await isDbAvailable()) {
     const isSqlite = isSqliteUrl();
-    // BE-015: the retry CLAIM, then the clone. The claim is a compare-and-set
-    // naming BOTH the status validated above and the row version read above.
-    // The old path created the clone with no claim at all, so two operators (or
-    // one operator double-clicking) each cloned the same failure and both
-    // clones sat in the approval queue — two patch attempts from one failure,
-    // which is the exact duplicate the create-side dedupe exists to prevent.
-    //
-    // `updatedAt` is the version half and it is load-bearing, not decoration:
-    // MEASURED, a deliberately wrong value matches zero rows while the value
-    // read from the row matches one, so it discriminates on both providers.
-    // What it cannot be is left to `Date.now()` — Prisma's `@updatedAt` can
-    // store the SAME millisecond as the value it is replacing, and a claim
-    // whose "new" version can equal its "old" one does not fail when it should
-    // (the first measurement of exactly that sequence read `1, 1`). Hence
-    // `nextVersionStamp`, which is strictly monotonic in the previous value.
-    //
-    // WHY THIS IS NOT WRITTEN AS AN INTERACTIVE TRANSACTION, which was the
-    // first attempt and which the suite caught. `async-handler.test.ts` pins
-    // that a `remediationTask.create` throw reaches the global funnel, and it
-    // injects that throw on the MODULE-LEVEL client. Inside `$transaction` the
-    // calls go through a different delegate, so the funnel contract became
-    // unobservable — and an unobservable funnel contract is the same defect one
-    // level down. The claim does not need the transaction to be the arbiter: it
-    // is a single conditional statement, and only the writer that matched the
-    // version read above goes on to create anything.
-    //
-    // HONEST RESIDUAL, stated rather than hidden: the claim and the insert are
-    // two statements, so a create that fails AFTER a won claim leaves the
-    // failure claimed with no clone. It converges — a later retry re-reads the
-    // bumped `updatedAt` and claims again — and the open-task rule below is
-    // re-evaluated on that pass. What the claim buys is the thing the row
-    // names: two concurrent retries of one failure cannot both create.
+    // BE-015: the retry CLAIM, then the clone. `retryClaimedAt` is the durable
+    // marker: bumping `updatedAt` alone was not enough, because a request that
+    // read the row AFTER the claim still saw status `failed` and claimed the
+    // new version. A nullable marker that the CAS requires to be null makes a
+    // late reader refuse instead of creating a second clone.
     const claim = await prisma.remediationTask.updateMany({
-      where: { id: task.id, status: String(task.status), updatedAt: (task as any).updatedAt } as any,
-      data: { updatedAt: nextVersionStamp((task as any).updatedAt) },
+      where: { id: task.id, status: String(task.status), retryClaimedAt: null } as any,
+      data: { retryClaimedAt: new Date(), updatedAt: nextVersionStamp((task as any).updatedAt) },
     });
     if (claim.count !== 1) {
       // Refuse HONESTLY and say which refusal it is: the failure was already
@@ -4736,6 +4717,14 @@ remediationRouter.post('/:id/retry', asyncHandler(async (req, res) => {
         retryOf: task.id,
       });
     }
+    // The claim and the insert are two statements. If the insert is refused or
+    // throws, release the marker so a corrected retry is not blocked forever.
+    const releaseRetryClaim = async () => {
+      await prisma.remediationTask.updateMany({
+        where: { id: task.id, retryClaimedAt: { not: null } } as any,
+        data: { retryClaimedAt: null },
+      }).catch(() => {});
+    };
     // The open-task rule, now on the module client: a clone must not become a
     // second patch attempt for a finding that is already queued. The create
     // path's rule is `lib/remediation-dedupe`, and retry used to bypass it
@@ -4743,26 +4732,33 @@ remediationRouter.post('/:id/retry', asyncHandler(async (req, res) => {
     // a deliberate VmrError-equivalent rather than a swallowed fallback.
     const retryRefusal = await duplicateTaskRefusal(prisma, String((task as any).findingId ?? '').trim() || null);
     if (retryRefusal) {
+      await releaseRetryClaim();
       try { await audit('remediation.retry_refused', task.id, { findingId: (task as any).findingId || null, code: retryRefusal.body.code }); } catch {}
       return res.status(retryRefusal.status).json({ ...retryRefusal.body, retryOf: task.id });
     }
-    const clone: any = await prisma.remediationTask.create({
-      data: {
-        tenantId: (task as any).tenantId,
-        deviceId: (task as any).deviceId,
-        // P1 Task 6: normalize a legacy blank id to NULL. The column is a real
-        // foreign key now, so copying a '' through would be a constraint
-        // violation on a clone of an already-terminal row.
-        findingId: String((task as any).findingId ?? '').trim() || null,
-        action: (task as any).action,
-        paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
-        ...taskIndexFields(params),
-        payloadHash,
-        signature,
-        status: 'pending_approval',
-        dryRun: retryDryRun,
-      } as any,
-    });
+    let clone: any;
+    try {
+      clone = await prisma.remediationTask.create({
+        data: {
+          tenantId: (task as any).tenantId,
+          deviceId: (task as any).deviceId,
+          // P1 Task 6: normalize a legacy blank id to NULL. The column is a real
+          // foreign key now, so copying a '' through would be a constraint
+          // violation on a clone of an already-terminal row.
+          findingId: String((task as any).findingId ?? '').trim() || null,
+          action: (task as any).action,
+          paramsJson: (isSqlite ? JSON.stringify(params) : params) as any,
+          ...taskIndexFields(params),
+          payloadHash,
+          signature,
+          status: 'pending_approval',
+          dryRun: retryDryRun,
+        } as any,
+      });
+    } catch (e) {
+      await releaseRetryClaim();
+      throw e;
+    }
     const mapped = serializeTask(clone);
     // AG-001: a retry is a NEW task with its own canonical envelope (and its own
     // nonce at dispatch). The failed attempt's signature is never carried over.

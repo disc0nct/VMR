@@ -233,6 +233,13 @@ describe('BE-015 retry: the claim and the clone are one transaction', () => {
     expect(r.body.retryOf).toBe(task.id);
     const clones = await prisma.remediationTask.findMany({ where: { deviceId, action: 'pkg_update', status: 'pending_approval' } });
     expect(clones.length).toBe(1);
+    // The durable claim makes a later retry of the SAME failure refuse too, not
+    // just a concurrent one: one failure produces one clone.
+    const again = await request(app).post(`/api/v1/remediations/${task.id}/retry`)
+      .set('Authorization', token())
+      .send({});
+    expect(again.status).toBe(409);
+    expect(again.body.code).toBe('CONFLICT');
     // The source row still exists and is still terminal: retry clones, it does
     // not mutate.
     const src = await prisma.remediationTask.findUnique({ where: { id: task.id } });

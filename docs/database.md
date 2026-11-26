@@ -53,8 +53,9 @@ configJson), `MaintenanceBlackout`, `PlatformSetting` (settings keys incl.
 
 ### Remediation
 
-`RemediationTask` — the big one: id, tenantId, deviceId, findingId (SetNull on
+`RemediationTask` - the big one: id, tenantId, deviceId, findingId (SetNull on
 finding delete), action, paramsJson, payloadHash, signature, approvalId, windowId,
+retryClaimedAt (durable one-retry marker for a failed source),
 status (pending_approval/scheduled/dispatched/executing/success/failed/rolled_back/
 verified/verify_failed/rejected/cancelled), dryRun, resultJson
 (`{exitCode, stdout, preHash, postHash, attestationSig, precheck, verification,

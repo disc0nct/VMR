@@ -398,6 +398,10 @@ model RemediationTask {
   approvalId   String?
   windowId     String?
   status       String   @default("pending_approval") // pending_approval, scheduled, dispatched, executing, success, failed, rolled_back, verified, verify_failed, rejected, cancelled
+  // BE-015: set by the retry claim; a second concurrent or later retry of the
+  // same failure must refuse instead of cloning it again. Null on every task
+  // that was never used as a retry source.
+  retryClaimedAt DateTime?
   dryRun       Boolean  @default(false)
   resultJson   String? // {exitCode, stdout, preHash: sha256(JSON(preState)), postHash, attestationSig, precheck, verification, receivedAt}
   rollbackJson String? // richer: {preState, postState, reason, revertedTo, compensatingAction, inverseFrom, command, snapshotAt, note} — String for sqlite

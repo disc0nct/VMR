@@ -24,7 +24,7 @@
 | POST | /:id/schedule | Dispatch through `dispatchTaskCore` (shared with auto-dispatch worker) | any authenticated role |
 | POST | /:id/result | Agent result (device-signed proof gate, AG-003/AG-030; TOOL_MISSING/NOT_APPLICABLE/needsAttention handling) | device identity |
 | POST | /:id/rollback | Mark `rolled_back` + create inverse task + dispatch it | any authenticated role |
-| POST | /:id/retry | Clone failed/verify_failed tasks (claim via compare-and-set on updatedAt) | any authenticated role |
+| POST | /:id/retry | Clone failed/verify_failed tasks; the durable `retryClaimedAt` CAS allows exactly one clone, and the source stays terminal | any authenticated role |
 | POST | /:id/verify | Re-correlate software; flip to `verified_fixed` | any authenticated role |
 | POST | /:id/fallback-resolve | Operator+: pin a failed locate/version package into a content-addressed bundle + creates the reservation task | Operator+ |
 | GET | /api/v1/agent/offline-pkg/:sha256 | Serve a pinned bundle (device-identity auth: cert pin or write-role JWT) | device identity |
