@@ -74,7 +74,7 @@ func runAsWindowsService(cfgPath string) {
 			}
 		}
 		if cfg.HostID == "" {
-			if loaded := loadConfig(cfgPath); loaded.HostID != "" {
+			if loaded := loadConfig(filepath.Join(cfg.DataDir, "config.json")); loaded.HostID != "" {
 				cfg.HostID = loaded.HostID
 			}
 		}

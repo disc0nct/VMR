@@ -7327,6 +7327,14 @@ func serverKeyFingerprintMatches(expected, publicKeyB64 string) bool {
 
 // persistConfig writes cfg back to <dataDir>/config.json (0600, atomic).
 func persistConfig(cfg Config) {
+	// Never let a caller that constructed a partial Config erase the display id
+	// already on disk. This is the same class of bug as overwriting it with an
+	// empty value after enrollment.
+	if cfg.HostID == "" {
+		if existing := loadConfig(filepath.Join(cfg.DataDir, "config.json")); existing.HostID != "" {
+			cfg.HostID = existing.HostID
+		}
+	}
 	if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
 		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
 			log.Printf("ERROR: cannot persist config.json: %v", err)
@@ -11322,13 +11330,16 @@ func main() {
 			if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600); err != nil {
 				log.Printf("ERROR: cannot persist device_id: %v", err)
 			}
+			// enroll(cfg) took Config BY VALUE and wrote the server-issued Host ID
+			// into <dataDir>/config.json. Adopt it BEFORE the server-key write
+			// below, otherwise that write serializes a cfg with an empty HostID
+			// and `omitempty` silently deletes the stored value.
+			if cfg.HostID == "" {
+				cfg.HostID = loadConfig(filepath.Join(cfg.DataDir, "config.json")).HostID
+			}
 			if serverPub != "" {
 				cfg.ServerPubKey = serverPub
-				if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-					if err := writeFileAtomic(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
-						log.Printf("ERROR: cannot persist config.json: %v", err)
-					}
-				}
+				persistConfig(cfg)
 			}
 		} else {
 			log.Printf("ERROR: no device_id and no enroll token - use -server URL -token TOKEN for auto-enroll")
@@ -11339,9 +11350,10 @@ func main() {
 		cfg.ServerPubKey = serverPub
 	}
 	if cfg.HostID == "" {
-		// doEnroll persisted the display id to config.json; pick up only that
-		// field so CLI overrides (-server/-token) are not discarded.
-		if loaded := loadConfig(*cfgPath); loaded.HostID != "" {
+		// A config written before the Host ID field existed has no value; the
+		// enrollment path wrote it to <dataDir>/config.json, which is not
+		// necessarily the -config path.
+		if loaded := loadConfig(filepath.Join(cfg.DataDir, "config.json")); loaded.HostID != "" {
 			cfg.HostID = loaded.HostID
 		}
 	}

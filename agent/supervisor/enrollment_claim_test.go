@@ -110,13 +110,16 @@ func TestEnrollmentRefusalLeavesARetryableAgent(t *testing.T) {
 	// needs a fresh pool to dial the accepting server at all.
 	isolateEnroll(t)
 	accepted, seen := enrollmentRefusalServer(t, http.StatusOK,
-		`{"deviceId":"dev_retry_ok","serverPublicKey":"key","certFingerprint":"fp"}`)
+		`{"deviceId":"dev_retry_ok","hostId":"HOST-retry-12345678","serverPublicKey":"key","certFingerprint":"fp"}`)
 	id, pub, fp, err := enroll(Config{ServerURL: accepted.URL, DataDir: dir, EnrollToken: "fresh-token"})
 	if err != nil {
 		t.Fatalf("a fresh token must still enroll after a refusal: %v", err)
 	}
 	if id != "dev_retry_ok" || pub != "key" || fp != "fp" {
 		t.Fatalf("retry enrolled the wrong identity: %q %q %q", id, pub, fp)
+	}
+	if got := loadConfig(filepath.Join(dir, "config.json")); got.HostID != "HOST-retry-12345678" {
+		t.Fatalf("enrollment must persist the server-issued Host ID, got %q", got.HostID)
 	}
 	if isStubIdentity(id) {
 		t.Fatalf("a committed enrollment must not be a stub: %q", id)

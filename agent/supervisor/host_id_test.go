@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestDeriveHostID(t *testing.T) {
 	cases := []struct {
@@ -32,5 +35,20 @@ func TestHostSlug(t *testing.T) {
 		if got := hostSlug(in); got != want {
 			t.Fatalf("hostSlug(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestPersistConfigPreservesExistingHostID(t *testing.T) {
+	dir := t.TempDir()
+	persistConfig(Config{DataDir: dir, HostID: "HOST-keep-12345678"})
+	// A later write from a caller that has no HostID in memory must not erase
+	// the value on disk (this is the post-enrollment overwrite path).
+	persistConfig(Config{DataDir: dir, ServerPubKey: "key"})
+	got := loadConfig(filepath.Join(dir, "config.json"))
+	if got.HostID != "HOST-keep-12345678" {
+		t.Fatalf("persistConfig erased the stored Host ID, got %q", got.HostID)
+	}
+	if got.ServerPubKey != "key" {
+		t.Fatalf("persistConfig did not write the server key, got %q", got.ServerPubKey)
 	}
 }

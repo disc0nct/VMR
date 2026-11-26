@@ -9,6 +9,7 @@ Implemented by: `backend/src/lib/host-id.ts`,
 `backend/prisma/migrations/20261126214500_device_host_id/migration.sql`,
 `agent/supervisor/hostid.go`, `agent/supervisor/main.go`
 Pinned by: `backend/src/lib/host-id.test.ts`,
+`backend/tests/host-id-migration.test.ts`,
 `backend/src/modules/auth/enroll-online.test.ts`,
 `backend/src/modules/scan/fleet.test.ts`,
 `agent/supervisor/host_id_test.go`
@@ -73,8 +74,10 @@ backfills every existing row before the unique index is created.
 - The 8-character suffix makes a collision unlikely but not impossible; the
   unique index makes a collision a failed write rather than a silent
   reassignment.
-- The migration's SQL slug replaces spaces, dots, and underscores; the runtime
-  helper handles every non-alphanumeric character. Existing rows keep the
-  migration value, which is still readable and stable.
+- The migration's SQL slug lowercases, replaces spaces/dots/underscores and one
+  repeated dash, trims, caps at 24 characters, pads the suffix, and falls back
+  to `host`; the migration test compares every fixture row to `deriveHostId`.
+  The runtime still handles any non-alphanumeric character, so an exotic
+  hostname outside the tested shapes can differ from the SQL backfill.
 - The Host ID is not a secret and is safe to show in logs, screenshots, and
   support tickets. The device key remains the security-relevant identifier.
