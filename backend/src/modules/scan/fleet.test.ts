@@ -90,12 +90,19 @@ describe('PUT /devices/:id rename/group/criticality update', () => {
     const created = await request(app).post('/api/v1/devices').set('Authorization', op()).send({ hostname: 'put-test-' + uid(), os: 'Linux', osVersion: '22.04' });
     expect(created.status).toBe(201);
     const id = created.body.device.id;
+    expect(String(created.body.device.hostId)).toMatch(/^HOST-[a-z0-9-]+-[0-9A-Z]{8}$/);
+    const hostId = created.body.device.hostId;
 
     const ok = await request(app).put(`/api/v1/devices/${id}`).set('Authorization', op()).send({ group: 'put-group', criticality: 4, hostname: 'put-renamed' });
     expect(ok.status).toBe(200);
     expect(ok.body.device.group).toBe('put-group');
     expect(ok.body.device.criticality).toBe(4);
     expect(ok.body.device.hostname).toBe('put-renamed');
+    expect(ok.body.device.hostId).toBe(hostId);
+
+    const detail = await request(app).get(`/api/v1/devices/${id}`).set('Authorization', op());
+    expect(detail.status).toBe(200);
+    expect(detail.body.device.hostId).toBe(hostId);
 
     const strict = await request(app).put(`/api/v1/devices/${id}`).set('Authorization', op()).send({ group: 'x', nope: 1 });
     expect(strict.status).toBe(400);

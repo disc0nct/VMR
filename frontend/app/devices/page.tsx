@@ -418,7 +418,7 @@ export default function DevicesPage() {
                             })()}
                           </div>
                         </Table.Cell>
-                        <Table.Cell><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link></Table.Cell>
+                        <Table.Cell><div><Link href={`/devices/${d.id}`} className="text-accent hover:underline mono font-medium whitespace-nowrap">{d.hostname}</Link><div className="mono text-2xs text-text-muted whitespace-nowrap">{d.hostId || "—"}</div></div></Table.Cell>
                         <Table.Cell><span className="text-text-secondary">{prettyOs(d.os, d.osVersion)}</span></Table.Cell>
                         <Table.Cell>{d.group && d.group !== "default" ? <Chip color="default" variant="soft" size="sm">{d.group}</Chip> : <span className="mono text-2xs text-text-muted">{d.group || "—"}</span>}</Table.Cell>
                         <Table.Cell>{d.criticality >= 4 ? <Chip color="danger" variant="soft" size="sm">T{d.criticality}</Chip> : <Chip color="default" variant="soft" size="sm">T{d.criticality}</Chip>}</Table.Cell>

@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
+import { deriveHostId } from '../../lib/host-id.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
 import { runRecorded, runInTransaction, type RunContext } from '../../lib/operation-run.js';
@@ -1072,6 +1073,7 @@ inventoryRouter.get('/', asyncHandler(async (req, res) => {
       const isOnline = isLive(d.id, d.agent?.lastHeartbeat, now);
       return {
         ...d,
+        hostId: d.hostId || deriveHostId(d.hostname, d.id),
         ip: d.agent?.ipAddress,
         online: isOnline,
         lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null,
@@ -1087,7 +1089,7 @@ inventoryRouter.get('/', asyncHandler(async (req, res) => {
   }, async () => {
     await ensureFallbackSeeded();
     const filtered = group ? devices.filter(d => d.group === group) : devices;
-    const withLifecycle = filtered.map((d: any) => ({ ...d, lifecycle: fallbackLifecyclePayload(d) }));
+    const withLifecycle = filtered.map((d: any) => ({ ...d, hostId: d.hostId || deriveHostId(d.hostname, d.id), lifecycle: fallbackLifecyclePayload(d) }));
     return { devices: withLifecycle, total: filtered.length, source: 'fallback' };
   });
   res.json(data);
@@ -1157,13 +1159,13 @@ inventoryRouter.get('/:id', asyncHandler(async (req, res) => {
       const n = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
       if (n) patchedNames.add(n);
     }
-    return { device: { ...d, ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson), provisionHealth: provisionHealthOf(d.agent), selfUpdate: selfUpdateStatusFor(d) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
+    return { device: { ...d, hostId: d.hostId || deriveHostId(d.hostname, d.id), ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson), provisionHealth: provisionHealthOf(d.agent), selfUpdate: selfUpdateStatusFor(d) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
     if (!d) return null;
     const sw = softwareDb.filter(s => s.deviceId === d.id);
-    return { device: { ...d, lifecycle: fallbackLifecyclePayload(d), ports: [], services: [] }, software: sw, scannerPatchedNames: [], source: 'fallback' };
+    return { device: { ...d, hostId: d.hostId || deriveHostId(d.hostname, d.id), lifecycle: fallbackLifecyclePayload(d), ports: [], services: [] }, software: sw, scannerPatchedNames: [], source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Device not found', code: 'NOT_FOUND' });
   res.json(data);
@@ -3635,6 +3637,9 @@ inventoryRouter.post('/', asyncHandler(async (req, res) => {
     // failure now rolls the whole identity back instead of half-committing it.
     return prisma.$transaction(async (tx: any) => {
       const dev = await tx.device.create({ data: deviceData });
+      const hostId = deriveHostId(dev.hostname, dev.id);
+      await tx.device.update({ where: { id: dev.id }, data: { hostId } });
+      dev.hostId = hostId;
       if (parsed.data.ipAddress) {
         await tx.agent.create({ data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: parsed.data.ipAddress } });
       }
@@ -3647,7 +3652,7 @@ inventoryRouter.post('/', asyncHandler(async (req, res) => {
         // is stamped like every other writer; the REAL device tenant is carried
         // as forensics in afterJson and on the device row itself.
         afterJson: {
-          hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch,
+          hostname: dev.hostname, hostId, os: dev.os, osVersion: dev.osVersion, arch: dev.arch,
           criticality: dev.criticality, group: dev.group, deviceTenant: tenantId,
           ...(parsed.data.ipAddress ? { ipAddress: parsed.data.ipAddress } : {}),
           via: 'api', credential: 'jwt',
@@ -3666,6 +3671,7 @@ inventoryRouter.post('/', asyncHandler(async (req, res) => {
       tenantId,
       lastSeen: new Date().toISOString(),
       hostname: parsed.data.hostname || `host-${id.slice(4, 8)}`,
+      hostId: deriveHostId(parsed.data.hostname || `host-${id.slice(4, 8)}`, id),
       os: parsed.data.os || 'Windows',
       osVersion: parsed.data.osVersion || '10.0',
       arch: parsed.data.arch || 'x64',

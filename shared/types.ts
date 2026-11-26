@@ -1,4 +1,4 @@
-export type Device = { id: string; hostname: string; os: string; osVersion: string; arch: string; criticality: number; lastSeen: string; group: string; ip?: string; certFingerprint?: string };
+export type Device = { id: string; hostId?: string; hostname: string; os: string; osVersion: string; arch: string; criticality: number; lastSeen: string; group: string; ip?: string; certFingerprint?: string };
 export type Vulnerability = { id: string; cveId: string; cvss: number | null; kev: boolean; description: string; advisoryUrl?: string; fixedVersion?: string };
 export type Finding = {
   id: string;

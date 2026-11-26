@@ -211,12 +211,17 @@ describe('strict one-time enrollment', () => {
     createdDevices.add(deviceA);
     const first = await postEnroll(enrollBody(token, deviceA));
     expect(first.status).toBe(200);
+    const firstHostId = first.body.hostId;
+    expect(String(firstHostId)).toMatch(/^HOST-[a-z0-9-]+-[0-9A-Z]{8}$/);
     // A retry that re-presents the SAME identity is idempotent, not a conflict:
     // the device never loses the ability to finish an enrollment whose first
-    // response was lost in transit.
+    // response was lost in transit. The display id is stable across the retry.
     const retry = await postEnroll(enrollBody(token, deviceA));
     expect(retry.status).toBe(200);
     expect(retry.body.deviceId).toBe(first.body.deviceId);
+    expect(retry.body.hostId).toBe(firstHostId);
+    const committed: any = await prisma.device.findUnique({ where: { id: deviceA }, select: { hostId: true } });
+    expect(committed.hostId).toBe(firstHostId);
     expect(await prisma.device.count({ where: { tenantId: TENANT } })).toBe(1);
     expect(await prisma.enrollmentClaim.count({ where: { jtiHash: enrollmentClaimKey(token) } })).toBe(1);
   }, 60000);
@@ -339,6 +344,8 @@ describe('the identity commits or nothing does', () => {
 
     const device: any = await prisma.device.findUnique({ where: { id: deviceA } });
     expect(device.certFingerprint).toBe(String(res.body.certFingerprint).toLowerCase());
+    expect(device.hostId).toBe(res.body.hostId);
+    expect(String(device.hostId)).toMatch(/^HOST-[a-z0-9-]+-[0-9A-Z]{8}$/);
     const agent: any = await prisma.agent.findUnique({ where: { deviceId: deviceA } });
     expect(agent.status).toBe('active');
     expect(agent.lastHeartbeat).not.toBeNull();
@@ -445,6 +452,7 @@ describe('enroll marks host instantly online', () => {
       const list = await request(app).get('/api/v1/devices').set('Authorization', op());
       const row = (list.body.devices || []).find((d: any) => d.hostname === host);
       expect(row?.online).toBe(true);
+      expect(String(row?.hostId)).toMatch(/^HOST-[a-z0-9-]+-[0-9A-Z]{8}$/);
     } finally {
       await cleanupDevice(r.body.deviceId);
     }

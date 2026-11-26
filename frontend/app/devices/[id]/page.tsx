@@ -936,7 +936,8 @@ export default function DevicePage() {
             <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">IP address</dt><dd>{ip || "unknown"}</dd></div>
           </dl>
           <div className="mono text-2xs text-text-muted mt-2 pt-2 border-t border-[var(--border-default)] flex flex-wrap gap-x-4 gap-y-1">
-            <span>Device ID: {d.id}</span>
+            <span title="Stable, human-readable host identity">Host ID: {d.hostId || "—"}</span>
+            <span title="Internal device key used by URLs and tasks">Device key: {d.id}</span>
             <span>TLS fingerprint: {d.certFingerprint ? shortHash(d.certFingerprint) : "—"}</span>
           </div>
         </Card>

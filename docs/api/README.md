@@ -61,8 +61,8 @@ App-level routes: `GET /api/v1/health` (no auth).
 
 | Method | Path | Auth | Notes |
 |---|---|---|---|
-| GET | `/` | read | Device list. |
-| GET | `/:id` | read | Device detail (os, online state, last heartbeat, software, ports, services, self-update status). |
+| GET | `/` | read | Device list; each row carries the stable `hostId` display label. |
+| GET | `/:id` | read | Device detail (os, `hostId`, online state, last heartbeat, software, ports, services, self-update status). |
 | POST | `/` | user, write | Create device. |
 | PUT | `/:id` | user, write | Update device (e.g. hostname). |
 | DELETE | `/:id` | user, write | Delete device (cascades agent/software/findings/tasks/scans). |

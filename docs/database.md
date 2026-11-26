@@ -27,7 +27,7 @@ They differ; new persisted fields must handle both (see below).
 |---|---|
 | `Tenant` | id, name (unique) |
 | `User` | id, tenantId, email, passwordHash, role (SuperAdmin/TenantAdmin/Analyst/Operator/Auditor/Viewer), mfaEnabled/mfaSecret/mfaPendingSecret, sessionVersion + enabled |
-| `Device` | id, tenantId, hostname, os/osVersion/osBuild/arch, criticality, lastSeen, certFingerprint (unique), group, lifecycleState/CheckedAt/daysSinceEol, pendingRebootJson, portsJson, servicesJson, postureScore/Grade/At, postureTool/Version, relations to Agent/Software/Findings/Scans/etc. |
+| `Device` | id (CUID, primary key/URL), hostId (stable display `HOST-<slug>-<8>`, unique), tenantId, hostname, os/osVersion/osBuild/arch, criticality, lastSeen, certFingerprint (unique), group, lifecycleState/CheckedAt/daysSinceEol, pendingRebootJson, portsJson, servicesJson, postureScore/Grade/At, postureTool/Version, relations to Agent/Software/Findings/Scans/etc. |
 | `Agent` | one per device: version, status (active/offline/quarantined), lastHeartbeat, certExpiry, ipAddress, managersJson, diskJson, provisionFailCount... |
 | `Software` | deviceId + name/vendor/cpe/arch/installedAt, indexed by deviceId and cpe |
 | `Vulnerability` | cveId (unique), cvss(Vector), kev + kevDueDate, publishedAt, description, advisoryUrl, fixedVersion, aliases, epss + epssUpdatedAt |

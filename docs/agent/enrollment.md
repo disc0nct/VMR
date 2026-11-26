@@ -13,8 +13,8 @@ and **EST** (mTLS, `POST /api/v1/agent/est/simpleenroll`). Server side:
 | `device_fingerprint` | Cert fingerprint (stored for operator readability) |
 | `result.key` | Ed25519 result-key seed (AG-003 — **generated on device**) |
 | `result_key_fingerprint` | sha256 of the raw 32 public-key bytes |
-| `config.json` | Server URL(s), enroll token, server public key, server key fingerprint |
-| `device_id` | Server-issued device id |
+| `config.json` | Server URL(s), enroll token, server public key, server key fingerprint, stable display `hostId` |
+| `device_id` | Server-issued device id (CUID; the auth identity and URL key) |
 
 The identity set is persisted **atomically** (result key last); a partial set
 fails enrollment closed.
@@ -26,7 +26,7 @@ fails enrollment closed.
    result key **before** the request leaves.
 3. `POST /api/v1/enroll` — body `{ enrollToken, csr, ...basicSystemInfo() }`.
    - 10 enrolls / 5 min per IP (enroll-IP limiter, 429 with `Retry-After`).
-4. Parse `{ deviceId, deviceCert, caChain, serverPublicKey, certFingerprint, resultKeyChallenge }`.
+4. Parse `{ deviceId, hostId, deviceCert, caChain, serverPublicKey, certFingerprint, resultKeyChallenge }`.
 5. Persist the atomic identity set (device key, cert, chain, fingerprint, result key + fingerprint).
 6. Derive a leaf SPKI pin from `caChain[0]` if `CaPin` is empty (`enrollPinForChainPEM`);
    persist `CaPin` to `config.json` for next boots.
@@ -41,7 +41,9 @@ fails enrollment closed.
      once — the clone self-heals, and the original host keeps its key.
    - Failure here is NOT fatal: the device is enrolled, but cannot claim a
      successful result until it succeeds (fail-closed).
-8. Return `(deviceId, serverPublicKey, certFingerprint)`.
+8. Return `(deviceId, serverPublicKey, certFingerprint)`. The stable `hostId` is
+   persisted to `config.json` for the startup banner; it is display-only and
+   never used for authentication or URLs.
 
 ### Auto-enroll trigger (`main`, main.go:10843)
 

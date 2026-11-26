@@ -46,6 +46,9 @@ model Device {
   tenantId             String
   tenant               Tenant                @relation(fields: [tenantId], references: [id])
   hostname             String
+  // Human-readable, stable display identity: HOST-<hostname-slug>-<8 chars>.
+  // The CUID `id` remains the primary key and every URL/foreign key uses it.
+  hostId               String?               @unique
   os                   String
   osVersion            String
   arch                 String

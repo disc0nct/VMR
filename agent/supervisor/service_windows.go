@@ -73,6 +73,11 @@ func runAsWindowsService(cfgPath string) {
 				log.Printf("ERROR: cannot persist device_id: %v", err)
 			}
 		}
+		if cfg.HostID == "" {
+			if loaded := loadConfig(cfgPath); loaded.HostID != "" {
+				cfg.HostID = loaded.HostID
+			}
+		}
 		runAgent(cfg, deviceID)
 	}
 	serviceCfg := loadConfig(cfgPath)

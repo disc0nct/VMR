@@ -68,6 +68,7 @@ type Config struct {
 	ServerURLs           []string `json:"serverUrls,omitempty"` // ordered failover list (primary first); installer-baked, self-healing via heartbeat
 	EnrollToken          string   `json:"enrollToken"`
 	DataDir              string   `json:"dataDir"`
+	HostID               string   `json:"hostId,omitempty"` // stable display id from enrollment; the device key remains the auth identity
 	CaPin                string   `json:"caPin"`
 	DeviceCertPath       string   `json:"deviceCertPath"`
 	DeviceKeyPath        string   `json:"deviceKeyPath"`
@@ -8244,6 +8245,7 @@ func enroll(cfg Config) (string, string, string, error) {
 	}
 	var res struct {
 		DeviceId           string `json:"deviceId"`
+		HostId             string `json:"hostId"`
 		DeviceCert         string `json:"deviceCert"`
 		CaChain            string `json:"caChain"`
 		ServerPublicKey    string `json:"serverPublicKey"`
@@ -8254,6 +8256,12 @@ func enroll(cfg Config) (string, string, string, error) {
 	if res.DeviceId == "" {
 		log.Printf("enroll: no deviceId in response")
 		return "dev_stub", "", "", fmt.Errorf("enroll: no deviceId in response: %s", truncate(string(b), 200))
+	}
+	if res.HostId != "" {
+		// Display identity only: the device id remains the auth identity. Persist
+		// it so the startup banner stays readable across restarts.
+		cfg.HostID = res.HostId
+		persistConfig(cfg)
 	}
 	// AG-003: ONE atomic identity set - device key, cert, CA chain, cert pin,
 	// result key and its fingerprint. A device that persisted a cert without its
@@ -11092,7 +11100,18 @@ func ensureToolsWindows(trivyFound, osqueryFound bool) { // winget is the primar
 func runAgent(cfg Config, deviceID string) {
 	log.Printf("==============================================================")
 	log.Printf("  VMR Agent starting up")
-	log.Printf("  Host ID : %s", deviceID)
+	hostID := strings.TrimSpace(cfg.HostID)
+	if hostID == "" {
+		hostname, _ := os.Hostname()
+		if strings.TrimSpace(hostname) == "" {
+			hostname = shortHostname()
+		}
+		hostID = deriveHostID(hostname, deviceID)
+	}
+	log.Printf("  Host ID : %s", hostID)
+	if hostID != deviceID {
+		log.Printf("  Device key: %s", deviceID)
+	}
 	log.Printf("  Server  : %s%s", cfg.ServerURL, func() string {
 		if n := len(effectiveServers(cfg)); n > 1 {
 			return fmt.Sprintf(" (+%d backup server(s))", n-1)
@@ -11318,6 +11337,13 @@ func main() {
 	}
 	if cfg.ServerPubKey == "" && serverPub != "" {
 		cfg.ServerPubKey = serverPub
+	}
+	if cfg.HostID == "" {
+		// doEnroll persisted the display id to config.json; pick up only that
+		// field so CLI overrides (-server/-token) are not discarded.
+		if loaded := loadConfig(*cfgPath); loaded.HostID != "" {
+			cfg.HostID = loaded.HostID
+		}
 	}
 	runAgent(cfg, deviceID)
 }

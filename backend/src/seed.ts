@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { prisma, isDbAvailable } from './lib/prisma.js';
 import { findingIndexFields } from './lib/finding-index.js';
+import { deriveHostId } from './lib/host-id.js';
 import { bootstrapCredentials, formatBootstrapCredentials } from './lib/bootstrap-credentials.js';
 import bcrypt from 'bcryptjs';
 
@@ -90,6 +91,7 @@ async function seed() {
             // certFingerprint stays null — set only by real X.509 enrollment
           },
         });
+        await prisma.device.update({ where: { id: dev.id }, data: { hostId: deriveHostId(dev.hostname, dev.id) } });
         await prisma.agent.create({
           data: { deviceId: dev.id, version: '0.1.0', status: 'active', ipAddress: d.ipAddress },
         });

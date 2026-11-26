@@ -9,6 +9,7 @@
 | --- | --- | --- | --- |
 | GET | / | Device list; tenant-scoped; `q`/`group` filters; adds `online`, `lifecycle`, `pendingReboot`, `hotfixCoverage`, `provisionHealth` | any authenticated role |
 | GET | /:id | Device detail (software, `scannerPatchedNames`, `selfUpdate` status, ports/services snapshots) | any authenticated role |
+| GET | / | Devices list (includes the stable `hostId` display label) | read roles |
 | POST | / | Create device (tenant resolution + transaction with `device.created` audit) | write roles |
 | PUT | /:id | Update hostname/os/osVersion/arch/group/criticality (DurableWrite + `device.updated`) | write roles |
 | DELETE | /:id | Delete device: online → signed `uninstall_agent` command (202); offline → delete + cert revocation; `?force=true` | write roles |

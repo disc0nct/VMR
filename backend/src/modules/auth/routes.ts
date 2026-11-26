@@ -16,6 +16,7 @@ import { isDemoFallbackEnabled, demoUsers } from '../../lib/demo-users.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { markAlive } from '../../lib/liveness.js';
 import { getJwtSecret, getEnrollSecret } from '../../lib/vault.js';
+import { deriveHostId } from '../../lib/host-id.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 
 export const authRouter = Router();
@@ -655,8 +656,9 @@ async function commitEnrollment(input: {
     maybeFailEnrollmentAt('after-claim');
 
     let deviceId = fields.requestedDeviceId;
+    let enrolledHostId = '';
     if (deviceId) {
-      const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true } });
+      const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true } });
       // A device id is a primary key, and re-using another tenant's id would
       // silently move a host between tenants (and re-point its cert pin).
       if (row && String(row.tenantId) !== fields.tenantId) {
@@ -664,16 +666,23 @@ async function commitEnrollment(input: {
           status: 409, code: 'ENROLLMENT_DEVICE_TAKEN',
         });
       }
+      // The display id is written ONCE. Re-enrollment (including a renamed host)
+      // must never change it, otherwise the operator's support ticket reference
+      // silently stops matching the host.
+      enrolledHostId = row?.hostId || deriveHostId(fields.host, deviceId);
       await tx.device.upsert({
         where: { id: deviceId },
-        update: deviceIdentityData(fields, issued),
-        create: { id: deviceId, tenantId: fields.tenantId, criticality: 2, group: 'default', ...deviceIdentityData(fields, issued) },
+        update: { ...deviceIdentityData(fields, issued), hostId: enrolledHostId },
+        create: { id: deviceId, tenantId: fields.tenantId, criticality: 2, group: 'default', hostId: enrolledHostId, ...deviceIdentityData(fields, issued) },
       });
     } else {
       const created: any = await tx.device.create({
         data: { tenantId: fields.tenantId, criticality: 2, group: 'default', ...deviceIdentityData(fields, issued) },
       });
-      deviceId = created.id;
+      const createdId = String(created.id);
+      deviceId = createdId;
+      enrolledHostId = deriveHostId(fields.host, createdId);
+      await tx.device.update({ where: { id: createdId }, data: { hostId: enrolledHostId } });
     }
     maybeFailEnrollmentAt('after-device');
 
@@ -702,6 +711,7 @@ async function commitEnrollment(input: {
       // afterJson.deviceTenant as forensics, never as scoping.
       afterJson: {
         hostname: fields.host, os: fields.os, certSerial: issued.serial,
+        hostId: enrolledHostId,
         certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
         via: 'enroll', credential: 'token', deviceTenant: fields.tenantId,
       },
@@ -725,13 +735,14 @@ async function retryEnrolledIdentity(input: {
 }): Promise<EnrollOutcome> {
   const { deviceId, issued, fields } = input;
   return withEnrollmentLockRetry(() => prisma.$transaction(async (tx: any) => {
-    const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true } });
+    const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true } });
     if (!row || String(row.tenantId) !== fields.tenantId) {
       throw Object.assign(new Error('the device this token enrolled no longer exists'), {
         status: 409, code: 'ENROLLMENT_CLAIM_CONSUMED',
       });
     }
-    await tx.device.update({ where: { id: deviceId }, data: deviceIdentityData(fields, issued) });
+    const stableHostId = row.hostId || deriveHostId(fields.host, deviceId);
+    await tx.device.update({ where: { id: deviceId }, data: { ...deviceIdentityData(fields, issued), hostId: stableHostId } });
     await tx.agent.upsert({
       where: { deviceId },
       update: { status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
@@ -743,6 +754,7 @@ async function retryEnrolledIdentity(input: {
       targetId: deviceId,
       afterJson: {
         hostname: fields.host, os: fields.os, certSerial: issued.serial,
+        hostId: stableHostId,
         certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
         via: 'enroll', credential: 'token', retry: true, deviceTenant: fields.tenantId,
       },
@@ -860,8 +872,10 @@ async function enrollDevice(req: any, res: any) {
   // (instant online without waiting for the first heartbeat cycle).
   const deviceId = outcome.deviceId;
   markAlive(deviceId);
+  const enrolled = await prisma.device.findUnique({ where: { id: deviceId }, select: { hostId: true } }).catch(() => null);
+  const hostId = enrolled?.hostId || deriveHostId(fields.host, deviceId);
   res.json({
-    deviceId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256,
+    deviceId, hostId, deviceCert: issued.certPem, caChain: issued.caChainPem, certFingerprint: issued.fingerprintSha256,
     serverPublicKey: serverPublicKeyB64(), tenantId, enrolledAt: new Date().toISOString(),
     // AG-003: the device mints its own result key and redeems this
     // short-lived, device+tenant-bound challenge to register the public half
