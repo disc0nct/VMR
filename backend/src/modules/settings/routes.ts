@@ -19,6 +19,14 @@ import { packagesDir as mirrorPackagesDir, trivyDir as mirrorTrivyDir } from '..
 // dialect-aware comparison has exactly one home.
 import { compareVersions } from '../../lib/version.js';
 import { breakerConfigSubstitutions } from '../remediation/breaker-instance.js';
+import { isVaultConfigured, rewrapAllSecrets } from '../../lib/vault.js';
+import {
+  allIntegrationProviderStatuses,
+  setIntegrationValues,
+  IntegrationCredentialError,
+  INTEGRATION_PROVIDER_IDS,
+  type IntegrationProvider,
+} from '../../lib/integration-credentials.js';
 
 export const settingsRouter = Router();
 
@@ -130,6 +138,73 @@ settingsRouter.put('/', requireRole('SuperAdmin'), asyncHandler(async (req: any,
     { op: 'settings:update' },
   );
   res.json({ ok: true, key: stored?.key ?? key, value: stored?.value ?? value });
+}));
+
+// --- F-14: encrypted integration credentials + trusted key rotation ---------
+
+const integrationValuesSchema = z.object({
+  values: z.record(z.union([z.string(), z.null()])),
+});
+
+settingsRouter.get('/integrations', asyncHandler(async (_req: any, res) => {
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Integration credentials require DB', code: 'DB_UNAVAILABLE' });
+  const providers = await allIntegrationProviderStatuses();
+  res.json({
+    providers,
+    vaultConfigured: isVaultConfigured(),
+    note: 'Secret values are never returned. Environment values are the fallback for fields without a vault row.',
+  });
+}));
+
+settingsRouter.put('/integrations/:provider', requireRole('SuperAdmin'), asyncHandler(async (req: any, res) => {
+  const provider = String(req.params.provider || '') as IntegrationProvider;
+  if (!INTEGRATION_PROVIDER_IDS.includes(provider)) {
+    return res.status(404).json({ error: `Unknown integration provider: ${provider}`, code: 'NOT_FOUND' });
+  }
+  const parsed = integrationValuesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'VALIDATION' });
+  }
+  if (!Object.keys(parsed.data.values).length) {
+    return res.status(400).json({ error: 'values must name at least one field', code: 'VALIDATION' });
+  }
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Integration credentials require DB', code: 'DB_UNAVAILABLE' });
+  try {
+    const changed = await setIntegrationValues(provider, parsed.data.values, { actorId: req.user?.id ?? null });
+    const status = (await allIntegrationProviderStatuses()).find((p) => p.id === provider) || null;
+    return res.json({ ok: true, changed: changed.changed, provider: status });
+  } catch (e: any) {
+    if (e instanceof IntegrationCredentialError) {
+      return res.status(400).json({ error: e.message, code: e.code });
+    }
+    // Vault writes are fail-closed; do not translate an unavailable/unaudited
+    // vault into a successful credential change.
+    return res.status(503).json({ error: 'Integration credential could not be stored durably', code: 'VAULT_WRITE_FAILED', detail: String(e).slice(0, 200) });
+  }
+}));
+
+settingsRouter.post('/vault/rotate', requireRole('SuperAdmin'), asyncHandler(async (req: any, res) => {
+  if (!isVaultConfigured()) {
+    return res.status(409).json({ error: 'VAULT_KEYS/VAULT_ACTIVE_KEY_ID are not configured; there is no operator key ring to rotate', code: 'VAULT_NOT_CONFIGURED' });
+  }
+  const counts = await rewrapAllSecrets();
+  try {
+    const a: any = await import('../audit/routes.js');
+    await a.appendAudit({
+      action: 'vault.keys_rewrapped',
+      targetType: 'vault',
+      targetId: 'secret-vault',
+      actorId: req.user?.id ?? null,
+      afterJson: counts,
+    });
+  } catch {
+    return res.status(503).json({
+      error: 'Key rotation completed, but its audit entry could not be written',
+      code: 'AUDIT_UNAVAILABLE',
+      counts,
+    });
+  }
+  res.json({ ok: true, counts });
 }));
 
 // The circuit breaker is part of auto-remediation, so the dials an operator

@@ -186,7 +186,28 @@ export function diagnoseTaskFailure(t: any): TaskDiagnosis | null {
     };
   }
 
-  // 7. Version shortfall (verified false: installed still older than required).
+  // 7. Candidate probe failure is not a version shortfall: the host could not
+  // prove what its repositories offer, so blindly retrying the same task is not
+  // a remedy. This explicit signal must win over the generic VERSION_SHORT arm.
+  if (errorCode === 'CANDIDATE_UNREACHABLE' || rj.pkgPreflight?.status === 'unreachable' || ver.candidateVerdict?.reason === 'candidate-unreachable') {
+    return {
+      code: 'CANDIDATE_UNREACHABLE',
+      cause: 'The host could not determine its configured apt candidate after the update attempt.',
+      detail: rj.errorDetail ? String(rj.errorDetail).slice(0, 220) : (rj.pkgPreflight?.detail ? String(rj.pkgPreflight.detail).slice(0, 220) : undefined),
+      action: 'Fix the host\'s apt sources and repository reachability, run `apt-get update`, then obtain a fresh result or re-dispatch. Retrying without refreshing candidate evidence is not useful.',
+      retryable: false,
+    };
+  }
+  if (errorCode === 'CANDIDATE_BELOW_TARGET' || ver.candidateVerdict?.reason === 'candidate-below-target' || rj.verifyFailed?.reason === 'candidate-below-target') {
+    return {
+      code: 'CANDIDATE_BELOW_TARGET',
+      cause: `The configured apt candidate ${ver.candidateVersion || rj.pkgPreflight?.candidate || 'is below the required version'} is already installed and cannot reach the required ${ver.targetVersion || target || 'target'}.`,
+      action: 'Refresh the host\'s apt metadata and configure a repository that offers the required version or newer, or correct the task target if it does not exist for this distro. Then create a fresh task.',
+      retryable: false,
+    };
+  }
+
+  // 8. Version shortfall (verified false: installed still older than required).
   if (installed && target && target !== 'latest') {
     return {
       code: 'VERSION_SHORT',

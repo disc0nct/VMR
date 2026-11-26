@@ -90,6 +90,14 @@ type ag022Recorder struct {
 	// a second time" assertion below.
 	executed []string
 
+	// inventoryStatus, when non-zero, is the HTTP status the recorder answers
+	// for a `run_scan` inventory push. Zero means "answer like a heartbeat",
+	// which is what every pre-existing test expects.
+	inventoryStatus int
+	// inventoryPushes counts inventory POSTs, so a test can prove the payload
+	// actually reached the server rather than assuming it did.
+	inventoryPushes int
+
 	serverPubKey string
 }
 
@@ -134,6 +142,19 @@ func (r *ag022Recorder) lastHeartbeat() map[string]interface{} {
 
 func (r *ag022Recorder) serve(w http.ResponseWriter, req *http.Request) {
 	body, _ := io.ReadAll(req.Body)
+	if strings.HasPrefix(req.URL.Path, "/api/v1/agents/") && strings.HasSuffix(req.URL.Path, "/inventory") {
+		r.mu.Lock()
+		r.inventoryPushes++
+		status := r.inventoryStatus
+		r.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":"injected inventory failure"}`))
+			return
+		}
+		// Default: answer like the heartbeat path below, which is what every
+		// pre-existing test in this package expects from a non-result POST.
+	}
 	if strings.HasPrefix(req.URL.Path, "/api/v1/remediations/") && strings.HasSuffix(req.URL.Path, "/result") {
 		var decoded map[string]interface{}
 		_ = json.Unmarshal(body, &decoded)

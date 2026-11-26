@@ -2,7 +2,7 @@
 import { Button, Modal, Skeleton } from "@heroui/react";
 import { EvidenceDiff } from "./evidence-diff";
 import { formatDeviceLifecycle, humanStatus } from "./format";
-import { evidenceDiffProps } from "../lib/evidence-view";
+import { evidenceDiffProps, evidenceVerdict } from "../lib/evidence-view";
 
 /**
  * The Findings-queue evidence modal (FE-001).
@@ -132,6 +132,27 @@ export function FindingEvidenceBody({
       {loading && <div className="p-4 space-y-2">{[...Array(4)].map((_, i) => <Skeleton key={i} className="h-4 w-full" />)}</div>}
       {!loading && message && <div className="mono text-xs text-text-muted">{message}</div>}
       {!loading && <DetectionEvidence target={target || {}} />}
+      {!loading && (() => {
+        // The finding's operator status and the recorded DEVICE PROOF are two
+        // different facts, and the modal used to show them side by side with
+        // no reconciliation: "Verified fixed" in the header, "NOT FIXED" an
+        // inch below. Neither is wrong — a verify can be recorded by hand —
+        // but the reader deserves the sentence that joins them.
+        const settled = target?.status === "verified_fixed" || target?.status === "verified";
+        // ONE verdict derivation (lib/evidence-view), not `verified === false`:
+        // legacy rows carry `hashValid` instead, and EvidenceDiff already
+        // renders those as NOT FIXED. Reading only one half of the record
+        // would leave the same contradiction on the other half.
+        if (!settled || evidenceVerdict(data) !== "not-fixed") return null;
+        return (
+          <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-text-secondary">
+            <span className="font-semibold text-text-primary">Status and proof disagree.</span>{" "}
+            This finding&apos;s status is {humanStatus(target.status)}, but the stored proof did not verify
+            {typeof data?.verifiedReason === "string" && data.verifiedReason.length > 0 ? ` (${data.verifiedReason.replace(/^unverified:\s*/, "")})` : ""}.
+            The status is the triage decision; the proof is the device&apos;s signed result. Re-verify the finding, or reopen it if it is not fixed.
+          </div>
+        );
+      })()}
       {!loading && data && (
         <EvidenceDiff {...evidenceDiffProps(data, { hostname })} />
       )}
@@ -156,7 +177,7 @@ export function FindingEvidenceModal({
           <Modal.Header>
             <div>
               <div className="font-semibold">Evidence — {target?.vulnerability?.cveId ?? ""}</div>
-              <div className="text-xs text-text-muted">{hostname} · {humanStatus(target?.status)}</div>
+              <div className="text-xs text-text-muted">{hostname} · Operator status: {humanStatus(target?.status)}</div>
             </div>
           </Modal.Header>
           <Modal.Body>

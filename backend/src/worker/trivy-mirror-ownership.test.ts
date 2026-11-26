@@ -124,7 +124,7 @@ function gatedHarness(opts: { dir: string; cacheDir: string }) {
   let armed = false;
   let enteredArchive = false;
 
-  const exec: TrivyExecFile = (file, args, _o, cb) => {
+  const exec: TrivyExecFile = (file, args, o, cb) => {
     const argv = (args || []).map(String);
     calls.push({ joined: `${file} ${argv.join(' ')}`, args: argv });
     if (argv.includes('-czf')) {
@@ -142,7 +142,10 @@ function gatedHarness(opts: { dir: string; cacheDir: string }) {
       if (dest) fs.writeFileSync(path.join(dest, 'trivy'), 'EXTRACTED-ENGINE-BYTES');
     }
     if (file === 'powershell.exe' && argv.some((a) => a.includes('Expand-Archive'))) {
-      fs.writeFileSync(path.join(argv[argv.length - 1], 'trivy.exe'), 'EXTRACTED-WINDOWS-ENGINE');
+      // The destination crosses as an env var (see extractZip): the real
+      // PowerShell never bound the old argv-after--Command form.
+      const dest = String(o?.env?.VMR_TRIVY_DEST || '');
+      if (dest) fs.writeFileSync(path.join(dest, 'trivy.exe'), 'EXTRACTED-WINDOWS-ENGINE');
     }
     setImmediate(() => cb(null, '', ''));
     return undefined;

@@ -25,6 +25,7 @@ const NEGATIVE_CACHE_MS = 30000;
 
 let client: any = null;
 let subscriber: any = null;
+let readyWait: Promise<unknown> | null = null;
 let warned = false;
 let negativeUntil = 0;
 
@@ -40,7 +41,13 @@ function createClient(url: string): any {
     maxRetriesPerRequest: 1,
     enableOfflineQueue: false, // fail fast — callers fall back to memory
     retryStrategy: () => null, // no endless reconnects — fail back to memory
-    lazyConnect: false,
+    // Connect EXPLICITLY in getSharedRedis and await readiness. `lazyConnect:false`
+    // plus an immediate PING was a permanent failure: with enableOfflineQueue off,
+    // ioredis rejects a command issued while the socket is still `connecting`, so a
+    // perfectly healthy Redis was reported unreachable and callers fell back to
+    // memory. The vault turns that fallback into a fail-closed 503, so every
+    // configured-Redis deployment could not store a secret.
+    lazyConnect: true,
   });
   // 'error' must always have a listener or Node throws on disconnects.
   c.on('error', () => {
@@ -54,6 +61,7 @@ function dropClient(): void {
     try { client.disconnect(); } catch { /* already gone */ }
     client = null;
   }
+  readyWait = null;
 }
 
 function dropSubscriber(): void {
@@ -61,13 +69,6 @@ function dropSubscriber(): void {
     try { subscriber.disconnect(); } catch { /* already gone */ }
     subscriber = null;
   }
-}
-
-function pingWithTimeout(c: any, ms: number): Promise<unknown> {
-  return Promise.race([
-    c.ping(),
-    new Promise((_, rej) => setTimeout(() => rej(new Error('redis ping timeout')), ms)),
-  ]);
 }
 
 /**
@@ -82,12 +83,22 @@ export async function getSharedRedis(): Promise<any | null> {
   if (Date.now() < negativeUntil) return null;
   try {
     if (!client) client = createClient(url);
-    await pingWithTimeout(client, CONNECT_TIMEOUT_MS);
+    if (client.status !== 'ready') {
+      // One shared connect() promise: concurrent first callers must not each call
+      // connect() on the same socket (ioredis rejects the second as "already
+      // connecting"). Resolves when the client is READY; rejects on refusal.
+      if (!readyWait) {
+        readyWait = Promise.resolve(client.connect()).finally(() => { readyWait = null; });
+      }
+      await readyWait;
+    }
+    if (!client || client.status !== 'ready') throw new Error('redis did not reach ready');
     warned = false; // healthy again — a future outage may log once more
     return client;
   } catch {
     logWarnOnce('[redis] REDIS_URL set but unreachable — using in-memory fallbacks (single instance mode)');
     negativeUntil = Date.now() + NEGATIVE_CACHE_MS;
+    dropClient();
     return null;
   }
 }
@@ -99,7 +110,10 @@ export async function getSharedRedis(): Promise<any | null> {
  * Never throws.
  */
 export async function getSharedSubscriber(): Promise<any | null> {
-  if (subscriber && subscriber.status !== 'end' && subscriber.status !== 'close') return subscriber;
+  if (subscriber && subscriber.status === 'ready') return subscriber;
+  // A cached subscriber that is not ready is never handed out: callers receive a
+  // connection they can use immediately, or null. Rebuild rather than return a
+  // socket that is still connecting.
   if (subscriber) dropSubscriber();
   const shared = await getSharedRedis();
   if (!shared || typeof shared.duplicate !== 'function') return null;
@@ -107,6 +121,9 @@ export async function getSharedSubscriber(): Promise<any | null> {
   try {
     sub = shared.duplicate();
     sub.on('error', () => { /* non-fatal; waiters fall back to timeout + DB re-check */ });
+    // duplicate() inherits lazyConnect, so the copy starts in `wait` and would
+    // otherwise never connect (the old polling loop only waited for `ready`).
+    if (sub.status === 'wait') await sub.connect();
     await Promise.race([
       (async () => {
         for (;;) {

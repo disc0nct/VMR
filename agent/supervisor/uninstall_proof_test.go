@@ -104,7 +104,7 @@ func TestUninstallResultCarriesADeviceSignedProof(t *testing.T) {
 		t.Fatalf("exitCode = %v, want 0", got)
 	}
 
-	proof, ok := payload["resultProof"].(ResultProofV1)
+	proof, ok := payload["resultProof"].(ResultProofV2)
 	if !ok {
 		t.Fatalf("resultProof missing or of the wrong type: %#v", payload["resultProof"])
 	}
@@ -116,13 +116,13 @@ func TestUninstallResultCarriesADeviceSignedProof(t *testing.T) {
 	}
 	// The real verifier, against the real signed envelope: this is the exact
 	// check the server's acceptCommandResult performs.
-	if err := verifyResultProof(proof, uninstallEnvelope(delivery), publicKey); err != nil {
+	if err := verifyResultProofV2(proof, uninstallEnvelope(delivery), publicKey); err != nil {
 		t.Fatalf("the server would refuse this uninstall result: %v", err)
 	}
 	// A proof is bound to ONE delivery.
 	other := delivery
 	other.Nonce = "nonce-uninstall-2"
-	if err := verifyResultProof(proof, uninstallEnvelope(other), publicKey); err == nil {
+	if err := verifyResultProofV2(proof, uninstallEnvelope(other), publicKey); err == nil {
 		t.Fatal("an uninstall proof must not verify for a different delivery nonce")
 	}
 }
@@ -166,8 +166,8 @@ func TestExecuteRoutesUninstallThroughTheProofBuilder(t *testing.T) {
 	if signErr != nil {
 		t.Fatalf("sign: %v", signErr)
 	}
-	proof := payload["resultProof"].(ResultProofV1)
-	if err := verifyResultProof(proof, env, publicKey); err != nil {
+	proof := payload["resultProof"].(ResultProofV2)
+	if err := verifyResultProofV2(proof, env, publicKey); err != nil {
 		t.Fatalf("proof must verify against the very envelope it answers: %v", err)
 	}
 }

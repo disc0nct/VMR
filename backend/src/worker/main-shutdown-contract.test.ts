@@ -193,7 +193,6 @@ function bootAndSignal(): Boot {
         SLA_CHECK_INTERVAL_MS: '300',
         VMR_INGEST_POLL_MS: '300',
         VMR_INGEST_QUEUE_DIR: path.join(dir, 'queue'),
-        NATS_URL: '',
         VMR_INGEST_WORKER: 'on',
       },
     });

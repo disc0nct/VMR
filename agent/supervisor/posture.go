@@ -674,7 +674,14 @@ func runLynisAudit(cfg Config) (postureReport, []postureFinding, error) {
 	if bin == "" {
 		return postureReport{}, nil, fmt.Errorf("lynis not provisioned")
 	}
-	dir := filepath.Join(cfg.DataDir, "posture")
+	// The report path must be ABSOLUTE: the child runs with CWD = the lynis
+	// directory, so a relative "--report-file data/posture/lynis-report.dat"
+	// would land under data/posture/lynis/... while os.ReadFile below resolves
+	// it against the agent's CWD. Same class as resolveExecTarget.
+	dir, err := filepath.Abs(filepath.Join(cfg.DataDir, "posture"))
+	if err != nil {
+		return postureReport{}, nil, fmt.Errorf("posture directory: %v", err)
+	}
 	_ = os.MkdirAll(dir, 0700)
 	datPath := filepath.Join(dir, "lynis-report.dat")
 	_ = os.Remove(datPath)

@@ -31,7 +31,7 @@ async function ensureDevice(id: string, tenantId: string) {
   }
 }
 
-async function createScopedFinding(opts: { cve: string; kev: boolean; risk: number; deviceId: string; slaDue: Date }) {
+async function createScopedFinding(opts: { cve: string; kev: boolean; risk: number; deviceId: string; slaDue: Date; kevDueDate?: Date }) {
   const dbOk = await isDbAvailable();
   if (dbOk) {
     let tenant: any = await prisma.tenant.findFirst({ where: { name: 'default' } });
@@ -39,8 +39,8 @@ async function createScopedFinding(opts: { cve: string; kev: boolean; risk: numb
     await ensureDevice(opts.deviceId, (tenant as any).id);
     const vuln: any = await prisma.vulnerability.upsert({
       where: { cveId: opts.cve },
-      update: { kev: opts.kev },
-      create: { cveId: opts.cve, cvss: 9.0, kev: opts.kev, description: 'scoped-stats fixture ' + opts.cve } as any,
+      update: { kev: opts.kev, ...(opts.kevDueDate ? { kevDueDate: opts.kevDueDate } : {}) },
+      create: { cveId: opts.cve, cvss: 9.0, kev: opts.kev, ...(opts.kevDueDate ? { kevDueDate: opts.kevDueDate } : {}), description: 'scoped-stats fixture ' + opts.cve } as any,
     });
     createdVulnIds.push(vuln.id);
     const f: any = await prisma.finding.create({
@@ -176,6 +176,29 @@ describe('findings scopedStats (per-device counts alongside global stats)', () =
       expect(res.body.scopedStats ?? null).toBeNull();
     } finally {
       await prisma.user.deleteMany({ where: { id: sub } }).catch(() => {});
+      await teardown();
+    }
+  });
+
+  it('a past CISA KEV deadline counts overdue even when the SLA is in the future (F-01)', async () => {
+    const cve = 'CVE-2099-KEVSC' + uid().toUpperCase();
+    await createScopedFinding({
+      cve, kev: true, risk: 95, deviceId: DEV,
+      slaDue: new Date(Date.now() + 30 * 86400000),
+      kevDueDate: new Date(Date.now() - 86400000),
+    });
+    try {
+      const res = await request(app).get(`/api/v1/findings?deviceId=${DEV}`).set('Authorization', analyst());
+      expect(res.status).toBe(200);
+      // Positive control: the row's SLA really is in the future.
+      const row = res.body.findings.find((f: any) => f.vulnerability?.cveId === cve);
+      expect(row, 'the fixture was not returned').toBeTruthy();
+      expect(new Date(row.slaDue).getTime()).toBeGreaterThan(Date.now());
+      expect(res.body.scopedStats.overdue, 'a past KEV deadline was not counted').toBe(1);
+      expect(row.overdue).toBe(true);
+      expect(row.overdueSource).toBe('kev');
+      expect(row.effectiveDue).toBe(new Date(row.vulnerability.kevDueDate).toISOString());
+    } finally {
       await teardown();
     }
   });

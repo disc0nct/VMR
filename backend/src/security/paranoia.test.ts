@@ -185,11 +185,13 @@ describe('paranoia — security hardening', () => {
 });
 
 describe('F09 — vault + HSTS/CSP + rateLimit + mTLS pin', () => {
-  it('vault AES-GCM encrypts at rest iv:cipher:tag', async () => {
+  it('vault AES-GCM encrypts at rest as a versioned envelope', async () => {
     const { seal, open } = await import('../lib/vault.js');
+    const { isEnvelope } = await import('../lib/secret-box.js');
     const enc = await seal('super-secret-f09');
     expect(enc).not.toContain('super-secret-f09');
-    expect(enc.split(':')).toHaveLength(3);
+    expect(isEnvelope(enc)).toBe(true);
+    expect(enc.split('.')).toHaveLength(4);
     expect(await open(enc)).toBe('super-secret-f09');
     // different IV each time
     const enc2 = await seal('super-secret-f09');

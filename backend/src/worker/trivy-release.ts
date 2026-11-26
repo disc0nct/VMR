@@ -185,6 +185,8 @@ export interface TrivyExecOptions {
   maxBuffer?: number;
   /** 'ignore' the child's stdout: used for verification children whose listing can be large. */
   stdio?: Array<'pipe' | 'ignore'>;
+  /** Extra environment for the child (merged over the parent's by the caller). */
+  env?: Record<string, string>;
 }
 
 export interface TrivyExecError extends Error {
@@ -239,7 +241,7 @@ export function runChecked(
     let settled = false;
     const done = (o: ChildOutcome) => { if (!settled) { settled = true; resolve(o); } };
     try {
-      exec(file, args, { timeout: options.timeout, maxBuffer: CHILD_MAX_BUFFER, stdio: options.stdio }, (err) => {
+      exec(file, args, { timeout: options.timeout, maxBuffer: CHILD_MAX_BUFFER, stdio: options.stdio, env: options.env }, (err) => {
         if (!err) return done({ ok: true, childCode: 0, signal: null, timedOut: false });
         const e = err as TrivyExecError;
         const childCode = e.code === undefined ? null : e.code;
@@ -269,8 +271,8 @@ export function runChecked(
 
 /**
  * Backoff state for one sync family (`db` or `engine`). Exported as a plain
- * object plus pure operations for the same reason lib/nats.ts does it: the
- * RULE is what is unit-testable, and this rule was previously absent entirely.
+ * object plus pure operations so the RULE is unit-testable; this rule was
+ * previously absent entirely.
  */
 export interface TrivyBackoff {
   /** Epoch ms before which no attempt is made. 0 = unknown, try now. */
@@ -1395,6 +1397,15 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
     if (digests.size === 0) {
       return await noteFailure({ ...fail('verify', `${manifestName}: no sha256 entries parsed — refusing to install unverifiable assets`), version });
     }
+    // Upstream trivy renamed the release asset `trivy_<v>_Windows-64bit.zip`
+    // to `trivy_<v>_windows-64bit.zip` in newer checksum manifests (measured
+    // live, 0.76.2, 2026-11-24): GitHub's download URL serves either case, so
+    // the bytes arrived and the EXACT-name digest lookup then refused a
+    // verified asset and every newer engine install failed. A manifest binds
+    // BYTES to a name; the name's case is not part of that binding. Look up
+    // case-insensitively, and keep refusing when there is genuinely no entry.
+    const digestByName = new Map<string, string>();
+    for (const [name, digest] of digests) digestByName.set(name.toLowerCase(), digest);
 
     const staged: Array<{ staged: string; out: string }> = [];
     for (const t of targets) {
@@ -1407,7 +1418,7 @@ async function runMirrorSync(version: string, env: TrivySyncEnv | undefined, cla
       // look it up" and "it matched" are the two answers a naive
       // `if (expected && actual !== expected)` collapses into one, and that
       // collapse is the absence this check exists to remove.
-      const expected = digests.get(t.asset);
+      const expected = digestByName.get(t.asset.toLowerCase());
       if (!expected) {
         try { fs.rmSync(assetTmp, { force: true }); } catch {}
         return await noteFailure({ ...fail('verify', `${t.asset}: no sha256 in ${manifestName} — refusing to extract an asset this server cannot verify`), version });
@@ -2384,11 +2395,17 @@ export async function verifyReleaseAssetSignature(
 /**
  * Unpack a downloaded zip into `destDir`.
  *
- * The Windows branch passes both paths as DISCRETE argv entries consumed via
- * `$args`, and the archive path goes to `-LiteralPath`. The old code interpolated
- * the paths into the PowerShell command string, so a mirror directory
- * containing a quote broke the extraction and a directory crafted to contain
- * one was a command injection into a child that runs with the server's rights.
+ * The Windows branch passes both paths through the child's ENVIRONMENT and
+ * the script reads them as `$env:` values. The old code appended them as
+ * argv entries after `-Command` and read them as `$args[0]`/`$args[1]` — a
+ * binding Windows PowerShell 5.1 does not actually perform. Measured live
+ * (2026-11-24, trivy 0.76.2 install): `$args[0]` was NULL, Expand-Archive
+ * answered "Cannot validate argument on parameter 'LiteralPath'", and every
+ * engine install on Windows died at the extract stage while the unit tests
+ * stayed green — they had pinned the MOCKED contract, never the real child.
+ * The env boundary is the same one the agent uses (`runCmdEnv`): the value
+ * never enters the command line, so a mirror path containing a quote is not
+ * an injection and not a parse error either.
  */
 export async function extractZip(
   exec: TrivyExecFile,
@@ -2400,8 +2417,11 @@ export async function extractZip(
     return runChecked(
       exec,
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force', archive, destDir],
-      { timeout: EXTRACT_TIMEOUT_MS },
+      ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath $env:VMR_TRIVY_ARCHIVE -DestinationPath $env:VMR_TRIVY_DEST -Force'],
+      {
+        timeout: EXTRACT_TIMEOUT_MS,
+        env: { ...process.env, VMR_TRIVY_ARCHIVE: archive, VMR_TRIVY_DEST: destDir },
+      },
     );
   }
   return runChecked(exec, 'unzip', ['-o', archive, '-d', destDir], { timeout: EXTRACT_TIMEOUT_MS });

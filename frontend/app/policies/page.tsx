@@ -24,6 +24,8 @@ import {
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { fetchApi } from "../../components/api";
+import { policySummary } from "../../lib/policy-summary";
+import { patchPolicyConfig } from "../../lib/policy-config";
 
 
 // Persisted column widths (localStorage, per table). Loaded once at mount,
@@ -149,8 +151,27 @@ export default function PoliciesPage() {
       setConfig('{\n  "riskThreshold": 90,\n  "allowActions": ["pkg_update"],\n  "requireApproval": true,\n  "kevRequiresTwoApprovals": true\n}');
       setKevTwoApprovals(true);
       setRiskThreshold(90);
-    } else if (newType === "sla") setConfig('{\n  "kev": "24h", "critical": "7d", "high": "14d"\n}');
+    } else if (newType === "scan_freq") setConfig('{\n  "group": "servers",\n  "cron": "0 2 * * *",\n  "criticality": 3\n}');
+    else if (newType === "sla") setConfig('{\n  "kev": "24h", "critical": "7d", "high": "14d", "medium": "30d"\n}');
+    else if (newType === "exclusion") setConfig('{\n  "cve": "", "deviceId": "", "reason": "", "expiresAt": ""\n}');
     else setConfig('{\n  "group": "servers",\n  "cron": "0 2 * * 6",\n  "timezone": "UTC",\n  "durationHours": 4,\n  "blackouts": ["2026-08-15", "2026-12-25"]\n}');
+  }
+
+  // The config STRING is the single source of truth for the typed fields: they
+  // read from it and merge one key back into it. That avoids a second state
+  // copy that can disagree with the JSON the operator sees (the existing
+  // auto-remediate controls use two-way effects; this is simpler and cannot
+  // race). Invalid JSON renders empty fields, and editing is refused by the
+  // same `configError` gate as Create.
+  function cfgObject(): Record<string, any> {
+    try {
+      const v = JSON.parse(config);
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    } catch { return {}; }
+  }
+  function patchCfg(patch: Record<string, any>) {
+    if (configError) return;
+    setConfig(patchPolicyConfig(config, patch));
   }
 
   // When user edits raw JSON manually, sync controls back
@@ -292,6 +313,80 @@ export default function PoliciesPage() {
             {type === "maintenance_window" && (
               <div className="text-2xs text-text-muted bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1">Supports <span className="mono">cron</span> &ldquo;0 2 * * 6&rdquo; + <span className="mono">timezone</span> (Intl) + <span className="mono">durationHours</span> spanning midnight + <span className="mono">blackouts: [&ldquo;YYYY-MM-DD&rdquo;]</span> holidays highlighted amber in calendar.</div>
             )}
+            {type === "scan_freq" && (() => {
+              const cfg = cfgObject();
+              return (
+                <div className="bg-[var(--bg-code)]/50 border border-[var(--border-default)] rounded p-3 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <TextField value={String(cfg.group ?? "")} onChange={(v) => patchCfg({ group: String(v) })} isDisabled={!!configError}>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Group</Label>
+                      <Input className="mono text-xs" placeholder="servers" />
+                    </TextField>
+                    <TextField value={String(cfg.cron ?? "")} onChange={(v) => patchCfg({ cron: String(v) })} isDisabled={!!configError}>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Cron (UTC)</Label>
+                      <Input className="mono text-xs" placeholder="0 2 * * *" />
+                    </TextField>
+                    <TextField
+                      value={cfg.criticality == null ? "" : String(cfg.criticality)}
+                      onChange={(v) => patchCfg({ criticality: String(v).trim() === "" ? undefined : Number(v) })}
+                      isDisabled={!!configError}
+                    >
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Minimum criticality (1-4)</Label>
+                      <Input type="number" min={1} max={4} className="mono text-xs" placeholder="3" />
+                    </TextField>
+                  </div>
+                  <div className="text-2xs text-text-muted">Scans run on this five-field cron; the criticality filter limits which hosts the policy covers. The JSON below stays in sync.</div>
+                </div>
+              );
+            })()}
+            {type === "sla" && (() => {
+              const cfg = cfgObject();
+              const fields: Array<[string, string, string]> = [
+                ["kev", "KEV", "24h"],
+                ["critical", "Critical", "7d"],
+                ["high", "High", "14d"],
+                ["medium", "Medium", "30d"],
+              ];
+              return (
+                <div className="bg-[var(--bg-code)]/50 border border-[var(--border-default)] rounded p-3 space-y-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {fields.map(([key, label, placeholder]) => (
+                      <TextField key={key} value={String(cfg[key] ?? "")} onChange={(v) => patchCfg({ [key]: String(v) })} isDisabled={!!configError}>
+                        <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">{label}</Label>
+                        <Input className="mono text-xs" placeholder={placeholder} />
+                      </TextField>
+                    ))}
+                  </div>
+                  <div className="text-2xs text-text-muted">Durations like <span className="mono">24h</span> / <span className="mono">7d</span>. Empty levels fall back to the platform default.</div>
+                </div>
+              );
+            })()}
+            {type === "exclusion" && (() => {
+              const cfg = cfgObject();
+              return (
+                <div className="bg-[var(--bg-code)]/50 border border-[var(--border-default)] rounded p-3 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <TextField value={String(cfg.cve ?? "")} onChange={(v) => patchCfg({ cve: String(v) })} isDisabled={!!configError}>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">CVE</Label>
+                      <Input className="mono text-xs" placeholder="CVE-2026-12345" />
+                    </TextField>
+                    <TextField value={String(cfg.deviceId ?? "")} onChange={(v) => patchCfg({ deviceId: String(v) })} isDisabled={!!configError}>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Device ID</Label>
+                      <Input className="mono text-xs" placeholder="device id (blank = whole fleet)" />
+                    </TextField>
+                    <TextField value={String(cfg.reason ?? "")} onChange={(v) => patchCfg({ reason: String(v) })} isDisabled={!!configError}>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Reason</Label>
+                      <Input className="mono text-xs" placeholder="compensating control / backport" />
+                    </TextField>
+                    <TextField value={String(cfg.expiresAt ?? "")} onChange={(v) => patchCfg({ expiresAt: String(v) })} isDisabled={!!configError}>
+                      <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Expires (YYYY-MM-DD)</Label>
+                      <Input className="mono text-xs" placeholder="2026-12-31" />
+                    </TextField>
+                  </div>
+                  <div className="text-2xs text-text-muted">An exclusion suppresses matching findings until it expires; it is still audited.</div>
+                </div>
+              );
+            })()}
             <TextField value={config} onChange={setConfig} aria-label="Policy config JSON">
               <TextArea rows={6} className={`w-full mono text-xs ${configError ? "border-danger" : ""}`} />
             </TextField>
@@ -373,7 +468,20 @@ export default function PoliciesPage() {
                         <Table.Cell><span className="mono text-text-secondary whitespace-nowrap">{{ scan_freq: "Scan frequency", sla: "SLA", auto_remediate: "Auto remediation", maintenance_window: "Maintenance window", exclusion: "Exclusion" }[String(p.type)] || String(p.type).replace(/_/g, " ")}</span></Table.Cell>
                         <Table.Cell><span className="text-text-primary font-medium">{p.name}</span></Table.Cell>
                         <Table.Cell>
-                          <span className="block truncate mono text-2xs text-text-muted max-w-[250px]">{JSON.stringify(p.configJson)}</span>
+                          {/* Human summary; the raw config is one hover away.
+                              The old cell printed JSON.stringify(config) and
+                              cut it at 250px, so the tail that made the row
+                              specific was exactly what was hidden. */}
+                          <Tooltip>
+                            <Tooltip.Trigger>
+                              <span className="block truncate text-xs text-text-secondary max-w-[250px]">
+                                {policySummary(String(p.type), p.configJson)}
+                              </span>
+                            </Tooltip.Trigger>
+                            <Tooltip.Content>
+                              <pre className="mono text-2xs whitespace-pre-wrap max-w-[420px]">{JSON.stringify(p.configJson, null, 2)}</pre>
+                            </Tooltip.Content>
+                          </Tooltip>
                         </Table.Cell>
                         <Table.Cell>
                           {canCreate ? <Switch isSelected={p.enabled} onChange={() => toggle(p)} isDisabled={!canCreate} aria-label={`Toggle policy ${p.name}`} size="sm">

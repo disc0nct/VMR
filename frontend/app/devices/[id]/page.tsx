@@ -9,6 +9,8 @@ import { Card, Button, ErrorState } from "../../../components/ui";
 import { Pager } from "../../../components/pager";
 import { EvidenceDiff } from "../../../components/evidence-diff";
 import { evidenceDiffProps } from "../../../lib/evidence-view";
+import { taskParamSummary } from "../../../lib/task-params";
+import { portLabel, portProcessLabel } from "../../../lib/net-snapshot";
 import { DeleteDeviceButton } from "../../../components/delete-device";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
@@ -181,6 +183,9 @@ export default function DevicePage() {
   // silently rolled back an arbitrary task. See lib/device-rollback.ts.
   const [rollbackTaskId, setRollbackTaskId] = useState("");
   const [rebootOpen, setRebootOpen] = useState(false);
+  // Snapshot is a write (it creates a task), and Rollback/Reboot confirm;
+  // one-click Snapshot was the odd action out.
+  const [snapOpen, setSnapOpen] = useState(false);
   const [rebootDelay, setRebootDelay] = useState("60");
   const [rebootMessage, setRebootMessage] = useState("VMR scheduled reboot");
   const [excModalOpen, setExcModalOpen] = useState(false);
@@ -188,6 +193,7 @@ export default function DevicePage() {
   const [tasksOpen, setTasksOpen] = useState(false);
   // Installed software is long too (1.8k+ rows) — collapsible, same pattern
   const [swOpen, setSwOpen] = useState(false);
+  const [swQuery, setSwQuery] = useState("");
 
   function setStatusMsg(m: string) {
     setMsg(m);
@@ -685,6 +691,21 @@ export default function DevicePage() {
 
   const d = data.device || data;
   const sw = data.software || [];
+  // Ports/services ride on the device payload (inventory/routes.ts). They were
+  // collected (and osquery-enriched) all along but never rendered, so a host
+  // with osquery looked identical to one without it.
+  const ports: any[] = Array.isArray(d.ports) ? d.ports : [];
+  const services: any[] = Array.isArray(d.services) ? d.services : [];
+  // A collapsible list of 1,300+ packages is a wall, not an inventory. Search
+  // over name/version/CPE and sort by name, so "is openssl installed, and at
+  // which version" is answerable without scanning the list by eye.
+  const swFiltered = (() => {
+    const q = swQuery.trim().toLowerCase();
+    const rows = q
+      ? sw.filter((s: any) => `${s.name ?? ""} ${s.version ?? ""} ${s.cpe ?? ""}`.toLowerCase().includes(q))
+      : sw;
+    return [...rows].sort((a: any, b: any) => String(a.name ?? "").localeCompare(String(b.name ?? "")));
+  })();
   // Human-friendly identity: lastSeen as plain "17s ago", IP shown as a real
   // address (strip IPv6-mapped ::ffff: prefix).
   const ip = String(d.ip || d.ipAddress || "").replace(/^::ffff:/, "") || null;
@@ -731,17 +752,17 @@ export default function DevicePage() {
                 value={remTarget?.id || ""}
                 onChange={v => setRemFindingId(v == null ? "" : String(v))}
                 aria-label="Pick which finding to remediate"
-                className="max-w-[220px]"
+                className="w-[260px] max-w-[260px] min-w-[260px]"
               >
-                <Select.Trigger className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2 py-1.5 mono text-xs text-text-primary">
+                <Select.Trigger className="bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2 py-1.5 mono text-xs text-text-primary max-w-full">
                   <Select.Value />
                   <Select.Indicator />
                 </Select.Trigger>
                 <Select.Popover>
                   <ListBox>
                     {remList.map((f: any) => (
-                      <ListBox.Item key={f.id} id={f.id} textValue={(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}>
-                        {(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"} · ${f.status || "open"}`}
+                      <ListBox.Item key={f.id} id={f.id} textValue={`${f.vulnerability?.cveId || f.id} · risk ${f.riskScore ?? "—"}`}>
+                        {(f.vulnerability?.cveId || f.id) + ` · risk ${f.riskScore ?? "—"}`}
                         <ListBox.ItemIndicator />
                       </ListBox.Item>
                     ))}
@@ -807,7 +828,7 @@ export default function DevicePage() {
               unavailableAction({ label: "Refresh", reason: refused("asks the agent for a fresh package inventory and replaces what the console shows"), variant: "ghost", icon: <RefreshCw size={14} className="shrink-0" /> })
             )}
             {canApprove ? (
-              <Button variant="secondary" onClick={handleSnapshot} disabled={!!actionBusy}>
+              <Button variant="secondary" onClick={() => setSnapOpen(true)} disabled={!!actionBusy}>
                 <Camera size={14} className="shrink-0" />Snapshot
               </Button>
             ) : (
@@ -967,6 +988,51 @@ export default function DevicePage() {
           </div>
         </Card>
         </div>
+
+        <Card
+          title={`Network & services (${ports.length} port${ports.length === 1 ? "" : "s"} · ${services.length} service${services.length === 1 ? "" : "s"})`}
+          subtitle="Latest agent snapshot — osquery enriches it on Linux when the mirrored .deb is installed"
+        >
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="min-w-0">
+              <div className="text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Listening ports</div>
+              {ports.length ? (
+                <ScrollShadow className="max-h-[220px] divide-y divide-[var(--border-default)]">
+                  {ports.map((p: any, i: number) => {
+                    const proc = portProcessLabel(p.process);
+                    return (
+                      <div key={`${p.port}-${p.proto}-${i}`} className="py-1.5 text-xs min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="mono text-text-primary font-medium shrink-0">{portLabel(p)}</span>
+                          <span className="mono text-2xs text-text-muted truncate" title={String(p.local || "")}>{p.local || ""}</span>
+                          <span className="ml-auto shrink-0 text-2xs mono uppercase text-text-muted">{String(p.state || p.status || "listen")}</span>
+                        </div>
+                        {proc && <div className="mono text-2xs text-text-muted truncate" title={String(p.process || "")}>{proc}</div>}
+                      </div>
+                    );
+                  })}
+                </ScrollShadow>
+              ) : (
+                <div className="text-xs text-text-muted py-3">No port snapshot yet — the agent reports one with each inventory.</div>
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Running services</div>
+              {services.length ? (
+                <ScrollShadow className="max-h-[220px] divide-y divide-[var(--border-default)]">
+                  {services.map((s: any, i: number) => (
+                    <div key={`${s.name}-${i}`} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+                      <span className="mono truncate" title={String(s.name || "")}>{s.name || "—"}</span>
+                      <Chip color={/running/i.test(String(s.status)) ? "success" : "default"} variant="soft" size="sm" className="shrink-0">{String(s.status || "unknown")}</Chip>
+                    </div>
+                  ))}
+                </ScrollShadow>
+              ) : (
+                <div className="text-xs text-text-muted py-3">No service snapshot yet — the agent reports one with each inventory.</div>
+              )}
+            </div>
+          </div>
+        </Card>
 
         {/* Posture card - configuration hardening (Lynis on Linux/macOS,
             Apotrope on Windows). Read-only auditor output; the platform
@@ -1459,26 +1525,45 @@ export default function DevicePage() {
             }
           >
             {swOpen && (
+            <>
+            <SearchField
+              value={swQuery}
+              onChange={(v: string) => setSwQuery(v || "")}
+              aria-label="Search installed software"
+              className="mb-2"
+            >
+              <SearchField.Group>
+                <SearchField.SearchIcon />
+                <SearchField.Input placeholder="Filter by package name, version or CPE" className="mono text-xs" />
+                <SearchField.ClearButton />
+              </SearchField.Group>
+            </SearchField>
+            <div className="text-2xs mono text-text-muted mb-1">
+              {swFiltered.length === sw.length
+                ? `${sw.length.toLocaleString()} packages`
+                : `${swFiltered.length.toLocaleString()} of ${sw.length.toLocaleString()} packages`}
+            </div>
             <ScrollShadow className="max-h-[260px] divide-y divide-[var(--border-default)] mono text-xs">
-              {sw.map((s: any, i: number) => {
+              {swFiltered.map((s: any, i: number) => {
                 // "Scanner says patched": this package is installed but the
                 // host's trivy run reported it clean (Ubuntu backports) or it
                 // carries only resolved findings — no re-flagging needed.
                 const patched = (data.scannerPatchedNames || []).includes(String(s.name).toLowerCase());
                 return (
-                <div key={i} className="py-1.5 flex justify-between">
-                  <span>
+                <div key={`${s.name}-${s.version}-${i}`} className="py-1.5 flex justify-between gap-3">
+                  <span className="min-w-0 flex-1 break-words">
                     {s.name} {s.version}
                     {patched && <span className="ml-1.5 text-2xs px-1 rounded bg-teal-500/10 text-teal-600 dark:text-teal-400 border border-teal-500/30" title="Installed, but the host scanner reported it clean (distro backport) or its findings were resolved — no action needed">scanner: patched</span>}
                   </span>
-                  <span className="text-text-muted truncate ml-2">
+                  <span className="text-text-muted truncate max-w-[45%] shrink-0" title={s.cpe || undefined}>
                     {s.cpe || ""}
                   </span>
                 </div>
                 );
               })}
-              {!sw.length && <div className="text-text-muted">No software inventoried</div>}
+              {!swFiltered.length && <div className="text-text-muted py-2">{sw.length ? "No package matches that filter." : "No software inventoried"}</div>}
             </ScrollShadow>
+            </>
             )}
           </Card>
         </div>
@@ -1525,7 +1610,7 @@ export default function DevicePage() {
                   >
                     {tasks.map((t: any) => (
                       <Table.Row key={t.id} id={t.id}>
-                        <Table.Cell><span className="mono text-2xs">{t.id.slice(-10)}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-2xs" title={t.id}><span aria-hidden>{t.id.slice(-10)}</span><span className="sr-only">{t.id}</span></span></Table.Cell>
                         <Table.Cell>
                           <Tooltip>
                             <Tooltip.Trigger aria-label={`${humanAction(t.action)} (raw action: ${t.action})`}><span>{humanAction(t.action)}</span></Tooltip.Trigger>
@@ -1546,7 +1631,20 @@ export default function DevicePage() {
                           )}
                         </Table.Cell>
                         <Table.Cell><span className="mono text-2xs">{fmtDateTime(t.createdAt)}</span></Table.Cell>
-                        <Table.Cell><span className="truncate max-w-[220px] mono text-2xs inline-block">{JSON.stringify(t.paramsJson).slice(0, 80)}</span></Table.Cell>
+                        <Table.Cell>
+                          {/* Labelled facts, not a truncated JSON blob. The raw
+                              object stays available on hover for forensics. */}
+                          <Tooltip>
+                            <Tooltip.Trigger>
+                              <span className="mono text-2xs text-text-secondary inline-block max-w-[260px] truncate">
+                                {taskParamSummary(t.paramsJson)}
+                              </span>
+                            </Tooltip.Trigger>
+                            <Tooltip.Content>
+                              <pre className="mono text-2xs whitespace-pre-wrap max-w-[380px]">{JSON.stringify(t.paramsJson, null, 2)}</pre>
+                            </Tooltip.Content>
+                          </Tooltip>
+                        </Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>
@@ -1562,7 +1660,7 @@ export default function DevicePage() {
           {evLoadingId && <div className="mono text-xs text-text-muted mb-2">Loading evidence…</div>}
           {evError && <div className="mono text-xs text-text-secondary border border-[var(--border-default)] bg-[var(--bg-code)] rounded px-2 py-1.5 mb-2">{evError}</div>}
           <EvidenceDiff {...evidenceDiffProps(evidence, { hostname: d?.hostname })} />
-          {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding “View evidence” or run verify to populate evidence diff. Fetched via GET /reports/evidence/:device/:finding/diff</div>}
+          {!evidence && !evError && <div className="mono text-xs text-text-muted mt-2">Select a finding and choose “View evidence” (or run verify) to load the before/after diff.</div>}
         </div>
       </Content>
       {/* Rollback reason modal (audited) */}
@@ -1663,6 +1761,28 @@ export default function DevicePage() {
             <Modal.Footer>
               <Button variant="secondary" onClick={() => setRebootOpen(false)}>Cancel</Button>
               <Button variant="primary" onClick={confirmReboot} disabled={!!actionBusy}><Power size={14} className="shrink-0" />Reboot host</Button>
+            </Modal.Footer>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
+      {/* Snapshot confirm modal — a snapshot task is a write, and its
+          neighbours (Rollback/Reboot) confirm; one click used to create it. */}
+      <Modal.Backdrop isOpen={snapOpen} onOpenChange={(open) => { if (!open) setSnapOpen(false); }}>
+        <Modal.Container>
+          <Modal.Dialog aria-label="Capture snapshot" className="sm:max-w-md">
+            <Modal.CloseTrigger />
+            <Modal.Header>
+              <Modal.Heading>Capture a snapshot of {d.hostname}?</Modal.Heading>
+            </Modal.Header>
+            <Modal.Body>
+              <p className="text-xs text-text-secondary">
+                Creates a <span className="mono">snapshot_create</span> task that captures the installed package list as evidence.
+                It waits for approval in the Remediations queue — nothing runs on the host until then.
+              </p>
+            </Modal.Body>
+            <Modal.Footer>
+              <Button variant="secondary" onClick={() => setSnapOpen(false)}>Cancel</Button>
+              <Button variant="primary" onClick={() => { setSnapOpen(false); handleSnapshot(); }} disabled={!!actionBusy}><Camera size={14} className="shrink-0" />Create snapshot task</Button>
             </Modal.Footer>
           </Modal.Dialog>
         </Modal.Container>

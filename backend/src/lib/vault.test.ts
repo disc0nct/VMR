@@ -9,21 +9,36 @@ describe('vault — AES-GCM at rest', () => {
     expect(await open(enc)).toBe('super-secret');
   });
 
-  it('seal produces iv:cipher:tag format and randomizes', async () => {
+  it('seal produces a v2 envelope and randomizes', async () => {
     const { seal } = await import('../lib/vault.js');
+    const { isEnvelope } = await import('../lib/secret-box.js');
     const a = await seal('same-plaintext');
     const b = await seal('same-plaintext');
     expect(a).not.toBe(b);
-    expect(a.split(':')).toHaveLength(3);
-    expect(b.split(':')).toHaveLength(3);
+    expect(isEnvelope(a)).toBe(true);
+    expect(isEnvelope(b)).toBe(true);
+    expect(a.split('.')).toHaveLength(4);
+    expect(b.split('.')).toHaveLength(4);
   });
 
   it('getSecret falls back to env when DB empty', async () => {
-    const { getSecret } = await import('../lib/vault.js');
+    const { getSecret, clearVaultCache } = await import('../lib/vault.js');
+    const previousRedisUrl = process.env.REDIS_URL;
+    // This legacy test exercises the missing-row environment fallback, not the
+    // durable Redis-outage contract. The worker's CI environment may configure
+    // an unreachable Redis; remove it only for this test and restore it after.
+    delete process.env.REDIS_URL;
     process.env.TEST_VAULT_FALLBACK_KEY = 'env-fallback-value';
-    const v = await getSecret('TEST_VAULT_FALLBACK_KEY');
-    expect(v).toBe('env-fallback-value');
-    delete process.env.TEST_VAULT_FALLBACK_KEY;
+    try {
+      await clearVaultCache('TEST_VAULT_FALLBACK_KEY');
+      const v = await getSecret('TEST_VAULT_FALLBACK_KEY');
+      expect(v).toBe('env-fallback-value');
+    } finally {
+      await clearVaultCache('TEST_VAULT_FALLBACK_KEY');
+      delete process.env.TEST_VAULT_FALLBACK_KEY;
+      if (previousRedisUrl === undefined) delete process.env.REDIS_URL;
+      else process.env.REDIS_URL = previousRedisUrl;
+    }
   });
 });
 
@@ -36,7 +51,10 @@ describe('security headers — HSTS/CSP', () => {
     expect(res.headers['strict-transport-security']).toMatch(/preload/);
     expect(res.headers['content-security-policy']).toMatch(/default-src/);
     expect(res.headers['content-security-policy']).toMatch(/'self'/);
-  });
+    // Measured 2026-11-25: importing main with the expanded worker set took
+    // >5s on this box, against Vitest's bare default. The request is the
+    // assertion; give it a measured budget instead of failing on startup load.
+  }, 30000);
 });
 
 describe('rate limiter — per-user + per-ip', () => {

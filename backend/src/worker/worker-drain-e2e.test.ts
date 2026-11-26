@@ -302,17 +302,6 @@ function runHarness(): Harness {
         // unregistered and this file covering eleven workers instead of twelve.
         // Still a value the worker accepts, so the registry really holds it.
         EPSS_REFRESH_INTERVAL_MS: '60000',
-        // NATS ENABLED, pointing at a closed loopback port. This is deliberate
-        // and it is what makes the command-bus worker testable at all: with
-        // NATS off, `ensureCommandBus()` short-circuits and the resubscribe
-        // backoff chain never re-arms, so a chain that survived the drain
-        // would leave nothing to observe. Enabled, the chain re-arms every
-        // 1s-60s exactly as it does in an air-gapped deployment with a broker
-        // that is down — the configuration P2 Task 22 was written for — and a
-        // chain the stop hook failed to end becomes visible as a fire after
-        // shutdown. The dial is to 127.0.0.1:1 and is refused immediately; no
-        // external network is involved.
-        NATS_URL: 'nats://127.0.0.1:1',
       },
     });
     if (res.error) throw res.error;

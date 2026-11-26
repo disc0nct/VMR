@@ -71,8 +71,6 @@
 #                                   published — the backend uses http://minio:9000
 #                                   and setup-onprem.sh joins the container's own
 #                                   network namespace for the bucket bootstrap)
-#   nats     :4222   NOT published   (reserved/unwired: the backend has no NATS
-#                 :8222               client, so nothing consumes either port)
 #   awx      :8052   loopback only   (lab profile; VMR_AWX_HOST_PORT/loopback only)
 #
 # A remote operator who genuinely needs one of these reaches it over an SSH
@@ -166,22 +164,6 @@ services:
       retries: 5
     volumes: [redisdata:/data]
 
-  # NATS JetStream (RESERVED, currently unused): the backend has no NATS
-  # client wired (the `nats` npm package is absent, so the command bus always
-  # resolves false and delivery stays on the pre-existing Redis pub/sub +
-  # file-journal path). The service is kept for a future Task-6 wiring; do
-  # not treat NATS_URL as a live path today. Safe to omit.
-  # P1 Task 34: neither the client port nor the monitoring port is published.
-  # Nothing on the host consumes them, and an unauthenticated message broker on
-  # every interface is not something an unused service should cost. When the
-  # backend actually gains a NATS client, publish it deliberately — with
-  # authentication — from an override file.
-  nats:
-    profiles: ["full"]
-    image: nats:2.10-alpine
-    restart: unless-stopped
-    command: ["-js", "-m", "8222"]
-
   minio:
     profiles: ["full"]
     image: minio/minio:RELEASE.2024-06-13T22-53-53Z
@@ -239,10 +221,6 @@ services:
       # The same REDIS_PASSWORD the cache requires (empty password => no AUTH is
       # sent, which matches a cache started without requirepass).
       REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379
-      # NATS command bus (RESERVED, currently unused — see the nats service
-      # note above). Unset/empty (default); setting it changes nothing until
-      # a backend NATS client is wired.
-      NATS_URL: ${NATS_URL:-}
       S3_ENDPOINT: http://minio:9000
       S3_ACCESS_KEY: ${MINIO_ROOT_USER:-vmr}
       S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-}
@@ -274,10 +252,10 @@ services:
       TLS_KEY_PATH: ${TLS_KEY_PATH:-}
       LOG_LEVEL: info
       SLA_CHECK_INTERVAL_MS: ${SLA_CHECK_INTERVAL_MS:-60000}
-      # Single-instance warning: without --profile full, Redis/NATS/MinIO are absent and
-      # revocations/rate-limits/realtime are in-memory only. Run `docker compose --profile full up`
-      # for HA (shared Redis) — see README Realtime & HA.
-    # Redis/NATS/MinIO are optional (profile "full"); backend degrades to in-memory
+      # Single-instance warning: without --profile full, Redis/MinIO are absent and
+      # revocations/rate-limits/realtime fan-out are in-memory only. Run `docker compose --profile full up`
+      # for shared Redis — see README Realtime & HA.
+    # Redis/MinIO are optional (profile "full"); backend degrades to in-memory
     # storage when they are absent, so the dependency edges must not hard-require them.
     # `required: false` needs Compose >= 2.20.
     depends_on:
@@ -287,7 +265,6 @@ services:
       # schema was still being created.
       migrate: { condition: service_completed_successfully }
       redis: { condition: service_started, required: false }
-      nats: { condition: service_started, required: false }
       minio: { condition: service_started, required: false }
     # /app/dist and /app/dist-scripts anonymous volumes keep the image-built
     # output visible even though ./backend is bind-mounted over /app (fresh

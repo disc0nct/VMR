@@ -145,7 +145,13 @@ async function statusOf(findingId: string): Promise<string | undefined> {
 }
 
 async function triage(findingId: string, status: string, auth: string, reason = 'operator decision recorded') {
-  return request(app).post(`/api/v1/findings/${findingId}/triage`).set('Authorization', auth).send({ status, dismissedReason: reason });
+  return request(app).post(`/api/v1/findings/${findingId}/triage`).set('Authorization', auth).send({
+    status,
+    dismissedReason: reason,
+    // F-05: the vocabulary test drives every real member through the route; the
+    // new member carries the evidence the production contract requires.
+    ...(status === 'mitigated' ? { mitigation: { controlType: 'waf', reference: 'vocab-control' } } : {}),
+  });
 }
 
 let prevAutoRem: string | null = null;
@@ -187,6 +193,8 @@ describe('lib/statuses.ts is the vocabulary, and its derived sets agree with it'
   it('FINDING_STATUSES is exactly the documented lifecycle', () => {
     expect([...FINDING_STATUSES]).toEqual([
       'open', 'triaged', 'remediation_approved', 'in_progress',
+      // F-05: evidenced compensating control; not settled, not fixed.
+      'mitigated',
       'verified_fixed', 'verified', 'failed',
       'dismissed', 'false_positive', 'risk_accepted',
     ]);
@@ -346,7 +354,7 @@ describe('auto-verify never overwrites an operator decision', () => {
   it('the verify-loop park falls back to failed, except on operator-closed and already-proven rows', async () => {
     const tenantId = await requireDb();
     await prisma.platformSetting.upsert({ where: { key: 'auto_verify_remediation' }, create: { key: 'auto_verify_remediation', value: 'true' }, update: { value: 'true' } });
-    const cases: Array<[string, string]> = [['open', 'failed'], ['dismissed', 'dismissed'], ['false_positive', 'false_positive'], ['risk_accepted', 'risk_accepted'], ['verified_fixed', 'verified_fixed']];
+    const cases: Array<[string, string]> = [['open', 'failed'], ['dismissed', 'dismissed'], ['false_positive', 'false_positive'], ['risk_accepted', 'risk_accepted'], ['verified_fixed', 'verified_fixed'], ['mitigated', 'mitigated']];
     for (const [from, want] of cases) {
       const dev = await mkDevice(tenantId);
       const f = await mkFinding(tenantId, dev.id, from);
@@ -426,7 +434,7 @@ describe('POST /remediations/:id/rollback reopens exactly the states it claims',
     const auth = await mkOperator(tenantId, 'sv-rollback-op');
     // 'triaged' is a live status a rollback does not claim; the three
     // operator-closed ones are terminal and must never be reopened either.
-    for (const status of ['triaged', 'dismissed', 'false_positive', 'risk_accepted']) {
+    for (const status of ['triaged', 'dismissed', 'false_positive', 'risk_accepted', 'mitigated']) {
       const dev = await mkDevice(tenantId);
       const pkg = `svrb${uid()}`;
       const f = await mkFinding(tenantId, dev.id, status, { evidence: { software: { name: pkg, version: '1.0' } } });

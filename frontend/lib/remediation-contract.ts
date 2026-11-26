@@ -117,10 +117,30 @@ export function resultStatusChip(input: { status: string; statusLabel: string; r
     chip = attestationChip(attestation) ?? {
       label: "Unverified",
       color: "default",
-      tip: "No attestation recorded — the result was never verified",
+      tip: "No attestation recorded - the result was never verified",
     };
   }
   return chip;
+}
+
+/**
+ * The STATUS cell chip for a queue row.
+ *
+ * A finding-less success (`run_scan`, `snapshot_create`, `precheck`) has no
+ * finding to verify, so `resultStatusChip`'s device-attested "Pending verify"
+ * is a dead end: the row offers no Verify action and would read as unfinished
+ * forever. It is COMPLETED, and the cell says so. Verifiable tasks keep the
+ * exact attestation vocabulary (one derivation, not a second copy).
+ */
+export function remediationStatusChip(input: { status: string; statusLabel: string; resultJson: any; verifyTarget: boolean }): ResultChip {
+  if (input.status === "success" && !input.verifyTarget) {
+    return {
+      label: "Completed",
+      color: "success",
+      tip: "Command succeeded. This task names no finding, so there is nothing to verify.",
+    };
+  }
+  return resultStatusChip(input);
 }
 
 /* ── N03: the proof a receipt leaves behind ──────────────────────────────── */

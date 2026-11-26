@@ -1,7 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { prisma as defaultPrisma } from "./prisma.js";
 import { isSqliteUrl } from "./db.js";
-import { normalizeResultProofBody, verifyEnrollmentResultKeyProof, verifyResultProof } from "./result-proof.js";
+import { lockTaskRow, withTaskResultLock } from "./task-result-lock.js";
+import { normalizeResultProofBody, normalizeResultProofV2Body, verifyEnrollmentResultKeyProof, verifyResultProof, RESULT_PROOF_V2_VERSION } from "./result-proof.js";
 import {
   canonicalEnvelopeText,
   signCommandEnvelope,
@@ -23,6 +24,15 @@ import {
  */
 
 type CommandDb = any;
+
+/**
+ * Timeout terminals are the only task states that veto a fresh result receipt.
+ * Every other terminal state (cancelled, rejected, success, verified, ...) still
+ * has its own route-level forensic branch after the device proof is verified:
+ * the late result is retained and audited, but never flips state. Blocking all
+ * non-open states here made those branches unreachable for signed results.
+ */
+const RECEIPT_STATUS_VETO = new Set(["failed", "verify_failed"]);
 
 export type CommandStoreOptions = {
   db?: CommandDb;
@@ -116,6 +126,8 @@ export interface AcceptCommandResultInput {
   exitCode: number;
   rawExitCode?: number | null;
   rebootRequired?: boolean;
+  /** V2 only: canonical digest of the structured pkgPreflight payload. */
+  pkgPreflightHash?: string;
   stdoutHash?: string | null;
   stderrHash?: string | null;
   preHash?: string | null;
@@ -154,7 +166,12 @@ export type CommandStoreErrorCode =
   | "COMMAND_RESULT_UNKNOWN_NONCE"
   | "COMMAND_RESULT_CONSUMED"
   | "COMMAND_RESULT_REPLAY"
-  | "COMMAND_RESULT_CONFLICT";
+  | "COMMAND_RESULT_CONFLICT"
+  // A device presented a result key whose public half is already bound to a
+  // DIFFERENT device. `DeviceResultKey.fingerprint` is unique across devices on
+  // purpose - the key IS the signing identity - so this is a cloned image or a
+  // copied identity file, never a legitimate re-enrollment.
+  | "RESULT_KEY_ALREADY_BOUND";
 
 export class CommandStoreError extends Error {
   readonly code: CommandStoreErrorCode;
@@ -572,6 +589,10 @@ export async function acceptCommandResult(input: AcceptCommandResultInput, optio
   }
   const exitCode = input.exitCode;
   if (typeof exitCode !== "number" || !Number.isSafeInteger(exitCode)) fail("COMMAND_RESULT_INVALID", "exitCode must be a safe integer", 400);
+  // Every caller gets the same blank/null kernel-state semantics, including
+  // callers that forward the Go proof's raw empty string without a top-level
+  // normalization step. The receipt persists this normalized value too.
+  const kernelState = String(input.kernelState ?? "") || null;
   const now = validNow(input.now || (options as any).now);
   const db = databaseFor(options);
   const nonceHash = hashCommandNonce(nonce);
@@ -617,7 +638,10 @@ export async function acceptCommandResult(input: AcceptCommandResultInput, optio
   let binding: { taskId: string; deviceId: string; tenantId: string | null; action: string; nonce: string };
   let completedAtIso: string;
   try {
-    const body = normalizeResultProofBody(input.proof, nonce);
+    const proofVersion = (input.proof as Record<string, any>).version;
+    const body = proofVersion === RESULT_PROOF_V2_VERSION
+      ? normalizeResultProofV2Body(input.proof, nonce)
+      : normalizeResultProofBody(input.proof, nonce);
     // The attempt was dry run IFF the ENVELOPE's signed dryRun said so. A
     // simulation can therefore never be laundered into a recorded execution
     // (or the reverse) by a device that signs freely.
@@ -625,6 +649,23 @@ export async function acceptCommandResult(input: AcceptCommandResultInput, optio
     const proofIsDryRun = body.resultKind === "dry_run" && body.simulated === true;
     if (attemptWasDryRun !== proofIsDryRun) {
       fail("COMMAND_RESULT_CONFLICT", `result kind ${body.resultKind}/${body.simulated ? "simulated" : "executed"} does not match the signed ${attemptWasDryRun ? "dry run" : "real command"}`, 409);
+    }
+    // The signature authenticates these fields, so the independently supplied
+    // top-level values must agree. Previously a valid signed failure could be
+    // posted with top-level exitCode 0 and recorded as a success.
+    if (body.exitCode !== exitCode
+      || (body.rawExitCode ?? null) !== (input.rawExitCode ?? null)
+      || body.resultKind !== resultKind
+      || body.simulated !== Boolean(input.simulated)
+      || (body.kernelState ?? null) !== kernelState
+      || body.rebootRequired !== Boolean(input.rebootRequired)) {
+      fail("COMMAND_RESULT_CONFLICT", "signed result fields do not match the submitted result", 409);
+    }
+    if (body.exitCode === 3010 && body.rebootRequired !== true) {
+      fail("COMMAND_RESULT_INVALID", "exitCode 3010 requires rebootRequired=true", 400);
+    }
+    if ("pkgPreflightHash" in body && body.pkgPreflightHash !== String(input.pkgPreflightHash ?? "")) {
+      fail("COMMAND_RESULT_CONFLICT", "signed pkgPreflight digest does not match the submitted candidate fact", 409);
     }
     completedAtIso = body.completedAt;
     // The binding is built from the ATTEMPT ROW, never from the proof: the
@@ -647,7 +688,7 @@ export async function acceptCommandResult(input: AcceptCommandResultInput, optio
     action: String(attempt.action),
     resultKind,
     simulated: Boolean(input.simulated),
-    kernelState: input.kernelState === undefined || input.kernelState === null ? null : String(input.kernelState),
+    kernelState,
     exitCode,
     rawExitCode: input.rawExitCode === undefined || input.rawExitCode === null ? null : Number(input.rawExitCode),
     rebootRequired: Boolean(input.rebootRequired),
@@ -657,6 +698,8 @@ export async function acceptCommandResult(input: AcceptCommandResultInput, optio
     postHash: input.postHash ?? null,
     attestation: String(input.attestation || "device"),
     signature: String((input.proof as any).signature || ""),
+    resultKeyId: String(resultKey.keyId || "") || null,
+    resultPublicKeyB64: String(resultKey.publicKeyB64 || "") || null,
     completedAt: new Date(completedAtIso),
     receivedAt,
     verifiedAt: now,
@@ -666,11 +709,31 @@ export async function acceptCommandResult(input: AcceptCommandResultInput, optio
   let receipt: any = null;
   let replay = false;
   try {
-    receipt = await transaction(db, async (tx) => {
+    receipt = await withTaskResultLock(taskId, () => transaction(db, async (tx) => {
+      await lockTaskRow(tx, taskId);
       const existing = await tx.commandResultReceipt.findUnique({ where: { nonceHash } });
       if (existing) {
         replay = true;
         return existing;
+      }
+      // The reads above happen before the shared lock. A timeout can claim the
+      // task while a result is being verified, so re-read both authorities under
+      // the lock/row lock. Otherwise a late result leaves an authenticated
+      // receipt and consumes a nonce for an already-failed task. Posture tasks
+      // have no RemediationTask row and remain governed by their own route.
+      const currentAttempt = await tx.commandNonce.findUnique({ where: { nonceHash } });
+      if (!currentAttempt) fail("COMMAND_RESULT_UNKNOWN_NONCE", "command nonce is unknown to the store", 409);
+      if (currentAttempt.consumedAt) fail("COMMAND_RESULT_CONSUMED", "command nonce already carries a result receipt", 409);
+      if (currentAttempt.state === "expired" || new Date(currentAttempt.expiresAt).getTime() <= now.getTime()) {
+        fail("COMMAND_RESERVATION_EXPIRED", "command nonce has expired", 409);
+      }
+      if (currentAttempt.state !== "ready") fail("COMMAND_RESERVATION_INVALID", `command nonce is ${currentAttempt.state}, not ready`, 409);
+      if (String(currentAttempt.taskId) !== taskId || String(currentAttempt.deviceId) !== deviceId || String(currentAttempt.action) !== action) {
+        fail("COMMAND_RESULT_CONFLICT", "result identity does not match the command attempt", 409);
+      }
+      const currentTask = await tx.remediationTask.findUnique({ where: { id: taskId }, select: { status: true } });
+      if (currentTask && RECEIPT_STATUS_VETO.has(String(currentTask.status))) {
+        fail("COMMAND_TASK_CONFLICT", `task is ${currentTask.status}; no new result receipt can be accepted`, 409);
       }
       const created = await tx.commandResultReceipt.create({ data: receiptData });
       const claim = await tx.commandNonce.updateMany({
@@ -685,7 +748,7 @@ export async function acceptCommandResult(input: AcceptCommandResultInput, optio
         return created;
       }
       return created;
-    });
+    }));
   } catch (error) {
     if (isAllocationRace(error)) {
       const existing = await db.commandResultReceipt.findUnique({ where: { nonceHash } });
@@ -742,11 +805,37 @@ export async function registerDeviceResultKey(
   });
   const db = databaseFor(options);
   const now = new Date();
-  return db.deviceResultKey.upsert({
-    where: { deviceId },
-    update: { ...verified, rotatedAt: now, revokedAt: null },
-    create: { deviceId, ...verified },
-  });
+  try {
+    return await db.deviceResultKey.upsert({
+      where: { deviceId },
+      update: { ...verified, rotatedAt: now, revokedAt: null },
+      create: { deviceId, ...verified },
+    });
+  } catch (e: any) {
+    if (String(e?.code || "") !== "P2002") throw e;
+    // `fingerprint` is UNIQUE ACROSS DEVICES by design: the result key is the
+    // device's signing identity, so two hosts presenting the same public half
+    // is a cloned image or a copied identity file. Honouring it would let one
+    // host sign successful results for the other, so this fails closed with a
+    // code the agent can act on.
+    //
+    // The shipped code let the Prisma P2002 escape, and the route's catch-all
+    // answered 503 DB_UNAVAILABLE "retry shortly" - so a cloned VM retried
+    // forever and an operator had to move the key row in the database by hand
+    // to enroll it. A revoked colliding row still occupies the unique index,
+    // which is why "revoke the other device" cannot be the answer either.
+    const colliding: any = await db.deviceResultKey
+      .findUnique({ where: { fingerprint: String(verified.fingerprint) }, select: { deviceId: true } })
+      .catch(() => null);
+    if (colliding && String(colliding.deviceId) !== deviceId) {
+      fail(
+        "RESULT_KEY_ALREADY_BOUND",
+        `result key is already bound to another device (${String(colliding.deviceId)}) - this host must generate its own key`,
+        409,
+      );
+    }
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 # Rapport PFE — Plateforme VMR : Gestion & Remédiation Automatisée des Vulnérabilités (On-Prem, Air-Gapped)
 
 > **Soutenance** — Juin 2026 — Cahier des charges v1.0 Août 2026 — §§14–24  
-> **Auteurs:** Équipe VMR — Stack: Node 20 / TypeScript 5.9 / Express 4.19 / Prisma 5.22 / Next 16.3.4 / Go 1.25 / Ansible 2.16 / AWX 24  
+> **Auteurs:** Équipe VMR — Stack: Node >=22.19.0 / TypeScript 5.9 / Express 4.19 / Prisma 5.22 / Next 16.3.4 / Go 1.27 / Ansible 2.16 / AWX 24
 > **Contraintes globales:** Windows sqlite String guard, air-gapped (Ed25519 bundle), palette/roles figés, audit hash-chain, version floors.
 
 ---
@@ -62,7 +62,7 @@
 │ grafana     │                    └──────────────┘                       └─────────────┘
 ```
 
-**Tech stack floors:** Node 20, Prisma 5.14 (floor `backend/package.json`, 5.22.0 installed), Next 16.3.4, Go 1.25, Ansible 2.16, AWX 24 (non downgradés).
+**Tech stack floors:** Node >=22.19.0 (`package.json`), Prisma 5.14 (floor `backend/package.json`, 5.22.0 installed), Next 16.3.4, Go 1.27 (`agent/supervisor/go.mod`), Ansible 2.16, AWX 24 (non downgradés).
 
 **Shéma lab (ASCII, réseau isolé `192.168.56.0/24` host-only Vagrant):**
 
@@ -74,7 +74,7 @@ lab/
  │   ocsinventory:2.12 (80/ocsapi)
  │   glpi:10 (80/apirest.php)
  │   grafana:10.4.0 (3000, GF_SECURITY_ADMIN_PASSWORD=vmr_lab)
- │   postgres/redis/nats/minio (full profile))
+ │   postgres/redis/minio (full profile))
  ├─ Vagrantfile (ubuntu-vuln + win11-vuln, private_network 192.168.56.10/11)
  └─ vulnerable/
       provision-ubuntu.sh (openssl 3.0.2-0ubuntu1.12, xz 5.4.1, nginx 1.18.0)
@@ -154,7 +154,7 @@ lab/
 ```
 Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 
-**AWX bridge:** `remediation/awx.ts:triggerAwxJob({playbook, limit, extraVars, templateId})` → `POST {{AWX_URL}}/api/v2/job_templates/{{templateId}}/launch/` (stub si pas `AWX_URL`). `POST /:id/schedule` choisit `orchestrator==="awx"` → `awx` else `agent pushCommands`. `vmr_inventory.py` dynamic inventory `GET /api/v1/devices?group=`. Callback commun `POST /:id/result`.
+**AWX bridge:** `remediation/awx.ts:triggerAwxJob({playbook, limit, extraVars, templateId})` launches a configured external AWX job via `POST {{AWX_URL}}/api/v2/job_templates/{{templateId}}/launch/`. Signed dry-run evaluation is local and launches nothing. A real launch without `AWX_URL`, or an unreachable/refused AWX, produces an honest refusal with no fabricated job id and no silent agent fallback; the task stays scheduled. `POST /:id/schedule` choisit `orchestrator==="awx"` → `awx` else `agent pushCommands`. `vmr_inventory.py` dynamic inventory `GET /api/v1/devices?group=`. Callback commun `POST /:id/result`.
 
 **Docs:** `docs/playbooks/*.md` (windows_patch, linux_patch, app_update, rollback, precheck, postcheck) avec idempotence + signature.
 
@@ -178,7 +178,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 
 - conformité % (`cisScore*0.5 + slaCompliance*0.5`), critiques ouvertes/corrigées, taux auto (`autoCandidates/total`), succès playbooks (`success/total*100`), MTTR (`avg(verifiedAt - discovered)`), non conformes (`overdue`), répartition OS (`Windows/Linux/other`) + criticité (`1-4`), réapparition rescan (audit `verified→open`), temps détection→correction (MTTR), taux validation post (`verified/(success+verified)`), `burndown` 4 semaines `[{week,open,closed,riskAvg}]`, `distribution`, `slaCompliance`, `cisScore`.
 
-**Tests:** `report.test.ts` vérifie `mttrHours !=18` (hardcodé supprimé), `burndown` 4, 10 KPIs présents. Les compteurs `GET /api/v1/intel/status` (`cveCount`/`kevCount`) restent stub par défaut et se remplissent après le premier `POST /api/v1/intel/import`.
+**Tests:** `report.test.ts` vérifie `mttrHours !=18` (hardcodé supprimé), `burndown` 4, 10 KPIs présents. `GET /api/v1/intel/status` retourne les compteurs courants `cveCount`/`kevCount` depuis la base (`source: "db"`) ; si la base est indisponible, la réponse identifie explicitement `source: "fallback"`.
 
 **UI:** `page.tsx` `RiskBurndown` (Area amber), `KevCountdown`, `Kanban`, `EvidenceDiff` (tokens `var(--bg-surface)`). `reports/page.tsx` sélecteur `7d/30d/90d`, donut OS + bar criticité, table compliance avec `hash`, `bundle.zip` + `sha256` inline. `globals.css` tokens `slate0/palette` fix.
 
@@ -201,7 +201,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 | **T09** | Validation humaine | crit 4 + KEV → 2 approvals | 1st `pending_approval`, 2nd `scheduled` | `kevRequiresTwoApprovals:true`, `alice` → pending, `bob` → scheduled | ✅ PASS |
 | **T10** | Rollback | `POST /:id/rollback` après `success` | `rolled_back` + version revert | `rollback` inverse `apt install 3.0.2` + inventory | ✅ PASS |
 
-**Captures d'écran - console réelle en production (`run-windows`, 2026-09-04, vraies données du lab) :
+**Captures d'écran — console en mode développement (`run-windows.ps1` sans `-Production`, 2026-09-04, vraies données du lab) :**
 
 - `![Login](screenshots/login.jpg)` - page de connexion (comptes lab affichés)
 - `![Dashboard](screenshots/dashboard-overview.jpg)` - posture : 4074 findings, 9 KEV, 1 hôte, kanban 8 colonnes, countdown KEV
@@ -215,7 +215,7 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 
 **Non rejoués en captures (couverts par `t01-t10.e2e.test.ts` 10/10 + `chainValid`) :** T01 avant/aprés, T04 before/after openssl, T08 423, T10 rollback - recréer ces états exigerait des mutations destructrices du lab ou des fixtures ; aucun fichier fabriqué.
 
-**Procédure exacte (console réelle, aucune image fournie) :**
+**Procédure exacte (preuves console en mode développement, aucune image fournie) :**
 1. Démarrer la stack Windows (`run-windows.ps1`), ouvrir `http://localhost:3000`, se connecter `admin@vmr.local / Admin123!`.
 2. Jouer `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --reporter=verbose` (10/10 exigé).
 3. Pour chaque image : reproduire l'état indiqué (ex. T01 = file `/findings` filtrée `CVE-2099-00463` avant/après inventaire ; T08 = réponse `423 precheck.failed` ; audit = `GET /api/v1/audit` avec `chainValid: true`), capturer le navigateur (ex. DevTools plein écran), enregistrer le PNG sous `docs/rapport-pfe/screenshots/<nom exact ci-dessus>`.
@@ -229,10 +229,10 @@ Chaque playbook `check_mode` respecté → `dryRun=true` jamais muté.
 
 - **Install:** `docs/install.md` (on-prem + Windows sqlite `file:./dev.db`, `run-windows.ps1`, lab `lab-full`, Ansible/AWX, T01–T10).
 - **Exploitation:** `docs/runbook.md` (RBAC, flux gated, scans, audit `chainValid`, vault, HSTS/CSP, mTLS pin).
-- **Sécurité:** `vault.ts` AES-GCM (`SecretVault` `iv:cipher:tag`), `main.ts` `helmet hsts 63072000` + CSP `default-src 'self'`, `rateLimit` 100/user + 1000/ip, mTLS `X-VMR-Cert-Fingerprint` + `verifyPin`.
+- **Sécurité:** `vault.ts` AES-GCM (`SecretVault` v2 envelope with fresh DEK; legacy `iv:cipher:tag` readable until rewrap), ring `VAULT_KEYS`/`VAULT_ACTIVE_KEY_ID`, `main.ts` `helmet hsts 63072000` + CSP `default-src 'self'`, `rateLimit` 100/user + 1000/ip, mTLS `X-VMR-Cert-Fingerprint` + `verifyPin`.
 - **API:** `POST /auth/login|logout|mfa`, `POST /api/v1/auth/enroll-token` → `POST /api/v1/auth/enroll {otk,csr}` (alias `POST /api/v1/enroll`) → X.509, `POST /agents/:id/heartbeat?wait=25000`, `POST /devices/:id/inventory`, `GET /findings?kev&risk_min`, `POST /remediations` → approve → schedule → result → verify (Ed25519 `payloadHash` + `signature`), `POST /users|policies|scans/trigger`, `POST /intel/import` (Ed25519 bundle), `GET /audit` (`chainValid`), `GET /reports/compliance/pdf`.
 - **CLI:** `node vmrctl.js login|status|devices|findings|audit|enroll-token|scan|remediate|approve|dispatch`.
-- **Realtime & HA:** long-poll `heartbeat?wait=25000` push ~1ms (Redis `vmr:cmd:{deviceId}` ready), HA N replicas + reverse proxy, `docker compose --profile full` Redis/NATS/MinIO.
+- **Realtime & HA:** long-poll `heartbeat?wait=25000` push ~1ms (local waiter authoritative; Redis optional second hop), HA N replicas + reverse proxy, `docker compose --profile full` Redis/MinIO.
 - **Agent:** Go single binary zero-deps, collectors OS/packages/ports/services/certs/CIS, auto-enroll X.509, trivy+osquery auto-install, service systemd/Windows, `wusa/winget/reg/netsh/sc` + `apt/dnf/systemctl/ufw`, offline queue WAL 7j.
 - **Présentation finale:** ce rapport + `docs/playbooks/*.md` (idempotence proof) + `frontend/tests/e2e.spec.ts` Playwright (login → findings → remediate → audit CHAIN VALID) + `backend/package.json:test:e2e`.
 

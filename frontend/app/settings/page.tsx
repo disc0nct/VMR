@@ -1158,18 +1158,18 @@ export default function SettingsPage() {
             <Card title="Scan behavior" subtitle="Agent polling and scan frequency">
               <div className="space-y-3">
                 <div className="flex items-start justify-between gap-4 py-2">
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium text-text-primary">Periodic scan interval</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Full filesystem trivy scan runs every 6 hours by default. Heartbeat every ~30 seconds.</div>
                   </div>
                   {/* color="accent": valid HeroUI v3 Chip color → brand --accent (globals.css). */}
-                  <Chip color="accent" variant="soft" size="sm">6h (built-in)</Chip>
+                  <Chip color="accent" variant="soft" size="sm" className="shrink-0">6h (built-in)</Chip>
                 </div>
-                <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
-                  <div>
+                <div className="flex flex-col gap-3 py-2 border-t border-[var(--border-default)] sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium text-text-primary">Server-side scan scheduler</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Additionally requests scans from the server (honored by every online agent) for devices no scan_freq policy covers. Policy crons (Policies page) always win.</div>
-                    <div className="flex items-center gap-2 mt-2">
+                    <div className="flex items-center gap-2 mt-2 flex-wrap">
                       <span className="text-2xs font-mono uppercase tracking-wide text-text-muted">group</span>
                       {/* `default_scan_group` is written by the same
                           PUT /settings route as the toggles, which is
@@ -1227,7 +1227,7 @@ export default function SettingsPage() {
                   </div>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium text-text-primary">On-demand scan</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Trigger immediately via API or CLI. Agent picks up <span className="mono">run_scan</span> on next heartbeat.</div>
                     {!triggerScan.allowed && <div className="text-2xs text-text-muted mt-1">{triggerScan.reason}.</div>}
@@ -1384,22 +1384,24 @@ export default function SettingsPage() {
             </Card>
 
             {/* Trivy / osquery */}
-            <Card title="Deep scanning tools" subtitle="Auto-installed by agents in background">
+            <Card title="Deep scanning tools" subtitle="Installed by agents — trivy everywhere; osquery on Windows and Linux (Linux from the server-mirrored .deb)">
               <div className="space-y-3">
                 {[
                   ["Trivy", "Full filesystem vulnerability scanner", "winget install aquasecurity.trivy / apt install trivy", "trivy"],
-                  ["osquery", "SQL-based inventory (packages, ports, services, users)", "winget install osquery.osquery / apt install osquery", "osqueryi"],
+                  ["osquery", "SQL-based inventory (packages, listening ports, running services). Windows agents install the MSI from the mirror. Linux distributions ship no osquery package, and an unsigned public .deb is refused by policy, so the server mirror now carries the Linux .deb and the agent installs it from there.", "winget install osquery.osquery (Windows) / server mirror osquery-*.deb (Linux)", "osqueryi"],
                   ["winget", "Windows package manager, auto-provisioned from this server on 21H2+", "agent/dist/managers/winget-*.msixbundle", "winget"],
                   ["Chocolatey", "Windows package manager fallback, auto-provisioned on all builds incl. 1507/Win7", "agent/dist/managers/chocolatey-*.nupkg", "choco"],
                 ].map(([name, desc, install]) => (
                   <div key={name} className="flex items-start justify-between gap-4 py-2 border-b border-[var(--border-default)] last:border-0">
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <div className="text-sm font-medium text-text-primary">{name}</div>
                       <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
-                      <div className="text-xs font-mono text-text-muted mt-1">{install}</div>
+                      <div className="text-xs font-mono text-text-muted mt-1 break-all">{install}</div>
                     </div>
-                    {/* color="accent": valid HeroUI v3 Chip color → brand --accent (globals.css). */}
-                    <Chip color="accent" variant="soft" size="sm">auto-install</Chip>
+                    {/* osquery is mirrored for Windows AND Linux now. If a
+                        platform gap returns, label it here rather than
+                        claiming auto-install for both. */}
+                    <Chip color="accent" variant="soft" size="sm" className="shrink-0">auto-install</Chip>
                   </div>
                 ))}
 
@@ -1421,7 +1423,7 @@ export default function SettingsPage() {
                           {t?.staged ? <span className="text-2xs font-mono text-text-muted">staged {t.staged}</span> : null}
                         </div>
                         <div className="text-xs text-text-secondary mt-1 leading-relaxed">{desc}</div>
-                        <div className="text-xs font-mono text-text-muted mt-1">{artifact}</div>
+                        <div className="text-xs font-mono text-text-muted mt-1 break-all">{artifact}</div>
 
                         {/* Determinate only when the server declared a
                             Content-Length. totalBytes is null otherwise, and an
@@ -1619,7 +1621,7 @@ export default function SettingsPage() {
                   <Button variant="secondary" onPress={() => openDanger("layout")}><RotateCcw size={14} className="shrink-0" />Reset layout</Button>
                 </div>
                 <div className="flex items-start justify-between gap-4 py-2 border-t border-[var(--border-default)]">
-                  <div>
+                  <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium text-text-primary">Reset settings to defaults</div>
                     <div className="text-xs text-text-secondary mt-1 leading-relaxed">Resets the keys this page manages (<span className="mono">auto_remediation_enabled=false</span>, <span className="mono">auto_verify_remediation=true</span>, <span className="mono">package_mirror_retain_server=true</span>) — other settings keys are untouched. Requires the {manageSettings.needs} role.</div>
                     {!canManageSettings && <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">{manageSettings.reason}.</div>}

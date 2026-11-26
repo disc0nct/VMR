@@ -53,6 +53,7 @@ export function eolDateFromDaysSince(daysSinceEol: number | null | undefined): s
 export const EOL_DATE_STATES = ["eol", "eol_grace", "extended_support"] as const;
 
 const MAX_EXCEPTION_DAYS = 180; // mirrors backend MAX_EXCEPTION_DAYS
+const MIN_REASON_CHARS = 20; // mirrors the backend's ≥20-character reason rule
 const DAY_MS = 86400000;
 
 /* ── EOL exception request modal — shared by the /eol inventory rows and the
@@ -72,7 +73,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
   });
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(false);
-  const reasonOk = reason.trim().length >= 20; // backend enforces ≥20 chars
+  const reasonOk = reason.trim().length >= MIN_REASON_CHARS; // backend enforces ≥20 chars
   const ownerOk = owner.trim().length > 0;
   const maxDate = new Date(Date.now() + MAX_EXCEPTION_DAYS * DAY_MS).toISOString().slice(0, 10);
   const minDate = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10);
@@ -152,7 +153,7 @@ export function EolExceptionModal({ deviceId, hostname, onClose, onDone }: {
                   className="w-full bg-[var(--bg-input)] border border-[var(--border-default)] rounded-md px-2.5 py-1.5 mono text-xs text-text-primary placeholder:text-text-muted focus:border-accent outline-none"
                 />
               </TextField>
-              <div className={`mono text-2xs mt-1 ${reasonOk ? "text-text-muted" : "text-amber-600 dark:text-amber-400"}`}>{reason.trim().length}/20 min characters</div>
+              <div className={`mono text-2xs mt-1 ${reasonOk ? "text-text-muted" : "text-amber-600 dark:text-amber-400"}`}>{reason.trim().length}/{MIN_REASON_CHARS} characters minimum</div>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>

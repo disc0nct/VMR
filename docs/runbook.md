@@ -13,7 +13,7 @@
 | **Auditor** | ✅ | — | — | — | — | ✅ (read-only, `chainValid`) |
 | **Viewer** | ✅ | — | — | — | — | ✅ (dashboards only) |
 
-- `Auditor`/`Viewer` = read-only: `app.use` `WRITE_ROLES = ['SuperAdmin','Analyst','Operator']` + `requireRole` sur `users`/`policies`/`remediations` writes. `GET` public si `VMR_PUBLIC_READ!=false` (dev), prod `false` → JWT requis partout.
+- `Auditor`/`Viewer` = read-only: `app.use` `WRITE_ROLES = ['SuperAdmin','TenantAdmin','Analyst','Operator']` + `requireRole` sur `users`/`policies`/`remediations` writes. Les `GET` requièrent un JWT sauf si `VMR_PUBLIC_READ=true` exactement (opt-in développement) ; `Auditor`/`Viewer` restent read-only.
 - `Analyst` peut `triaged` mais pas `dismissed` (Operator+). Testé dans `vuln/routes.test.ts`.
 - `mTLS` : `main.ts` vérifie `X-VMR-Cert-Fingerprint` vs `Device.certFingerprint` si présent (fail-closed only if exists), agent `verifyPin` (`sha256(leaf.Raw) === pin`).
 - **Rate-limit:** `rateLimit.ts` 100/user + 1000/ip ( §7 spec, `RateLimiterMemory` ou Redis si `REDIS_URL`).
@@ -42,6 +42,9 @@ curl -X POST http://localhost:3001/api/v1/auth/login -H "Content-Type: applicati
   -d '{"email":"admin@vmr.local","password":"Admin123!"}'
 # mfaRequired → totpCode
 curl -X POST http://localhost:3001/api/v1/auth/mfa/setup -H "Authorization: Bearer $TOKEN"
+# Reenrolling an already-enabled account also requires the password or a current TOTP:
+# -d '{"password":"..."}' or -d '{"totpCode":"123456"}'
+# The active factor stays unchanged until /mfa/enable confirms the pending seed.
 # logout (revoke 8h)
 curl -X POST http://localhost:3001/api/v1/auth/logout -H "Authorization: Bearer $TOKEN"
 ```
@@ -76,7 +79,7 @@ curl -X POST http://localhost:3001/api/v1/remediations/$ID/verify -H "Authorizat
 curl -X POST http://localhost:3001/api/v1/remediations/$ID/rollback -H "Authorization: Bearer $TOKEN" -d '{"reason":"operator rollback"}'
 ```
 - États: `pending_approval → scheduled → dispatched → executing → success/failed → verified/rolled_back`. Transitions validées dans `routes.test.ts`.
-- Signature: `payloadHash = sha256:16hex(JSON(params))`, `signCommand(payloadHash) = ed25519:...`, agent vérifie via `serverPublicKeyB64()` (fail-closed).
+- Signature: `payloadHash = SHA-256(canonical CommandEnvelopeV1 bytes)`, puis Ed25519 `ed25519:<base64url>` sur ces mêmes bytes. L'enveloppe lie task/device/tenant/action, nonce, issuedAt/expiresAt, params, dryRun et artifacts ; l'agent vérifie via `serverPublicKeyB64()` (fail-closed).
 - `dryRun`: `dryRun=true` → playbook `check_mode` (jamais muté, `changed_when`).
 
 ### 3.4 Scans & Vérification
@@ -132,10 +135,14 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 
 ## 5. Sécurité — Vault, HSTS/CSP, mTLS
 
-- **Vault:** `vault.ts` AES-GCM 256 (`VAULT_MASTER_KEY` ou dérivé `JWT_SECRET`), stockage `SecretVault` (`iv:cipher:tag`), cache Redis 5m. `getSecret` DB → env fallback, jamais loggé.
-- **HSTS/CSP:** `helmet({hsts:{maxAge:63072000,includeSubDomains:true,preload:true}, contentSecurityPolicy:{defaultSrc:["'self'"], styleSrc:["'self'","https://fonts.googleapis.com"], scriptSrc:["'self'"]}})`.
+- **Vault:** new `SecretVault` rows are v2 AES-256-GCM envelopes with a fresh DEK per secret and a `VAULT_KEYS`/`VAULT_ACTIVE_KEY_ID` ring; legacy `iv:cipher:tag` rows remain readable under kid 1. `VAULT_MASTER_KEY` is the no-ring legacy source and remains required by the backend production preflight. Production rejects placeholders and repeated-byte ring keys.
+- **Vault outages:** a valid cache hit may serve for 5 min. On a cache miss, configured DB unavailability/read error/missing model or an unopenable persisted row fails closed; only a missing row may use env fallback. Durable set/delete/rewrap also refuse on configured DB outage/missing model. With DB + Redis configured, cache `GET`/`SETEX`/`DEL`/`SCAN` failures fail closed. The per-key lock is process-local; cross-process races remain.
+- **Vault rotation:** back up `SecretVault`; put the current legacy key bytes in ring kid `1`, add a random `openssl rand -hex 32` kid, select it, restart, then call the authenticated SuperAdmin route `POST /api/v1/settings/vault/rotate` (it records `vault.keys_rewrapped`). Require zero `conflicts`/`failed` and `rewrapped + alreadyActive == scanned` before retiring kid `1`. A post-commit `SETEX` failure reports failure although the new row is durable and the cache is cold.
+- **Integration credentials:** `GET /api/v1/settings/integrations` reports configured fields and their source (vault/environment) without returning secret plaintext. `PUT /api/v1/settings/integrations/:provider` stores provider credentials in `SecretVault` under `integration:<provider>:<field>` with an `integration.credential_set` audit in the same transaction; an empty string clears the vault row and restores the environment fallback. Adapters read the vault first, so a rotated credential takes effect without an environment edit or restart.
+- **Application secret rotation:** rotate provider tokens through the settings route above. Vault KEK rotation follows the ring/rewrap procedure.
+- **HSTS/CSP:** `helmet({hsts:{maxAge:63072000,includeSubDomains:true,preload:true}, contentSecurityPolicy:{defaultSrc:["'self'"], styleSrc:["'self'"], fontSrc:["'self'"], scriptSrc:["'self'"], frameAncestors:["'none'"], objectSrc:["'none'"]}})` — polices auto-hébergées, aucun CDN externe.
 - **mTLS:** `httpClient` sans `InsecureSkipVerify`, `RootCAs` depuis `ca.crt`, `VerifyPeerCertificate` pin `hex(sha256(leaf.Raw)) === caPin`; serveur vérifie `X-VMR-Cert-Fingerprint` vs `Device.certFingerprint`.
-- **Secrets rotation:** `WEBHOOK_SECRET/JWT_SECRET/ENROLL_SECRET/JIRA_TOKEN` via `vault.ts` + env fallback.
+- **Application secret rotation:** provider credentials are vault-backed through `PUT /api/v1/settings/integrations/:provider`; empty values restore the environment fallback. Vault KEK rotation uses `POST /api/v1/settings/vault/rotate` (SuperAdmin, audited).
 
 ### 5.1 Backend TLS (opt-in via setup `--tls`)
 

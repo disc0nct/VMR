@@ -37,31 +37,11 @@
  */
 
 /** Origin of NEXT_PUBLIC_API_URL, if it is a usable absolute http(s) URL. */
-function apiOrigin() {
-  const raw = process.env.NEXT_PUBLIC_API_URL;
-  if (!raw || !/^https?:\/\//i.test(raw)) return null;
-  try {
-    return new URL(raw).origin;
-  } catch {
-    return null; // an unparseable value is ignored, never emitted verbatim
-  }
-}
-
-const CONNECT_SRC = ["'self'", apiOrigin()].filter(Boolean).join(" ");
-
-const CSP_DIRECTIVES = [
-  "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com data:",
-  "img-src 'self' data: blob:",
-  "worker-src 'self' blob:",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-  "frame-ancestors 'none'",
-  `connect-src ${CONNECT_SRC}`,
-];
+// The CSP list lives in csp.js so Next does not warn about an unrecognised
+// config key; this module still uses it for the real header. next.config.js is
+// loaded by Next as CommonJS, so require() is the only correct form here.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { CSP_DIRECTIVES } = require("./csp.js");
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
@@ -80,6 +60,3 @@ const nextConfig = {
 };
 
 module.exports = nextConfig;
-// Exported for csp.test.ts, which asserts the real header value rather than a
-// copy of the list.
-module.exports.CSP_DIRECTIVES = CSP_DIRECTIVES;

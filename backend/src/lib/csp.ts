@@ -1,11 +1,13 @@
 /**
- * CSP directives for Helmet — air-gapped, no external CDNs except fonts (optional)
- * Default-src 'self' per F09; styleSrc allows fonts.googleapis for Space Grotesk/Inter/JetBrains Mono
+ * CSP directives for Helmet — air-gapped, no external CDNs. The console
+ * self-hosts its fonts (frontend/public/fonts), so the API no longer allows a
+ * remote style/font host either: an allow-list entry for a CDN nobody needs is
+ * exactly the kind of thing a later `<link>` slips through.
  */
 export const cspDirectives = {
   defaultSrc: ["'self'"] as string[],
-  styleSrc: ["'self'", 'https://fonts.googleapis.com'] as string[],
-  fontSrc: ["'self'", 'https://fonts.gstatic.com'] as string[],
+  styleSrc: ["'self'"] as string[],
+  fontSrc: ["'self'"] as string[],
   scriptSrc: ["'self'"] as string[],
   imgSrc: ["'self'", 'data:', 'blob:'] as string[],
   connectSrc: ["'self'"] as string[],

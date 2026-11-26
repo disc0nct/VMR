@@ -1,15 +1,17 @@
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
-import { toErrorBody } from '../../lib/errors.js';
+import { toErrorBody, VmrError } from '../../lib/errors.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
-import { FINDING_OPERATOR_CLOSED, FINDING_STATUSES } from '../../lib/statuses.js';
+import { FINDING_OPERATOR_CLOSED, FINDING_STATUSES, MITIGATION_CONTROL_TYPES } from '../../lib/statuses.js';
+import { effectiveDue, findingOverdue, overdueSource, overdueWhere } from '../../lib/finding-due.js';
 import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDurableWrite, parseJsonField, isSqliteUrl } from '../../lib/db.js';
 import { matchesVuln, buildAliasIndex, candidateVulns } from '../../lib/version.js';
 import { getJwtSecret } from '../../lib/vault.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { lockUserRow } from '../../lib/user-row-lock.js';
 
 export const vulnRouter = Router();
 
@@ -154,6 +156,9 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
   const firstFrom = req.query.firstSeen_from as string | undefined;
   const firstTo = req.query.firstSeen_to as string | undefined;
   const deviceId = req.query.deviceId as string | undefined;
+  // F-06: owner filter. `unassigned`/`none`/`null` select rows with no owner;
+  // anything else is a user id.
+  const assigneeFilter = String(req.query.assigneeId ?? '').trim();
   const group = req.query.group as string | undefined;
   const q = (req.query.q as string | undefined) || (req.query.cve as string | undefined) || (req.query.search as string | undefined);
   const statusSel = String((req.query.status as string) || '').toLowerCase();
@@ -296,6 +301,10 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
     }
     if (statusCond) where.status = statusCond;
     if (deviceId) where.deviceId = deviceId;
+    if (assigneeFilter) {
+      const v = assigneeFilter.toLowerCase();
+      where.assigneeId = (v === 'none' || v === 'unassigned' || v === 'null') ? null : assigneeFilter;
+    }
     const riskCond: any = {};
     if (riskMin !== undefined && !isNaN(riskMin)) riskCond.gte = riskMin;
     if (riskMax !== undefined && !isNaN(riskMax)) riskCond.lte = riskMax;
@@ -379,6 +388,7 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
       }),
     ]);
     // flat fields for dashboard convenience: hostname + description on every row
+    const rowNow = Date.now();
     const page = dbPage.map((f: any) => ({
       ...f,
       hostname: f.device?.hostname || f.deviceId,
@@ -386,6 +396,13 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
       firstSeen: f.firstSeen.toISOString(),
       lastSeen: f.lastSeen.toISOString(),
       slaDue: f.slaDue?.toISOString(),
+      // F-01: the earlier of the SLA and CISA KEV clocks, computed once on the
+      // server so the console never re-derives "overdue" from one date again.
+      effectiveDue: effectiveDue(f)?.toISOString() ?? null,
+      overdue: findingOverdue(f, rowNow),
+      overdueSource: overdueSource(f, rowNow),
+      mitigation: parseJsonField(f.mitigationJson),
+      mitigationExpiresAt: f.mitigationExpiresAt ? new Date(f.mitigationExpiresAt).toISOString() : null,
       evidenceJson: parseJsonField(f.evidenceJson),
       vulnerability: f.vulnerability,
       device: f.device,
@@ -411,12 +428,16 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
       });
     }
     // stats stay GLOBAL (previously computed over the whole table, ignoring
-    // tenant/filters) — now via counts instead of a second unbounded findMany
+    // tenant/filters) — now via counts instead of a second unbounded findMany.
+    // F-01: "overdue" is BOTH clocks (slaDue OR a past CISA KEV deadline), and
+    // settled findings are excluded — `overdueWhere` is the one SQL form of
+    // the rule `lib/finding-due.ts` applies in JS.
+    const statsNow = new Date();
     const [statsTotal, kevCount, criticalCount, overdueCount] = await Promise.all([
       prisma.finding.count(),
       prisma.finding.count({ where: { vulnerability: { kev: true } } }),
       prisma.finding.count({ where: { riskScore: { gte: 90 } } }),
-      prisma.finding.count({ where: { slaDue: { lt: new Date() } } }),
+      prisma.finding.count({ where: overdueWhere(statsNow) }),
     ]);
     const stats = { total: statsTotal, kevCount, critical: criticalCount, overdue: overdueCount };
     // scopedStats: same shape as stats but computed over the ACTIVE FILTERS
@@ -438,14 +459,10 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
     } else {
       scopedCritWhere = { ...where, riskScore: { gte: 90 } };
     }
-    const baseSla: any = (where as any).slaDue || null;
-    let scopedOverdueWhere: any;
-    if (baseSla) {
-      const lt = baseSla.lt ? new Date(Math.min(new Date(baseSla.lt).getTime(), now.getTime())) : now;
-      scopedOverdueWhere = { ...where, slaDue: { ...baseSla, lt } };
-    } else {
-      scopedOverdueWhere = { ...where, slaDue: { lt: now } };
-    }
+    // F-01: scoped "overdue" = the ACTIVE FILTERS intersected with both clocks
+    // (see lib/finding-due). AND-composed, never spread: `where` may already
+    // carry its own OR (text search) and spreading would replace it.
+    const scopedOverdueWhere: any = { AND: [where, overdueWhere(now)] };
     const [scopedKev, scopedCrit, scopedOver] = await Promise.all([
       scopedKevWhere ? prisma.finding.count({ where: scopedKevWhere }) : Promise.resolve(0),
       scopedCritWhere ? prisma.finding.count({ where: scopedCritWhere }) : Promise.resolve(0),
@@ -455,8 +472,23 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
     const notice = searchNotice ? { searchNotice } : {};
     return kbHint ? { findings: page, total, limit, offset, stats, scopedStats, source: 'db', kbHint, ...notice } : { findings: page, total, limit, offset, stats, scopedStats, source: 'db', ...notice };
   }, async () => {
-    let filtered = [...findings].map((f: any) => ({ ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '' }));
+    let filtered = [...findings].map((f: any) => ({
+      ...f,
+      hostname: f.device?.hostname || f.deviceId,
+      description: f.vulnerability?.description || '',
+      mitigation: f.mitigationJson ?? f.mitigation ?? null,
+      mitigationExpiresAt: f.mitigationExpiresAt ?? null,
+      effectiveDue: effectiveDue(f)?.toISOString() ?? null,
+      overdue: findingOverdue(f),
+      overdueSource: overdueSource(f),
+    }));
     if (deviceId) filtered = filtered.filter(f => f.deviceId === deviceId);
+    if (assigneeFilter) {
+      const v = assigneeFilter.toLowerCase();
+      filtered = filtered.filter((f: any) => (v === 'none' || v === 'unassigned' || v === 'null')
+        ? !f.assigneeId
+        : String(f.assigneeId || '') === assigneeFilter);
+    }
     if (kev !== undefined) filtered = filtered.filter(f => f.vulnerability.kev === kev);
     if (status && status.toLowerCase() !== 'all') {
       if (status === 'verified' || status === 'verified_fixed') {
@@ -555,7 +587,8 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
       total: findings.length,
       kevCount: findings.filter(f => f.vulnerability.kev).length,
       critical: findings.filter(f => f.riskScore >= 90).length,
-      overdue: findings.filter(f => new Date(f.slaDue) < new Date()).length,
+      // F-01: both clocks, settled rows excluded — the same rule as the SQL arm.
+      overdue: findings.filter(f => findingOverdue(f)).length,
     };
     // scopedStats mirrors the db path: same shape as stats but over the
     // ACTIVE FILTERS (`filtered` pre-pagination). stats stays global.
@@ -563,12 +596,38 @@ vulnRouter.get('/', asyncHandler(async (req, res) => {
       total,
       kevCount: filtered.filter(f => f.vulnerability.kev).length,
       critical: filtered.filter(f => f.riskScore >= 90).length,
-      overdue: filtered.filter(f => new Date(f.slaDue) < new Date()).length,
+      overdue: filtered.filter(f => findingOverdue(f)).length,
     };
     const noticeMem = searchNotice ? { searchNotice } : {};
     return kbHintMem ? { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', kbHint: kbHintMem, ...noticeMem } : { findings: page, total, limit, offset, stats, scopedStats, source: 'fallback', ...noticeMem };
   });
   res.json(result);
+}));
+
+/**
+ * F-06: the assignment picker's source. `GET /users` is SuperAdmin-only, but
+ * assignment is an Analyst+ action, so the console needs a minimal directory
+ * scoped to the caller's tenant. It exposes only id/email/role/tenantId - not
+ * MFA state, creation time or any other account detail.
+ *
+ * Declared BEFORE `GET /:id`: Express matches in registration order, and a
+ * literal path after the parameter route is a 404 waiting to happen.
+ */
+vulnRouter.get('/assignees', asyncHandler(async (req, res) => {
+  const { role } = getRoleFromReq(req);
+  const order = role ? (TRIAGE_ROLE_ORDER[role] ?? -1) : -1;
+  if (!role || order < 2) return res.status(403).json({ error: 'Forbidden: Analyst+ required', code: 'FORBIDDEN' });
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const where = scope.kind === 'tenant' ? { tenantId: scope.tenantId } : {};
+  const users = await prisma.user.findMany({
+    where: { ...where, enabled: { not: false } } as any,
+    select: { id: true, email: true, role: true, tenantId: true },
+    orderBy: { email: 'asc' },
+    take: 500,
+  }).catch(() => null);
+  if (users === null) return res.status(503).json({ error: 'The assignee directory could not be read', code: 'DB_UNAVAILABLE' });
+  res.json({ users, total: users.length });
 }));
 
 vulnRouter.get('/:id', asyncHandler(async (req, res) => {
@@ -600,7 +659,7 @@ vulnRouter.get('/:id', asyncHandler(async (req, res) => {
       } catch {}
       return lt;
     });
-    return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), evidenceJson: parseJsonField(f.evidenceJson), linkedTasks }, source: 'db' };
+    return { finding: { ...f, hostname: f.device?.hostname || f.deviceId, description: f.vulnerability?.description || '', firstSeen: f.firstSeen.toISOString(), lastSeen: f.lastSeen.toISOString(), slaDue: f.slaDue?.toISOString(), effectiveDue: effectiveDue(f)?.toISOString() ?? null, overdue: findingOverdue(f), overdueSource: overdueSource(f), mitigation: parseJsonField(f.mitigationJson), mitigationExpiresAt: f.mitigationExpiresAt ? f.mitigationExpiresAt.toISOString() : null, evidenceJson: parseJsonField(f.evidenceJson), linkedTasks }, source: 'db' };
   }, async () => {
     const f = findings.find(x => x.id === req.params.id);
     if (!f) return null;
@@ -614,7 +673,7 @@ vulnRouter.get('/:id', asyncHandler(async (req, res) => {
         .map((t: any) => ({ id: t.id, status: t.status, action: t.action, updatedAt: t.updatedAt instanceof Date ? t.updatedAt.toISOString() : t.updatedAt }))
         .sort((a: any, b: any) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     } catch { linkedTasks = []; }
-    return { finding: { ...f, linkedTasks }, source: 'fallback' };
+    return { finding: { ...f, effectiveDue: effectiveDue(f)?.toISOString() ?? null, overdue: findingOverdue(f), overdueSource: overdueSource(f), mitigation: f.mitigationJson ?? f.mitigation ?? null, mitigationExpiresAt: f.mitigationExpiresAt ?? null, linkedTasks }, source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   // S1 tenant scope: direct-id finding reads are scoped exactly like the
@@ -634,7 +693,74 @@ vulnRouter.get('/:id', asyncHandler(async (req, res) => {
 
 const TRIAGE_ROLE_ORDER: Record<string, number> = { Viewer: 0, Auditor: 1, Analyst: 2, Operator: 3, TenantAdmin: 4, SuperAdmin: 5 };
 
-export async function triageFindingById(id: string, opts: { role: string | null; actorId: string | null; status?: string; dismissedReason?: string; tenantId?: string | null }) {
+/**
+ * F-04: the expiry date a dismissal / risk acceptance may carry.
+ *
+ * `Finding.dismissedUntil` has existed in BOTH schemas since the beginning and
+ * nothing ever wrote it: the triage API accepted the field in a request body and
+ * dropped it, so an accepted risk never resurfaced. The contract is deliberately
+ * narrow - only the two statuses that are a time-bounded operator decision may
+ * carry one (a proven false positive is permanent), and a past date is refused
+ * rather than silently stored (it would reopen on the next sweep, which reads as
+ * the platform ignoring the operator).
+ */
+/**
+ * F-04 / F-05: one parser for every "this decision expires at" field.
+ *
+ * `null`/empty means "no window". A date-only value means through the END of
+ * that day (the `firstTo` convention above), never 00:00Z. A past date is
+ * refused rather than stored - it would reopen on the next sweep, which reads
+ * as the platform ignoring the operator.
+ */
+export function parseFutureDate(raw: unknown, field = 'date', now: number = Date.now()): Date | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const s = String(raw);
+  const d = new Date(s);
+  if (!Number.isFinite(d.getTime())) throw { status: 400, error: `${field} must be a valid ISO date (YYYY-MM-DD or full timestamp)` };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) d.setUTCHours(23, 59, 59, 999);
+  if (d.getTime() <= now) throw { status: 400, error: `${field} must be in the future` };
+  return d;
+}
+
+/** Back-compat name for the dismissal window. */
+export function parseDismissedUntil(raw: unknown, now: number = Date.now()): Date | null {
+  return parseFutureDate(raw, 'dismissedUntil', now);
+}
+
+/**
+ * F-05: a `mitigated` finding must carry the compensating control that
+ * justifies it. A status alone is an unbacked claim; the reference is what an
+ * auditor checks, and the expiry is when the claim has to be re-argued.
+ *
+ * `MITIGATION_CONTROL_TYPES` lives in `lib/statuses.ts` (imported above) so the
+ * console picker and this validator share one list.
+ */
+export interface MitigationEvidence {
+  controlType: string;
+  reference: string;
+  notes: string | null;
+  expiresAt: Date | null;
+}
+
+export function parseMitigation(raw: unknown, now: number = Date.now()): MitigationEvidence {
+  const m: any = raw;
+  if (!m || typeof m !== 'object') {
+    throw { status: 400, error: 'A mitigated finding requires mitigation evidence (controlType + reference)' };
+  }
+  const controlType = String(m.controlType ?? '').trim();
+  if (!(MITIGATION_CONTROL_TYPES as readonly string[]).includes(controlType)) {
+    throw { status: 400, error: `mitigation.controlType must be one of: ${MITIGATION_CONTROL_TYPES.join(', ')}` };
+  }
+  const reference = String(m.reference ?? '').trim();
+  if (reference.length < 3 || reference.length > 200) {
+    throw { status: 400, error: 'mitigation.reference must be 3-200 characters (a change ticket, rule id or control reference)' };
+  }
+  const notes = m.notes == null ? null : String(m.notes).trim().slice(0, 500);
+  const expiresAt = parseFutureDate(m.expiresAt, 'mitigation.expiresAt', now);
+  return { controlType, reference, notes: notes || null, expiresAt };
+}
+
+export async function triageFindingById(id: string, opts: { role: string | null; actorId: string | null; status?: string; dismissedReason?: string; dismissedUntil?: string | Date | null; mitigation?: unknown; expectedStatus?: string | null; tenantId?: string | null }) {
   const { role, actorId, status, dismissedReason, tenantId } = opts;
   const order = role ? (TRIAGE_ROLE_ORDER[role] ?? -1) : -1;
   const targetStatus = status || 'triaged';
@@ -650,6 +776,11 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   if (targetStatus === 'dismissed' && order < 3) {
     throw { status: 403, error: 'Forbidden: Operator+ required to dismiss' };
   }
+  // F-05: a compensating control is an operator-level risk decision, like risk
+  // acceptance. Analyst+ may propose it; only Operator+ may assert it.
+  if (targetStatus === 'mitigated' && order < 3) {
+    throw { status: 403, error: 'Forbidden: Operator+ required to mark a finding mitigated' };
+  }
   if ((targetStatus === 'dismissed' || targetStatus === 'risk_accepted') && (!dismissedReason || String(dismissedReason).trim().length < 5)) {
     throw { status: 400, error: `dismissedReason required (min 5 chars) when ${targetStatus === 'dismissed' ? 'dismissing' : 'accepting risk'}` };
   }
@@ -658,6 +789,14 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   if (!allowedStatuses.includes(targetStatus)) {
     throw { status: 400, error: 'Invalid status' };
   }
+  // F-04: expiry belongs only to the two time-bounded operator decisions.
+  // A false positive is a permanent verdict; `open`/`triaged` must never carry
+  // a dismissal expiry at all.
+  const expiryBearing = targetStatus === 'dismissed' || targetStatus === 'risk_accepted';
+  const dismissedUntil = expiryBearing ? parseDismissedUntil(opts.dismissedUntil) : null;
+  // F-05: mitigation evidence is mandatory for the status and cleared for
+  // every other status, so a reopened/resolved row cannot keep a stale claim.
+  const mitigation = targetStatus === 'mitigated' ? parseMitigation(opts.mitigation) : null;
   // Tenant guard (round-8 finding 1): triage/dismiss writes are tenant-scoped
   // like every other finding write — a non-SuperAdmin caller moves ONLY rows
   // in their own tenant (404, never 403: no cross-tenant existence
@@ -690,20 +829,55 @@ export async function triageFindingById(id: string, opts: { role: string | null;
   const result = await withDurableWrite<any>(async (tx: any) => {
     const f: any = await tx.finding.findUnique({ where: { id: id } });
     if (!f) return null;
+    // F-12 / M5: optimistic concurrency as a REAL compare-and-set. A
+    // findUnique-then-update is only atomic by accident on SQLite's single
+    // writer; on Postgres at READ COMMITTED a second transaction can commit
+    // between the read and the write and still win silently. The status
+    // predicate now lives on the WRITE itself, so the losing tab is refused by
+    // the database, not by a prior observation. Omitted by callers that intend
+    // to be unconditional (the bulk route loops by design).
     prevStatus = f.status;
-    const isSqlite = isSqliteUrl();
-    const updated: any = await tx.finding.update({
-      where: { id: id },
-      data: {
-        status: targetStatus,
-        dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? (dismissedReason || null) : null,
-        lastSeen: new Date(),
-        // Evidence unchanged here — do not rewrite evidenceJson verbatim
-        // (a verbatim rewrite without ...findingIndexFields risks index drift
-        // on sqlite/postgres duality; triage only moves status).
-      } as any,
-      include: { vulnerability: true, device: true },
-    });
+    const updateData = {
+      status: targetStatus,
+      dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? (dismissedReason || null) : null,
+      // F-04: persist the bounded exception window. Cleared on every other
+      // status so a reopened row can never keep a stale expiry.
+      dismissedUntil: dismissedUntil,
+      // F-05: mitigation evidence is the claim itself. Stored as JSON text on
+      // sqlite / Json on pg (the same duality evidenceJson uses), and cleared
+      // for every non-mitigated status.
+      mitigationJson: mitigation
+        ? (isSqliteUrl()
+          ? JSON.stringify({ controlType: mitigation.controlType, reference: mitigation.reference, notes: mitigation.notes, expiresAt: mitigation.expiresAt ? mitigation.expiresAt.toISOString() : null })
+          : { controlType: mitigation.controlType, reference: mitigation.reference, notes: mitigation.notes, expiresAt: mitigation.expiresAt ? mitigation.expiresAt.toISOString() : null })
+        : null,
+      mitigationExpiresAt: mitigation?.expiresAt ?? null,
+      lastSeen: new Date(),
+      // Evidence unchanged here — do not rewrite evidenceJson verbatim
+      // (a verbatim rewrite without ...findingIndexFields risks index drift
+      // on sqlite/postgres duality; triage only moves status).
+    } as any;
+    let updated: any;
+    if (opts.expectedStatus != null) {
+      const cas = await tx.finding.updateMany({
+        where: { id: id, status: String(opts.expectedStatus) },
+        data: updateData,
+      });
+      if (Number(cas?.count || 0) !== 1) {
+        const current: any = await tx.finding.findUnique({ where: { id: id }, select: { status: true } });
+        const nowStatus = String(current?.status ?? 'missing');
+        throw new VmrError('CONFLICT', `This finding changed while you were triaging it (now "${nowStatus}"). Reload the row and re-apply your decision.`, {
+          code: 'STALE_WRITE', expectedStatus: String(opts.expectedStatus), currentStatus: nowStatus, findingId: id,
+        });
+      }
+      updated = await tx.finding.findUniqueOrThrow({ where: { id: id }, include: { vulnerability: true, device: true } });
+    } else {
+      updated = await tx.finding.update({
+        where: { id: id },
+        data: updateData,
+        include: { vulnerability: true, device: true },
+      });
+    }
     // Operator-closed decisions usually apply to the PACKAGE, not one CVE
     // (round-5 B1: a proven Ubuntu backport FP re-surfaced for every sibling
     // CVE of the same package). Surface the siblings so the UI can offer
@@ -734,7 +908,7 @@ export async function triageFindingById(id: string, opts: { role: string | null;
         }
       } catch { /* sibling surfacing is advisory */ }
     }
-    return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), evidenceJson: parseJsonField(updated.evidenceJson) }, siblings, source: 'db' };
+    return { finding: { ...updated, firstSeen: updated.firstSeen.toISOString(), lastSeen: updated.lastSeen.toISOString(), slaDue: updated.slaDue?.toISOString(), dismissedUntil: updated.dismissedUntil ? updated.dismissedUntil.toISOString() : null, mitigation: parseJsonField(updated.mitigationJson), mitigationExpiresAt: updated.mitigationExpiresAt ? updated.mitigationExpiresAt.toISOString() : null, evidenceJson: parseJsonField(updated.evidenceJson) }, siblings, source: 'db' };
   }, (_tx: any, value: any) => {
     if (!value?.finding) return null;
     return {
@@ -742,8 +916,9 @@ export async function triageFindingById(id: string, opts: { role: string | null;
       targetType: 'finding',
       targetId: value.finding.id,
       actorId: actorId || undefined,
+      tenantId: value.finding.tenantId,
       beforeJson: { status: prevStatus },
-      afterJson: { status: targetStatus, dismissedReason: dismissedReason || null },
+      afterJson: { status: targetStatus, dismissedReason: dismissedReason || null, dismissedUntil: dismissedUntil ? dismissedUntil.toISOString() : null, mitigation: mitigation ? { controlType: mitigation.controlType, reference: mitigation.reference, notes: mitigation.notes, expiresAt: mitigation.expiresAt ? mitigation.expiresAt.toISOString() : null } : null },
     };
   }, async () => {
     // Demo mode ONLY (no DATABASE_URL): the memory store is the whole platform
@@ -754,19 +929,141 @@ export async function triageFindingById(id: string, opts: { role: string | null;
     f.status = targetStatus;
     if ([...FINDING_OPERATOR_CLOSED].includes(targetStatus)) {
       (f as any).dismissedReason = dismissedReason;
+      (f as any).dismissedUntil = dismissedUntil ? dismissedUntil.toISOString() : null;
     } else {
       delete (f as any).dismissedReason;
+      delete (f as any).dismissedUntil;
+    }
+    if (targetStatus === 'mitigated' && mitigation) {
+      (f as any).mitigationJson = { controlType: mitigation.controlType, reference: mitigation.reference, notes: mitigation.notes, expiresAt: mitigation.expiresAt ? mitigation.expiresAt.toISOString() : null };
+      (f as any).mitigationExpiresAt = mitigation.expiresAt ? mitigation.expiresAt.toISOString() : null;
+    } else {
+      delete (f as any).mitigationJson;
+      delete (f as any).mitigationExpiresAt;
     }
     f.lastSeen = new Date().toISOString();
     try {
       const auditMod: any = await import('../audit/routes.js');
-      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: f.id, actorId: actorId || undefined, beforeJson: { status: prev }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null } });
+      await auditMod.appendAudit({ action: 'finding.triage', targetType: 'finding', targetId: f.id, actorId: actorId || undefined, tenantId: (f as any).tenantId, beforeJson: { status: prev }, afterJson: { status: targetStatus, dismissedReason: dismissedReason || null, dismissedUntil: dismissedUntil ? dismissedUntil.toISOString() : null, mitigation: mitigation ? { controlType: mitigation.controlType, reference: mitigation.reference } : null } });
     } catch {}
     return { finding: f, source: 'memory' };
   }, { op: 'vuln:finding-triage' });
   if (!result) throw { status: 404, error: 'Not found' };
   return result;
 }
+
+/**
+ * F-06: individual ownership. `assigneeId` is a User in the SAME tenant as the
+ * finding; the API refuses a cross-tenant assignment (404 for the finding is
+ * not enough - a valid finding with a foreign assignee would leak the
+ * assignment into another tenant's queue).
+ *
+ * The write is a compare-and-set on the status the caller saw (when supplied),
+ * for the same reason triage is: an assignment racing a dismissal must not
+ * overwrite the operator's decision.
+ */
+export async function assignFindingById(id: string, opts: { role: string | null; actorId: string | null; tenantId?: string | null; assigneeId?: string | null; expectedStatus?: string | null }) {
+  const order = opts.role ? (TRIAGE_ROLE_ORDER[opts.role] ?? -1) : -1;
+  if (!opts.role || order < 2) throw { status: 403, error: 'Forbidden: Analyst+ required to assign findings' };
+  const assigneeId = opts.assigneeId == null || String(opts.assigneeId).trim() === '' ? null : String(opts.assigneeId).trim();
+
+  let prevAssignee: string | null = null;
+  const result = await withDurableWrite<any>(async (tx: any) => {
+    const f: any = await tx.finding.findUnique({ where: { id: id }, select: { id: true, tenantId: true, status: true, assigneeId: true } });
+    if (!f) return null;
+    if (opts.role !== 'SuperAdmin' && (!opts.tenantId || String(f.tenantId) !== String(opts.tenantId))) {
+      // VmrError, not a plain object: withDurableWrite answers any non-VmrError
+      // throw as a retryable 503, which would report a tenant refusal as an
+      // outage.
+      throw new VmrError('NOT_FOUND', 'Not found');
+    }
+    if (assigneeId) {
+      await lockUserRow(tx, assigneeId);
+      const u: any = await tx.user.findUnique({ where: { id: assigneeId }, select: { id: true, tenantId: true, enabled: true } });
+      if (!u || String(u.tenantId) !== String(f.tenantId)) {
+        throw new VmrError('VALIDATION', 'The assignee must be a user in the finding\'s tenant');
+      }
+      if (u.enabled === false) throw new VmrError('VALIDATION', 'The assignee is disabled');
+    }
+    if (opts.expectedStatus != null && String(f.status) !== String(opts.expectedStatus)) {
+      throw new VmrError('CONFLICT', `This finding changed while you were assigning it (now "${f.status}"). Reload the row and try again.`, {
+        code: 'STALE_WRITE', currentStatus: String(f.status), findingId: id,
+      });
+    }
+    prevAssignee = f.assigneeId ? String(f.assigneeId) : null;
+    const cas = await tx.finding.updateMany({
+      where: { id: id, ...(opts.expectedStatus != null ? { status: String(opts.expectedStatus) } : {}) },
+      data: { assigneeId: assigneeId, lastSeen: new Date() } as any,
+    });
+    if (Number(cas?.count || 0) !== 1) {
+      throw new VmrError('CONFLICT', 'This finding changed while you were assigning it. Reload the row and try again.', { code: 'STALE_WRITE', findingId: id });
+    }
+    const updated: any = await tx.finding.findUniqueOrThrow({ where: { id: id }, include: { vulnerability: true, device: true } });
+    return {
+      finding: {
+        ...updated,
+        firstSeen: updated.firstSeen.toISOString(),
+        lastSeen: updated.lastSeen.toISOString(),
+        slaDue: updated.slaDue ? updated.slaDue.toISOString() : null,
+        dismissedUntil: updated.dismissedUntil ? updated.dismissedUntil.toISOString() : null,
+        mitigation: parseJsonField(updated.mitigationJson),
+        mitigationExpiresAt: updated.mitigationExpiresAt ? updated.mitigationExpiresAt.toISOString() : null,
+        evidenceJson: parseJsonField(updated.evidenceJson),
+      },
+      source: 'db',
+    };
+  }, (_tx: any, value: any) => {
+    if (!value?.finding) return null;
+    return {
+      action: 'finding.assigned',
+      targetType: 'finding',
+      targetId: id,
+      actorId: opts.actorId || undefined,
+      tenantId: value.finding.tenantId,
+      beforeJson: { assigneeId: prevAssignee },
+      afterJson: { assigneeId: assigneeId, status: value.finding.status },
+    };
+  }, async () => {
+    const f = findings.find((x) => x.id === id);
+    if (!f) return null;
+    const prev = (f as any).assigneeId ?? null;
+    (f as any).assigneeId = assigneeId;
+    try {
+      const auditMod: any = await import('../audit/routes.js');
+      await auditMod.appendAudit({ action: 'finding.assigned', targetType: 'finding', targetId: id, actorId: opts.actorId || undefined, tenantId: (f as any).tenantId, beforeJson: { assigneeId: prev }, afterJson: { assigneeId } });
+    } catch {}
+    return { finding: f, source: 'memory' };
+  }, { op: 'vuln:finding-assign' });
+  if (!result) throw { status: 404, error: 'Not found' };
+  return result;
+}
+
+vulnRouter.post('/assign', asyncHandler(async (req, res) => {
+  // F-06 bulk assignment: one request for up to 100 findings, one audit row
+  // each, the same per-row tenant/assignee validation as the single route.
+  const { role, actorId } = getRoleFromReq(req);
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
+  const b: any = req.body ?? {};
+  const ids = b.ids;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || !ids.every((x: any) => typeof x === 'string')) {
+    return res.status(400).json({ error: 'ids must be a non-empty array of at most 100 finding ids', code: 'VALIDATION' });
+  }
+  if (!('assigneeId' in b)) return res.status(400).json({ error: 'assigneeId is required (string or null)', code: 'VALIDATION' });
+  const results: any[] = [];
+  for (const id of ids as string[]) {
+    try {
+      const r = await assignFindingById(id, { role, actorId, tenantId, assigneeId: b.assigneeId, expectedStatus: b.expectedStatus });
+      results.push({ id, ok: true, assigneeId: (r as any).finding.assigneeId ?? null });
+    } catch (e: any) {
+      if (e?.code === 'DB_UNAVAILABLE') throw e;
+      results.push({ id, ok: false, error: e?.error || 'Internal error' });
+    }
+  }
+  const ok = results.filter((r: any) => r.ok).length;
+  res.json({ results, ok, failed: results.length - ok });
+}));
 
 vulnRouter.post('/bulk', asyncHandler(async (req, res) => {
   // Optimized batch triage: ONE request for up to 100 findings (single HTTP
@@ -794,7 +1091,7 @@ vulnRouter.post('/bulk', asyncHandler(async (req, res) => {
   const results: any[] = [];
   for (const id of ids) {
     try {
-      const r = await triageFindingById(id, { role, actorId, tenantId, status: targetStatus, dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? b.reason : undefined });
+      const r = await triageFindingById(id, { role, actorId, tenantId, status: targetStatus, dismissedReason: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? b.reason : undefined, dismissedUntil: [...FINDING_OPERATOR_CLOSED].includes(targetStatus) ? b.dismissedUntil : undefined });
       results.push({ id, ok: true, status: (r as any).finding.status });
     } catch (e: any) {
       // P1 Task 8: a durable-store failure is NOT a per-row verdict. Reporting
@@ -812,13 +1109,28 @@ vulnRouter.post('/bulk', asyncHandler(async (req, res) => {
 
 vulnRouter.post('/:id/triage', asyncHandler(async (req, res) => {
   const { role, actorId } = getRoleFromReq(req);
-  // P1 Task 5: same typed gate as the bulk door — a triage write with an
+  // P1 Task 5: same typed gate as the bulk door - a triage write with an
   // unidentifiable tenant is refused, never attempted against every tenant.
   const scope = await resolveTenantScope(req, { allowPlatform: true });
   if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
   const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   try {
-    res.json(await triageFindingById(req.params.id, { role, actorId, tenantId, status: req.body?.status, dismissedReason: req.body?.dismissedReason }));
+    res.json(await triageFindingById(req.params.id, { role, actorId, tenantId, status: req.body?.status, dismissedReason: req.body?.dismissedReason, dismissedUntil: req.body?.dismissedUntil, mitigation: req.body?.mitigation, expectedStatus: req.body?.expectedStatus }));
+  } catch (e: any) {
+    const eb = toErrorBody(e);
+    return res.status(eb.status).json(eb.body);
+  }
+}));
+
+vulnRouter.patch('/:id/assign', asyncHandler(async (req, res) => {
+  const { role, actorId } = getRoleFromReq(req);
+  const scope = await resolveTenantScope(req, { allowPlatform: true });
+  if (scope.kind === 'unresolved') return unresolvedScopeResponse(scope, res);
+  const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
+  const b: any = req.body ?? {};
+  if (!('assigneeId' in b)) return res.status(400).json({ error: 'assigneeId is required (string or null)', code: 'VALIDATION' });
+  try {
+    res.json(await assignFindingById(req.params.id, { role, actorId, tenantId, assigneeId: b.assigneeId, expectedStatus: b.expectedStatus }));
   } catch (e: any) {
     const eb = toErrorBody(e);
     return res.status(eb.status).json(eb.body);

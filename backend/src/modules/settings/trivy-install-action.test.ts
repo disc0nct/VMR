@@ -36,10 +36,14 @@ import {
   syncTrivyMirror,
   trivyMirrorBusy,
   whenTrivyMirrorIdle,
+  __resetTrivySyncState,
 } from '../../worker/trivy-release.js';
+import { AGENT_MIRROR_TEST_ROOT_ENV } from '../../lib/agent-mirror.js';
 
 const SETTING_KEY = 'trivy_update_available';
 const TOGGLE_KEY = 'trivy_auto_update_engine';
+const priorMirrorRoot = process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+let testMirrorRoot = '';
 
 /** A release payload, answered only for the `latest` endpoint. */
 function releasePayload(tag: string) {
@@ -72,8 +76,18 @@ function stubUpstream(latest: string) {
 const assetUrls = (urls: string[]) => urls.filter((u) => u.includes('/releases/download/'));
 
 beforeEach(async () => {
+  __resetTrivySyncState();
+  // The route under test also performs a DB freshness check. Point the mirror
+  // at a minimal fixture so that check cannot execute the operator's real staged
+  // trivy binary or leave a staging directory under agent/dist. The fixture's
+  // version keeps the update-available assertions non-vacuous.
+  testMirrorRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-trivy-install-mirror-'));
+  process.env[AGENT_MIRROR_TEST_ROOT_ENV] = testMirrorRoot;
+  const trivy = path.join(testMirrorRoot, 'trivy');
+  fs.mkdirSync(trivy, { recursive: true });
+  fs.writeFileSync(path.join(trivy, 'trivy-meta.json'), JSON.stringify({ version: '0.75.0' }));
   for (const k of [SETTING_KEY, TOGGLE_KEY]) {
-    try { await prisma.platformSetting.delete({ where: { key: k } }); } catch { /* absent */ }
+    try { await prisma.platformSetting.deleteMany({ where: { key: k } }); } catch { /* absent */ }
   }
 });
 afterEach(async () => {
@@ -84,8 +98,12 @@ afterEach(async () => {
   // suite starts blaming the wrong component.
   await whenTrivyMirrorIdle();
   vi.unstubAllGlobals();
+  if (priorMirrorRoot === undefined) delete process.env[AGENT_MIRROR_TEST_ROOT_ENV];
+  else process.env[AGENT_MIRROR_TEST_ROOT_ENV] = priorMirrorRoot;
+  if (testMirrorRoot) fs.rmSync(testMirrorRoot, { recursive: true, force: true });
+  testMirrorRoot = '';
   for (const k of [SETTING_KEY, TOGGLE_KEY]) {
-    try { await prisma.platformSetting.delete({ where: { key: k } }); } catch { /* absent */ }
+    try { await prisma.platformSetting.deleteMany({ where: { key: k } }); } catch { /* absent */ }
   }
 });
 

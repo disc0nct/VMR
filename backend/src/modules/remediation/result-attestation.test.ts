@@ -83,7 +83,7 @@ afterEach(async () => {
     try { await prisma.finding.deleteMany({ where: { deviceId } }); } catch {}
     try { await prisma.remediationTask.deleteMany({ where: { deviceId } }); } catch {}
     try { await prisma.scan.deleteMany({ where: { deviceId } }); } catch {}
-    try { await prisma.device.delete({ where: { id: deviceId } }); } catch {}
+    try { await prisma.device.deleteMany({ where: { id: deviceId } }); } catch {}
   }
 });
 
@@ -222,6 +222,8 @@ describe("AG-003 device-signed result receipts", () => {
     expect(receipt.exitCode).toBe(0);
     expect(receipt.verifiedAt).not.toBeNull();
     expect(receipt.signature).toMatch(/^ed25519:/);
+    expect(receipt.resultKeyId).toBe("rk-" + crypto.createHash("sha256").update(d.fixture.resultPublic).digest("hex").slice(0, 16));
+    expect(receipt.resultPublicKeyB64).toBe(d.fixture.resultPublic);
     // The receipt is bound to the ONE delivery it answers, and the wire nonce
     // itself is still never persisted.
     expect(receipt.nonceHash).toMatch(/^[0-9a-f]{64}$/);
@@ -245,6 +247,33 @@ describe("AG-003 device-signed result receipts", () => {
     expect(rejected).toBe(1);
   }, 60000);
 
+  it("accepts the current agent's blank top-level kernel state for a non-kernel result", async () => {
+    await requireDb("result-attestation/blank-kernel-state");
+    const d = await dispatchTask();
+    const { body } = signedBody(d.fixture, d.envelope);
+    body.kernelState = "";
+    const result = await post(d.fixture.dev, d.taskId, body);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    const receipt: any = await prisma.commandResultReceipt.findFirst({ where: { taskId: d.taskId } });
+    expect(receipt?.kernelState).toBeNull();
+  }, 60000);
+
+  it("accepts a signed blank kernel state when the HTTP body omits kernelState", async () => {
+    await requireDb("result-attestation/omitted-kernel-state");
+    const d = await dispatchTask();
+    const { body } = signedBody(d.fixture, d.envelope);
+    // Go carries its blank kernel state as "", while the TS signer normalizes the
+    // same canonical field bytes to null. Put the wire representation back on the
+    // signed proof; its signature remains valid because both serialize identically.
+    body.resultProof.kernelState = "";
+    expect(body.resultProof.kernelState).toBe("");
+    expect(body).not.toHaveProperty("kernelState");
+    const result = await post(d.fixture.dev, d.taskId, body);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    const receipt: any = await prisma.commandResultReceipt.findFirst({ where: { taskId: d.taskId } });
+    expect(receipt?.kernelState).toBeNull();
+  }, 60000);
+
   it("refuses every forged or mis-bound proof, leaving task, finding, receipt and device state untouched", async () => {
         await requireDb('result-attestation');
     const d = await dispatchTask();
@@ -253,7 +282,7 @@ describe("AG-003 device-signed result receipts", () => {
     // different device must not be accepted for this one.
     const other = crypto.generateKeyPairSync("ed25519");
     const otherPrivate = (other.privateKey.export({ format: "jwk" }) as any).d as string;
-    const cases: Array<[string, any]> = [
+    const cases: Array<[string, any, string?]> = [
       ["forged-signature", { ...signedBody(d.fixture, d.envelope).body, resultProof: { ...signedBody(d.fixture, d.envelope).proof, signature: `ed25519:${"A".repeat(86)}` } }],
       ["wrong-device-key", signedBody(d.fixture, d.envelope, {}, { key: otherPrivate }).body],
       ["wrong-task", signedBody(d.fixture, { ...d.envelope, taskId: "task-somebody-else" } as any).body],
@@ -261,10 +290,23 @@ describe("AG-003 device-signed result receipts", () => {
       ["wrong-nonce", signedBody(d.fixture, d.envelope, { nonce: "nonce-somebody-else" }).body],
       ["unknown-nonce", { ...signedBody(d.fixture, d.envelope).body, nonce: "nonce-never-issued", resultProof: { ...signedBody(d.fixture, d.envelope).proof, nonce: "nonce-never-issued" } }],
       ["dry-run-laundered-as-execution", signedBody(d.fixture, d.envelope, { resultKind: "dry_run", simulated: true }).body],
+      ["signed-exit-mismatch", { ...signedBody(d.fixture, d.envelope, { exitCode: 1 }).body, exitCode: 0 }],
+      ["signed-result-kind-mismatch", { ...signedBody(d.fixture, d.envelope).body, resultKind: "dry_run" }],
+      ["signed-simulated-mismatch", { ...signedBody(d.fixture, d.envelope).body, simulated: true }],
+      ["signed-kernel-state-mismatch", { ...signedBody(d.fixture, d.envelope).body, kernelState: "running" }],
+      ["signed-raw-exit-mismatch", { ...signedBody(d.fixture, d.envelope).body, rawExitCode: 1 }],
+      ["signed-reboot-mismatch", { ...signedBody(d.fixture, d.envelope).body, rebootRequired: true }],
+      ["signed-reboot-exit-mismatch", {
+        ...signedBody(d.fixture, d.envelope, { exitCode: 3010, rawExitCode: 3010, rebootRequired: false }).body,
+        exitCode: 3010,
+        rawExitCode: 3010,
+        rebootRequired: false,
+      }, "COMMAND_RESULT_INVALID"],
     ];
-    for (const [name, body] of cases) {
+    for (const [name, body, expectedCode] of cases) {
       const r = await post(d.fixture.dev, d.taskId, body);
       expect([400, 401, 409], `${name} must be refused (got ${r.status})`).toContain(r.status);
+      if (expectedCode) expect(r.body.code, `${name} must fail its own contract, not a generic signed-field mismatch`).toBe(expectedCode);
       expect(await snapshot(d.taskId, d.fixture.dev.id, d.findingId), `${name} must not change state`).toEqual(before);
     }
     // The real proof still works afterwards: the refusals consumed nothing.
@@ -273,6 +315,71 @@ describe("AG-003 device-signed result receipts", () => {
     expect(ok.status).toBe(200);
     expect(await prisma.commandResultReceipt.count({ where: { taskId: d.taskId } })).toBe(1);
   }, 120000);
+
+  it("accepts a signed 3010 result that requires a reboot", async () => {
+    await requireDb("result-attestation/valid-reboot-result");
+    const d = await dispatchTask();
+    const { body } = signedBody(d.fixture, d.envelope, { exitCode: 3010, rawExitCode: 3010, rebootRequired: true });
+    body.exitCode = 3010;
+    body.rawExitCode = 3010;
+    body.rebootRequired = true;
+    expect(body.resultProof.exitCode).toBe(3010);
+    expect(body.resultProof.rebootRequired).toBe(true);
+
+    const result = await post(d.fixture.dev, d.taskId, body);
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(result.body.task.status).toBe("success");
+    expect(result.body.task.resultJson.rebootRequired).toBe(true);
+    const receipt: any = await prisma.commandResultReceipt.findFirst({ where: { taskId: d.taskId } });
+    expect(receipt?.exitCode).toBe(3010);
+    expect(receipt?.rebootRequired).toBe(true);
+    const nonce: any = await prisma.commandNonce.findFirst({ where: { taskId: d.taskId } });
+    expect(nonce?.consumedAt).not.toBeNull();
+  }, 60000);
+
+  it("refuses a fresh receipt after the timeout sweep has already failed the task", async () => {
+    await requireDb("result-attestation/timeout-wins");
+    const d = await dispatchTask();
+    // Make the host demonstrably out of contact so AG-022's unresolved-attempt
+    // grace cannot defer the very timeout this test needs to commit.
+    await prisma.agent.update({ where: { deviceId: d.fixture.dev.id }, data: { lastHeartbeat: new Date(Date.now() - 24 * 60 * 60 * 1000) } });
+    await prisma.remediationTask.update({ where: { id: d.taskId }, data: { updatedAt: new Date(Date.now() - 2 * 60 * 60 * 1000) } });
+    const { sweepTimedOutTasks } = await import("../../worker/task-timeouts.js");
+    const swept = await sweepTimedOutTasks();
+    expect(swept.timedOut).toBeGreaterThanOrEqual(1);
+    expect((await prisma.remediationTask.findUnique({ where: { id: d.taskId } }))?.status).toBe("failed");
+    expect(await prisma.commandResultReceipt.count({ where: { taskId: d.taskId } })).toBe(0);
+
+    const { body } = signedBody(d.fixture, d.envelope);
+    const late = await post(d.fixture.dev, d.taskId, body);
+
+    expect(late.status).toBe(409);
+    expect(late.body.code, "the timeout-first result must hit the task-status revalidation, not a generic conflict").toBe("COMMAND_TASK_CONFLICT");
+    expect((await prisma.remediationTask.findUnique({ where: { id: d.taskId } }))?.status).toBe("failed");
+    expect(await prisma.commandResultReceipt.count({ where: { taskId: d.taskId } }), "a timeout-first result must not leave an orphan authenticated receipt").toBe(0);
+    const nonce = await prisma.commandNonce.findFirst({ where: { taskId: d.taskId, state: "ready" } });
+    expect(nonce?.consumedAt).toBeNull();
+  }, 60000);
+
+  it("keeps a signed late result on a cancelled task as forensic evidence without flipping it", async () => {
+    await requireDb("result-attestation/cancelled-late");
+    const d = await dispatchTask();
+    await prisma.remediationTask.update({ where: { id: d.taskId }, data: { status: "cancelled" } });
+    const { body } = signedBody(d.fixture, d.envelope);
+    body.stdout = "late signed output after cancel";
+
+    const late = await post(d.fixture.dev, d.taskId, body);
+
+    expect(late.status).toBe(409);
+    expect(late.body.code, "a verified device result must reach the forensic branch, not a generic task veto").toBe("CANCELLED");
+    const row: any = await prisma.remediationTask.findUnique({ where: { id: d.taskId } });
+    expect(String(row?.status)).toBe("cancelled");
+    const stored: any = typeof row?.resultJson === "string" ? JSON.parse(row.resultJson) : row?.resultJson;
+    expect(String(stored?.lateResult?.stdout || "")).toContain("late signed output after cancel");
+    expect(stored?.lateResult?.attested).toBe(true);
+    expect(await prisma.auditEvent.count({ where: { action: "remediation.result_after_cancel", targetId: d.taskId } })).toBe(1);
+    expect(await prisma.commandResultReceipt.count({ where: { taskId: d.taskId } }), "the device proof must still be recorded").toBe(1);
+  }, 60000);
 
   it("returns the original receipt for a replayed nonce and performs no second transition", async () => {
         await requireDb('result-attestation');
@@ -500,13 +607,20 @@ describe("AG-003 device-signed result receipts", () => {
     expect(String((await prisma.postureRemediation.findUnique({ where: { id: rem.id } }))?.status)).toBe(String(before.status));
     expect(await prisma.commandResultReceipt.count({ where: { taskId: rem.id } })).toBe(0);
 
-    // The signed result lands, and its receipt is one-shot like any other.
+    // The signed result lands, and its receipt is one-shot like any other. Go
+    // carries the absent kernel state as "", so this also proves the shared
+    // command store normalizes blank proof input for non-remediation callers.
     const { body } = signedBody(fixture, envelope!);
+    body.resultProof.kernelState = "";
+    expect(body.resultProof.kernelState).toBe("");
+    expect(body).not.toHaveProperty("kernelState");
     const ok = await post(fixture.dev, rem.id, body);
-    expect(ok.status).toBe(200);
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
     expect(ok.body.kind).toBe("posture");
     expect(String((await prisma.postureRemediation.findUnique({ where: { id: rem.id } }))?.status)).toBe("verify_pending");
     expect(await prisma.commandResultReceipt.count({ where: { taskId: rem.id } })).toBe(1);
+    const receipt: any = await prisma.commandResultReceipt.findFirst({ where: { taskId: rem.id } });
+    expect(receipt?.kernelState).toBeNull();
     const replay = await post(fixture.dev, rem.id, body);
     expect(replay.status).toBe(409);
     expect(replay.body.code).toBe("RESULT_REPLAY");

@@ -21,12 +21,11 @@
 //      an outage pinned a stale exploit probability in place for another 24h
 //      while the counter said `scored`.
 //
-// The negative cache follows the shape lib/nats.ts uses for the same reason
-// (measured there): dial once per cooldown, not once per call, and let a
-// recovered dependency be picked up when the window elapses. The three state
-// transitions are exported as pure functions because the latency itself cannot
-// be asserted under vitest (every fetch is a stub) - the rule is asserted
-// directly instead.
+// The negative cache uses a bounded cooldown for the same reason: dial once
+// per window, not once per call, and let a recovered dependency be picked up
+// when the window elapses. The three state transitions are exported as pure
+// functions because the latency itself cannot be asserted under vitest (every
+// fetch is a stub) - the rule is asserted directly instead.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

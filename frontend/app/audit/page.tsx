@@ -11,7 +11,7 @@ import type { SortDescriptor } from "@heroui/react";
 import { RotateCcw } from "lucide-react";
 import { FaCheckCircle, FaUserPlus, FaSearch, FaCubes } from "react-icons/fa";
 import { parseDate } from "@internationalized/date";
-import { fetchApi } from "../../components/api";
+import { fetchApi, fetchRaw } from "../../components/api";
 import {
   AUDIT_PAGE_SIZES,
   auditFilterActive,
@@ -187,6 +187,45 @@ export default function AuditPage() {
   // not just the visible page). Separate state: it can take a while
   // on a long chain, and its result replaces the badge when it lands.
   const [fullVerify, setFullVerify] = useState<{ running: boolean; checkedAt?: string; events?: number; valid?: boolean; error?: string }>({ running: false });
+  // Whole-ledger export (LVM-039). The page used to say "Export via
+  // /api/v1/audit for SIEM" with no control; a client-side export of the
+  // visible 20 rows would be a silent truncation, so this asks the server for
+  // the full filtered set and downloads it as JSONL.
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
+  async function exportAudit() {
+    setExporting(true);
+    setExportError("");
+    try {
+      const query = buildAuditPageQuery({ page: 1, pageSize: 1, q: draft.submitted, action: filter, from: dateFrom, to: dateTo, asOf: null });
+      const params = new URLSearchParams(auditQueryString(query));
+      // The export is the WHOLE filtered set; page/position parameters are
+      // meaningless here and would suggest a truncation that does not happen.
+      params.delete("limit");
+      params.delete("offset");
+      params.delete("asOf");
+      params.set("format", "jsonl");
+      const res = await fetchRaw(`/audit/export?${params.toString()}`);
+      if (!res.ok) {
+        const body: any = await res.json().catch(() => ({}));
+        throw new Error(body?.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const href = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = `vmr-audit-${stamp}.jsonl`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+    } catch (e: any) {
+      setExportError(String(e?.message || e).slice(0, 100));
+    } finally {
+      setExporting(false);
+    }
+  }
   async function verifyFullChain() {
     setFullVerify({ running: true });
     try {
@@ -483,6 +522,16 @@ export default function AuditPage() {
           >
             {fullVerify.running ? "Verifying full chain…" : "Verify full chain"}
           </HeroButton>
+          <HeroButton
+            variant="outline"
+            size="sm"
+            onPress={exportAudit}
+            isDisabled={exporting}
+            aria-label="Download the whole filtered audit ledger as JSONL (every matching event, not just this page)"
+          >
+            {exporting ? "Exporting…" : "Export JSONL"}
+          </HeroButton>
+          {exportError && <span className="mono text-2xs text-vermilion">export failed: {exportError}</span>}
           {fullVerify.events != null && !fullVerify.running && !fullVerify.error && (
             <span className="mono text-2xs text-text-muted">{fullVerify.events} events{fullVerify.checkedAt ? ` · ${new Date(fullVerify.checkedAt).toLocaleTimeString()}` : ""}</span>
           )}

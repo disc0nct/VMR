@@ -580,8 +580,8 @@ if (-not $Verdict.Ready) {
 Write-Host ""
 Write-Host "=== VMR Running on Windows (no WSL) ===" -ForegroundColor Cyan
 Write-Host "Both readiness checks PASSED:" -ForegroundColor Green
-Write-Host "  backend  $Verdict.BackendReason" -ForegroundColor Green
-Write-Host "  frontend $Verdict.FrontendReason" -ForegroundColor Green
+Write-Host "  backend  $($Verdict.BackendReason)" -ForegroundColor Green
+Write-Host "  frontend $($Verdict.FrontendReason)" -ForegroundColor Green
 if ($Production) {
   Write-Host "Mode:      PRODUCTION (NODE_ENV=production, origin pinned, TLS required)" -ForegroundColor Green
   Write-Host "Origin:    $env:VMR_PUBLIC_URL" -ForegroundColor Green
@@ -614,3 +614,7 @@ Write-Host ""
 Write-Host "Windows native - no Docker, no WSL, no Linux, no Python needed. SQLite at backend/prisma/dev.db" -ForegroundColor Cyan
 Write-Host "Agent: cd agent/supervisor; go build -o vmr-agent.exe . && .\vmr-agent.exe -config config.json" -ForegroundColor Gray
 Write-Host "Stop: close the two windows or run .\stop-windows.ps1" -ForegroundColor Gray
+# A script that ends on a native command inherits its $LASTEXITCODE. The build
+# steps run npm/go, so a successful boot could still exit 1 with nothing wrong
+# (observed 2026-11-25). The gate above is the success decision; state it.
+exit 0

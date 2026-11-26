@@ -128,7 +128,7 @@ $deviceId = "unknown"
 try { $tmpId = Get-Content "$DataDir\\device_id" -ErrorAction SilentlyContinue; if ($tmpId) { $deviceId = "$tmpId" } } catch {}
 Write-Host "      Device ID: $deviceId" -ForegroundColor Green
 
-Write-Host "[4/4] Agent will auto-install trivy + osquery in background" -ForegroundColor Yellow
+Write-Host "[4/4] Agent will auto-install trivy; osquery installs on Windows (Linux needs a mirrored .deb)" -ForegroundColor Yellow
 Start-Sleep -Seconds 5
 
 Write-Host ""
@@ -136,7 +136,7 @@ Write-Host "=== VMR Agent Installed - Plug && Play ===" -ForegroundColor Cyan
 Write-Host "  Device ID: $deviceId"
 Write-Host "  Service:   auto-start on boot"
 Write-Host "  Scan:      every 6h + heartbeat every 30s"
-Write-Host "  Tools:     trivy + osquery auto-install (background)"
+Write-Host "  Tools:     trivy auto-install; osquery on Windows (Linux needs a mirrored .deb)"
 Write-Host "  Console:   http://localhost:3000"
 Write-Host ""
 `;
@@ -302,7 +302,7 @@ echo "=== VMR Agent Installed — Plug & Play ==="
 echo "  Device ID: $DEVICE_ID"
 echo "  Service:   auto-start on boot (systemd)"
 echo "  Scan:      every 6h + heartbeat every 30s"
-echo "  Tools:     trivy + osquery auto-install (background)"
+echo "  Tools:     trivy auto-install; osquery on Windows (Linux needs a mirrored .deb)"
 echo "  Logs:      journalctl -u vmr-agent -f"
 echo "  Console:   http://localhost:3000"
 echo ""
@@ -611,7 +611,7 @@ if (Test-Path "$DataDir\\device_id") { $deviceId = (Get-Content "$DataDir\\devic
 if ([string]::IsNullOrEmpty($deviceId)) { $deviceId = "unknown" }
 Write-Host "      Device ID: $deviceId" -ForegroundColor Green
 
-Write-Host "[4/4] Agent will auto-install trivy + osquery in background" -ForegroundColor Yellow
+Write-Host "[4/4] Agent will auto-install trivy; osquery installs on Windows (Linux needs a mirrored .deb)" -ForegroundColor Yellow
 Start-Sleep -Seconds 5
 
 Write-Host ""
@@ -1113,9 +1113,19 @@ function managersMeta(): Record<string, any> {
 }
 
 // kind 'choco-legacy' maps to the camelCase meta key (URL-safe name).
-const MANAGER_META_KEY: Record<string, string> = { winget: 'winget', choco: 'choco', 'choco-legacy': 'chocoLegacy' };
+const MANAGER_META_KEY: Record<string, string> = {
+  winget: 'winget',
+  choco: 'choco',
+  'choco-legacy': 'chocoLegacy',
+  // Linux osquery .debs (air-gapped Linux provisioning). One per arch; the
+  // agent picks by runtime.GOARCH. Windows keeps its own MSI/Chocolatey path.
+  'osquery-amd64': 'osqueryAmd64',
+  'osquery-arm64': 'osqueryArm64',
+};
 
-export async function managerArtifact(kind: 'winget' | 'choco' | 'choco-legacy'): Promise<{ file: string; sizeBytes: number; sha256: string } | null> {
+export type ManagerKind = 'winget' | 'choco' | 'choco-legacy' | 'osquery-amd64' | 'osquery-arm64';
+
+export async function managerArtifact(kind: ManagerKind): Promise<{ file: string; sizeBytes: number; sha256: string } | null> {
   const entry = managersMeta()?.[MANAGER_META_KEY[kind]];
   const file = entry?.file;
   if (!file || typeof file !== 'string') return null;
@@ -1134,20 +1144,29 @@ agentRouter.get('/managers/manifest', asyncHandler(async (_req, res) => {
   const winget = await managerArtifact('winget');
   const choco = await managerArtifact('choco');
   const chocoLegacy = await managerArtifact('choco-legacy');
+  const osqueryAmd64 = await managerArtifact('osquery-amd64');
+  const osqueryArm64 = await managerArtifact('osquery-arm64');
   res.json({
-    available: !!(winget || choco || chocoLegacy),
+    available: !!(winget || choco || chocoLegacy || osqueryAmd64 || osqueryArm64),
     winget: winget ? { ...winget, version: meta?.winget?.version || null } : null,
     choco: choco ? { ...choco, version: meta?.choco?.version || null } : null,
     chocoLegacy: chocoLegacy ? { ...chocoLegacy, version: meta?.chocoLegacy?.version || null } : null,
+    // Linux agents consume this nested block; Windows agents ignore it.
+    osquery: {
+      amd64: osqueryAmd64 ? { ...osqueryAmd64, version: meta?.osqueryAmd64?.version || null } : null,
+      arm64: osqueryArm64 ? { ...osqueryArm64, version: meta?.osqueryArm64?.version || null } : null,
+    },
     source: 'server-mirror',
   });
 }));
 
-// GET /agent/managers/winget|choco|choco-legacy — stream the manager installer.
+// GET /agent/managers/winget|choco|choco-legacy|osquery-amd64|osquery-arm64 —
+// stream the installer/.deb.
 agentRouter.get('/managers/:kind', asyncHandler(async (req, res) => {
   const kind = String(req.params.kind || '').toLowerCase();
-  if (kind !== 'winget' && kind !== 'choco' && kind !== 'choco-legacy') return res.status(400).json({ error: 'kind must be winget|choco|choco-legacy', code: 'VALIDATION' });
-  const artifact = await managerArtifact(kind as 'winget' | 'choco' | 'choco-legacy');
+  const allowed: ManagerKind[] = ['winget', 'choco', 'choco-legacy', 'osquery-amd64', 'osquery-arm64'];
+  if (!allowed.includes(kind as ManagerKind)) return res.status(400).json({ error: 'kind must be winget|choco|choco-legacy|osquery-amd64|osquery-arm64', code: 'VALIDATION' });
+  const artifact = await managerArtifact(kind as ManagerKind);
   if (!artifact) return res.status(404).json({ error: `${kind} installer not mirrored`, hint: 'scripts/sync-managers.ps1' });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('X-Manager-SHA256', artifact.sha256);
@@ -1370,6 +1389,17 @@ agentRouter.post('/result-key', asyncHandler(async (req: any, res) => {
   } catch (e: any) {
     const code = String(e?.code || 'RESULT_KEY_PROOF_INVALID');
     const isProofRejection = code === 'RESULT_ENROLLMENT_PROOF_INVALID' || code === 'RESULT_ENROLLMENT_PROOF_KEY';
+    // A result key bound to ANOTHER device is not a transient storage failure:
+    // answering 503 DB_UNAVAILABLE made a cloned host retry forever. It is a
+    // 409 the agent must act on by generating its own key, and the message
+    // names the holder so an operator can tell a clone from a copied file.
+    if (code === 'RESULT_KEY_ALREADY_BOUND') {
+      console.warn('[agent] result key refused - bound to another device', String(e?.message || e).slice(0, 300));
+      return res.status(409).json({
+        error: String(e?.message || 'result key is already bound to another device'),
+        code: 'RESULT_KEY_ALREADY_BOUND',
+      });
+    }
     if (!isProofRejection) {
       // Never echo an internal failure to the device: log it server-side and
       // answer with a stable code so the agent can retry rather than parse prose.

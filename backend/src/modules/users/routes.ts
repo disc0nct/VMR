@@ -6,6 +6,7 @@ import { withDurableWrite } from '../../lib/db.js';
 import { VmrError } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
+import { lockUserRow } from '../../lib/user-row-lock.js';
 
 export const usersRouter = Router();
 
@@ -74,6 +75,19 @@ const updateSchema = z.object({
 });
 
 /**
+ * The API's user shape. The database stores `enabled`; every console surface
+ * (and the PATCH body) speaks `disabled`, and the list endpoint never selected
+ * either - so a disabled account still rendered "Active" with a "Disable"
+ * button forever. ONE derivation here, used by the list and by create/update,
+ * so a write and a read cannot disagree about the same row.
+ */
+function userView(u: any): any {
+  if (!u) return u;
+  const { enabled, ...rest } = u;
+  return { ...rest, disabled: enabled === false };
+}
+
+/**
  * P0 / BE-052 — the SuperAdmin gate LIVES HERE, with the routes it protects.
  *
  * It used to be applied at the MOUNT in main.ts
@@ -110,10 +124,10 @@ usersRouter.get('/', asyncHandler(async (_req, res, next) => {
   try {
     if (!(await isDbAvailable())) return res.status(503).json({ error: 'Users management requires DB' });
     const users = await prisma.user.findMany({
-      select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true, tenantId: true },
+      select: { id: true, email: true, role: true, mfaEnabled: true, enabled: true, createdAt: true, tenantId: true },
       orderBy: { createdAt: 'asc' },
     });
-    res.json({ users, total: users.length, roles: ROLES, source: 'db' });
+    res.json({ users: users.map(userView), total: users.length, roles: ROLES, source: 'db' });
   } catch (e) { next(e); }
 }));
 
@@ -138,13 +152,13 @@ usersRouter.post('/', asyncHandler(async (req, res, next) => {
     const user = await withDurableWrite<any>(
       (tx: any) => tx.user.create({
         data: { email, passwordHash, role, tenantId: tenant?.id || 't_default' },
-        select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
+        select: { id: true, email: true, role: true, mfaEnabled: true, enabled: true, createdAt: true },
       }),
       (_tx: any, created: any) => ({ action: 'user.created', targetType: 'user', targetId: created.id, afterJson: { email, role } }),
       usersRequireDb,
       { op: 'users:create' },
     );
-    res.status(201).json({ user });
+    res.status(201).json({ user: userView(user) });
   } catch (e) { next(e); }
 }));
 
@@ -204,7 +218,7 @@ usersRouter.patch('/:id', asyncHandler(async (req, res, next) => {
         }
         const updated = await tx.user.update({
           where: { id: req.params.id }, data,
-          select: { id: true, email: true, role: true, mfaEnabled: true, createdAt: true },
+          select: { id: true, email: true, role: true, mfaEnabled: true, enabled: true, createdAt: true },
         });
         if (demotesSuperadmin) {
           await assertAnotherSuperadminRemains(tx, req.params.id, 'Cannot demote the last SuperAdmin');
@@ -225,7 +239,7 @@ usersRouter.patch('/:id', asyncHandler(async (req, res, next) => {
       { op: 'users:update' },
     );
     if (!user) return res.status(404).json({ error: 'Not found' });
-    res.json({ user: user.updated });
+    res.json({ user: userView(user.updated) });
   } catch (e) { next(e); }
 }));
 
@@ -252,8 +266,8 @@ usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
     // transaction below, before AND after the delete.
     const supers = await prisma.user.count({ where: { role: 'SuperAdmin' } });
     if (existing.role === 'SuperAdmin' && supers <= 1) return res.status(409).json({ error: 'Cannot delete the last SuperAdmin', code: 'CONFLICT' });
-    // BE-013: the removal, the FK touch-up and the `user.deleted` event are ONE
-    // transaction. The event names the identity that was destroyed, so it is the
+    // BE-013: the removal, the assignment/FK touch-up and the `user.deleted`
+    // event are ONE transaction. The event names the identity that was destroyed, so it is the
     // ONLY durable answer to "who removed this account" once the row is gone —
     // which is exactly why it may not be a swallowed `try {}` afterwards.
     // P1 Task 3 / BE-005: the delete IS the revocation. Every live token for
@@ -262,6 +276,7 @@ usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
     // no separate blacklist entry is needed or wanted here.
     const deleted = await withDurableWrite<any>(
       async (tx: any) => {
+        await lockUserRow(tx, req.params.id);
         const current: any = await tx.user.findUnique({ where: { id: req.params.id } });
         if (!current) return null;
         // BE-018: same two-sided decision as the demotion path, and the second
@@ -269,12 +284,23 @@ usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
         if (current.role === 'SuperAdmin') {
           await assertAnotherSuperadminRemains(tx, req.params.id, 'Cannot delete the last SuperAdmin');
         }
+        // `Finding.assigneeId` is a scalar, not an FK relation, so Prisma cannot
+        // cascade this cleanup. Clear it in the SAME transaction as the account
+        // removal and its audit event: either the identity and every reference
+        // to it disappear together, or an audit failure restores both. Raw SQL
+        // is deliberate: Prisma's updateMany would advance `lastSeen` via its
+        // @updatedAt mapping even though no vulnerability observation occurred.
+        const assignmentsCleared = await tx.$executeRaw`
+          UPDATE "Finding"
+          SET "assigneeId" = NULL
+          WHERE "assigneeId" = ${current.id}
+        `;
         await tx.auditEvent.updateMany({ where: { actorId: current.id }, data: {} }); // keep FK happy (nullable)
         await tx.user.delete({ where: { id: req.params.id } });
         if (current.role === 'SuperAdmin') {
           await assertAnotherSuperadminRemains(tx, req.params.id, 'Cannot delete the last SuperAdmin');
         }
-        return { id: current.id, email: current.email, role: current.role };
+        return { id: current.id, email: current.email, role: current.role, assignmentsCleared };
       },
       (_tx: any, value: any) => {
         if (!value) return null;
@@ -282,7 +308,7 @@ usersRouter.delete('/:id', asyncHandler(async (req, res, next) => {
           action: 'user.deleted',
           targetType: 'user',
           targetId: value.id,
-          beforeJson: { email: value.email, role: value.role, sessionsRevoked: true },
+          beforeJson: { email: value.email, role: value.role, sessionsRevoked: true, assignmentsCleared: value.assignmentsCleared },
         };
       },
       usersRequireDb,

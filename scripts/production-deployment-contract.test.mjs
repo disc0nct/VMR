@@ -42,7 +42,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate, randomBytes } from 'node:crypto';
 
 const require = createRequire(import.meta.url);
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -200,7 +200,7 @@ const OPERATOR_PRODUCTION = {
   VMR_PUBLIC_API_URL: 'https://vmr.example.com:3001/api/v1',
   JWT_SECRET: '2f4c1d9a8b7e6f5a3c2d1e0b9a8f7e6d5c4b3a2918f7e6d5c4b3a29183746f5e',
   ENROLL_TOKEN_SECRET: '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c',
-  VAULT_MASTER_KEY: 'a'.repeat(64),
+  VAULT_MASTER_KEY: randomBytes(32).toString('hex'),
   WEBHOOK_SECRET: '3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d',
   TLS_CERT_PATH: '/tls/vmr.crt',
   TLS_KEY_PATH: '/tls/vmr.key',

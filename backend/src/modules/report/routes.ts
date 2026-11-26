@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { FINDING_SETTLED, FINDING_VERIFIED } from '../../lib/statuses.js';
+import { overdueWhere, findingOverdue, effectiveDue } from '../../lib/finding-due.js';
 import { deviceInTenant, resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
 import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
@@ -470,20 +471,34 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
     try {
       const now = new Date();
       const tWhere: any = tenantWhere;
-      const [fTotal, fKev, fCrit, fHigh, fMed, fLow, fOverdue, nextKev] = await Promise.all([
+      // F-01: the next KEV is the one whose EARLIER deadline is closest. Two
+      // bounded reads (one per clock) instead of loading every open KEV; the
+      // union is resolved here with the same helper the rows and the SLA
+      // worker use.
+      const kevOpenBase = { ...tWhere, vulnerability: { kev: true }, status: { notIn: FLEET_CLOSED } };
+      const [fTotal, fKev, fCrit, fHigh, fMed, fLow, fOverdue, nextKevSla, nextKevCisa] = await Promise.all([
         prisma.finding.count({ where: tWhere }),
         prisma.finding.count({ where: { ...tWhere, vulnerability: { kev: true } } }),
         prisma.finding.count({ where: { ...tWhere, riskScore: { gte: 90 } } }),
         prisma.finding.count({ where: { ...tWhere, riskScore: { gte: 70, lt: 90 } } }),
         prisma.finding.count({ where: { ...tWhere, riskScore: { gte: 40, lt: 70 } } }),
         prisma.finding.count({ where: { ...tWhere, riskScore: { lt: 40 } } }),
-        prisma.finding.count({ where: { ...tWhere, slaDue: { lt: now }, status: { notIn: FLEET_CLOSED } } }),
+        // Both clocks, settled rows excluded (lib/finding-due).
+        prisma.finding.count({ where: { AND: [tWhere, overdueWhere(now)] } }),
         prisma.finding.findFirst({
-          where: { ...tWhere, vulnerability: { kev: true }, slaDue: { not: null }, status: { notIn: FLEET_CLOSED } },
+          where: { ...kevOpenBase, slaDue: { not: null } },
           orderBy: { slaDue: 'asc' },
           include: { vulnerability: true, device: true },
         }),
+        prisma.finding.findFirst({
+          where: { ...kevOpenBase, vulnerability: { kev: true, kevDueDate: { not: null } } },
+          orderBy: { vulnerability: { kevDueDate: 'asc' } },
+          include: { vulnerability: true, device: true },
+        }),
       ]);
+      const nextKev = [nextKevSla, nextKevCisa]
+        .filter(Boolean)
+        .sort((a: any, b: any) => (effectiveDue(a)?.getTime() ?? Infinity) - (effectiveDue(b)?.getTime() ?? Infinity))[0] || null;
       fleet = {
         total: fTotal, kev: fKev, critical: fCrit, overdue: fOverdue,
         severity: { critical: fCrit, high: fHigh, medium: fMed, low: fLow },
@@ -494,6 +509,11 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
           deviceId: (nextKev as any).deviceId,
           hostname: (nextKev as any).device?.hostname || null,
           slaDue: nextKev.slaDue instanceof Date ? nextKev.slaDue.toISOString() : nextKev.slaDue,
+          kevDueDate: (nextKev as any).vulnerability?.kevDueDate instanceof Date
+            ? (nextKev as any).vulnerability.kevDueDate.toISOString()
+            : ((nextKev as any).vulnerability?.kevDueDate ?? null),
+          effectiveDue: effectiveDue(nextKev)?.toISOString() ?? null,
+          overdue: findingOverdue(nextKev, now.getTime()),
           riskScore: (nextKev as any).riskScore ?? null,
         } : null,
       };
@@ -506,18 +526,22 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
       const r = Number(f?.riskScore ?? 0);
       if (r >= 90) { sev.critical++; fCrit++; } else if (r >= 70) sev.high++; else if (r >= 40) sev.medium++; else sev.low++;
       if (f?.vulnerability?.kev) fKev++;
-      if (f?.slaDue && new Date(f.slaDue).getTime() < nowTs && !FLEET_CLOSED.includes(f.status)) fOver++;
+      if (findingOverdue(f, nowTs)) fOver++;
     }
     const openKev = findings
-      .filter((f: any) => f?.vulnerability?.kev && f?.slaDue && !FLEET_CLOSED.includes(f.status))
-      .sort((a: any, b: any) => new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime())[0];
+      .filter((f: any) => f?.vulnerability?.kev && effectiveDue(f) !== null && !FLEET_CLOSED.includes(f.status))
+      .sort((a: any, b: any) => (effectiveDue(a)?.getTime() ?? Infinity) - (effectiveDue(b)?.getTime() ?? Infinity))[0];
     fleet = {
       total: findings.length, kev: fKev, critical: fCrit, overdue: fOver,
       severity: sev,
       nextKev: openKev ? {
         id: openKev.id, cveId: openKev.vulnerability?.cveId || null, description: openKev.vulnerability?.description || null,
         deviceId: openKev.deviceId, hostname: openKev.hostname || openKev.device?.hostname || null,
-        slaDue: openKev.slaDue, riskScore: openKev.riskScore ?? null,
+        slaDue: openKev.slaDue,
+        kevDueDate: openKev.vulnerability?.kevDueDate ?? null,
+        effectiveDue: effectiveDue(openKev)?.toISOString() ?? null,
+        overdue: findingOverdue(openKev, nowTs),
+        riskScore: openKev.riskScore ?? null,
       } : null,
     };
   }
@@ -554,7 +578,7 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
   const critical = findings.filter((f: any) => f.riskScore >= 90).length;
   const criticalOpen = findings.filter((f: any) => f.riskScore >= 90 && !FINDING_SETTLED.includes(f.status)).length;
   const criticalFixed = findings.filter((f: any) => f.riskScore >= 90 && [...FINDING_VERIFIED].includes(f.status)).length;
-  const overdue = findings.filter((f: any) => f.slaDue && new Date(f.slaDue) < new Date() && !FINDING_SETTLED.includes(f.status));
+  const overdue = findings.filter((f: any) => findingOverdue(f));
   const overdueCount = overdue.length;
   const fixedCount = findings.filter((f: any) => [...FINDING_VERIFIED].includes(f.status)).length;
   const fixed7d = findings.filter((f: any) => [...FINDING_VERIFIED].includes(f.status) && new Date(f.lastSeen).getTime() > Date.now() - 7*86400000).length;
@@ -627,11 +651,20 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
     }
   } catch { reappeared = 0; }
 
-  // taux validation post: verified / (success+verified) or verified / total closed
-  const verifiedCount = fixedCount;
-  const validationRate = (success + verifiedCount) ? Math.round((verifiedCount / (success + verifiedCount || 1)) * 100) : 0;
-  const closedTasks = success + failed + verifiedCount;
-  const validationRateAlt = totalTasks ? Math.round((verifiedCount / Math.max(1, totalTasks)) * 100) : 0;
+  // Taux de validation post-remédiation. TASK over TASK: of the tasks that
+  // reached a terminal success, how many were VALIDATED (`verified`).
+  //
+  // The shipped wire mapping published `validationRateAlt` here, which divided
+  // a FINDING count (every verified_fixed finding - 729 in the live campaign)
+  // by a TASK count (6), and printed 12150%. A rate whose numerator and
+  // denominator are different populations is not a rate, and a percentage over
+  // 100 is the visible symptom of that, not a rounding bug. Findings-level
+  // coverage stays available as `validationRateRaw`, where the units match.
+  const verifiedTasks = tasks.filter((t: any) => t.status === 'verified').length;
+  const validationRate = success ? Math.round((verifiedTasks / success) * 100) : 0;
+  // Share of this tenant's findings the fleet has closed. Same units on both
+  // sides (findings / findings), so it can be read as coverage.
+  const validationRateRaw = totalFindings ? Math.round((fixedCount / Math.max(1, totalFindings)) * 100) : 0;
 
   const avgRisk = totalFindings ? Math.round(findings.reduce((a: number, b: any) => a + (b.riskScore || 0), 0) / totalFindings) : 0;
   const burndown = computeBurndown(findings);
@@ -674,8 +707,8 @@ async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope
         detectionToCorrectionHours,
         playbookSuccessRate,
         autoRate,
-        validationRate: validationRateAlt,
-        validationRateRaw: validationRate,
+        validationRate,
+        validationRateRaw,
         createdInWindow,
       },
       compliance: {

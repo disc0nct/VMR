@@ -11,7 +11,7 @@
 #      frontend's baked API base — from the host the operator's browsers use, and
 #      provisions a TLS certificate whose SANs cover exactly that host
 #   6. Creates .dockerignore so builds are clean
-#   7. Builds & starts Postgres, Redis, NATS, MinIO, backend, frontend and the
+#   7. Builds & starts Postgres, Redis, MinIO, backend, frontend and the
 #      console TLS terminator via docker compose
 #   8. Runs the one-shot migration job, then the seed: real users + 4 default
 #      policies and ZERO vulnerabilities (the CVE catalog is built by real scanner
@@ -67,7 +67,7 @@
 # What this stack exposes (P1 Task 34): the console (:3000, or :443 through the
 # console-tls profile) and the API (:3001) are the only remotely reachable ports.
 # Postgres, Redis, the MinIO console and the lab AWX UI are bound to 127.0.0.1;
-# NATS and the MinIO S3 API are not published at all. No credential is left at a
+# the MinIO S3 API is not published at all. No credential is left at a
 # value that ships in this repository: every one is generated here into .env
 # (chmod 600).
 set -euo pipefail
@@ -630,7 +630,6 @@ cat > "$BACKEND_ENV_FILE" <<EOF
 PORT=3001
 DATABASE_URL=postgres://vmr:${POSTGRES_PASSWORD}@postgres:5432/vmr
 REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379
-NATS_URL=nats://nats:4222
 S3_ENDPOINT=http://minio:9000
 S3_ACCESS_KEY=${MINIO_ROOT_USER}
 S3_SECRET_KEY=${MINIO_ROOT_PASSWORD}
@@ -748,12 +747,10 @@ EOF
 fi
 
 # ---------- 5. build & start ----------
-# Profile "full" enables Redis/NATS/MinIO (evidence store, shared cache).
-# Backend degrades gracefully when they are absent, but the on-prem install
-# provisions them, so start with the full profile. NOTE: NATS is
-# reserved/unwired (no backend client; realtime is Redis pub/sub +
-# file-journal) — it ships for future use, nothing depends on it, and it
-# publishes no host port (P1 Task 34).
+# Profile "full" enables Redis/MinIO (shared cache/realtime fan-out and evidence
+# store). Backend degrades gracefully when they are absent, but the on-prem
+# install provisions them, so start with the full profile. Command delivery
+# remains authoritative on the local long-poll; Redis is only a second hop.
 # Profile "tls" is the console TLS terminator: a production deployment must
 # publish the console over https, and the console container speaks plain HTTP.
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -776,7 +773,7 @@ TLS     : $([ "$TLS_PROVISIONED" -eq 1 ] && echo "would provision/reuse $TLS_CRT
 
 Exposed to the network: the console (${VMR_CONSOLE_URL}) and the API (:3001).
 Infrastructure (Postgres, Redis, MinIO console, lab AWX) is bound to 127.0.0.1 only;
-NATS and the MinIO S3 API publish no host port at all.
+the MinIO S3 API publishes no host port at all.
 
 Re-run for real:
   sudo bash setup-onprem.sh $SETUP_ARGS
@@ -795,20 +792,23 @@ info "Building & starting stack (this can take a few minutes on first run)…"
 # during that window every command dispatch 500s and every device result 401s,
 # and the installer's own migrate step then ran against a database the app was
 # already serving from.
+# `--remove-orphans` is scoped to COMPOSE_PROJECT_NAME. On an acknowledged
+# upgrade it removes containers for services deleted from the Compose file
+# (notably the legacy NATS service) without touching another project's stack.
 if [ "$DEPLOY_MODE" = "production" ]; then
-  $DC --profile full up -d --build postgres redis nats minio
+  $DC --profile full up -d --build --remove-orphans postgres redis minio
   info "Applying PostgreSQL migrations (one-shot migrate service)…"
-  $DC --profile full up --build migrate
+  $DC --profile full up --build --remove-orphans migrate
   ok "Migrations applied"
   info "Starting the application (API, console, TLS terminator)…"
-  $DC --profile full --profile tls up -d --build
+  $DC --profile full --profile tls up -d --build --remove-orphans
 else
-  $DC --profile full up -d --build postgres redis nats minio
+  $DC --profile full up -d --build --remove-orphans postgres redis minio
   info "Applying PostgreSQL migrations (one-shot migrate service)…"
-  $DC --profile full up --build migrate
+  $DC --profile full up --build --remove-orphans migrate
   ok "Migrations applied"
   info "Starting the application (API, console)…"
-  $DC --profile full up -d --build
+  $DC --profile full up -d --build --remove-orphans
 fi
 ok "Stack started"
 
@@ -986,8 +986,8 @@ DEVLOGIN
 
 Reachable from the network: the console and the API only. Postgres (:5432), Redis
 (:6379), the MinIO console (:9001) and the lab AWX UI (:8052) are bound to
-127.0.0.1 — reach them on the server itself or over an SSH tunnel. NATS and the
-MinIO S3 API (:9000) publish no host port at all.
+127.0.0.1 — reach them on the server itself or over an SSH tunnel. The
+MinIO S3 API (:9000) publishes no host port at all.
 
 Secrets/credentials are stored in: $ENV_FILE  (chmod 600 — keep it safe, back it up)
   JWT_SECRET, ENROLL_TOKEN_SECRET, VAULT_MASTER_KEY, WEBHOOK_SECRET, POSTGRES_PASSWORD, MINIO_ROOT_PASSWORD, REDIS_PASSWORD

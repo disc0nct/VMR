@@ -77,7 +77,7 @@ describe("the status matrix is derived from FINDING_STATUSES, not hand-typed", (
     // The statuses a task may still be created for. `failed` is here on
     // purpose: remediation-dedupe.ts allows the re-run of a failed task, and a
     // console that hid it would strand an operator whose patch did not take.
-    expect(new Set(allowed)).toEqual(new Set(["open", "triaged", "remediation_approved", "failed"]));
+    expect(new Set(allowed)).toEqual(new Set(["open", "triaged", "remediation_approved", "failed", "mitigated"]));
   });
 
   it("the plan's own worked example still holds, spelled out", () => {
@@ -89,6 +89,7 @@ describe("the status matrix is derived from FINDING_STATUSES, not hand-typed", (
       remediation_approved: true,
       in_progress: false,
       failed: true,
+      mitigated: true,
       verified: false,
       verified_fixed: false,
       dismissed: false,

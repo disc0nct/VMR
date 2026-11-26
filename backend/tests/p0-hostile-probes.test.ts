@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
 import { createHash, createPrivateKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
@@ -51,6 +51,14 @@ import { __setCommandKeyForTests, __clearTrustMaterialForTests } from "../src/li
  */
 
 // Real matching Ed25519 fixtures from the plan. Tests only - never trust material.
+function fixtureHost(): string {
+  for (const addresses of Object.values(networkInterfaces())) {
+    const ipv4 = (addresses || []).find((a) => a && a.family === "IPv4" && !a.internal);
+    if (ipv4) return ipv4.address;
+  }
+  throw new Error("no non-loopback local address available for the manifest fixture");
+}
+
 const SERVER_PRIVATE_KEY_B64 = "auxpTW1kpnWTDgBAw0HWjMj3vxef8iHuWmjfrlB4RUY";
 const SERVER_PUBLIC_KEY_B64 = "FIrj6K8kYE_GRsZYe-WeDJVOCe2uOUVwz4sQdyFZB0M";
 const DEVICE_PUBLIC_KEY_B64 = "K01Rn8LpGh_K-UtZVprfpZG4yKp-YI_ZGTCSFYxmJ9g";
@@ -256,13 +264,14 @@ beforeAll(async () => {
     res.writeHead(404);
     res.end();
   });
+  const host = fixtureHost();
   await new Promise<void>((resolve, reject) => {
     fixture!.once("error", reject);
-    fixture!.listen(0, "127.0.0.1", resolve);
+    fixture!.listen(0, host, resolve);
   });
   const address = fixture.address();
   if (!address || typeof address === "string") throw new Error("probe fixture did not bind");
-  fixtureUrl = `http://127.0.0.1:${address.port}`;
+  fixtureUrl = `http://${host}:${address.port}`;
 
   __setCommandKeyForTests(SERVER_PUBLIC_KEY_B64, SERVER_PRIVATE_KEY_B64, "p0-test-key");
   process.env.VMR_P0_PROBE_ROOT = root;

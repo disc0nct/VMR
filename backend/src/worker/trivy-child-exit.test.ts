@@ -120,8 +120,12 @@ function harness(opts: {
       }
       // A succeeding Expand-Archive leaves the archive's member behind. The
       // upstream member is `trivy.exe`, which the mirror renames on publish.
+      // The destination now crosses the process boundary as an ENV var (the
+      // old argv-after--Command form bound nothing in a real PowerShell), so
+      // the emulation reads the same env the real child does.
       if (file === 'powershell.exe' && argv.some((a) => a.includes('Expand-Archive'))) {
-        fs.writeFileSync(path.join(argv[argv.length - 1], 'trivy.exe'), 'EXTRACTED-WINDOWS-ENGINE');
+        const dest = String(o?.env?.VMR_TRIVY_DEST || '');
+        if (dest) fs.writeFileSync(path.join(dest, 'trivy.exe'), 'EXTRACTED-WINDOWS-ENGINE');
       }
     }
     const err: any = hit
@@ -608,15 +612,32 @@ describe('E. extraction helper passes paths out of band', () => {
   it('never interpolates the archive path into the PowerShell command text', async () => {
     const calls: Call[] = [];
     const fake: TrivyExecFile = (file, args, o, cb) => { calls.push({ file, args: (args || []).map(String), opts: o }); setImmediate(() => cb(null, '', '')); return undefined; };
-    await extractZip(fake, "C:\\mirror's dir\\a.zip", 'C:\\mirror dir\\out', 'win32');
+    const archive = "C:\\mirror's dir\\a.zip";
+    const dest = 'C:\\mirror dir\\out';
+    await extractZip(fake, archive, dest, 'win32');
     expect(calls).toHaveLength(1);
     const argv = calls[0].args;
-    // The path is argv[4]/argv[5] (after -NoProfile -NonInteractive -Command
-    // <script>), and the script text names no path at all.
+    // The script text names no path: the values cross the process boundary
+    // as ENVIRONMENT, which Windows PowerShell 5.1 actually binds. The old
+    // form appended the paths as argv after -Command and read them as
+    // $args[0]/$args[1] — live, those were NULL and Expand-Archive refused
+    // ("Cannot validate argument on parameter 'LiteralPath'"), so every
+    // engine install on Windows died at the extract stage while this test
+    // stayed green against the mocked contract. The real child is what the
+    // assertions below must describe.
     expect(argv[3]).toContain('Expand-Archive');
     expect(argv[3]).toContain('-LiteralPath');
-    expect(argv[3]).toContain('$args[0]');
+    expect(argv[3]).toContain('$env:VMR_TRIVY_ARCHIVE');
+    expect(argv[3]).toContain('$env:VMR_TRIVY_DEST');
     expect(argv[3]).not.toContain('mirror');
-    expect(argv[4]).toBe("C:\\mirror's dir\\a.zip");
+    expect(argv.join(' ')).not.toContain(archive);
+    expect(argv.join(' ')).not.toContain(dest);
+    // The paths arrive in the child's environment, merged over the parent's.
+    expect(calls[0].opts?.env?.VMR_TRIVY_ARCHIVE).toBe(archive);
+    expect(calls[0].opts?.env?.VMR_TRIVY_DEST).toBe(dest);
+    // And the POSIX branch keeps its plain argv form.
+    await extractZip(fake, '/mirror/a.zip', '/mirror/out', 'linux');
+    expect(calls[calls.length - 1].file).toBe('unzip');
+    expect(calls[calls.length - 1].args).toContain('/mirror/a.zip');
   });
 });

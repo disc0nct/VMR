@@ -12,13 +12,20 @@
  * or the server refuses every result a genuine device reports.
  *
  * Canonical form (do not "simplify" this):
- *   - the first line is the domain separator `vmr-result-proof-v1`;
- *   - then one `field=value` line per RESULT_PROOF_V1_FIELDS entry, in that
- *     order, LF-terminated including the final line;
+ *   - V1 uses domain separator `vmr-result-proof-v1`; V2 uses
+ *     `vmr-result-proof-v2` and appends `pkgPreflightHash` to the V1 fields;
+ *   - then one `field=value` line per signed field, in declaration order,
+ *     LF-terminated including the final line;
  *   - `version` and `signature` are NOT part of the signed bytes;
  *   - every value is a bare token, a small enum, an integer, a boolean, or the
  *     empty string for "absent" - there is no escaping layer, which is exactly
  *     why the canonical form is a field list and not JSON.
+ *
+ * V2's `pkgPreflightHash` is empty when absent, otherwise lowercase SHA-256
+ * over canonical UTF-8 JSON: recursively sorted object keys (UTF-8 byte order),
+ * no whitespace, JSON string escaping, safe integers only, and `-0` normalized
+ * to `0`. The Go and TypeScript hash vectors include Unicode, nested values,
+ * booleans, null and negative zero.
  *
  * The signed field set is fixed by the security contract: a proof must bind
  * WHICH command (task, device, tenant, action, single-use nonce) and WHAT
@@ -78,6 +85,19 @@ export interface ResultProofV1 {
   rebootRequired: boolean;
   completedAt: string;
   signature: string;
+}
+
+/** V2 adds a binding for structured candidate telemetry without breaking V1. */
+export const RESULT_PROOF_V2_DOMAIN = "vmr-result-proof-v2";
+export const RESULT_PROOF_V2_FIELDS = [
+  ...RESULT_PROOF_V1_FIELDS,
+  "pkgPreflightHash",
+] as const;
+
+export interface ResultProofV2 extends Omit<ResultProofV1, "version"> {
+  version: 2;
+  /** Lowercase SHA-256 over canonical UTF-8 JSON of pkgPreflight; empty when absent. */
+  pkgPreflightHash: string;
 }
 
 /**

@@ -15,6 +15,7 @@ import { epssToExploitScore } from '../intel/epss.js';
 const epssMaturity = (v: any): number | undefined =>
   (v && typeof v.epss === 'number' ? epssToExploitScore(v.epss) : undefined);
 import { storeEvidence } from '../report/evidence.js';
+import { FINDING_AUTOMATION_MUTABLE } from '../../lib/statuses.js';
 import { signCommand, serverPublicKeyB64, serverKeyId, revokeDeviceCert } from '../../lib/pki.js';
 import { signCommandEnvelope, deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope } from '../../lib/command-store.js';
@@ -89,6 +90,94 @@ export const FINDING_REOPENABLE_STATUSES: ReadonlySet<string> = new Set(['verifi
  */
 export const FINDING_REOPENABLE_CAS: readonly string[] = [...FINDING_REOPENABLE_STATUSES];
 
+// Statuses an automatic scanner/correlation resolution may close. Kept in one
+// place because the read pool, count and compare-and-set must agree.
+const FINDING_AUTO_RESOLVE_STATUSES: readonly string[] = ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed', 'mitigated'];
+
+async function reopenFindingInTx(
+  tx: any,
+  finding: any,
+  data: Record<string, any>,
+  audit: { action: string; targetType: string; targetId: string; afterJson: any },
+): Promise<boolean> {
+  const current: any = await tx.finding.findUnique({
+    where: { id: finding.id },
+    select: { status: true, tenantId: true, deviceId: true },
+  });
+  if (!current || !FINDING_REOPENABLE_STATUSES.has(String(current.status))) return false;
+  const tenantId = String(current.tenantId || finding.tenantId || '');
+  const deviceId = String(current.deviceId || finding.deviceId || '');
+  const updated = await tx.finding.updateMany({
+    where: {
+      id: finding.id,
+      ...(deviceId ? { deviceId } : {}),
+      ...(tenantId ? { tenantId } : {}),
+      status: { in: [...FINDING_REOPENABLE_CAS] },
+    },
+    data,
+  });
+  if (Number(updated?.count || 0) !== 1) return false;
+  const auditMod: any = await import('../audit/routes.js');
+  await auditMod.appendAuditDurable(tx, {
+    ...audit,
+    actorId: null,
+    tenantId,
+    beforeJson: { status: String(current.status) },
+  });
+  return true;
+}
+
+/** A scanner-driven reopen and its required audit are one commit or neither is. */
+async function reopenFindingDurable(
+  finding: any,
+  data: Record<string, any>,
+  audit: { action: string; targetType: string; targetId: string; afterJson: any },
+): Promise<boolean> {
+  return withDurableWrite(
+    (tx: any) => reopenFindingInTx(tx, finding, data, audit),
+    () => null,
+    () => false,
+    { op: 'inventory automatic reopen' },
+  );
+}
+
+type AutomaticResolution = {
+  finding: any;
+  data: Record<string, any>;
+  audit: { action: string; targetType: string; targetId: string; actorId: null; tenantId: string; beforeJson: any; afterJson: any };
+  evidence: any;
+};
+
+/**
+ * Resolve one chunk and append every winner's required audit in the SAME
+ * transaction. A failed audit insert rolls back the whole chunk; earlier
+ * chunks remain committed, which bounds the blast radius without reverting to
+ * one transaction per finding on large scans.
+ */
+async function resolveFindingChunkDurable(items: AutomaticResolution[]): Promise<AutomaticResolution[]> {
+  if (!items.length) return [];
+  const auditMod: any = await import('../audit/routes.js');
+  const winners: AutomaticResolution[] = await prisma.$transaction(async (tx: any) => {
+    const won: AutomaticResolution[] = [];
+    const audits: any[] = [];
+    for (const item of items) {
+      const result = await tx.finding.updateMany({
+        where: { id: item.finding.id, status: { in: [...FINDING_AUTO_RESOLVE_STATUSES] } },
+        data: item.data,
+      });
+      if (Number(result?.count || 0) !== 1) continue;
+      won.push(item);
+      audits.push(item.audit);
+    }
+    await auditMod.appendAuditBatchDurable(tx, audits);
+    return won;
+  }, { timeout: 30000 });
+  // Evidence files are derivative artifacts, not the audit ledger. They remain
+  // best-effort and are written only after the state+audit commit succeeds.
+  for (const item of winners) storeEvidence(item.evidence).catch(() => null);
+  return winners;
+}
+
 // Reopen a previously resolved correlation finding whose package STILL
 // version-matches the vulnerability (regression after a verify). Reuses the
 // same row (the @@unique(deviceId, vulnerabilityId) guarantee), refreshes
@@ -104,13 +193,9 @@ export async function reopenCorrelationFinding(existing: any, vuln: any, softwar
       fixedVersion: vuln.fixedVersion,
       reopenedAt: new Date().toISOString(),
     };
-    // Compare-and-set, NOT `update({ where: { id } })`. `existing` is a row the
-    // CALLER read earlier in the ingest; using it as the write predicate would
-    // make the decision to reopen a verdict about a state that may no longer
-    // exist. The predicate below is re-derived against the row as it is NOW.
-    const r = await prisma.finding.updateMany({
-      where: { id: existing.id, status: { in: [...FINDING_REOPENABLE_CAS] } },
-      data: {
+    const reopened = await reopenFindingDurable(
+      existing,
+      {
         status: 'open',
         riskScore: risk,
         slaDue,
@@ -118,17 +203,28 @@ export async function reopenCorrelationFinding(existing: any, vuln: any, softwar
         evidenceJson: (isSqliteUrl() ? JSON.stringify(evidence) : evidence) as any,
         ...findingIndexFields(evidence),
       } as any,
-    });
-    if (!r || r.count !== 1) {
+      {
+        action: 'finding.reopened',
+        targetType: 'finding',
+        targetId: String(existing.id),
+        afterJson: { status: 'open', reason: 'regression: package still matches the vulnerable range', method: 'version-compare', cve: vuln?.cveId ?? null, deviceId: device?.id ?? existing.deviceId ?? null, pkg: (software as any)?.name ?? null, installed: (software as any)?.version ?? null, riskScore: risk, slaDue },
+      },
+    );
+    if (!reopened) {
       // Lost the race, and the reason is observable rather than silent: the row
       // moved out from under the reopen, which in practice means an operator
       // closed it. Silently returning false would make "an operator decision
       // was respected" indistinguishable from "there was nothing to reopen".
       warn('inventory reopen declined', `finding ${existing.id} is no longer reopenable (status moved after the read); operator decision preserved`, 200);
-      return false;
     }
-    return true;
-  } catch { return false; }
+    return reopened;
+  } catch (e) {
+    // The state+audit transaction rolled back. Report it: a silent false would
+    // make "the audit could not be written, so nothing changed" indistinguishable
+    // from "the finding was already closed".
+    console.warn('[inventory] reopen rolled back', String(e).slice(0, 200));
+    return false;
+  }
 }
 
 export const inventoryRouter = Router();
@@ -266,6 +362,21 @@ export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<voi
     const { openTaskStatuses } = await import('../remediation/breaker.js');
     const globalEnabled = await isAutoRemediationEnabled();
     if (!globalEnabled) return;
+    // Open-status guard (wave 2): ingest now DEFERS auto-remediation until its
+    // resolution passes have run, and the backlog sweep re-reads findings that
+    // another worker may have closed a moment earlier. A finding that is no
+    // longer open has nothing to remediate - queueing it creates a task for a
+    // vulnerability the platform has already recorded as fixed (the live
+    // campaign saw an auto pkg_update queued for a finding this same request
+    // closed). Operator-closed and settled rows are skipped SILENTLY: the
+    // resolution pass already audited its own verdict, and a second "suppressed"
+    // audit for a row that is simply done is noise.
+    if (_cid) {
+      const cur: any = await prisma.finding
+        .findUnique({ where: { id: String(_cid) }, select: { status: true } })
+        .catch(() => null);
+      if (cur && !FINDING_AUTOMATION_MUTABLE.includes(String(cur.status))) return;
+    }
     // Circuit breaker: stop creating tasks when tasks are failing abnormally
     const breaker = getRemediationBreaker();
     const bk = breaker.canAutoCreate();
@@ -1290,6 +1401,13 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
     // Packages whose installed version changed this cycle — fed to the
     // single-pass batch verifier before autoVerifySuccessTasks below.
     const changedPkgs: Array<{ name: string; version: string; vendor?: string }> = [];
+    // Ingest ordering (wave 2): discovery and this POST's resolution passes used
+    // to race. A finding created moments ago was queued for remediation BEFORE
+    // the version-compare / scanner-absence pass could close it as already
+    // fixed, so a host that was already patched still got a task. Contexts are
+    // collected here (handler scope: the resolution passes below live outside
+    // the software block) and flushed once, after both passes.
+    const deferredAutoRemediate: any[] = [];
     if (parsed.data.collectors?.software) {
       for (const s of parsed.data.collectors.software) {
         const arch = typeof (s as any).arch === 'string' && (s as any).arch.trim() ? String((s as any).arch).slice(0, 32) : undefined;
@@ -1443,8 +1561,10 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
                 await appendAudit({ action: 'finding.discovered', targetType: 'finding', targetId: createdFinding.id, afterJson: { cve: v.cveId, host: updated.hostname, software: `${s.name} ${s.version}`, risk } });
               } catch {}
               // Auto-remediation (shared trigger - GAP2 extraction): all gates
-              // moved verbatim into maybeAutoRemediate above.
-              await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: createdFinding.id, cveId: v.cveId, pkgRaw: s.name, targetVersionRaw: v.fixedVersion, risk, vendorRaw: (s as any).vendor, policyCache: autoPolicyCache });
+              // moved verbatim into maybeAutoRemediate above. DEFERRED so the
+              // resolution passes below can close an already-fixed finding
+              // before it is queued (see deferredAutoRemediate).
+              deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: createdFinding.id, cveId: v.cveId, pkgRaw: s.name, targetVersionRaw: v.fixedVersion, risk, vendorRaw: (s as any).vendor, policyCache: autoPolicyCache });
             }
           }
         }
@@ -1601,13 +1721,25 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
               const mergedPkg = trivyPkgFor(tv, priorIdentity);
               const evidence: any = { scanner: 'trivy', pkg: mergedPkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target, ...(((tv as any).alsoPkgs || []).length ? { alsoPkgs: (tv as any).alsoPkgs } : {}), reopenedAt: new Date().toISOString() };
               if (priorIdentity && mergedPkg && mergedPkg !== String(tv.pkg ?? '').trim()) evidence.priorPackage = priorIdentity;
-              await prisma.finding.update({
-                where: { id: prior.id },
-                data: { status: 'open', riskScore: risk, slaDue, evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, ...findingIndexFields(evidence) },
-              }).catch(() => null);
+              const reopened = await reopenFindingDurable(
+                prior,
+                { status: 'open', riskScore: risk, slaDue, lastSeen: new Date(), evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, ...findingIndexFields(evidence) } as any,
+                {
+                  action: 'finding.reopened',
+                  targetType: 'finding',
+                  targetId: String(prior.id),
+                  afterJson: {
+                    status: 'open', reason: 'regression: scanner reported the vulnerability again', method: 'scanner-rediscovered',
+                    cve: cveId, deviceId: updated.id, pkg: mergedPkg || null, installed: tv.installed ?? null,
+                    riskScore: risk, slaDue,
+                  },
+                },
+              );
               // Regression after a fix: the same trigger stack may re-queue the
               // patch (its own dup/24h guards decide). GAP2 coverage for reopen.
-              autoCandidates.push({ vulnerabilityId: vulnId, cveId, pkg: trivyRealPkg(tv), targetVersion: tv.fixed ? String(tv.fixed) : null, risk });
+              // A failed audit rolled the reopen back, so a settled row must not
+              // enter the auto-remediation candidate list.
+              if (reopened) autoCandidates.push({ vulnerabilityId: vulnId, cveId, pkg: trivyRealPkg(tv), targetVersion: tv.fixed ? String(tv.fixed) : null, risk });
             }
             continue;
           }
@@ -1664,7 +1796,7 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
                 if (!cand.pkg) {
                   // Empty identity: let the trigger itself file the
                   // no-package-evidence suppression audit (operator visibility).
-                  await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: '', targetVersionRaw: cand.targetVersion, risk: cand.risk, policyCache: autoPolicyCache });
+                  deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: '', targetVersionRaw: cand.targetVersion, risk: cand.risk, policyCache: autoPolicyCache });
                   continue;
                 }
                 // E3 (round-5): trivy lockfile/ecosystem hits (node_modules,
@@ -1681,7 +1813,7 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
                   } catch {}
                   continue;
                 }
-                await maybeAutoRemediate({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: cand.pkg, targetVersionRaw: cand.targetVersion, risk: cand.risk, vendorRaw: swRow.vendor, policyCache: autoPolicyCache });
+                deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: cand.pkg, targetVersionRaw: cand.targetVersion, risk: cand.risk, vendorRaw: swRow.vendor, policyCache: autoPolicyCache });
               }
             }
           } catch (e) {
@@ -1706,7 +1838,7 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
           const seenCveIds = [...trivyMap.keys()];
           const seenSet = new Set(seenCveIds);
           openTrivyCount = await prisma.finding.count({
-            where: { deviceId: updated.id, status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] }, evidenceKind: 'trivy' },
+            where: { deviceId: updated.id, status: { in: [...FINDING_AUTO_RESOLVE_STATUSES] }, evidenceKind: 'trivy' },
           }).catch(() => 0);
           const smallScan = seenCveIds.length < Math.max(10, openTrivyCount * 0.1) && openTrivyCount >= 50;
           if (seenCveIds.length > 0 && !smallScan) {
@@ -1718,10 +1850,10 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
                 const page: any[] = await prisma.finding.findMany({
                   where: {
                     deviceId: updated.id,
-                    status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
+                    status: { in: [...FINDING_AUTO_RESOLVE_STATUSES] },
                     evidenceKind: 'trivy',
                   },
-                  select: { id: true, evidenceJson: true, vulnerability: { select: { cveId: true } } },
+                  select: { id: true, status: true, evidenceJson: true, vulnerability: { select: { cveId: true } } },
                   take: 1000,
                   skip,
                   orderBy: { id: 'asc' },
@@ -1735,34 +1867,37 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
             const toResolve = openTrivyFindings.filter((f: any) => !seenSet.has(f.vulnerability.cveId));
             if (toResolve.length) {
               const now = new Date();
+              // Per-finding closure audits commit with their CAS winner. Chunks
+              // keep the high-N path batched while bounding a failed audit to at
+              // most ten finding transitions.
+              let resolvedCount = 0;
               for (let i = 0; i < toResolve.length; i += 10) {
-                await Promise.all(toResolve.slice(i, i + 10).map(async (f: any) => {
+                const chunk: AutomaticResolution[] = toResolve.slice(i, i + 10).map((f: any) => {
                   const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return f.evidenceJson; } })() : f.evidenceJson;
                   const res = { scanner: 'trivy', verified: true, method: 'scanner-absent', verifiedAt: now.toISOString(), priorEvidence: prior };
-                  const out = await prisma.finding.update({
-                    where: { id: f.id },
+                  return {
+                    finding: f,
                     data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite ? JSON.stringify(res) : res) as any, ...findingIndexFields(res) },
-                  }).catch(() => null);
-                  // Attestation evidence for the Evidence modal: pre = the scan
-                  // that flagged the CVE, post = this scan that no longer sees it.
-                  // No device proof accompanies a scanner-absence resolution, so
-                  // this evidence row is recorded UNVERIFIED. The Finding row is
-                  // still closed (that decision is made above, from the scan),
-                  // but the evidence file no longer claims a signature nobody
-                  // made - which is what let an unbacked row read as verified.
-                  storeEvidence({
-                    deviceId: updated.id, findingId: f.id,
-                    preJson: prior || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method: 'scanner-absent', scanCves: seenSet.size },
-                    preHash: 'sha256:flagged', postHash: 'sha256:absent-' + String(f.id).slice(-8),
-                    verified: true, // requests verification; only a device proof can grant it
-                    createdAt: now.toISOString(),
-                  }).catch(() => null);
-                  return out;
-                }));
+                    audit: {
+                      action: 'finding.auto_resolved', targetType: 'finding', targetId: f.id, actorId: null, tenantId: updated.tenantId,
+                      beforeJson: { status: String(f.status ?? 'open') },
+                      afterJson: { status: 'verified_fixed', reason: 'scanner-absent', scanner: 'trivy', cve: f.vulnerability?.cveId ?? null, deviceId: updated.id },
+                    },
+                    evidence: {
+                      deviceId: updated.id, findingId: f.id,
+                      preJson: prior || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method: 'scanner-absent', scanCves: seenSet.size },
+                      preHash: 'sha256:flagged', postHash: 'sha256:absent-' + String(f.id).slice(-8),
+                      verified: true, // requests verification; only a device proof can grant it
+                      createdAt: now.toISOString(),
+                    },
+                  };
+                });
+                const winners = await resolveFindingChunkDurable(chunk);
+                resolvedCount += winners.length;
               }
               try {
                 const a: any = await import('../audit/routes.js');
-                await a.appendAudit({ action: 'finding.batch_verified', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'trivy', host: updated.hostname, method: 'scanner-absent', resolved: toResolve.length, sample: toResolve.slice(0, 10).map((f: any) => f.vulnerability.cveId) } });
+                await a.appendAudit({ action: 'finding.batch_verified', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'trivy', host: updated.hostname, method: 'scanner-absent', resolved: resolvedCount, sample: toResolve.slice(0, 10).map((f: any) => f.vulnerability.cveId) } });
               } catch {}
             }
           }
@@ -1802,10 +1937,10 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
                 const page: any[] = await prisma.finding.findMany({
                   where: {
                     deviceId: updated.id,
-                    status: { in: ['open', 'triaged', 'remediation_approved', 'in_progress', 'failed'] },
+                    status: { in: [...FINDING_AUTO_RESOLVE_STATUSES] },
                     evidenceKind: 'correlation',
                   },
-                  select: { id: true, evidenceJson: true, vulnerabilityId: true, vulnerability: { select: { cveId: true } } },
+                  select: { id: true, status: true, evidenceJson: true, vulnerabilityId: true, vulnerability: { select: { cveId: true } } },
                   take: 1000,
                   skip,
                   orderBy: { id: 'asc' },
@@ -1821,38 +1956,60 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
             });
             if (toResolve.length) {
               const now = new Date();
+            // Same per-chunk transaction boundary as scanner-absence: each
+            // winning compare-and-set and its audit commit together.
+            let resolvedCount = 0;
             for (let i = 0; i < toResolve.length; i += 10) {
-              await Promise.all(toResolve.slice(i, i + 10).map(async (f: any) => {
+              const chunk: AutomaticResolution[] = toResolve.slice(i, i + 10).map((f: any) => {
                 const prior = typeof f.evidenceJson === 'string' ? (() => { try { return JSON.parse(f.evidenceJson); } catch { return null; } })() : f.evidenceJson;
                 const method = trivyRan && !trivySeen.has(f.vulnerability.cveId) ? 'scanner-absent' : (prior?.software ? 'version-gone' : 'scanner-absent');
                 const res = { matchedAlias: true, verified: true, method, verifiedAt: now.toISOString(), priorEvidence: prior };
-                const out = await prisma.finding.update({
-                  where: { id: f.id },
+                return {
+                  finding: f,
                   data: { status: 'verified_fixed', lastSeen: now, evidenceJson: (isSqlite2 ? JSON.stringify(res) : res) as any, ...findingIndexFields(res) },
-                }).catch(() => null);
-                // Attestation evidence for the Evidence modal: pre = the flagged
-                // software snapshot, post = this cycle's verdict. No device proof
-                // accompanies a correlation resolution, so the evidence row is
-                // recorded unverified (see the scanner-absence resolver above).
-                storeEvidence({
-                  deviceId: updated.id, findingId: f.id,
-                  preJson: prior?.software || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method, reportedByTrivy: trivySeen.has(f.vulnerability.cveId) },
+                  audit: {
+                    action: 'finding.auto_resolved', targetType: 'finding', targetId: f.id, actorId: null, tenantId: updated.tenantId,
+                    beforeJson: { status: String(f.status ?? 'open') },
+                    afterJson: { status: 'verified_fixed', reason: method, scanner: 'alias-correlation', cve: f.vulnerability?.cveId ?? null, deviceId: updated.id },
+                  },
+                  evidence: {
+                    deviceId: updated.id, findingId: f.id,
+                    preJson: prior?.software || { cve: f.vulnerability?.cveId }, postJson: { verified: true, method, reportedByTrivy: trivySeen.has(f.vulnerability.cveId) },
                     preHash: 'sha256:flagged', postHash: 'sha256:resolved-' + String(f.id).slice(-8),
                     verified: true, // requests verification; only a device proof can grant it
                     createdAt: now.toISOString(),
-                }).catch(() => null);
-                return out;
-              }));
+                  },
+                };
+              });
+              const winners = await resolveFindingChunkDurable(chunk);
+              resolvedCount += winners.length;
             }
               try {
                 const a: any = await import('../audit/routes.js');
-                await a.appendAudit({ action: 'finding.batch_verified', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'alias-correlation', host: updated.hostname, method: 'version-compare', resolved: toResolve.length } });
+                await a.appendAudit({ action: 'finding.batch_verified', targetType: 'device', targetId: updated.id, afterJson: { scanner: 'alias-correlation', host: updated.hostname, method: 'version-compare', resolved: resolvedCount } });
               } catch {}
             }
           }
       } catch (e) {
         console.warn('[inventory] correlation resolution failed', String(e).slice(0, 200));
       }
+    // ── Deferred auto-remediation flush ────────────────────────────────
+    // Runs LAST, after both resolution passes above. A finding this POST
+    // created can already be closed by the time we get here (the host is
+    // patched; trivy's distro data no longer reports the CVE). Queueing it
+    // before that verdict existed created a remediation task for a
+    // vulnerability the same request had just marked verified_fixed - the
+    // live campaign saw an auto pkg_update queued for a finding that was
+    // already closed. maybeAutoRemediate re-reads the finding status (see its
+    // open-status guard), so a resolved row is skipped rather than queued.
+    // Each context is independent: one failure must not drop the rest.
+    for (const ctx of deferredAutoRemediate) {
+      try {
+        await maybeAutoRemediate(ctx);
+      } catch (e) {
+        console.warn('[auto-rem] deferred trigger failed', String(e).slice(0, 160));
+      }
+    }
     // osquery enrichment: batch-merge software into inventory
     const oq = (parsed.data.collectors as any)?.osquery;
     if (oq && Array.isArray(oq.software)) {

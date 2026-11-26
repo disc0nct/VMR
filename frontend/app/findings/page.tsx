@@ -63,7 +63,8 @@ import {
   queryStr,
   useDraftQuery,
 } from "../../lib/filter-query";
-import { isOperatorClosedStatus, MIN_JUSTIFICATION_CHARS, triageBlocker, triageSubmitDisabled } from "../../lib/findings-triage";
+import { isOperatorClosedStatus, MIN_JUSTIFICATION_CHARS, triageBlocker, triageOpeningStatus, triageSubmitDisabled, type MitigationDraft } from "../../lib/findings-triage";
+import { MITIGATION_CONTROL_TYPES } from "../../lib/finding-status";
 import { unavailableAction } from "../../lib/unavailable-action";
 import {
   FINDING_STATUS_ALL,
@@ -136,6 +137,23 @@ function pkgOf(f: any): string {
   // non-blank pkg/package > OS/EOL label > priorEvidence > scan target. The old
   // `e.pkg ?? ...` let a trivy pkg:"" render as a literally BLANK cell.
   return pkgCell(f, f?.device ? { os: f.device.os, osBuild: f.device.osBuild } : undefined);
+}
+
+/** Mirrors the server's `take: 500`; a full page may be incomplete. */
+const ASSIGNEE_DIRECTORY_LIMIT = 500;
+
+/**
+ * The assignee directory is enabled-only. A preserved assignment to a disabled
+ * user is therefore absent from a SUCCESSFUL, COMPLETE read and must read
+ * "Disabled user", never as an unmatched select or a raw opaque id. A failed or
+ * capped read is different: it proves nothing about the user's status, so it
+ * says "Assignee unavailable".
+ */
+function assigneeLabel(assigneeId: string | null | undefined, assignees: any[], directoryComplete: boolean): string {
+  if (!assigneeId) return "Unassigned";
+  const match = assignees.find((u: any) => String(u.id) === String(assigneeId));
+  if (match?.email) return String(match.email);
+  return directoryComplete ? "Disabled user" : "Assignee unavailable";
 }
 
 // Evidence matched by alias rather than exact package evidence — a weak
@@ -405,6 +423,16 @@ export default function FindingsPage() {
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [triageStatus, setTriageStatus] = useState("triaged");
   const [triageReason, setTriageReason] = useState("");
+  // F-04: optional expiry for a dismissal / risk acceptance (YYYY-MM-DD).
+  const [triageUntil, setTriageUntil] = useState("");
+  // F-05: compensating-control evidence for a `mitigated` finding.
+  const [triageControlType, setTriageControlType] = useState("waf");
+  const [triageReference, setTriageReference] = useState("");
+  const [triageNotes, setTriageNotes] = useState("");
+  // F-06: the tenant's assignable users, and the last assignment message.
+  const [assignees, setAssignees] = useState<any[]>([]);
+  const [assigneesLoaded, setAssigneesLoaded] = useState(false);
+  const [assignMsg, setAssignMsg] = useState("");
   const [triageMsg, setTriageMsg] = useState("");
   const [triageLoading, setTriageLoading] = useState(false);
   // Sibling package-level decision affordance (round-5 B1): triaging one
@@ -414,6 +442,22 @@ export default function FindingsPage() {
   const [fetchError, setFetchError] = useState("");
 
   const canTriage = can("triage");
+
+  // F-06: the assignee picker's source. Viewer/Auditor get a 403, which is
+  // ignored (they cannot assign anyway). One fetch per page load. Keep a failed
+  // read distinct from a successful empty directory: only a complete read
+  // justifies labelling a missing assignment "Disabled user".
+  useEffect(() => {
+    let alive = true;
+    fetchApi("/findings/assignees")
+      .then((j: any) => {
+        if (!alive) return;
+        setAssignees(requireArrayField(j, "users", "/findings/assignees"));
+        setAssigneesLoaded(true);
+      })
+      .catch(() => { if (alive) { setAssignees([]); setAssigneesLoaded(false); } });
+    return () => { alive = false; };
+  }, []);
   /* MERGED (FE-038 x FE-010). Two facts about the same line:
    *
    *   1. FE-038: this is the ROLE half ONLY. Whether a given ROW may be
@@ -1094,7 +1138,7 @@ export default function FindingsPage() {
 
   function confirmBulkDismiss() {
     const reason = bulkReason.trim();
-    if (reason.length < 5 || !can("approve")) return;
+    if (reason.length < MIN_JUSTIFICATION_CHARS || !can("approve")) return;
     setBulkDismissOpen(false);
     bulkTriage("dismiss", reason);
   }
@@ -1126,10 +1170,17 @@ export default function FindingsPage() {
 
   async function handleTriage() {
     if (!triageTarget) return;
-    // One guard, one source (lib/findings-triage): the justification rule and
-    // the RBAC gate used to be inline here AND inline in the modal's disabled
-    // expression, with a spec that tested a private copy of neither.
-    const blocker = triageBlocker(role, triageStatus, triageReason);
+    const mitigationDraft: MitigationDraft = {
+      controlType: triageControlType,
+      reference: triageReference,
+      notes: triageNotes,
+      expiresAt: triageUntil || undefined,
+    };
+    // One guard, one source (lib/findings-triage): the justification rule, the
+    // control-evidence rule and the RBAC gate used to be inline here AND inline
+    // in the modal's disabled expression, with a spec that tested a private
+    // copy of neither.
+    const blocker = triageBlocker(role, triageStatus, triageReason, mitigationDraft);
     if (blocker) {
       setTriageMsg(blocker);
       return;
@@ -1139,7 +1190,19 @@ export default function FindingsPage() {
     try {
       const j = await fetchApi(`/findings/${triageTarget.id}/triage`, {
         method: "POST",
-        json: { status: triageStatus, dismissedReason: triageReason },
+        json: {
+          status: triageStatus,
+          dismissedReason: triageReason,
+          // A date input is a whole day: the exception must stay active until
+          // the END of that day, not 00:00 (which would expire it immediately).
+          dismissedUntil: triageUntil ? `${triageUntil}T23:59:59.999Z` : undefined,
+          // F-05: the control claim travels WITH the status; the backend
+          // refuses a mitigated write without it.
+          mitigation: triageStatus === "mitigated" ? mitigationDraft : undefined,
+          // F-12: compare-and-set on the status the operator opened the dialog
+          // with, so a second tab cannot silently overwrite a decision.
+          expectedStatus: triageTarget.status,
+        },
       });
       const sibs = Array.isArray(j.siblings) ? j.siblings : [];
       if (sibs.length && isOperatorClosedStatus(triageStatus)) {
@@ -1149,12 +1212,20 @@ export default function FindingsPage() {
       } else {
         setTriageMsg(`Finding marked as ${triageStatus === "dismissed" ? "dismissed" : triageStatus}.`);
         setTriageTarget(null);
-        setTriageReason("");
+        setTriageReason(""); setTriageUntil("");
+        setTriageControlType("waf"); setTriageReference(""); setTriageNotes("");
         void ensurePage(page, true);
         setTimeout(() => setTriageMsg(""), 3000);
       }
     } catch (e: any) {
       setTriageMsg(e?.status ? (e.message || `Couldn't save the triage status (error ${e.status}).`) : "Network error — cannot reach API (is backend on :3001?)");
+      // A stale decision is not a failure to hide: reload the row so the
+      // operator sees the state their write was refused against.
+      if (e?.status === 409) {
+        setTriageTarget(null);
+        setTriageSiblings([]);
+        void ensurePage(page, true);
+      }
     } finally {
       setTriageLoading(false);
     }
@@ -1166,7 +1237,7 @@ export default function FindingsPage() {
     try {
       const j = await fetchApi("/findings/bulk", {
         method: "POST",
-        json: { ids: triageSiblings.map((s: any) => s.id), action: triageStatus === "dismissed" ? "dismiss" : triageStatus, reason: triageReason || "inherited package-level operator decision" },
+        json: { ids: triageSiblings.map((s: any) => s.id), action: triageStatus === "dismissed" ? "dismiss" : triageStatus, reason: triageReason || "inherited package-level operator decision", dismissedUntil: triageUntil ? `${triageUntil}T23:59:59.999Z` : undefined },
       });
       setTriageMsg(`Package decision applied to ${j.ok}/${triageSiblings.length} sibling finding${triageSiblings.length === 1 ? "" : "s"}.`);
     } catch (e: any) {
@@ -1210,9 +1281,15 @@ export default function FindingsPage() {
     : "";
 
   const selSlaDue = selected?.slaDue ? new Date(selected.slaDue) : null;
-  const selOverdue = selSlaDue ? selSlaDue.getTime() < Date.now() : false;
+  const selKevDue = selected?.vulnerability?.kev && selected?.vulnerability?.kevDueDate ? new Date(selected.vulnerability.kevDueDate) : null;
+  const selKevOverdue = selected?.overdue === true && (selected?.overdueSource === "kev" || selected?.overdueSource === "both");
+  const selShownDue = selKevOverdue ? selKevDue : selSlaDue;
+  const selOverdue = typeof selected?.overdue === "boolean" ? selected.overdue : (selSlaDue ? selSlaDue.getTime() < Date.now() : false);
   const selDesc = selected ? (selected.description || selected.vulnerability?.description || "—") : "";
   const selHostname = selected ? (selected.hostname || selected.device?.hostname || deviceNameById[String(selected.deviceId)] || (selected.deviceId ? String(selected.deviceId).slice(-8) : "—")) : "—";
+  const assigneeDirectoryComplete = assigneesLoaded && assignees.length < ASSIGNEE_DIRECTORY_LIMIT;
+  const selAssigneeLabel = assigneeLabel(selected?.assigneeId, assignees, assigneeDirectoryComplete);
+  const selAssigneeMissing = !!selected?.assigneeId && !assignees.some((u: any) => String(u.id) === String(selected.assigneeId));
   const selSw = selected?.evidenceJson?.software || null;
   const selSwName = deriveFindingPackage(selected?.evidenceJson, selected?.device ? { os: selected.device.os, osBuild: selected.device.osBuild } : undefined) || "—";
   const selSwVersion = selSw?.version || selected?.evidenceJson?.version || "—";
@@ -1240,8 +1317,49 @@ export default function FindingsPage() {
   function openTriageFor(f: any) {
     setTriageSiblings([]);
     setTriageTarget(f);
-    setTriageStatus(f.status === "dismissed" ? "open" : "dismissed");
+    // ONE opening rule for every entry point (row icon AND drawer button).
+    // These two drifted once already: the row got the new rule while the
+    // drawer kept `dismissed`, so the same dialog opened on a closure from the
+    // drawer and on a triage from the table.
+    setTriageStatus(triageOpeningStatus(f.status));
     setTriageReason(f.dismissedReason || "");
+    setTriageUntil(f.mitigationExpiresAt ? String(f.mitigationExpiresAt).slice(0, 10) : f.dismissedUntil ? String(f.dismissedUntil).slice(0, 10) : "");
+    setTriageControlType(f.mitigation?.controlType || "waf");
+    setTriageReference(f.mitigation?.reference || "");
+    setTriageNotes(f.mitigation?.notes || "");
+  }
+
+  /** F-06: assign or unassign a finding. Empty string = unassigned. */
+  async function assignTo(f: any, assigneeId: string) {
+    if (!f) return;
+    const requestedAssigneeId = assigneeId.trim() || null;
+    setAssignMsg("");
+    try {
+      const j = await fetchApi(`/findings/${f.id}/assign`, {
+        method: "PATCH",
+        json: { assigneeId: requestedAssigneeId, expectedStatus: f.status },
+      });
+      const updated = j?.finding;
+      const valid = updated &&
+        String(updated.id) === String(f.id) &&
+        Object.prototype.hasOwnProperty.call(updated, "assigneeId") &&
+        (updated.assigneeId === null || (typeof updated.assigneeId === "string" && updated.assigneeId.length > 0)) &&
+        updated.assigneeId === requestedAssigneeId;
+      if (!valid) {
+        setAssignMsg("Assignment could not be confirmed. Refresh and try again.");
+        return;
+      }
+      // ensurePage republishes this accumulation cache on cached paging/view
+      // changes. Update it in the same confirmed-write path as React state, or
+      // the next cache hit restores the assignee from before this request.
+      findingsRef.current = findingsRef.current.map((x: any) => (x.id === updated.id ? { ...x, ...updated } : x));
+      setFindings((prev) => prev.map((x: any) => (x.id === updated.id ? { ...x, ...updated } : x)));
+      setSelected((prev: any) => (prev && prev.id === updated.id ? { ...prev, ...updated } : prev));
+      setAssignMsg(updated.assigneeId ? "Assigned." : "Unassigned.");
+      setTimeout(() => setAssignMsg(""), 3000);
+    } catch (e: any) {
+      setAssignMsg(e?.status ? (e.message || `Couldn't assign (error ${e.status}).`) : "Network error — cannot reach API (is backend on :3001?)");
+    }
   }
 
   return (
@@ -1706,11 +1824,11 @@ export default function FindingsPage() {
                           </Checkbox.Content>
                         </Checkbox>
                       </Table.Column>
-                      <Table.Column id="package" defaultWidth={colWidths.package ?? "2fr"} minWidth={150}>
+                      <Table.Column id="package" defaultWidth={colWidths.package ?? "2fr"} minWidth={108}>
                         Package
                         <Table.ColumnResizer />
                       </Table.Column>
-                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={colWidths.cve ?? "1fr"} minWidth={130}>
+                      <Table.Column allowsSorting id="cve" isRowHeader defaultWidth={colWidths.cve ?? "1fr"} minWidth={164}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>CVE</Table.SortableColumnHeader>
@@ -1718,43 +1836,12 @@ export default function FindingsPage() {
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column id="description" defaultWidth={colWidths.description ?? "2fr"} minWidth={200}>
-                        Description
-                        <Table.ColumnResizer />
-                      </Table.Column>
-                      <Table.Column id="cvss" defaultWidth={colWidths.cvss ?? "1fr"} minWidth={70}>
-                        CVSS
-                        <Table.ColumnResizer />
-                      </Table.Column>
-                      <Table.Column allowsSorting id="risk" defaultWidth={colWidths.risk ?? "1fr"} minWidth={70}>
-                        {({ sortDirection }: any) => (
-                          <>
-                            <Table.SortableColumnHeader sortDirection={sortDirection}>Risk</Table.SortableColumnHeader>
-                            <Table.ColumnResizer />
-                          </>
-                        )}
-                      </Table.Column>
-                      <Table.Column id="kev" defaultWidth={colWidths.kev ?? "1fr"} minWidth={70}>
-                        KEV
-                        <Table.ColumnResizer />
-                      </Table.Column>
-                      <Table.Column id="device" defaultWidth={colWidths.device ?? "1fr"} minWidth={130}>
-                        Device
-                        <Table.ColumnResizer />
-                      </Table.Column>
-                      <Table.Column id="group" defaultWidth={colWidths.group ?? "1fr"} minWidth={100}>
-                        Group
-                        <Table.ColumnResizer />
-                      </Table.Column>
-                      <Table.Column allowsSorting id="sla" defaultWidth={colWidths.sla ?? "1fr"} minWidth={110}>
-                        {({ sortDirection }: any) => (
-                          <>
-                            <Table.SortableColumnHeader sortDirection={sortDirection}>SLA due</Table.SortableColumnHeader>
-                            <Table.ColumnResizer />
-                          </>
-                        )}
-                      </Table.Column>
-                      <Table.Column allowsSorting id="status" defaultWidth={colWidths.status ?? "1fr"} minWidth={120}>
+                      {/* Triage order: identity (package/CVE), decision (status,
+                          risk) first. Status used to be the last data column,
+                          which put it under the sticky action rail at 1280px, so
+                          an operator could not see the state of the queue
+                          without scrolling sideways. */}
+                      <Table.Column allowsSorting id="status" defaultWidth={colWidths.status ?? "1fr"} minWidth={112}>
                         {({ sortDirection }: any) => (
                           <>
                             <Table.SortableColumnHeader sortDirection={sortDirection}>Status</Table.SortableColumnHeader>
@@ -1762,7 +1849,43 @@ export default function FindingsPage() {
                           </>
                         )}
                       </Table.Column>
-                      <Table.Column className="sticky right-0 z-20 bg-surface-secondary flex-shrink-0" style={{ width: '140px', minWidth: '140px', maxWidth: '140px' }}>Actions</Table.Column>
+                      <Table.Column allowsSorting id="risk" defaultWidth={colWidths.risk ?? "1fr"} minWidth={64}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>Risk</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column id="kev" defaultWidth={colWidths.kev ?? "1fr"} minWidth={60}>
+                        KEV
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="device" defaultWidth={colWidths.device ?? "1fr"} minWidth={110}>
+                        Device
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column allowsSorting id="sla" defaultWidth={colWidths.sla ?? "1fr"} minWidth={104}>
+                        {({ sortDirection }: any) => (
+                          <>
+                            <Table.SortableColumnHeader sortDirection={sortDirection}>SLA due</Table.SortableColumnHeader>
+                            <Table.ColumnResizer />
+                          </>
+                        )}
+                      </Table.Column>
+                      <Table.Column id="description" defaultWidth={colWidths.description ?? "2fr"} minWidth={150}>
+                        Description
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="group" defaultWidth={colWidths.group ?? "1fr"} minWidth={88}>
+                        Group
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column id="cvss" defaultWidth={colWidths.cvss ?? "1fr"} minWidth={60}>
+                        CVSS
+                        <Table.ColumnResizer />
+                      </Table.Column>
+                      <Table.Column className="sticky right-0 z-20 bg-surface-secondary flex-shrink-0 border-l border-[var(--border-default)]" defaultWidth={140} minWidth={140}>Actions</Table.Column>
                     </Table.Header>
                     <Table.Body>
                       {flatRows.map((item: any, idx: number) => {
@@ -1789,26 +1912,37 @@ export default function FindingsPage() {
                                 </span>
                               </Table.Cell>
                               <Table.Cell><span className="mono text-2xs text-text-muted block truncate">{g.count} findings</span></Table.Cell>
-                              <Table.Cell><span className="block truncate text-xs text-text-muted max-w-[260px]">{g.openCount} open on {gHost || "host"}</span></Table.Cell>
-                              <Table.Cell><span className="mono text-text-muted">—</span></Table.Cell>
-                              <Table.Cell><span className={`mono font-bold ${gRiskColor}`}>{maxRisk}</span></Table.Cell>
-                              <Table.Cell>{g.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
-                              <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{gHost || "—"}</span></Table.Cell>
-                              <Table.Cell>{gGroup && gGroup !== "default" ? <Chip color="default" variant="soft" size="sm">{gGroup}</Chip> : <span className="mono text-2xs text-text-muted">{gGroup || "—"}</span>}</Table.Cell>
-                              <Table.Cell><span className="mono text-2xs text-text-muted">—</span></Table.Cell>
                               <Table.Cell>
                                 {g.openCount > 0
                                   ? <span className="mono text-2xs text-text-muted whitespace-nowrap">{g.openCount} open</span>
                                   : <Chip color="success" variant="soft" size="sm">Closed</Chip>}
                               </Table.Cell>
-                              <Table.Cell className="sticky right-0" />
+                              <Table.Cell><span className={`mono font-bold ${gRiskColor}`}>{maxRisk}</span></Table.Cell>
+                              <Table.Cell>{g.kev ? <Chip color="danger" variant="soft" size="sm">KEV</Chip> : <span className="mono text-2xs text-text-muted">—</span>}</Table.Cell>
+                              <Table.Cell><span className="mono text-text-secondary text-2xs whitespace-nowrap">{gHost || "—"}</span></Table.Cell>
+                              <Table.Cell><span className="mono text-2xs text-text-muted">—</span></Table.Cell>
+                              <Table.Cell><span className="block truncate text-xs text-text-muted max-w-[260px]">{g.openCount} open on {gHost || "host"}</span></Table.Cell>
+                              <Table.Cell>{gGroup && gGroup !== "default" ? <Chip color="default" variant="soft" size="sm">{gGroup}</Chip> : <span className="mono text-2xs text-text-muted">{gGroup || "—"}</span>}</Table.Cell>
+                              <Table.Cell><span className="mono text-text-muted">—</span></Table.Cell>
+                              <Table.Cell className="sticky right-0 bg-surface border-l border-[var(--border-default)]" />
                             </Table.Row>
                           );
                         }
                         // ── Finding row (indented when under an open group) ──
                         const f = item.f;
                         const slaDue = f.slaDue ? new Date(f.slaDue) : null;
-                        const overdue = slaDue ? slaDue.getTime() < Date.now() : false;
+                        // F-01: the server's `overdue` covers BOTH clocks; the
+                        // fallback keeps a stale/memory payload honest.
+                        const overdue = typeof f.overdue === "boolean" ? f.overdue : (slaDue ? slaDue.getTime() < Date.now() : false);
+                        const kevDue = f.vulnerability?.kev && f.vulnerability?.kevDueDate ? new Date(f.vulnerability.kevDueDate) : null;
+                        // M7: only a LIVE breach. A settled KEV row keeps its old
+                        // CISA date; the server's `overdue` excludes settled rows,
+                        // and the badge must agree with the queue.
+                        const kevOverdue = f.overdue === true && ((f as any).overdueSource === "kev" || (f as any).overdueSource === "both");
+                        const shownDue = kevOverdue ? kevDue : slaDue;
+                        const dueTitle = kevOverdue
+                          ? `CISA KEV deadline ${kevDue!.toISOString().slice(0, 10)} has passed${slaDue ? ` (SLA ${slaDue.toISOString().slice(0, 10)})` : ""}`
+                          : slaDue ? `SLA due ${slaDue.toISOString().slice(0, 10)}${(f as any).overdueSource === "both" ? " - CISA KEV deadline also passed" : ""}` : undefined;
                         const riskColor = f.riskScore >= 90 ? "text-vermilion" : f.riskScore >= 70 ? "text-amber-600 dark:text-amber-400" : "text-teal-600 dark:text-teal-400";
                         const desc = f.description || f.vulnerability?.description || "—";
                         return (
@@ -1834,11 +1968,8 @@ export default function FindingsPage() {
                             <Table.Cell>
                               <span className="block truncate mono text-2xs text-text-secondary max-w-[160px]">{pkgOf(f)}</span>
                             </Table.Cell>
-                            <Table.Cell><span className="mono font-medium text-text-primary block truncate">{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
-                            <Table.Cell>
-                              <span className="block truncate text-xs text-text-secondary max-w-[260px]">{desc}</span>
-                            </Table.Cell>
-                            <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "—"}</span></Table.Cell>
+                            <Table.Cell><span className="mono font-medium text-text-primary block truncate" title={f.vulnerability?.cveId ?? undefined}>{item.indented && <span className="inline-block w-5" aria-hidden />}{f.vulnerability?.cveId ?? "—"}</span></Table.Cell>
+                            <Table.Cell><Chip color={findingChipColor(f.status)} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
                             <Table.Cell><span className={`mono font-bold ${riskColor}`}>{f.riskScore}</span></Table.Cell>
                             <Table.Cell>
                               <span className="flex items-center gap-1 flex-wrap">
@@ -1848,18 +1979,21 @@ export default function FindingsPage() {
                               </span>
                             </Table.Cell>
                             <Table.Cell><span className="mono text-text-secondary text-2xs block truncate">{hostOf(f)}</span></Table.Cell>
-                            <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
                             <Table.Cell>
-                              {slaDue ? (
-                                <span className={`mono text-2xs px-1.5 py-0.5 rounded border whitespace-nowrap ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-border-default"}`}>
-                                  {slaDue.toLocaleDateString()} {overdue && "OVERDUE"}
+                              {shownDue ? (
+                                <span title={dueTitle} className={`mono text-2xs px-1.5 py-0.5 rounded border whitespace-nowrap ${overdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-border-default"}`}>
+                                  {shownDue.toLocaleDateString()} {kevOverdue ? "KEV OVERDUE" : overdue ? "OVERDUE" : ""}
                                 </span>
                               ) : (
                                 <span className="mono text-2xs text-text-muted">—</span>
                               )}
                             </Table.Cell>
-                            <Table.Cell><Chip color={findingChipColor(f.status)} variant="soft" size="sm">{humanStatus(f.status)}</Chip></Table.Cell>
-                            <Table.Cell className="sticky right-0">
+                            <Table.Cell>
+                              <span className="block truncate text-xs text-text-secondary max-w-[260px]" title={desc !== "—" ? desc : undefined}>{desc}</span>
+                            </Table.Cell>
+                            <Table.Cell>{f.device?.group && f.device?.group !== "default" ? <Chip color="default" variant="soft" size="sm">{f.device.group}</Chip> : <span className="mono text-2xs text-text-muted">{f.device?.group || "—"}</span>}</Table.Cell>
+                            <Table.Cell><span className="mono">{f.vulnerability?.cvss ?? "—"}</span></Table.Cell>
+                            <Table.Cell className="sticky right-0 bg-surface border-l border-[var(--border-default)]">
                               {/* FE-010: the real Button goes STRAIGHT under
                                   Tooltip - HeroUI's documented contract for an
                                   interactive trigger - so an enabled action is
@@ -1873,7 +2007,7 @@ export default function FindingsPage() {
                               <div className="flex items-center gap-1">
                                 {canTriage ? (
                                   <Tooltip>
-                                    <Button isIconOnly variant="ghost" size="sm" aria-label={`Triage ${actionSubject(f)}`} onPress={() => { setTriageSiblings([]); setTriageTarget(f); setTriageStatus(f.status === "dismissed" ? "open" : "dismissed"); setTriageReason(f.dismissedReason || ""); }}>
+                                    <Button isIconOnly variant="ghost" size="sm" aria-label={`Triage ${actionSubject(f)}`} onPress={() => openTriageFor(f)}>
                                       <Tag size={14} />
                                     </Button>
                                     <Tooltip.Content>Triage</Tooltip.Content>
@@ -1915,7 +2049,7 @@ export default function FindingsPage() {
              onPageSize={(s) => { setPageSize(s); setPage(1); }}
            />
          )}
-          <div className="text-2xs text-text-muted mono">Sorted {sortDescriptor ? `${sortDescriptor.column} ${sortDescriptor.direction === "descending" ? "desc" : "asc"}` : "KEV-first via server ORDER is_kev DESC, risk DESC, sla_due ASC"}</div>
+          <div className="text-2xs text-text-muted mono">Sorted {sortDescriptor ? `${sortDescriptor.column} ${sortDescriptor.direction === "descending" ? "desc" : "asc"}` : "KEV-first, then highest risk, then nearest SLA due"}</div>
 
         {/* Right-hand detail drawer */}
         <Drawer.Backdrop isOpen={!!selected} onOpenChange={(open) => { if (!open) { setSelected(null); setDescExpanded(false); } }}>
@@ -1963,13 +2097,16 @@ export default function FindingsPage() {
                 </div>
               </div>
               <div className="mono text-xs">
-                <span className="text-text-muted">SLA due: </span>
-                {selSlaDue ? (
+                <span className="text-text-muted">{selKevOverdue ? "KEV due: " : "SLA due: "}</span>
+                {selShownDue ? (
                   <span className={`px-1.5 py-0.5 rounded border ${selOverdue ? "bg-vermilion text-white border-vermilion" : "bg-[var(--bg-code)] text-text-muted border-border-default"}`}>
-                    {selSlaDue.toLocaleDateString()} {selOverdue && "OVERDUE"}
+                    {selShownDue.toLocaleDateString()} {selKevOverdue ? "KEV OVERDUE" : selOverdue ? "OVERDUE" : ""}
                   </span>
                 ) : (
                   <span className="text-text-muted">—</span>
+                )}
+                {selKevOverdue && selSlaDue && (
+                  <span className="text-text-muted"> · SLA {selSlaDue.toLocaleDateString()}</span>
                 )}
               </div>
               <div>
@@ -1980,6 +2117,40 @@ export default function FindingsPage() {
                 <span className="text-text-primary">{selHostname}</span>{" "}
                 {selected && <Link href={`/devices/${selected.deviceId}`} className="text-accent hover:underline">Open device</Link>}
               </div>
+              <div className="mono text-xs flex items-center gap-2 flex-wrap">
+                <span className="text-text-muted">Assignee: </span>
+                {canTriage ? (
+                  <select
+                    aria-label="Assignee"
+                    value={selected?.assigneeId ?? ""}
+                    onChange={(e) => assignTo(selected, e.target.value)}
+                    className="rounded-md border border-border-default bg-[var(--bg-code)] px-2 py-1 text-xs text-text-primary"
+                  >
+                    <option value="">Unassigned</option>
+                    {selAssigneeMissing && <option value={selected?.assigneeId} disabled>{selAssigneeLabel}</option>}
+                    {assignees.map((u: any) => <option key={u.id} value={u.id}>{u.email}</option>)}
+                  </select>
+                ) : (
+                  <span className="text-text-primary">{selAssigneeLabel}</span>
+                )}
+                {assignMsg && <span className="text-2xs text-text-muted">{assignMsg}</span>}
+              </div>
+              {selected?.status === "mitigated" && (
+                <div className="border border-border-default rounded p-2 mono text-xs space-y-1">
+                  <div className="text-2xs text-text-muted uppercase">Compensating control</div>
+                  <div><span className="text-text-muted">type: </span><span className="text-text-primary">{String(selected?.mitigation?.controlType || "—").replace(/_/g, " ")}</span></div>
+                  <div><span className="text-text-muted">reference: </span><span className="text-text-primary">{selected?.mitigation?.reference || "—"}</span></div>
+                  {selected?.mitigation?.notes && <div><span className="text-text-muted">notes: </span><span className="text-text-primary">{selected.mitigation.notes}</span></div>}
+                  <div>
+                    <span className="text-text-muted">review by: </span>
+                    {selected?.mitigationExpiresAt ? (
+                      <span className={new Date(selected.mitigationExpiresAt).getTime() < Date.now() ? "text-vermilion" : "text-text-primary"}>
+                        {new Date(selected.mitigationExpiresAt).toLocaleDateString()}
+                      </span>
+                    ) : <span className="text-text-secondary">no review date</span>}
+                  </div>
+                </div>
+              )}
               {selOs ? (
                 /* OS finding: the vulnerable "package" is the operating
                    system itself — render OS evidence, not empty software fields. */
@@ -2045,7 +2216,7 @@ export default function FindingsPage() {
                   ) : (
                     linkedTasks.map((lt: any) => (
                       <div key={String(lt.id)} className="flex items-center gap-2 mono text-2xs flex-wrap">
-                        <Link href="/remediations" className="text-accent hover:underline">…{String(lt.id).slice(-8)}</Link>
+                        <Link href="/remediations" className="text-accent hover:underline" title={String(lt.id)}><span aria-hidden>task …{String(lt.id).slice(-8)}</span><span className="sr-only">task {String(lt.id)}</span></Link>
                         <Chip color={findingChipColor(lt.status)} variant="soft" size="sm">{humanStatus(lt.status)}</Chip>
                         <span className="text-text-secondary">{humanAction(lt.action)}</span>
                         <span className="text-text-muted">{lt.updatedAt ? new Date(lt.updatedAt).toLocaleString() : ""}</span>
@@ -2106,6 +2277,7 @@ export default function FindingsPage() {
                       <ListBox.Item id="triaged" textValue="triaged">Triaged<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="false_positive" textValue="false_positive">False positive (Analyst+)<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="risk_accepted" textValue="risk_accepted">Risk accepted (Operator+)<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="mitigated" textValue="mitigated">Mitigated — compensating control (Operator+)<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="dismissed" textValue="dismissed">Dismissed<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="open" textValue="open">Open<ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="verified" textValue="verified">Verified<ListBox.ItemIndicator /></ListBox.Item>
@@ -2120,8 +2292,64 @@ export default function FindingsPage() {
                       placeholder={triageStatus === "dismissed" ? "false positive per vendor - required" : "compensating control / acceptance rationale - required"}
                       className="mono text-xs"
                     />
-                    <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/{MIN_JUSTIFICATION_CHARS} min</div>
+                    <div className="mono text-2xs text-text-muted mt-1">{triageReason.trim().length}/{MIN_JUSTIFICATION_CHARS} characters minimum</div>
                   </TextField>
+                )}
+                {triageStatus === "mitigated" && (
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Control type *</span>
+                      <select
+                        aria-label="Control type"
+                        value={triageControlType}
+                        onChange={(e) => setTriageControlType(e.target.value)}
+                        className="w-full rounded-md border border-border-default bg-[var(--bg-code)] px-2 py-1.5 text-xs text-text-primary"
+                      >
+                        {MITIGATION_CONTROL_TYPES.map((t) => (
+                          <option key={t} value={t}>{t.replace(/_/g, " ")}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block">
+                      <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Control reference *</span>
+                      <input
+                        aria-label="Control reference"
+                        value={triageReference}
+                        onChange={(e) => setTriageReference(e.target.value)}
+                        placeholder="WAF rule id, change ticket, policy name"
+                        className="w-full rounded-md border border-border-default bg-[var(--bg-code)] px-2 py-1.5 text-xs text-text-primary"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Notes</span>
+                      <textarea
+                        aria-label="Control notes"
+                        rows={2}
+                        value={triageNotes}
+                        onChange={(e) => setTriageNotes(e.target.value)}
+                        placeholder="where the control applies, who owns it"
+                        className="w-full rounded-md border border-border-default bg-[var(--bg-code)] px-2 py-1.5 text-xs text-text-primary mono"
+                      />
+                    </label>
+                  </div>
+                )}
+                {(triageStatus === "dismissed" || triageStatus === "risk_accepted" || triageStatus === "mitigated") && (
+                  <label className="block">
+                    <span className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">{triageStatus === "mitigated" ? "Review by (optional)" : "Expires (optional)"}</span>
+                    <input
+                      type="date"
+                      aria-label={triageStatus === "mitigated" ? "Mitigation review date" : "Expiry date"}
+                      value={triageUntil}
+                      min={new Date().toISOString().slice(0, 10)}
+                      onChange={(e) => setTriageUntil(e.target.value)}
+                      className="w-full rounded-md border border-border-default bg-[var(--bg-code)] px-2 py-1.5 text-xs text-text-primary"
+                    />
+                    <span className="mono text-2xs text-text-muted mt-1 block">
+                      {triageStatus === "mitigated"
+                        ? "Returns to Open when the control review date passes. Empty = no review date."
+                        : "Reopens automatically when the window closes. Empty = permanent decision."}
+                    </span>
+                  </label>
                 )}
                 {triageMsg && (
                   <Alert status={triageMsg.includes("Requires") || triageMsg.includes("required") ? "danger" : "success"}>
@@ -2139,7 +2367,7 @@ export default function FindingsPage() {
                     </div>
                     <div className="flex gap-2">
                       <Button size="sm" variant="primary" isPending={triageLoading} onPress={applyTriageToSiblings}>Apply to all {triageSiblings.length}</Button>
-                      <Button size="sm" variant="ghost" onPress={() => { setTriageSiblings([]); setTriageTarget(null); setTriageReason(""); }}>Keep this one only</Button>
+                      <Button size="sm" variant="ghost" onPress={() => { setTriageSiblings([]); setTriageTarget(null); setTriageReason(""); setTriageUntil(""); }}>Keep this one only</Button>
                     </div>
                   </div>
                 )}
@@ -2147,7 +2375,7 @@ export default function FindingsPage() {
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" size="sm" onPress={() => { setTriageSiblings([]); setTriageTarget(null); }}>Cancel</Button>
-                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={triageSubmitDisabled(triageStatus, triageReason)} onPress={triageSiblings.length > 0 ? applyTriageToSiblings : handleTriage}>
+                <Button variant="primary" size="sm" isPending={triageLoading} isDisabled={triageSubmitDisabled(triageStatus, triageReason, { controlType: triageControlType, reference: triageReference, notes: triageNotes, expiresAt: triageUntil || undefined })} onPress={triageSiblings.length > 0 ? applyTriageToSiblings : handleTriage}>
                   {triageLoading ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />{triageSiblings.length > 0 ? "Applying" : "Confirm"}</span> : <><Check size={14} className="shrink-0" />{triageSiblings.length > 0 ? "Apply to siblings" : "Confirm"}</>}
                 </Button>
               </Modal.Footer>
@@ -2173,13 +2401,13 @@ export default function FindingsPage() {
                     placeholder="e.g. False positives on lab fleet, confirmed via rescan"
                     className="mono text-xs"
                   />
-                  <div className={`text-2xs mono mt-1 ${bulkReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{bulkReason.trim().length}/5 min characters</div>
+                  <div className={`text-2xs mono mt-1 ${bulkReason.trim().length >= MIN_JUSTIFICATION_CHARS ? "text-text-muted" : "text-vermilion"}`}>{bulkReason.trim().length}/{MIN_JUSTIFICATION_CHARS} characters minimum</div>
                 </TextField>
                 <div className="mono text-2xs text-text-muted">Audit: finding.triage (dismissed) will be written per finding with hash-chain</div>
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" size="sm" onPress={() => setBulkDismissOpen(false)}>Cancel</Button>
-                <Button variant="primary" size="sm" isPending={bulkBusy} isDisabled={bulkReason.trim().length < 5 || !can("approve")} onPress={confirmBulkDismiss}>
+                <Button variant="primary" size="sm" isPending={bulkBusy} isDisabled={bulkReason.trim().length < MIN_JUSTIFICATION_CHARS || !can("approve")} onPress={confirmBulkDismiss}>
                   {bulkBusy ? <span className="inline-flex items-center gap-1.5"><Spinner color="current" size="sm" />Dismiss {checked.size}</span> : <><EyeOff size={14} className="shrink-0" />Dismiss {checked.size}</>}
                 </Button>
               </Modal.Footer>
@@ -2187,9 +2415,18 @@ export default function FindingsPage() {
           </Modal.Container>
         </Modal.Backdrop>
 
-        {/* Footer */}
-        <div className="flex items-center justify-between text-2xs text-text-muted mono">
-          <span>{view === "flat" ? `Findings ${rowStart}–${rowEnd}` : `Rows ${rowStart}–${rowEnd}`} of {pagerTotal.toLocaleString()} · {serverTotal === null ? "count unavailable — the last read did not report one" : `${serverTotal.toLocaleString()} findings`} (page {safePage}/{totalPages}){exhausted ? "" : " · more load as you page"}{truncated ? ` · showing first ${ACCUM_CAP.toLocaleString()} — refine filters to see the rest` : ""}</span>
+        {/* Footer — what the Pager above does NOT already say. It stays visible
+            when a read failed so the count line can say "unavailable" instead
+            of silently reusing the previous filter's number; it does NOT
+            promise more pages while the last read failed. */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-text-muted mono">
+          <span>
+            {view === "grouped" && findings.length > 0 ? `Rows ${rowStart}–${rowEnd} · ` : ""}
+            {serverTotal === null ? "count unavailable — the last read did not report one" : `${serverTotal.toLocaleString()} findings`}
+            {` (page ${safePage}/${totalPages})`}
+            {exhausted || fetchError || serverTotal === null ? "" : " · more load as you page"}
+            {truncated ? ` · showing first ${ACCUM_CAP.toLocaleString()} — refine filters to see the rest` : ""}
+          </span>
         </div>
 
         {/* Evidence modal — per-finding before/after attestation payload */}

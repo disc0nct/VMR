@@ -48,6 +48,8 @@ export interface SessionUser {
   email: string;
   role: string;
   tenantId: string;
+  /** Current MFA state, so /auth/me can render Account security without a second read. */
+  mfaEnabled?: boolean;
 }
 
 export type SessionVerdict =
@@ -92,7 +94,7 @@ function resolveMissingRow(sub: string, ver: number, payload: any): SessionVerdi
   if (!demo) return invalid('user removed');
   if (ver !== DEFAULT_SESSION_VERSION) return invalid('credentials or access changed');
   if (String(demo.role) !== String(payload.role ?? '')) return invalid('role changed');
-  return { ok: true, user: { id: demo.id, email: demo.email, role: demo.role, tenantId: String(payload.tenantId ?? demo.tenantId) } };
+  return { ok: true, user: { id: demo.id, email: demo.email, role: demo.role, tenantId: String(payload.tenantId ?? demo.tenantId), mfaEnabled: false } };
 }
 
 export async function resolveSessionUser(payload: any): Promise<SessionVerdict> {
@@ -109,7 +111,7 @@ export async function resolveSessionUser(payload: any): Promise<SessionVerdict> 
     // Scalar select only (no JSON-text filter — pg-parity safe).
     row = await prisma.user.findUnique({
       where: { id: sub },
-      select: { id: true, email: true, role: true, tenantId: true, enabled: true, sessionVersion: true },
+      select: { id: true, email: true, role: true, tenantId: true, enabled: true, sessionVersion: true, mfaEnabled: true },
     });
   } catch {
     return unavailable();
@@ -126,5 +128,5 @@ export async function resolveSessionUser(payload: any): Promise<SessionVerdict> 
 
   // Authorization reads the CURRENT row, never the claim, except for
   // tenantId (see the header comment on why tenant is not revocation state).
-  return { ok: true, user: { id: row.id, email: row.email, role: row.role, tenantId: String(payload.tenantId ?? row.tenantId) } };
+  return { ok: true, user: { id: row.id, email: row.email, role: row.role, tenantId: String(payload.tenantId ?? row.tenantId), mfaEnabled: row.mfaEnabled === true } };
 }

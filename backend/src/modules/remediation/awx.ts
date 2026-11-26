@@ -7,6 +7,7 @@ import {
   sanitizeLaunchVars,
   type AwxLaunchState,
 } from "./awx-receipt.js";
+import { readIntegrationConfig } from "../../lib/integration-credentials.js";
 
 const logger = pino({ level: process.env.LOG_LEVEL || "info" });
 
@@ -376,7 +377,9 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
   // no job existed. A task marked dispatched on that string waits forever for a
   // result that cannot arrive. It is now an explicit, non-retryable refusal with
   // no job id at all.
-  if (!process.env.AWX_URL) {
+  const cfg = await readIntegrationConfig('awx');
+  const awxUrlRaw = (cfg.url || '').trim();
+  if (!awxUrlRaw) {
     logger.info({ playbook, limit, templateId, extraVarsHash }, "AWX not configured (no AWX_URL) - refusing the launch instead of minting a stub job id");
     return {
       stub: true,
@@ -398,8 +401,8 @@ export async function triggerAwxJob(opts: TriggerAwxJobOpts): Promise<TriggerAwx
       receipt: awxReceipt({ templateId, playbook, limit, jobId: "", url: `awx://not-configured/${templateId}`, status: 0, ok: false, stub: true, extraVarsHash, dryRun: false, simulated: false, resultKind: "execution", state: "not-configured", droppedVarKeys: projected.droppedKeys }),
     };
   }
-  const awxUrl = process.env.AWX_URL.replace(/\/+$/, "");
-  const token = process.env.AWX_TOKEN || process.env.AWX_API_TOKEN || "";
+  const awxUrl = awxUrlRaw.replace(/\/+$/, "");
+  const token = cfg.token || "";
   const endpoint = `${awxUrl}/api/v2/job_templates/${templateId}/launch/`;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",

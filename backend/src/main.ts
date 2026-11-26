@@ -44,6 +44,7 @@ import {
 // Worker side-effect imports: modules that self-schedule on load.
 // (Pattern used by lifecycle/routes.ts for worker/lifecycle-feed.js.)
 import './worker/slaChecker.js';
+import './worker/exception-expiry.js';
 import './worker/ingest-queue.js';
 import './worker/task-timeouts.js';
 import './worker/auto-dispatch.js';
@@ -54,7 +55,6 @@ import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
 import './worker/posture-sweep.js';
 import './worker/offline-bundle-gc.js';
-import './worker/command-bus.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
@@ -600,10 +600,18 @@ app.use('/api/v1', asyncHandler(async (req: any, res, next) => {
             // Posture workflow commands (audit requests + posture
             // remediations) also report here with their own ids - resolve
             // them the SAME fail-closed way against their device.
+            //
+            // A delivery-only SCAN envelope does too: its taskId is the Scan
+            // row id (modules/scan/routes.ts). The route acknowledges that
+            // result without writing a remediation row (LVM-006); this gate
+            // still has to bind it to the scan's OWN device before the route
+            // can answer, otherwise every scan result is 404'd here.
             const auditReq: any = await prisma.postureAuditRequest.findUnique({ where: { id: taskId }, select: { deviceId: true } });
-            const postureRow: any = auditReq || await prisma.postureRemediation.findUnique({ where: { id: taskId }, select: { deviceId: true } });
-            if (!postureRow) return res.status(404).json({ error: 'Remediation task not found' });
-            const pchk = await deviceIdentityCheck(req, postureRow.deviceId);
+            const owner: any = auditReq
+              || await prisma.postureRemediation.findUnique({ where: { id: taskId }, select: { deviceId: true } })
+              || await prisma.scan.findUnique({ where: { id: taskId }, select: { deviceId: true } });
+            if (!owner) return res.status(404).json({ error: 'Remediation task not found' });
+            const pchk = await deviceIdentityCheck(req, owner.deviceId);
             if (pchk === 'unavailable') return res.status(503).json({ error: 'Database unavailable — retry shortly', code: 'DB_UNAVAILABLE' });
             if (pchk !== 'ok') {
               // AGENTS.md contract: resolvable task IDs fail closed (401);

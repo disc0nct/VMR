@@ -30,6 +30,25 @@ export const FINDING_AUTOMATION_MUTABLE: readonly string[] = ['open', 'triaged',
 /** Full vocabulary, ordered for UI rendering. */
 export const FINDING_STATUSES: readonly string[] = [
   'open', 'triaged', 'remediation_approved', 'in_progress',
+  // F-05: a compensating control is in place. The vulnerability is NOT fixed
+  // and the finding is NOT settled: it stays in the open population (and in
+  // SLA/overdue math), but automation may not overwrite the operator's control
+  // decision (it is absent from FINDING_AUTOMATION_MUTABLE).
+  'mitigated',
   'verified_fixed', 'verified', 'failed',
   'dismissed', 'false_positive', 'risk_accepted',
+];
+
+/**
+ * F-05: the compensating-control vocabulary, declared once so the backend
+ * validator and the console picker cannot drift. `other` exists because a
+ * control can be real and not fit a taxonomy yet; the free-text reference is
+ * what an auditor checks either way.
+ */
+export const MITIGATION_CONTROL_TYPES: readonly string[] = [
+  'waf',
+  'service_disabled',
+  'network',
+  'config',
+  'other',
 ];

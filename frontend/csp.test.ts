@@ -17,8 +17,10 @@ import { createRequire } from "node:module";
 const require_ = createRequire(import.meta.url);
 const nextConfig = require_("./next.config.js") as {
   headers(): Promise<{ source: string; headers: { key: string; value: string }[] }[]>;
-  CSP_DIRECTIVES: string[];
 };
+// The directive list is a separate module so Next does not warn about an
+// unrecognised `CSP_DIRECTIVES` key in its config on every build.
+const cspModule = require_("./csp.js") as { CSP_DIRECTIVES: string[] };
 
 const directives = (csp: string): Record<string, string> => {
   const out: Record<string, string> = {};
@@ -48,7 +50,7 @@ describe("FE-032 — the console serves a CSP", () => {
   });
 
   it("locks down the vectors that matter for a session-bearing origin", () => {
-    const csp = nextConfig.CSP_DIRECTIVES.join("; ");
+    const csp = cspModule.CSP_DIRECTIVES.join("; ");
     const d = directives(csp);
     expect(d["default-src"]).toBe("'self'");
     expect(d["object-src"]).toBe("'none'");
@@ -61,13 +63,21 @@ describe("FE-032 — the console serves a CSP", () => {
     expect(d["script-src"]).not.toMatch(/https?:\/\//);
   });
 
+  it("does not allow a remote font host — the UI fonts are self-hosted", () => {
+    const csp = cspModule.CSP_DIRECTIVES.join("; ");
+    expect(csp).not.toMatch(/fonts\.googleapis\.com|fonts\.gstatic\.com/);
+    const d = directives(csp);
+    expect(d["font-src"]).toBe("'self' data:");
+    expect(d["style-src"]).not.toMatch(/https?:\/\//);
+  });
+
   it("does not emit upgrade-insecure-requests, which would blank the loopback dev launcher", () => {
     // run-windows.ps1 serves the console over plain HTTP on localhost:3000.
     // UIR would rewrite every asset and navigation to https and the page would
     // not load. It cannot be made request-conditional here because Next's
     // headers() only takes a static string; the production equivalent (HSTS) is
     // already emitted by the API's helmet config.
-    const csp = nextConfig.CSP_DIRECTIVES.join("; ");
+    const csp = cspModule.CSP_DIRECTIVES.join("; ");
     expect(csp).not.toContain("upgrade-insecure-requests");
   });
 
@@ -96,11 +106,14 @@ function loadFreshConfig(apiUrl: string): { CSP_DIRECTIVES: string[] } {
   const prev = process.env.NEXT_PUBLIC_API_URL;
   process.env.NEXT_PUBLIC_API_URL = apiUrl;
   try {
-    // The API origin is read when the module body runs, so the cache entry has
-    // to go for the new value to be picked up.
-    const resolved = require_.resolve("./next.config.js");
-    if (require_.cache) delete require_.cache[resolved];
-    return require_("./next.config.js") as { CSP_DIRECTIVES: string[] };
+    // The API origin is read when the module body runs, so the cache entries
+    // (the CSP module and next.config, which requires it) have to go for the
+    // new value to be picked up.
+    for (const file of ["./csp.js", "./next.config.js"]) {
+      const resolved = require_.resolve(file);
+      if (require_.cache) delete require_.cache[resolved];
+    }
+    return require_("./csp.js") as { CSP_DIRECTIVES: string[] };
   } finally {
     if (prev === undefined) delete process.env.NEXT_PUBLIC_API_URL;
     else process.env.NEXT_PUBLIC_API_URL = prev;

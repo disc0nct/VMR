@@ -76,6 +76,14 @@ function Get-PortOwner($port) {
     $c = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
     if ($c.Count -gt 0 -and $c[0].OwningProcess) { return [int]$c[0].OwningProcess }
   } catch {}
+  # M-minor: Windows 7 / Server 2008 R2 have no NetTCPIP module, and a box that
+  # cannot resolve the owner would otherwise NEVER pass the readiness gate after
+  # F-11 started requiring an attributable PID. netstat ships with every
+  # supported build; parse its LISTENING line as the fallback.
+  try {
+    $line = & netstat -ano 2>$null | Select-String -Pattern "[:.]$port\s+\S+\s+LISTENING\s+(\d+)\s*$" | Select-Object -First 1
+    if ($line -and $line.Matches.Count -gt 0) { return [int]$line.Matches[0].Groups[1].Value }
+  } catch {}
   return 0
 }
 
@@ -153,6 +161,16 @@ function Wait-Url($label, $url, $tries, [switch]$HttpOk, [int]$PriorOwner = 0) {
           # boots - that false FAILED is why this switch exists.)
           $r = Invoke-WebRequest -Uri $url -TimeoutSec 5 -UseBasicParsing
           if ($r.StatusCode -eq 200) {
+            if ($owner -eq 0) {
+              # F-11: a 200 with an unattributable listener is NOT proof that the
+              # instance this script started owns the port. The old form printed
+              # "UP (PID 0)" and accepted it, which is how a failed restart can
+              # report success while serving the previous process.
+              $reason = "$label answered $url with http=200 but the listening PID could not be resolved - refusing to claim a restart it cannot attribute"
+              Write-Host "  $reason (retrying...)" -ForegroundColor Yellow
+              Start-Sleep -Seconds 5
+              continue
+            }
             Write-Host "  $label UP ($url, http 200, PID $owner)" -ForegroundColor Green
             return $true
           }
@@ -162,6 +180,13 @@ function Wait-Url($label, $url, $tries, [switch]$HttpOk, [int]$PriorOwner = 0) {
           # Check the /health status field (any HTTP incl. 500 used to count as UP).
           $h = Invoke-RestMethod -Uri $url -TimeoutSec 5
           if ($h.status -eq "ok") {
+            if ($owner -eq 0) {
+              # Same refusal as the HTML branch: health is not ownership.
+              $reason = "$label answered $url with status=ok but the listening PID could not be resolved - refusing to claim a restart it cannot attribute"
+              Write-Host "  $reason (retrying...)" -ForegroundColor Yellow
+              Start-Sleep -Seconds 5
+              continue
+            }
             Write-Host "  $label UP ($url, status=ok, PID $owner)" -ForegroundColor Green
             return $true
           }

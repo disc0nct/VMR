@@ -50,6 +50,7 @@ import {
   dispatchOutcome,
   resultProofView,
   resultStatusChip,
+  remediationStatusChip,
 } from "./remediation-contract";
 import { ResultAttestationChip, ResultProofSummary } from "../components/remediation-proof";
 
@@ -238,6 +239,24 @@ describe("contract: the console renders what the server actually records (N01)",
     expect(`${chip.label} ${chip.tip ?? ""}`).not.toMatch(/never verified/i);
     expect(html(React.createElement(ResultAttestationChip, { chip }))).not.toMatch(/Unverified/);
     expect(html(React.createElement(ResultAttestationChip, { chip }))).not.toMatch(/never verified/i);
+  });
+
+  it("a finding-less success is COMPLETED, not a dead-end Pending verify", () => {
+    // run_scan / snapshot_create / precheck have no finding: the Verify action
+    // is unavailable, so the device-attested "Pending verify" label would read
+    // as unfinished forever. The row must say what is true.
+    const noTarget = remediationStatusChip({
+      status: "success", statusLabel: "Succeeded", resultJson: { attestation: ATTESTATION_DEVICE }, verifyTarget: false,
+    });
+    expect(noTarget.label).toBe("Completed");
+    expect(noTarget.color).toBe("success");
+    expect(noTarget.tip).toMatch(/nothing to verify/i);
+
+    // A verifiable success keeps the attestation vocabulary unchanged.
+    const verifiable = remediationStatusChip({
+      status: "success", statusLabel: "Succeeded", resultJson: { attestation: ATTESTATION_DEVICE }, verifyTarget: true,
+    });
+    expect(verifiable.label).toBe(resultStatusChip({ status: "success", statusLabel: "Succeeded", resultJson: { attestation: ATTESTATION_DEVICE } }).label);
   });
 
   it("a device-verified result and an operator-claimed one are DISTINGUISHED", () => {

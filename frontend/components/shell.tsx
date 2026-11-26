@@ -9,6 +9,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { ThemeToggle } from "./theme-toggle";
 import { useAuth } from "./auth";
 import { useRole } from "./rbac";
+import { AccountModal } from "./account-modal";
 
 // Visibility contract. ONE predicate decides it — `canViewPage(n.action)`
 // from components/rbac.tsx — and BOTH the link list and the forbidden-page
@@ -91,6 +92,7 @@ function UserChip({ signingOut }: { signingOut: boolean }) {
   const { user, loaded } = useAuth();
   const router = useRouter();
   const [mounted, setMounted] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
   useEffect(() => setMounted(true), []);
 
   if (!mounted) {
@@ -101,13 +103,25 @@ function UserChip({ signingOut }: { signingOut: boolean }) {
     <div className="min-w-[160px] flex justify-end">
       {user ? (
         <div className="flex items-center gap-3">
-          <div className="text-right hidden sm:block">
-            <Typography type="body-xs" weight="medium" className="text-text-primary">{user.email}</Typography>
-            <Typography type="code" className="text-accent text-2xs">{user.role}</Typography>
-          </div>
-          <div className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
-            <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
-          </div>
+          {/* The chip was static: the API has MFA setup/enable/disable and the
+              login form already prompts for a code, but there was no way to
+              ENROLL from the console. This is that entry point. */}
+          <button
+            type="button"
+            onClick={() => setAccountOpen(true)}
+            aria-label="Account security"
+            title="Account security — MFA"
+            className="flex items-center gap-3 rounded-full px-2 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <span className="text-right hidden sm:block">
+              <Typography type="body-xs" weight="medium" className="text-text-primary">{user.email}</Typography>
+              <Typography type="code" className="text-accent text-2xs">{user.role}</Typography>
+            </span>
+            <span className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
+              <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
+            </span>
+          </button>
+          <AccountModal open={accountOpen} onClose={() => setAccountOpen(false)} />
         </div>
       ) : signingOut ? (
         <div className="w-7 h-7" aria-hidden />

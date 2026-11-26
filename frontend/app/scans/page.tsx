@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Shell, PageHeader, Content } from "../../components/shell";
-import { Card, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
+import { Card, CopyButton, EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
 import { humanStatus } from "../../components/format";
 import { Chip, ScrollShadow, Skeleton, Table } from "@heroui/react";
@@ -194,7 +194,10 @@ export default function ScansPage() {
                           <Chip color={s.status === "completed" ? "success" : s.status === "failed" ? "danger" : "default"} variant="soft" size="sm">{s.status ? humanStatus(s.status) : "—"}</Chip>
                         </Table.Cell>
                         <Table.Cell>
-                          <span className="mono text-2xs text-text-muted truncate max-w-[160px] inline-block align-middle" title={hash || ""}>{hash ? `${String(hash).slice(0, 24)}…` : "—"}</span>
+                          <div className="flex items-center gap-1">
+                            <span className="mono text-2xs text-text-muted truncate max-w-[160px] inline-block align-middle" title={hash || ""}>{hash ? `${String(hash).slice(0, 24)}…` : "—"}</span>
+                            {hash && <CopyButton text={String(hash)} label="Copy report hash" compact />}
+                          </div>
                         </Table.Cell>
                         <Table.Cell><span className="mono text-2xs text-text-muted">{started ? new Date(started).toLocaleString() : "—"}</span></Table.Cell>
                       </Table.Row>

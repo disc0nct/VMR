@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 // Posture page - the configuration-hardening counterpart of the Findings
 // page: fleet-wide latest-audit findings (Lynis / Apotrope), device scores,
 // and the POSTURE-OWN remediation workflow (proposed -> approved -> applied
@@ -8,7 +8,7 @@
 // machine mangle non-ASCII (mojibake), and PS5.1 edits double-encode it.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { Alert, Chip, SearchField, Label, Select, ListBox, ScrollShadow, Table } from "@heroui/react";
+import { Alert, Chip, CloseButton, SearchField, Label, Select, ListBox, ScrollShadow, Table } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { Card, Button } from "../../components/ui";
 import { Pager } from "../../components/pager";
@@ -119,6 +119,14 @@ export default function PosturePage() {
   const loadedOnceRef = useRef(false);
   const [loadState, setLoadState] = useState<LoadState>({ phase: "loading" });
   const [actionResult, setActionResult] = useState<ActionResult | null>(null);
+  // The result alert is sticky so a row action at the bottom of the page is
+  // visible, but a permanent pin covers the tables' own sticky headers. Clear
+  // it after a few seconds (and offer a close control below).
+  useEffect(() => {
+    if (!actionResult) return;
+    const t = setTimeout(() => setActionResult(null), 8000);
+    return () => clearTimeout(t);
+  }, [actionResult]);
   const [q, setQ] = useState("");
   const [qInput, setQInput] = useState("");
   const [sevFilter, setSevFilter] = useState("All");
@@ -394,12 +402,18 @@ export default function PosturePage() {
         {/* Severity comes from the action's own result, never from the prose:
             a 500 and a completed audit used to paint the SAME accent alert. */}
         {actionResult ? (
-          <Alert status={actionResult.status} role="status" aria-live="polite">
-            <Alert.Indicator />
-            <Alert.Content>
-              <Alert.Title className="text-xs font-semibold">{actionResult.message}</Alert.Title>
-            </Alert.Content>
-          </Alert>
+          // Sticky: a row action at the bottom of a long page used to write
+          // its result ABOVE the fold, so "Proposed SSH-7408" was invisible
+          // from the table that triggered it.
+          <div className="sticky top-2 z-30">
+            <Alert status={actionResult.status} role="status" aria-live="polite" className="shadow-lg">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Title className="text-xs font-semibold">{actionResult.message}</Alert.Title>
+              </Alert.Content>
+              <CloseButton aria-label="Dismiss action result" onPress={() => setActionResult(null)} />
+            </Alert>
+          </div>
         ) : null}
         {loadState.phase === "refreshing" && hasAnyRows ? (
           <p role="status" className="text-2xs text-text-muted">Refreshing posture data - the rows below are the last known values.</p>

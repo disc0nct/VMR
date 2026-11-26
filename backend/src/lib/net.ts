@@ -488,6 +488,17 @@ export function assertBootstrapOriginQuery(req: { query?: any }, origin: string)
   }
 }
 
+/** True when a URL's host is this machine (never reachable from another host). */
+export function isLoopbackOrigin(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const h = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return h === '' || h === 'localhost' || h === '::1' || h.startsWith('127.');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolve the server base URL used by non-bootstrap bundle stamping.
  * Production is configured-origin-only as well; development retains the
@@ -507,7 +518,14 @@ export function resolveServerUrl(req: { protocol: string; get: (h: string) => st
   const explicit = typeof req.query?.serverUrl === 'string' ? req.query.serverUrl.trim() : '';
   // Development-only compatibility: validate the shape before reflecting it.
   if (explicit && !invalidServerUrl(explicit)) return explicit.replace(/\/$/, '');
-  if (configured) return configured;
+  // A LOOPBACK configured origin must not win in development. `run-windows.ps1`
+  // pins VMR_PUBLIC_URL=http://localhost:3001 when unset (so installer origin
+  // pinning is deterministic), which made every downloaded installer bake
+  // `localhost` into the agent's config: a remote host then pointed at ITSELF
+  // and could never enroll, while the console had been reached at a perfectly
+  // good LAN address. Loopback is kept only as the last resort below, when this
+  // host genuinely has no other address.
+  if (configured && !isLoopbackOrigin(configured)) return configured;
   const p = port ?? backendPort();
   const host = (req.get('host') || '').split(':')[0].toLowerCase().replace(/^\[|\]$/g, '');
   const loopback = host === '' || host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.startsWith('127.');
@@ -515,7 +533,12 @@ export function resolveServerUrl(req: { protocol: string; get: (h: string) => st
     const proto = req.protocol || 'http';
     return `${proto}://${host}:${p}`;
   }
-  return getLanUrls(p).primary;
+  const lan = getLanUrls(p);
+  // `getLanUrls().primary` already falls back to http://localhost:<port>, so an
+  // address is returned unless the host truly has no LAN interface - in which
+  // case an explicitly configured loopback origin is the better answer.
+  if (lan.urls.length) return lan.primary;
+  return configured ?? lan.primary;
 }
 
 const SCRIPT_URL_MAX = 2048;

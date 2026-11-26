@@ -52,9 +52,10 @@ const WRITE_OPS = new Set([
  * every model. Each injected failure is recorded so a test can prove the write
  * was attempted.
  */
-const fault: { arm: 'writes' | 'models' | null; models: Set<string> | null; trips: Array<{ model: string; op: string }> } = {
+const fault: { arm: 'writes' | 'models' | null; models: Set<string> | null; ops: Set<string> | null; trips: Array<{ model: string; op: string }> } = {
   arm: null,
   models: null,
+  ops: null,
   trips: [],
 };
 
@@ -65,10 +66,10 @@ class InjectedStoreFailure extends Error {
   }
 }
 
-function shouldFail(model: string): boolean {
+function shouldFail(model: string, op: string): boolean {
   if (!fault.arm) return false;
   if (fault.arm === 'writes') return true;
-  return !fault.models || fault.models.has(model);
+  return (!fault.models || fault.models.has(model)) && (!fault.ops || fault.ops.has(op));
 }
 
 function faultyClient(client: any): any {
@@ -90,7 +91,7 @@ function faultyClient(client: any): any {
           const fn = m[op];
           if (typeof fn !== 'function' || !WRITE_OPS.has(op)) return fn;
           return (...args: any[]) => {
-            if (shouldFail(prop)) {
+            if (shouldFail(prop, op)) {
               fault.trips.push({ model: prop, op });
               throw new InjectedStoreFailure(prop, op);
             }
@@ -124,9 +125,10 @@ const isSqlite = () => String(process.env.DATABASE_URL || '').startsWith('file:'
  * A throw from `fn` PROPAGATES (after disarming) rather than being returned: a
  * swallowed fault is a test that proved nothing, and it must be a hard failure.
  */
-async function withStoreFailure<T>(mode: 'writes' | 'models', models: string[] | null, fn: () => Promise<T>): Promise<{ result: T; trips: Array<{ model: string; op: string }> }> {
+async function withStoreFailure<T>(mode: 'writes' | 'models', models: string[] | null, fn: () => Promise<T>, operations?: string[]): Promise<{ result: T; trips: Array<{ model: string; op: string }> }> {
   fault.arm = mode;
   fault.models = models ? new Set(models) : null;
+  fault.ops = operations ? new Set(operations) : null;
   fault.trips = [];
   try {
     const result = await fn();
@@ -134,6 +136,7 @@ async function withStoreFailure<T>(mode: 'writes' | 'models', models: string[] |
   } finally {
     fault.arm = null;
     fault.models = null;
+    fault.ops = null;
     fault.trips = [];
   }
 }
@@ -223,6 +226,7 @@ beforeAll(async () => {
 afterEach(() => {
   fault.arm = null;
   fault.models = null;
+  fault.ops = null;
   fault.trips = [];
 });
 
@@ -762,36 +766,50 @@ describe('a security-relevant mutation never commits without its durable audit',
     }
   }, 60000);
 
-  it('an account is not deleted when its `user.deleted` event cannot be made durable', async () => {
+  it('an account and its finding assignments are not deleted when its `user.deleted` event cannot be made durable', async () => {
     const id = `be013-doomed-${uid()}`;
     const controlId = `be013-control-${uid()}`;
     await db.user.create({ data: { id, email: `${id}@test.local`, passwordHash: 'x', role: 'Viewer', tenantId } as any });
     await db.user.create({ data: { id: controlId, email: `${controlId}@test.local`, passwordHash: 'x', role: 'Viewer', tenantId } as any });
     try {
-      // POSITIVE CONTROL: the account really is removable and the event really is
-      // written when the store is healthy.
+      // POSITIVE CONTROL: with a healthy store the SAME delete removes the
+      // account, clears its finding assignment, and lands exactly one event.
+      await db.finding.update({ where: { id: findingId }, data: { assigneeId: controlId } });
       const ok = await request(app).delete(`/api/v1/users/${controlId}`).set('Authorization', adminAuth);
       expect(ok.status, `control run answered ${ok.status} ${JSON.stringify(ok.body)}`).toBe(200);
       expect(await db.user.findUnique({ where: { id: controlId } }), 'the control run did not delete the account, so the rollback proves nothing').toBeNull();
+      expect((await db.finding.findUnique({ where: { id: findingId }, select: { assigneeId: true } }))?.assigneeId,
+        'the control run did not clear the assignment, so the rollback proves nothing').toBeNull();
       expect(await db.auditEvent.count({ where: { action: 'user.deleted', targetId: controlId } }), 'the control run left no event, so the rollback proves nothing').toBe(1);
       // BE-055: no delete here. The assertion below counts events for the
       // VICTIM's id, which never had a `user.deleted` event at all, so the old
       // `deleteMany({targetId: controlId})` was removing a row from the middle
       // of the hash chain to satisfy nothing. The control's event stays.
       const victimEventsBefore = await db.auditEvent.count({ where: { action: 'user.deleted', targetId: id } });
+      await db.finding.update({ where: { id: findingId }, data: { assigneeId: id } });
 
+      // Fail the APPEND, not the earlier auditEvent.updateMany FK touch-up. This
+      // makes the user.delete and finding cleanup execute before the fault, so
+      // their rollback is actually being proved.
       const out = await withStoreFailure('models', ['auditEvent'], () =>
-        request(app).delete(`/api/v1/users/${id}`).set('Authorization', adminAuth));
+        request(app).delete(`/api/v1/users/${id}`).set('Authorization', adminAuth), ['create']);
       assertNoDurableSuccess('user-delete-without-audit', out.result.status, out.result.body, out.trips);
-      assertReachedAuditWrite(out.trips, 'be013-callers');
+      expect(out.trips, 'the request must reach the audit append, not merely the pre-delete audit touch-up')
+        .toContainEqual({ model: 'auditEvent', op: 'create' });
       // The row is gone and the event is the ONLY durable answer to "who removed
       // this account", so losing it is unrecoverable. Assert the row survives.
       expect(await db.user.findUnique({ where: { id } }), 'the account was destroyed with no record of who destroyed it').toBeTruthy();
+      expect((await db.finding.findUnique({ where: { id: findingId }, select: { assigneeId: true } }))?.assigneeId,
+        'the assignment was cleared even though the account delete rolled back').toBe(id);
       expect(
         await db.auditEvent.count({ where: { action: 'user.deleted', targetId: id } }),
         'the account was removed with no event naming who removed it',
       ).toBe(victimEventsBefore);
     } finally {
+      // Rollback restored the victim id; remove that scalar reference before the
+      // shared finding fixture is used by later tests. Raw SQL keeps cleanup from
+      // advancing lastSeen, just like the production assignment cleanup.
+      await db.$executeRaw`UPDATE "Finding" SET "assigneeId" = NULL WHERE "id" = ${findingId}`;
       await db.user.deleteMany({ where: { id: { in: [id, controlId] } } }).catch(() => {});
       // The `user.deleted` events stay: see the note above.
     }
@@ -1089,7 +1107,11 @@ describe('the classified mutation surface has no unwritten route', () => {
     ['POST /api/v1/devices', 'inventory/routes.ts: prisma.$transaction with appendAuditDurable(tx, …) for the device, its Agent row and `device.created`'],
     ['PUT /api/v1/devices/:id', 'inventory/routes.ts: withDurableWrite, `device.updated` in the same transaction (P1 Task 8)'],
     ['PUT /api/v1/settings', 'settings/routes.ts: withDurableWrite, `setting.updated` in the same transaction (P1 Task 8)'],
+    ['PUT /api/v1/settings/integrations/:provider', 'settings/routes.ts -> lib/integration-credentials.ts -> lib/vault.ts setSecretAudited/deleteSecretAudited: the SecretVault mutation and `integration.credential_set`/`integration.credential_cleared` audit commit in ONE transaction (F-14)'],
+    ['POST /api/v1/settings/vault/rotate', 'lib/vault.ts rewrapAllSecrets: every row is updated with a compare-and-set on its exact old ciphertext, store outage/opening failure throws before a success, and the route records `vault.keys_rewrapped` fail-closed after completion (AUDIT_UNAVAILABLE on audit failure); rotation is an idempotent maintenance pass, not a business-state mutation'],
     ['POST /api/v1/findings/:id/triage', 'vuln/routes.ts: withDurableWrite, `finding.triage` in the same transaction (P1 Task 8)'],
+    ['POST /api/v1/findings/assign', 'vuln/routes.ts assignFindingById: withDurableWrite, `finding.assigned` in the same transaction (F-06)'],
+    ['PATCH /api/v1/findings/:id/assign', 'vuln/routes.ts assignFindingById: withDurableWrite, `finding.assigned` in the same transaction (F-06)'],
     ['POST /api/v1/posture/devices/:id/remediations', 'posture/routes.ts: withDurableWrite on the propose arm'],
     ['POST /api/v1/posture/remediations/:id/approve', 'posture/routes.ts: withDurableWrite on the two-person approval arm'],
     ['POST /api/v1/posture/remediations/:id/reject', 'posture/routes.ts: withDurableWrite on the refusal arm'],

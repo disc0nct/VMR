@@ -261,8 +261,10 @@ function env(over: Partial<TrivySyncEnv> & { dir: string }): TrivySyncEnv {
     backoff: { db: { negativeUntil: 0, failures: 0 }, engine: { negativeUntil: 0, failures: 0 } },
     audit: async () => undefined,
     now: () => Date.now(),
-    exec: (async (_file: string, args: readonly string[], _o: any, cb: any) => {
-      const dest = String(args[args.length - 1]);
+    exec: (async (_file: string, args: readonly string[], o: any, cb: any) => {
+      // The extraction destination crosses as an env var on the PowerShell
+      // branch (extractZip); tar keeps its argv form.
+      const dest = String(o?.env?.VMR_TRIVY_DEST || args[args.length - 1]);
       fs.mkdirSync(dest, { recursive: true });
       fs.writeFileSync(path.join(dest, 'trivy.exe'), Buffer.from('extracted'));
       fs.writeFileSync(path.join(dest, 'trivy'), Buffer.from('extracted'));

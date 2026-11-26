@@ -1,4 +1,4 @@
-﻿import { describe, it, expect } from "vitest";
+import { describe, it, expect } from "vitest";
 import { deriveFindingPackage, osPackageLabel, pkgCell, derivePackageForAction, firstFixedVersion, firstFixed } from "./finding-package";
 
 // Mirror of backend/src/lib/finding-package.ts - the UI must show the SAME

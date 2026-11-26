@@ -64,3 +64,20 @@ backend/trivy
 backend/trivy.exe
 backend/--download-db-only/
 backend/.trivy-cache/
+
+# Disposable report-build output and editor/runtime caches. The Markdown source,
+# build scripts, figures, and tracked screenshots stay in git; generated Office/PDF
+# deliverables stay local so a report rebuild does not churn binary history.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+~$*.docx
+~$*.pptx
+docs/rapport-pfe/build/out/
+docs/rapport-pfe/build/figs/out/
+docs/rapport-pfe/build/deck/render/
+PFE.docx
+PFE.pdf
+docs/rapport-pfe/*.docx
+docs/rapport-pfe/*.pdf
+docs/rapport-pfe/*.pptx

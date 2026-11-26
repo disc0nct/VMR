@@ -6,6 +6,7 @@ import {
   requiresJustification,
   triageBlocker,
   triageJustificationError,
+  triageOpeningStatus,
   triageRoleRefusal,
   triageSubmitDisabled,
 } from "../../lib/findings-triage";
@@ -128,5 +129,43 @@ describe("findings triage — operator-closed statuses", () => {
     expect(isOperatorClosedStatus("triaged")).toBe(false);
     expect(isOperatorClosedStatus("open")).toBe(false);
     expect(isOperatorClosedStatus("verified")).toBe(false);
+  });
+});
+
+describe("findings triage — the dialog's opening status", () => {
+  // The Triage icon on an open finding used to open the modal with
+  // `dismissed` preselected: opening Triage on a live vulnerability pointed
+  // the form at a closure. (Confirm still needed a written reason, so Enter
+  // alone did not submit — the risk was the preselected intent, with
+  // false_positive/risk_accepted one keypress away.)
+  it("never opens on an operator-closed status", () => {
+    for (const status of ["open", "triaged", "in_progress", "remediation_approved", "failed", "verified", "verified_fixed", "false_positive", "risk_accepted", "dismissed"]) {
+      expect(isOperatorClosedStatus(triageOpeningStatus(status))).toBe(false);
+    }
+  });
+
+  it("turns an operator-closed status into an open or triaged one, never a closure", () => {
+    expect(triageOpeningStatus("false_positive")).toBe("triaged");
+    expect(triageOpeningStatus("risk_accepted")).toBe("triaged");
+    expect(triageOpeningStatus("dismissed")).toBe("open");
+  });
+
+  it("opens an open finding on triaged, not dismissed", () => {
+    expect(triageOpeningStatus("open")).toBe("triaged");
+    expect(triageOpeningStatus("in_progress")).toBe("triaged");
+  });
+
+  it("is the reopen path for a dismissed finding", () => {
+    expect(triageOpeningStatus("dismissed")).toBe("open");
+  });
+
+  it("offers reopen for a settled finding rather than demoting it silently", () => {
+    expect(triageOpeningStatus("verified")).toBe("open");
+    expect(triageOpeningStatus("verified_fixed")).toBe("open");
+  });
+
+  it("treats an unknown or missing status as an ordinary triage", () => {
+    expect(triageOpeningStatus(undefined)).toBe("triaged");
+    expect(triageOpeningStatus("something-new")).toBe("triaged");
   });
 });

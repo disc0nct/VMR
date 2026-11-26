@@ -12,16 +12,18 @@
 #         (omit a version to use the latest release; ChocoLegacyVersion defaults
 #         to the pinned 1.4.7 - pass "" to skip staging legacy entirely)
 #
-# Layout produced (served by GET /agent/managers/manifest|winget|choco|choco-legacy):
+# Layout produced (served by GET /agent/managers/manifest|winget|choco|choco-legacy|osquery-amd64|osquery-arm64):
 #   agent/dist/managers/winget-<ver>.msixbundle
 #   agent/dist/managers/chocolatey.<ver>.nupkg
-#   agent/dist/managers/managers-meta.json  { winget{version,file}, choco{version,file}, chocoLegacy{version,file} }
+#   agent/dist/managers/osquery-<ver>-<arch>.deb
+#   agent/dist/managers/managers-meta.json  { winget{version,file}, choco{version,file}, chocoLegacy{version,file}, osqueryAmd64{version,file}, osqueryArm64{version,file} }
 # sha256/sizeBytes are computed server-side at request time (never trusted
 # from the meta file) - the same fail-closed model as the trivy mirror.
 param(
   [string]$WingetVersion = "",
   [string]$ChocoVersion = "",
-  [string]$ChocoLegacyVersion = "1.4.7"
+  [string]$ChocoLegacyVersion = "1.4.7",
+  [string]$OsqueryVersion = "5.12.1"
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -110,6 +112,35 @@ if ($ChocoLegacyVersion -and $ChocoLegacyVersion.Trim()) {
   Write-Host "  staged $legacyFile ($legacyLen bytes)"
 }
 
+# 2c. osquery Linux .debs (one per architecture). Debian/Ubuntu main have no
+# osquery package, so Linux agents need these mirrored bytes (they are served
+# with a server-computed sha256 and installed with dpkg). Windows keeps its
+# MSI/Chocolatey path. A failed arch is a warning, not a failed sync: the
+# manifest simply omits it and that arch stays on basic inventory.
+$osqAmdFile = $null
+$osqArmFile = $null
+if ($OsqueryVersion -and $OsqueryVersion.Trim()) {
+  $osqVer = $OsqueryVersion.Trim()
+  foreach ($arch in @("amd64", "arm64")) {
+    $osqFile = "osquery-$osqVer-$arch.deb"
+    $osqUrl = "https://pkg.osquery.io/deb/osquery_$osqVer-1.linux_$arch.deb"
+    try {
+      if (Test-Path (Join-Path $dest $osqFile)) {
+        Write-Host "  $osqFile already staged - skipping download"
+      } else {
+        Write-Host "Staging osquery v$osqVer ($arch)"
+        Invoke-WebRequest -Uri $osqUrl -OutFile (Join-Path $dest $osqFile) -Headers $hdr -UseBasicParsing -TimeoutSec 900
+      }
+      $osqLen = (Get-Item (Join-Path $dest $osqFile)).Length
+      if ($osqLen -lt 5000000) { throw "osquery .deb suspiciously small ($osqLen bytes) - refusing to stage" }
+      Write-Host "  staged $osqFile ($osqLen bytes)"
+      if ($arch -eq "amd64") { $osqAmdFile = $osqFile } else { $osqArmFile = $osqFile }
+    } catch {
+      Write-Warning "osquery $arch not staged: $($_.Exception.Message)"
+    }
+  }
+}
+
 # 3. Meta (versions read by the server manifest route)
 $meta = @{
   winget   = @{ version = $WingetVersion; file = $wingetFile }
@@ -117,6 +148,8 @@ $meta = @{
   syncedAt = (Get-Date).ToUniversalTime().ToString("o")
 }
 if ($legacyFile) { $meta['chocoLegacy'] = @{ version = $legacyVersionOut; file = $legacyFile } }
+if ($osqAmdFile) { $meta['osqueryAmd64'] = @{ version = $OsqueryVersion; file = $osqAmdFile } }
+if ($osqArmFile) { $meta['osqueryArm64'] = @{ version = $OsqueryVersion; file = $osqArmFile } }
 $meta = $meta | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText((Join-Path $dest "managers-meta.json"), $meta)
 Write-Host "Done. Mirror contents:"

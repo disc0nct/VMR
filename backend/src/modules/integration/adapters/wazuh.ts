@@ -4,6 +4,8 @@
  * Each adapter exposes testConnection(): {ok, latency, stub?} and dispatch(event,payload): {delivered, provider, stub?}
  */
 
+import { readIntegrationConfig } from '../../../lib/integration-credentials.js';
+
 export interface WazuhTestResult {
   ok: boolean;
   latency: number;
@@ -30,15 +32,21 @@ export interface WazuhDispatchResult {
   bodyOk?: boolean;
 }
 
-function getWazuhBase(): string | null {
-  const url = process.env.WAZUH_URL || process.env.SIEM_URL || "";
-  if (!url || !url.trim()) return null;
-  return url.trim().replace(/\/+$/, "");
+async function getWazuhConfig(): Promise<{ url: string | null; user: string | null; pass: string | null; token: string | null }> {
+  const cfg = await readIntegrationConfig('wazuh');
+  const raw = (cfg.url || '').trim();
+  return {
+    url: raw ? raw.replace(/\/+$/, '') : null,
+    user: cfg.user,
+    pass: cfg.pass,
+    token: cfg.token,
+  };
 }
 
 export async function testConnection(): Promise<WazuhTestResult> {
   const start = Date.now();
-  const base = getWazuhBase();
+  const cfg = await getWazuhConfig();
+  const base = cfg.url;
   if (!base) {
     return { ok: true, latency: Date.now() - start, stub: true, url: "stub://wazuh" };
   }
@@ -48,12 +56,9 @@ export async function testConnection(): Promise<WazuhTestResult> {
     `${base}/manager/status`,
     `${base}/`,
   ];
-  const user = process.env.WAZUH_USER;
-  const pass = process.env.WAZUH_PASS;
-  const token = process.env.WAZUH_TOKEN;
   const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "VMR-Wazuh/0.1.0" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  else if (user && pass) headers.Authorization = `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+  if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+  else if (cfg.user && cfg.pass) headers.Authorization = `Basic ${Buffer.from(`${cfg.user}:${cfg.pass}`).toString("base64")}`;
 
   for (const url of candidates) {
     try {
@@ -82,7 +87,8 @@ export async function getHealth(): Promise<WazuhTestResult> {
 
 export async function dispatch(event: string, payload: any): Promise<WazuhDispatchResult> {
   const start = Date.now();
-  const base = getWazuhBase();
+  const cfg = await getWazuhConfig();
+  const base = cfg.url;
   if (!base) {
     // BE-045: the air-gapped arm made NO request and delivered NOTHING. It used
     // to answer `delivered: true, status: 200` and mint a `wazuh-stub-<epoch>`
@@ -98,9 +104,9 @@ export async function dispatch(event: string, payload: any): Promise<WazuhDispat
     `${base}/events`,
     `${base}/webhook`,
   ];
-  const user = process.env.WAZUH_USER;
-  const pass = process.env.WAZUH_PASS;
-  const token = process.env.WAZUH_TOKEN;
+  const user = cfg.user;
+  const pass = cfg.pass;
+  const token = cfg.token;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json",

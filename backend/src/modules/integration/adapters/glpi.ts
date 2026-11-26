@@ -2,6 +2,8 @@
  * GLPI adapter — real initSession + POST /apirest.php/Ticket when GLPI_URL+APP_TOKEN+USER_TOKEN set, else stub
  * Air-gapped: stub if env missing; Windows-native without Docker still works.
  */
+import { readIntegrationConfig } from '../../../lib/integration-credentials.js';
+
 export interface GlpiTestResult {
   ok: boolean;
   latency: number;
@@ -24,10 +26,11 @@ export interface GlpiDispatchResult {
   bodyOk?: boolean;
 }
 
-function getGlpiConfig(): { url: string; appToken: string; userToken: string } | null {
-  const url = (process.env.GLPI_URL || "").trim().replace(/\/+$/, "");
-  const appToken = (process.env.GLPI_APP_TOKEN || process.env.GLPI_APPTOKEN || "").trim();
-  const userToken = (process.env.GLPI_USER_TOKEN || process.env.GLPI_USERTOKEN || "").trim();
+async function getGlpiConfig(): Promise<{ url: string; appToken: string; userToken: string } | null> {
+  const cfg = await readIntegrationConfig('glpi');
+  const url = (cfg.url || "").trim().replace(/\/+$/, "");
+  const appToken = (cfg.appToken || "").trim();
+  const userToken = (cfg.userToken || "").trim();
   if (!url || !appToken || !userToken) return null;
   return { url, appToken, userToken };
 }
@@ -68,7 +71,7 @@ async function initSession(cfg: { url: string; appToken: string; userToken: stri
 
 export async function testConnection(): Promise<GlpiTestResult> {
   const start = Date.now();
-  const cfg = getGlpiConfig();
+  const cfg = await getGlpiConfig();
   if (!cfg) {
     return { ok: true, latency: Date.now() - start, stub: true, url: "stub://glpi" };
   }
@@ -110,7 +113,7 @@ export async function getHealth(): Promise<GlpiTestResult> {
 
 export async function dispatch(event: string, payload: any): Promise<GlpiDispatchResult> {
   const start = Date.now();
-  const cfg = getGlpiConfig();
+  const cfg = await getGlpiConfig();
   if (!cfg) {
     // BE-045: no request was made, so no ticket exists. The old arm minted a
     // RANDOM ticket number and a `.../ticket.form.php?id=<n>` URL — a fabricated

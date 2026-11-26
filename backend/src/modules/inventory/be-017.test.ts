@@ -15,10 +15,11 @@
  * decision standing and once with nothing in between. A negative claim alone
  * would pass just as well if the reopen never worked at all.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { prisma } from '../../lib/prisma.js';
 import { requireDb } from '../../../tests/require-db.js';
 import { isSqliteUrl } from '../../lib/db.js';
+import * as auditRoutes from '../audit/routes.js';
 import { reopenCorrelationFinding, FINDING_REOPENABLE_CAS, FINDING_REOPENABLE_STATUSES } from './routes.js';
 
 const uid = (): string => Math.random().toString(36).slice(2, 10);
@@ -43,9 +44,9 @@ async function ensureTenant(): Promise<void> {
   }
 }
 
-async function seed(status: string, tag: string): Promise<{ finding: any; vuln: any; device: any }> {
+async function seed(status: string, tag: string, ownerTenantId: string = tenantId): Promise<{ finding: any; vuln: any; device: any }> {
   const device = await prisma.device.create({
-    data: { id: `be017_dev_${tag}_${uid()}`, tenantId, hostname: `be017-${tag}`, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'be017' } as any,
+    data: { id: `be017_dev_${tag}_${uid()}`, tenantId: ownerTenantId, hostname: `be017-${tag}`, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'be017' } as any,
   });
   deviceIds.push(device.id);
   const vuln = await prisma.vulnerability.create({
@@ -55,7 +56,7 @@ async function seed(status: string, tag: string): Promise<{ finding: any; vuln: 
   const isS = isSqliteUrl();
   const finding = await prisma.finding.create({
     data: {
-      tenantId, deviceId: device.id, vulnerabilityId: vuln.id, status,
+      tenantId: ownerTenantId, deviceId: device.id, vulnerabilityId: vuln.id, status,
       riskScore: 70, slaDue: new Date(Date.now() + 86400000),
       evidenceJson: (isS ? JSON.stringify({ software: { name: 'be017pkg', version: '3.0.2' } }) : { software: { name: 'be017pkg', version: '3.0.2' } }) as any,
     } as any,
@@ -148,6 +149,52 @@ describe('BE-017: a rescan reopen is a compare-and-set, not an unconditional wri
       // `reopenedAt` stamp on it.
       const ev = typeof after.evidenceJson === 'string' ? JSON.parse(after.evidenceJson || '{}') : (after.evidenceJson || {});
       expect(ev.reopenedAt).toBeUndefined();
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('writes the reopen audit under the finding real non-default tenant', async () => {
+    await ensureTenant();
+    const tenant: any = await prisma.tenant.create({ data: { name: `be017-tenant-${uid()}` } as any });
+    try {
+      const { finding, vuln, device } = await seed('verified_fixed', 'tenant', tenant.id);
+      const read: any = await prisma.finding.findUnique({ where: { id: finding.id } });
+      expect(await reopenCorrelationFinding(read, vuln, SOFTWARE, device)).toBe(true);
+      const audit: any = await prisma.auditEvent.findFirst({ where: { action: 'finding.reopened', targetId: finding.id } });
+      expect(audit, 'the reopen produced no audit event').toBeTruthy();
+      expect(audit.tenantId, 'the reopen was attributed to the default tenant').toBe(tenant.id);
+      expect(audit.actorId).toBeNull();
+    } finally { await cleanup(); }
+  }, 30000);
+
+  it('rolls back a reopen when its required audit cannot be written, while a control reopen still commits', async () => {
+    await ensureTenant();
+    try {
+      const control = await seed('failed', 'atomic-control');
+      const failing = await seed('verified_fixed', 'atomic-failing');
+      const realAppend = auditRoutes.appendAudit;
+      const realDurable = auditRoutes.appendAuditDurable;
+      const appendSpy = vi.spyOn(auditRoutes, 'appendAudit').mockImplementation(async (event: any) => {
+        if (event?.action === 'finding.reopened' && event?.targetId === failing.finding.id) throw new Error('be017-sentinel: reopen audit refused');
+        return realAppend(event);
+      });
+      const durableSpy = vi.spyOn(auditRoutes, 'appendAuditDurable').mockImplementation(async (client: any, event: any) => {
+        if (event?.action === 'finding.reopened' && event?.targetId === failing.finding.id) throw new Error('be017-sentinel: reopen audit refused');
+        return realDurable(client, event);
+      });
+      try {
+        const controlRead: any = await prisma.finding.findUnique({ where: { id: control.finding.id } });
+        const failingRead: any = await prisma.finding.findUnique({ where: { id: failing.finding.id } });
+        expect(await reopenCorrelationFinding(controlRead, control.vuln, SOFTWARE, control.device)).toBe(true);
+        expect(await statusOf(control.finding.id)).toBe('open');
+        expect(await prisma.auditEvent.count({ where: { action: 'finding.reopened', targetId: control.finding.id } })).toBe(1);
+
+        expect(await reopenCorrelationFinding(failingRead, failing.vuln, SOFTWARE, failing.device), 'the failed audit was swallowed after committing the reopen').toBe(false);
+        expect(await statusOf(failing.finding.id), 'the reopen survived its failed audit').toBe('verified_fixed');
+        expect(await prisma.auditEvent.count({ where: { action: 'finding.reopened', targetId: failing.finding.id } })).toBe(0);
+      } finally {
+        appendSpy.mockRestore();
+        durableSpy.mockRestore();
+      }
     } finally { await cleanup(); }
   }, 30000);
 });

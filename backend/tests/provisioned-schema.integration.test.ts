@@ -37,9 +37,9 @@
  * The mutation is honest about its own shape: it withholds the five most
  * recent migration DIRECTORIES (tests/migration-fixtures.ts already builds such
  * a root, and nothing here edits an applied migration), so `migrate deploy`
- * succeeds and produces a real 19-of-24 database. Nothing about the failure is
- * staged: the provisioner is asked to migrate a history that is genuinely
- * short, and it must say so.
+ * succeeds and produces a genuinely short database that predates EnrollmentClaim.
+ * Nothing about the failure is staged: the provisioner is asked to migrate a
+ * history that is genuinely short, and it must say so.
  *
  * `databaseName` is passed EXPLICITLY in every call. This file was first
  * written without it and all three tests failed for the wrong reason — a lane's
@@ -147,11 +147,15 @@ async function stageMigrationsRoot(keep: string[]): Promise<string> {
 describe("provisioner schema proof (BE-054)", () => {
   it("REFUSES a database built from an incomplete history, and still ACCCEPTS a complete one", async () => {
     const all = listMigrationsOnDisk();
-    // Guard the mutation itself: a history too short to withhold five from
-    // would make the whole test vacuous.
+    // Cut the history BEFORE EnrollmentClaim rather than withholding a fixed
+    // number of newest directories. New migrations append over time; a fixed
+    // "last five" fixture eventually includes EnrollmentClaim and the negative
+    // control stops proving what its name claims.
     expect(all.length).toBeGreaterThan(10);
-    const withheld = all.slice(-5);
-    const kept = all.slice(0, -5);
+    const cutoff = all.findIndex((m) => m.endsWith("_enrollment_claim"));
+    expect(cutoff).toBeGreaterThan(0);
+    const withheld = all.slice(cutoff);
+    const kept = all.slice(0, cutoff);
     const schemaDir = await stageMigrationsRoot(kept);
 
     // ============================ ACCEPTANCE MUTATION ============================
@@ -167,22 +171,23 @@ describe("provisioner schema proof (BE-054)", () => {
     ).rejects.toThrow(/REFUSING to report a migrated database/);
 
     // The mutation really happened, and it happened at the SCHEMA check: the
-    // throwaway exists, is a working database, carries 19 of 24 migrations, and
-    // is missing the tables those five would have created. A rejection for any
-    // other reason — prisma failing, the seeder throwing — could not produce
-    // this, which is what makes the rejection above a statement about the schema.
+    // throwaway exists, is a working database, carries only the history before
+    // EnrollmentClaim, and is missing the tables that later migrations create.
+    // A rejection for any other reason — prisma failing, the seeder throwing —
+    // could not produce this, which is what makes the rejection above a
+    // statement about the schema.
     const dbPath = join(incompleteRoot, THROWAWAY);
     expect(existsSync(dbPath)).toBe(true);
     const incomplete = await readSchemaFacts(dbPath);
     expect(incomplete.recorded).toEqual(kept);
-    expect(incomplete.recorded).toHaveLength(all.length - 5);
+    expect(incomplete.recorded).toHaveLength(cutoff);
     expect(incomplete.tables).toContain("Tenant");
     for (const model of ["EnrollmentClaim", "MsrcClaim", "OperationRun", "OperationOutbox", "SchemaRepairAudit"]) {
       expect(incomplete.tables).not.toContain(model);
     }
-    // The five withheld really are the last five on disk, and the table named in
-    // the report comes from one of them.
-    expect(withheld.some((m) => m.endsWith("_enrollment_claim"))).toBe(true);
+    // The withheld block really begins with EnrollmentClaim, so the table named
+    // in the report comes from the first missing migration.
+    expect(withheld[0].endsWith("_enrollment_claim")).toBe(true);
 
     // The predicate, stated over the database: false of this file. Not a log
     // line, not an exit code — the tables the schema declares are not there.

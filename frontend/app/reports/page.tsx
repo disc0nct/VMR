@@ -436,9 +436,14 @@ export default function ReportsPage() {
           {flowReadable && (
             <div className="mt-3 mono text-2xs text-text-muted">
               In the selected window: {kpi(flow.introduced)} introduced • {kpi(flow.active)} active • {kpi(flow.fixed)} fixed • {kpi(flow.tasks)} tasks created
-              {/* The stocks above are period-invariant by contract: a shorter window must never read as a smaller fleet. */}
-              <span className="block text-text-muted">The 10 KPIs above are all-time counts, as of the window&apos;s upper bound — not period totals.</span>
             </div>
+          )}
+          {/* The stocks above are period-invariant by contract: a shorter window
+              must never read as a smaller fleet. This used to render only when
+              the flow read succeeded, so the explanation vanished exactly when
+              the numbers were least trustworthy. */}
+          {summary && (
+            <div className="mt-1 mono text-2xs text-text-muted">The 10 KPIs above are all-time counts, as of the window&apos;s upper bound — not period totals.</div>
           )}
           {summary && <div className="mt-3 mono text-2xs text-text-muted">Risk {summary.riskScore} • SLA {summary?.compliance?.slaCompliance ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • {devicesLabel} hosts • {findingsLabel} findings{findingsCapped ? " (capped sample — matrix sums to the capped slice)" : ""} • MTTR {summary?.remediation?.mttrHours ?? "—"}h • auto {summary?.remediation?.autoRate ?? "—"}% • playbooks {summary?.remediation?.playbookSuccessRate ?? "—"}% • reappeared {summary?.findings?.reappeared ?? 0}</div>}
         </Card>

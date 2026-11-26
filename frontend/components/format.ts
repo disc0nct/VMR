@@ -64,6 +64,7 @@ const STATUS_LABELS: Record<string, string> = {
   cancelled: "Cancelled",
   open: "Open",
   triaged: "Triaged",
+  mitigated: "Mitigated",
   dismissed: "Dismissed",
   running: "Running",
   completed: "Completed",
@@ -92,6 +93,9 @@ const STATUS_CHIP_COLORS: Record<string, StatusChipColor> = {
   remediation_approved: "warning",
   in_progress: "warning",
   open: "warning",
+  // F-05: a compensating control lowers urgency but the vulnerability is still
+  // present, so it stays in the warning family; it must never read as success.
+  mitigated: "warning",
   triaged: "default",
   scheduled: "accent",
   dispatched: "accent",

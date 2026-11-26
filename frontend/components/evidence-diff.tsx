@@ -200,7 +200,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
       return (
         <div className={`border rounded-lg p-4 ${known ? "border-accent/30 bg-accent/5" : "border-vermilion/30 bg-vermilion/5"}`}>
           <div className="flex items-center justify-between gap-2">
-            <div className="text-sm font-semibold">Evidence diff — verification{props.taskId ? <span className="mono text-2xs font-normal text-text-muted"> · task {String(props.taskId).slice(-8)}</span> : null}</div>
+            <div className="text-sm font-semibold">Evidence diff — verification{props.taskId ? <span className="mono text-2xs font-normal text-text-muted" title={String(props.taskId)}><span aria-hidden> · task {String(props.taskId).slice(-8)}</span><span className="sr-only"> · task {String(props.taskId)}</span></span> : null}</div>
             {known ? (
               <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-accent text-white">FIXED</span>
             ) : (
@@ -287,7 +287,7 @@ export function EvidenceDiff(props: EvidenceDiffProps) {
   return (
     <div className={`border rounded-lg p-4 ${skin}`}>
       <div className="flex items-center justify-between gap-2">
-        <div className="text-sm font-semibold">Evidence diff — verification{props.taskId ? <span className="mono text-2xs font-normal text-text-muted"> · task {String(props.taskId).slice(-8)}</span> : null}</div>
+        <div className="text-sm font-semibold">Evidence diff — verification{props.taskId ? <span className="mono text-2xs font-normal text-text-muted" title={String(props.taskId)}><span aria-hidden> · task {String(props.taskId).slice(-8)}</span><span className="sr-only"> · task {String(props.taskId)}</span></span> : null}</div>
         {verdict === "fixed" ? (
           <span className="mono text-xs px-2 py-0.5 rounded font-bold bg-accent text-white">FIXED</span>
         ) : verdict === "unknown" ? (

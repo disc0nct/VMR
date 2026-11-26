@@ -16,6 +16,17 @@ const publicUrl = process.env.VMR_PUBLIC_URL;
 const privateKeyB64 = "auxpTW1kpnWTDgBAw0HWjMj3vxef8iHuWmjfrlB4RUY";
 const publicKeyB64 = "FIrj6K8kYE_GRsZYe-WeDJVOCe2uOUVwz4sQdyFZB0M";
 
+// Dev `resolveServerUrl` deliberately ignores a LOOPBACK VMR_PUBLIC_URL (a
+// remote agent must never bake `localhost`), so the same-origin fixture has to
+// listen on a real local address for the installer to accept its manifest.
+function fixtureHost(): string {
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    const ipv4 = (addresses || []).find((a) => a && a.family === "IPv4" && !a.internal);
+    if (ipv4) return ipv4.address;
+  }
+  throw new Error("no non-loopback local address available for the manifest fixture");
+}
+
 afterEach(() => {
   if (nodeEnv === undefined) delete process.env.NODE_ENV;
   else process.env.NODE_ENV = nodeEnv;
@@ -94,10 +105,11 @@ describe("signed installer manifest boundary", () => {
         res.writeHead(404);
         res.end();
       });
-      await new Promise<void>((resolve, reject) => { fixture!.once("error", reject); fixture!.listen(0, "127.0.0.1", resolve); });
+      const host = fixtureHost();
+      await new Promise<void>((resolve, reject) => { fixture!.once("error", reject); fixture!.listen(0, host, resolve); });
       const address = fixture.address();
       if (!address || typeof address === "string") throw new Error("fixture did not bind");
-      fixtureUrl = `http://127.0.0.1:${address.port}`;
+      fixtureUrl = `http://${host}:${address.port}`;
       process.env.VMR_P0_PROBE_ROOT = root;
       process.env.VMR_PUBLIC_URL = fixtureUrl;
       const manifestResponse = await request(app).get("/api/v1/agent/install-manifest").query({ artifact: "vmr-agent-linux-amd64" });

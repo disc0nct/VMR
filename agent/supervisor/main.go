@@ -231,6 +231,31 @@ func resolveQueuedTarget(deviceID string, b []byte) (string, []byte) {
 	return fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID), b
 }
 
+type queueReplayAction int
+
+const (
+	queueReplayRemove queueReplayAction = iota
+	queueReplayQuarantine
+	queueReplayStop
+)
+
+// queueReplayVerdict classifies a replayed queue response. It NEVER returns a
+// "wipe identity" verdict: a queued payload is old by definition, so its 401
+// is not evidence that the CURRENT identity is stale. The shipped code called
+// noteDeviceStatus() on this response, so one poison file wiped the enrolled
+// identity, exited for a re-enroll, and then wiped the fresh identity with the
+// same file - three times on the live host.
+func queueReplayVerdict(status int) queueReplayAction {
+	switch {
+	case status >= 200 && status < 300:
+		return queueReplayRemove
+	case status >= 400 && status < 500:
+		return queueReplayQuarantine
+	default:
+		return queueReplayStop
+	}
+}
+
 func drainQueue(cfg Config, deviceID string) {
 	dir := queueDir(cfg)
 	entries, err := os.ReadDir(dir)
@@ -264,16 +289,6 @@ func drainQueue(cfg Config, deviceID string) {
 		} else {
 			resp, postErr = tryPost(cfg, url, body)
 		}
-		if postErr == nil && noteDeviceStatus(cfg, url, resp.StatusCode) {
-			_ = resp.Body.Close()
-			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
-		}
-		if postErr == nil && resp.StatusCode < 300 {
-			_ = resp.Body.Close()
-			_ = os.Remove(p)
-			log.Printf("drained queue %s -> %s", e.Name(), url)
-			continue
-		}
 		if postErr != nil {
 			if resp != nil {
 				_ = resp.Body.Close()
@@ -282,7 +297,15 @@ func drainQueue(cfg Config, deviceID string) {
 		}
 		status := resp.StatusCode
 		_ = resp.Body.Close()
-		if status >= 400 && status < 500 {
+		// A QUEUED payload is never allowed to decide the device's identity.
+		// See queueReplayVerdict: the live heartbeat is the path that detects a
+		// genuinely stale identity; a replay only gets quarantined.
+		switch queueReplayVerdict(status) {
+		case queueReplayRemove:
+			_ = os.Remove(p)
+			log.Printf("drained queue %s -> %s", e.Name(), url)
+			continue
+		case queueReplayQuarantine:
 			// Poison file: the server rejected it and never will accept it.
 			// Quarantine aside (evidence preserved) and continue past it.
 			log.Printf("quarantining poison queue file %s (HTTP %d from %s)", e.Name(), status, url)
@@ -698,12 +721,125 @@ func runCmdInDir(dir string, timeout time.Duration, name string, args ...string)
 	return runCmdFull(timeout, false, dir, name, args...)
 }
 
+// resolveExecTarget makes a relative executable path usable when a working
+// directory is supplied as well. exec.Command resolves a RELATIVE name against
+// cmd.Dir, not against the process CWD, so the default dataDir "./data" paired
+// with Dir "data/posture/lynis" made the agent start
+// "data/posture/lynis/data/posture/lynis/lynis" - live, that broke every
+// posture audit on a stock install with "fork/exec ... no such file or
+// directory". Resolve the path against the process CWD (the caller's frame of
+// reference), never against dir. A bare command name has no separator and is
+// left alone so exec's PATH lookup still applies.
+func resolveExecTarget(dir, name string) (string, string) {
+	if dir == "" {
+		return dir, name
+	}
+	if !filepath.IsAbs(dir) {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+	}
+	if !filepath.IsAbs(name) && strings.ContainsAny(name, `/\`) {
+		if abs, err := filepath.Abs(name); err == nil {
+			name = abs
+		}
+	}
+	return dir, name
+}
+
 func runCmdFull(timeout time.Duration, coerceInstallerToolMissing bool, dir, name string, args ...string) (string, int) {
 	return runCmdFullEnv(timeout, coerceInstallerToolMissing, dir, nil, name, args...)
 }
 
 // runCmdFullEnv is runCmdFull plus the environment boundary (see runCmdEnv).
 func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir string, env []string, name string, args ...string) (string, int) {
+	stdout, _, code := runCmdCapture(timeout, coerceInstallerToolMissing, dir, env, true, nil, name, args...)
+	return stdout, code
+}
+
+// runCmdSeparate is runCmdNoCoerce with stdout and stderr captured APART.
+// Commands whose stdout is a machine-readable document (trivy --format json)
+// must never have stderr diagnostics concatenated into it: live, a single
+// progress line beginning with 'v' made json.Unmarshal fail and a whole
+// scan's vulnerability list silently disappear. Both streams stay bounded.
+func runCmdSeparate(timeout time.Duration, name string, args ...string) (string, string, int) {
+	return runCmdCapture(timeout, false, "", nil, false, nil, name, args...)
+}
+
+// runCmdToFile streams stdout straight into a file. Bounded evidence buffers
+// are right for human-readable command output, but a machine-readable
+// document can be legitimately huge: live, trivy rootfs emitted 88 MB through
+// a 64 MB head/tail buffer, which spliced the middle out and made the JSON
+// unparseable - every vulnerability on the host vanished from the scan. The
+// file is bounded independently; an oversized document is REFUSED, never
+// parsed in its truncated form.
+func runCmdToFile(timeout time.Duration, path string, name string, args ...string) (string, int, bool) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "cannot open stdout file: " + err.Error(), 1, false
+	}
+	w := &boundedFileWriter{file: f, limit: maxTrivyReportBytes}
+	_, stderr, code := runCmdCapture(timeout, false, "", nil, false, w, name, args...)
+	_ = f.Close()
+	exceeded, writeErr := w.status()
+	if writeErr != nil {
+		// A short/disk-full write can leave a partial document even though the
+		// child exited 0 (completed() only reads the process exit status).
+		// Force a non-terminal failure so the caller retries instead of
+		// parsing a half-written report.
+		return stderr + "; report file write failed: " + writeErr.Error(), 1, exceeded
+	}
+	return stderr, code, exceeded
+}
+
+// boundedFileWriter is mutex-guarded: the stdout copier may still be writing
+// when a timeout/stop return path reads the status.
+type boundedFileWriter struct {
+	mu       sync.Mutex
+	file     *os.File
+	limit    int64
+	written  int64
+	exceeded bool
+	writeErr error
+}
+
+func (w *boundedFileWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.exceeded {
+		return len(p), nil // drain the child's stream, but keep nothing more
+	}
+	if w.written+int64(len(p)) > w.limit {
+		w.exceeded = true
+		room := w.limit - w.written
+		if room > 0 {
+			n, err := w.file.Write(p[:room])
+			w.written += int64(n)
+			if err != nil && w.writeErr == nil {
+				w.writeErr = err
+			}
+		}
+		return len(p), nil
+	}
+	n, err := w.file.Write(p)
+	w.written += int64(n)
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return n, err
+}
+
+func (w *boundedFileWriter) status() (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.exceeded, w.writeErr
+}
+
+// runCmdCapture is the single execution/timeout/stop implementation. The
+// `combineStreams` form is the historical contract (one evidence buffer); the
+// split form returns the two streams so structured stdout can be parsed.
+func runCmdCapture(timeout time.Duration, coerceInstallerToolMissing bool, dir string, env []string, combineStreams bool, stdoutWriter io.Writer, name string, args ...string) (string, string, int) {
+	dir, name = resolveExecTarget(dir, name)
 	cmd := exec.Command(name, args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -726,11 +862,48 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 		// the way in.
 		limit = maxRemediationOutputBytes
 		out = newRedactingHeadTailBuffer(limit)
-	} else {
+	} else if stdoutWriter == nil {
 		out = newHeadTailBuffer(limit)
+	} else {
+		// Structured output goes to a file: allocating the full 64 MB evidence
+		// buffer here would be pure churn (done up to three times per trivy
+		// scan). A minimal buffer keeps the shared return paths simple.
+		out = newHeadTailBuffer(minCaptureLimit)
+	}
+	errOut := out
+	if !combineStreams {
+		errOut = newHeadTailBuffer(limit)
 	}
 	cmd.Stdout = out
-	cmd.Stderr = out
+	if stdoutWriter != nil {
+		cmd.Stdout = stdoutWriter
+	}
+	cmd.Stderr = errOut
+	// Diagnostics (stop/timeout evidence) still show BOTH streams; only the
+	// successful stdout return is kept clean for structured parsers.
+	allCaptured := func() string {
+		if errOut == out {
+			return out.String()
+		}
+		s := out.String()
+		if e := errOut.String(); e != "" {
+			if s != "" {
+				s += "\n"
+			}
+			s += e
+		}
+		return s
+	}
+	// Abnormal exits have no clean stdout document to return. In split mode
+	// the evidence still has to arrive in the STDERR slot - runCmdToFile and
+	// runCmdSeparate callers read that slot, and a timeout with "no output"
+	// would hide the very diagnostics the bounded capture kept.
+	diagnosticReturn := func(msg string, code int) (string, string, int) {
+		if combineStreams {
+			return msg, "", code
+		}
+		return "", msg, code
+	}
 	// AG-014: put the child in its own process group BEFORE it starts, so a
 	// timeout below can reach every descendant. The previous build had no
 	// containment at all and killed only the direct child, so a timed-out
@@ -744,7 +917,7 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 	scopeID := hostStopScope.attach(cmd)
 	if err := cmd.Start(); err != nil {
 		hostStopScope.release(scopeID)
-		return "start error: " + err.Error(), 1
+		return diagnosticReturn("start error: "+err.Error(), 1)
 	}
 	defer hostStopScope.release(scopeID)
 	stoppedAtStart := hostStopScope.started(scopeID, cmd)
@@ -755,22 +928,23 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 		// first so the result is a cancellation, not whatever the kill of an
 		// already-stopped service happens to look like.
 		terminateProcessTree(cmd)
-		return stopEvidence(out.String(), coerceInstallerToolMissing), stopAbortedExitCode
+		return diagnosticReturn(stopEvidence(allCaptured(), coerceInstallerToolMissing), stopAbortedExitCode)
 	}
 	// completed renders the FINISHED result. It is a closure rather than inline
 	// code because the stop branch has to be able to PREFER it: a command that
 	// completed in the same instant the stop arrived must report what actually
 	// happened, and reporting a cancellation there would be a verdict derived
 	// from an event that did not occur.
-	completed := func() (string, int) {
+	completed := func() (string, string, int) {
 		code := cmd.ProcessState.ExitCode()
 		// Encoding choke point: raw console bytes become valid UTF-8 HERE,
 		// before any pattern-matching, markers, JSON, or server POSTs — so a
 		// legacy-codepage console (Windows) can never inject mojibake into
 		// evidence, findings, or logs. See decode.go.
 		decoded := evidenceText(out.String(), coerceInstallerToolMissing)
+		stderr := evidenceText(errOut.String(), coerceInstallerToolMissing)
 		if !coerceInstallerToolMissing {
-			return decoded, code
+			return decoded, stderr, code
 		}
 		// Tool-missing normalizer (live E2E: winget's CommandNotFoundException
 		// arrived with exit 0 via the powershell wrapper and was recorded as a
@@ -780,15 +954,15 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 		// The TOOL_MISSING line is the machine-readable contract; the [vmr]
 		// line keeps the human-readable history.
 		if code == 0 && toolMissingInOutput(decoded) {
-			return decoded + "\n[vmr] installer command not found — coercing exit 0 -> 127\nTOOL_MISSING: installer command not found (see output)", 127
+			return decoded + "\n[vmr] installer command not found — coercing exit 0 -> 127\nTOOL_MISSING: installer command not found (see output)", stderr, 127
 		}
 		// Even when the wrapper propagates a non-zero exit, the raw shell
 		// prose ("not recognized", "command not found") is not machine
 		// readable — append the marker so the server guard classifies it.
 		if code != 0 && toolMissingInOutput(decoded) && !strings.Contains(decoded, "TOOL_MISSING:") {
-			return decoded + "\nTOOL_MISSING: installer command not found (see output)", code
+			return decoded + "\nTOOL_MISSING: installer command not found (see output)", stderr, code
 		}
-		return decoded, code
+		return decoded, stderr, code
 	}
 	select {
 	case <-done:
@@ -820,7 +994,7 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 		// timeout branch is the AGENT_STOPPED marker, not the number. The
 		// partial evidence is kept for the same reason the timeout branch
 		// keeps it.
-		return stopEvidence(out.String(), coerceInstallerToolMissing), stopAbortedExitCode
+		return diagnosticReturn(stopEvidence(allCaptured(), coerceInstallerToolMissing), stopAbortedExitCode)
 	case <-time.After(timeout):
 		// AG-014: terminate the WHOLE TREE. This used to be
 		// `cmd.Process.Kill()` with a comment explaining that it "targets the
@@ -838,7 +1012,7 @@ func runCmdFullEnv(timeout time.Duration, coerceInstallerToolMissing bool, dir s
 		// operator needs to tell a hung installer from a hung network mount.
 		// Exit code is unchanged at 124 so every existing caller contract
 		// (server-side timeout classification included) still holds.
-		return timeoutEvidence(out.String(), timeout, coerceInstallerToolMissing), 124
+		return diagnosticReturn(timeoutEvidence(allCaptured(), timeout, coerceInstallerToolMissing), 124)
 	}
 }
 
@@ -902,6 +1076,11 @@ const (
 	// minCaptureLimit is the floor for a capture budget: below this the
 	// head/tail split has nothing useful to keep.
 	minCaptureLimit = 64
+	// maxTrivyReportBytes bounds the scanner's structured stdout when it is
+	// streamed to a file instead of an evidence buffer. The live Debian 12
+	// report was 88 MB - larger than maxCollectorOutputBytes - so a smaller
+	// ceiling here would silently reintroduce the truncated-JSON failure.
+	maxTrivyReportBytes = 768 << 20
 )
 
 // headTailBuffer is an io.Writer that keeps the first ~75% and the last ~25%
@@ -1267,6 +1446,131 @@ func linuxToolMissing(action string) (string, int) {
 	return fmt.Sprintf("%s: no package manager found (tried apt-get, dnf, yum, zypper, pacman, apk)\n%s", action, marker), code
 }
 
+// aptCachePolicy is the machine-readable subset of `apt-cache policy` used by
+// the candidate preflight. The version table is deliberately ignored: its
+// repository priorities are not an installed/candidate identity.
+type aptCachePolicy struct {
+	Package   string
+	Installed string
+	Candidate string
+}
+
+// aptCandidatePreflight is attached to a pkg_update result after the install
+// attempt. Empty Installed/Candidate strings are apt's `(none)` value, encoded
+// as an explicit empty identity rather than a missing field.
+type aptCandidatePreflight struct {
+	Source     string `json:"source"`
+	Package    string `json:"package"`
+	Installed  string `json:"installed"`
+	Candidate  string `json:"candidate"`
+	Status     string `json:"status"`
+	Detail     string `json:"detail,omitempty"`
+	ObservedAt string `json:"observedAt"`
+}
+
+type aptCachePolicyRunnerFunc func(time.Duration, bool, string, []string, string, ...string) (string, int)
+
+// The runner is a named seam so the argv/locale/no-coercion boundary can be
+// exercised without a package manager. Production always uses runCmdFullEnv.
+var aptCachePolicyRunner = aptCachePolicyRunnerFunc(runCmdFullEnv)
+
+// parseAptCachePolicy is pure and fails closed only about readability: it never
+// invents a candidate from prose or a version-table row. `(none)` is a real,
+// empty identity; a missing Candidate field is not a policy at all.
+func parseAptCachePolicy(output string) (aptCachePolicy, bool) {
+	var policy aptCachePolicy
+	candidateSeen := false
+	for _, raw := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if len(raw) == len(line) && strings.HasSuffix(line, ":") {
+			policy.Package = strings.TrimSuffix(line, ":")
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if strings.EqualFold(value, "(none)") {
+			value = ""
+		}
+		switch strings.TrimSpace(key) {
+		case "Installed":
+			policy.Installed = value
+		case "Candidate":
+			policy.Candidate = value
+			candidateSeen = true
+		}
+	}
+	return policy, candidateSeen && policy.Package != ""
+}
+
+// probeAptCandidate is best-effort and argv-only. It never shells out, never
+// coerces a missing tool into installer prose, and forces the C locale so the
+// field names are stable across hosts.
+func probeAptCandidate(pkg string) aptCandidatePreflight {
+	pkg = strings.TrimSpace(pkg)
+	fact := aptCandidatePreflight{
+		Source:     "apt-cache-policy",
+		Package:    pkg,
+		Status:     "unreachable",
+		ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if pkg == "" || safeShellToken(pkg) != nil {
+		fact.Detail = "package identity is empty or unsafe"
+		return fact
+	}
+	out, code := aptCachePolicyRunner(30*time.Second, false, "", []string{"LC_ALL=C", "LANG=C"}, "apt-cache", "policy", "--", pkg)
+	if code != 0 {
+		fact.Detail = truncate(redactDiagnosticText("apt-cache policy exited "+strconv.Itoa(code)+": "+strings.TrimSpace(out)), 300)
+		return fact
+	}
+	policy, ok := parseAptCachePolicy(out)
+	if !ok {
+		fact.Detail = "apt-cache policy returned no readable Candidate field"
+		return fact
+	}
+	fact.Installed = policy.Installed
+	fact.Candidate = policy.Candidate
+	fact.Status = "ok"
+	return fact
+}
+
+// aptCandidateProbe is the result-payload seam. The executable path swaps it in
+// tests so action scoping is observable without running apt.
+var aptCandidateProbe = probeAptCandidate
+
+// pkgPreflightForResult scopes the fact to pkg_update only. There is no new
+// action and no preflight for removals, language managers, or patch installs.
+func pkgPreflightForResult(action, pkg string) map[string]interface{} {
+	if action != "pkg_update" {
+		return nil
+	}
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" || safeShellToken(pkg) != nil {
+		return nil
+	}
+	fact := aptCandidateProbe(pkg)
+	if fact.Source == "" || fact.Package == "" || fact.Status == "" {
+		return nil
+	}
+	payload := map[string]interface{}{
+		"source":     fact.Source,
+		"package":    fact.Package,
+		"installed":  fact.Installed,
+		"candidate":  fact.Candidate,
+		"status":     fact.Status,
+		"observedAt": fact.ObservedAt,
+	}
+	if fact.Detail != "" {
+		payload["detail"] = fact.Detail
+	}
+	return payload
+}
+
 // linuxPkgUpdateCmd builds the pkg_update binary+argv for one manager.
 // Pure helper so it is unit-testable (no exec). pkg must already pass
 // safeShellToken; apt path still needs shQuote at the call site.
@@ -1355,7 +1659,30 @@ func linuxRemoveCmd(mgr, pkg string, purge bool) (bin string, args []string, err
 // analysis - dpkg/rpm status AND pip/npm/etc site-packages; see the rootfs
 // note inside) and extracts Results[].Vulnerabilities.
 // Output JSON appended to inventory as collectors.trivy: [{cve, pkg, installed, fixed, cvss, severity, title, description}]
+// scanMu serialises scanner runs INSIDE one agent process. `run_scan` can be
+// delivered while the heartbeat's periodic inventory is already scanning; two
+// `trivy rootfs /` processes double the CPU and I/O and race the DB cache. A
+// second caller WAITS (it does not skip) so an operator-requested scan still
+// produces fresh data.
+var scanMu sync.Mutex
+
+// withScanLock runs fn while holding the process-wide scanner lock. Extracted
+// so the serialisation is behaviourally testable without invoking trivy.
+func withScanLock(fn func()) {
+	scanMu.Lock()
+	defer scanMu.Unlock()
+	fn()
+}
+
+// runTrivy is the serialised entry point; the work lives in runTrivyLocked so
+// the lock cannot be forgotten by a caller.
 func runTrivy(cfg Config) []map[string]interface{} {
+	var out []map[string]interface{}
+	withScanLock(func() { out = runTrivyLocked(cfg) })
+	return out
+}
+
+func runTrivyLocked(cfg Config) []map[string]interface{} {
 	trivyBin := os.Getenv("VMR_TRIVY_PATH")
 	if trivyBin == "" {
 		trivyBin = "trivy"
@@ -1421,19 +1748,32 @@ func runTrivy(cfg Config) []map[string]interface{} {
 	// (live: rootfs exited 1 -> fs fallback also exited 1 -> two ~20-minute
 	// wasted attempts before the cached-DB retry); a server-mirrored DB makes
 	// per-scan internet refresh redundant.
-	out, code := runCmdNoCoerce(20*time.Minute, trivyBin, rootfsArgs("--skip-db-update")...)
+	// A rootfs report is ONE JSON document, measured 88 MB on the Debian lab
+	// host. The 64 MB head/tail evidence buffer silently spliced its middle
+	// out and json.Unmarshal discarded every finding. Stream stdout to a
+	// bounded temp file instead and parse the whole document.
+	trivyFile, ferr := os.CreateTemp("", "vmr-trivy-report-*.json")
+	if ferr != nil {
+		log.Printf("trivy report temp file: %v", ferr)
+		return nil
+	}
+	trivyPath := trivyFile.Name()
+	_ = trivyFile.Close()
+	defer os.Remove(trivyPath)
+
+	trivyErr, code, oversized := runCmdToFile(20*time.Minute, trivyPath, trivyBin, rootfsArgs("--skip-db-update")...)
 	if code != 0 {
-		log.Printf("trivy rootfs (cached DB) exited %d: %s", code, failReason(out))
+		log.Printf("trivy rootfs (cached DB) exited %d: %s", code, failReason(trivyErr))
 		// Ancient trivy without the rootfs subcommand - degrade to fs so the
 		// dpkg/lockfile level keeps working instead of losing scans entirely.
 		log.Printf("Retrying in fs mode (cached DB).")
-		out, code = runCmdNoCoerce(20*time.Minute, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root)
+		trivyErr, code, oversized = runCmdToFile(20*time.Minute, trivyPath, trivyBin, "fs", "--format", "json", "--scanners", "vuln", "--quiet", "--skip-db-update", root)
 	}
 	if code != 0 {
 		// Last resort: no usable cached DB (fresh install with no seed) and
 		// the host does have internet - let trivy bootstrap the DB itself.
-		log.Printf("Cached DB unusable (%s) - retrying with a fresh database download (last resort).", failReason(out))
-		out, code = runCmdNoCoerce(20*time.Minute, trivyBin, rootfsArgs()...)
+		log.Printf("Cached DB unusable (%s) - retrying with a fresh database download (last resort).", failReason(trivyErr))
+		trivyErr, code, oversized = runCmdToFile(20*time.Minute, trivyPath, trivyBin, rootfsArgs()...)
 	}
 	if code != 0 {
 		// Exit 2 with a runtime dump = the scanner binary itself cannot run
@@ -1454,12 +1794,27 @@ func runTrivy(cfg Config) []map[string]interface{} {
 			log.Printf("trivy cannot run on this OS (scanner build crashes with exit 2) - vulnerability scanning disabled for this scanner build; OS patching is unaffected. Staging a compatible trivy build on the server mirror re-enables scanning.")
 			return nil
 		}
-		log.Printf("trivy scan could not complete (exit code %d): %s - will retry on the next scan.", code, failReason(out))
+		log.Printf("trivy scan could not complete (exit code %d): %s - will retry on the next scan.", code, failReason(trivyErr))
+		return nil
+	}
+	if oversized {
+		log.Printf("trivy report exceeded %d bytes - refusing a partial document instead of reporting zero vulnerabilities.", maxTrivyReportBytes)
+		return nil
+	}
+	raw, rerr := os.ReadFile(trivyPath)
+	if rerr != nil {
+		log.Printf("trivy report unreadable: %v", rerr)
 		return nil
 	}
 	var parsed trivyReport
-	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-		log.Printf("trivy parse: %v", err)
+	// Parse the COMPLETE stdout document. stderr stays separate (diagnostics
+	// on stderr used to be concatenated into the JSON by the old capture).
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		head := raw
+		if len(head) > 160 {
+			head = head[:160]
+		}
+		log.Printf("trivy parse: %v (stdout %d bytes starts %q; stderr: %s)", err, len(raw), head, failReason(trivyErr))
 		return nil
 	}
 	kevSet := loadKEVSet(cfg) // offline-first: cached CISA catalog, refreshed daily
@@ -3700,6 +4055,53 @@ func postResult(cfg Config, taskID string, payload map[string]interface{}) {
 	log.Printf("reported %s -> %d", taskID, resp.StatusCode)
 }
 
+// scanInventory is the collector `run_scan` runs. It is a package variable so a
+// test can drive the RESULT-REPORTING path with a fixed payload: the defect this
+// guards was in what `execute` did AFTER the scan, and depending on what this
+// host's collectors happen to find (and how long they take) would make the test a
+// measurement of the machine rather than of the code.
+var scanInventory = collectInventory
+
+// handleRunScan collects a fresh inventory and pushes it, returning the verdict
+// `execute` reports.
+//
+// The verdict is RETURNED rather than posted here because the caller owns the
+// report: this handler used to `return` from inside `execute` on both the success
+// and the push-failure path, so `reportCommandResult` was never reached and a
+// `run_scan` task could never leave `dispatched`. The platform then re-issued the
+// lease every heartbeat and the 15-minute sweeper failed the task - 108
+// attempt_lease_held rows and a duplicate scan for one operator click.
+//
+// os.Exit on a stale identity stays here deliberately: the identity files have
+// already been wiped, so the process must not keep running with no credentials,
+// and there is no task left to report for (the restart re-enrolls).
+func handleRunScan(cfg Config, deviceID string) (string, int) {
+	inv := scanInventory(cfg)
+	b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
+	scanPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
+	resp, err := tryPostBulk(cfg, scanPath, b) // full scan payload: bulk timeout
+	if err != nil || resp.StatusCode >= 300 {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+			_ = resp.Body.Close()
+		}
+		log.Printf("run_scan inventory push failed: %v status %d", err, status)
+		_ = enqueueTo(cfg, scanPath, b)
+		// A FAILED PUSH IS STILL AN OUTCOME. Reporting it is what lets the task
+		// reach a terminal state and the queued payload replay later; saying
+		// nothing stranded the task for the sweeper to fail.
+		return fmt.Sprintf("scan completed, but the inventory push failed (%v, HTTP %d) - the payload is queued for replay", err, status), 1
+	}
+	if noteDeviceStatus(cfg, scanPath, resp.StatusCode) {
+		_ = resp.Body.Close()
+		os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
+	}
+	_ = resp.Body.Close()
+	log.Printf("Scan results sent to the VMR platform (%.1f KB).", float64(len(b))/1024)
+	return fmt.Sprintf("scan completed and inventory pushed (%.1f KB)", float64(len(b))/1024), 0
+}
+
 // reportCommandResult is `postResult` plus the durable completion of this
 // attempt (AG-022). Every REAL execution result goes through here, so the
 // journal learns an outcome for exactly the attempts that produced one.
@@ -3894,7 +4296,11 @@ func deliveryFor(env CommandEnvelopeV1, deviceID string) commandDelivery {
 // success, and a device that cannot prove its work must say so rather than
 // assert a fix it cannot evidence.
 func mergeSignedResult(cfg Config, payload map[string]interface{}, delivery commandDelivery, resultKind string, simulated, rebootRequired bool, exitCode int, kernelState string) error {
-	fields, err := signResultForDelivery(cfg, delivery, resultKind, simulated, rebootRequired, exitCode, kernelState)
+	pkgPreflightHash, err := pkgPreflightHashForPayload(payload)
+	if err != nil {
+		return err
+	}
+	fields, err := signResultForDelivery(cfg, delivery, resultKind, simulated, rebootRequired, exitCode, kernelState, pkgPreflightHash)
 	if err != nil {
 		return err
 	}
@@ -3904,7 +4310,7 @@ func mergeSignedResult(cfg Config, payload map[string]interface{}, delivery comm
 	return nil
 }
 
-func signResultForDelivery(cfg Config, delivery commandDelivery, resultKind string, simulated, rebootRequired bool, exitCode int, kernelState string) (map[string]interface{}, error) {
+func signResultForDelivery(cfg Config, delivery commandDelivery, resultKind string, simulated, rebootRequired bool, exitCode int, kernelState, pkgPreflightHash string) (map[string]interface{}, error) {
 	privateKey, _, reused, err := loadResultIdentity(cfg.DataDir)
 	if err != nil {
 		return nil, err
@@ -3914,19 +4320,21 @@ func signResultForDelivery(cfg Config, delivery commandDelivery, resultKind stri
 		// prove anything. Fail closed rather than send an unsigned "success".
 		return nil, ErrNoResultKey
 	}
-	proof := signResultProof(ResultProofV1{
-		TaskID:         delivery.TaskID,
-		DeviceID:       delivery.DeviceID,
-		TenantID:       delivery.TenantID,
-		Action:         delivery.Action,
-		Nonce:          delivery.Nonce,
-		ResultKind:     resultKind,
-		Simulated:      simulated,
-		KernelState:    kernelState,
-		ExitCode:       exitCode,
-		RawExitCode:    exitCode,
-		RebootRequired: rebootRequired,
-		CompletedAt:    resultProofInstant(time.Now()),
+	proof := signResultProofV2(ResultProofV2{
+		Version:          2,
+		TaskID:           delivery.TaskID,
+		DeviceID:         delivery.DeviceID,
+		TenantID:         delivery.TenantID,
+		Action:           delivery.Action,
+		Nonce:            delivery.Nonce,
+		ResultKind:       resultKind,
+		Simulated:        simulated,
+		KernelState:      kernelState,
+		ExitCode:         exitCode,
+		RawExitCode:      exitCode,
+		RebootRequired:   rebootRequired,
+		CompletedAt:      resultProofInstant(time.Now()),
+		PkgPreflightHash: pkgPreflightHash,
 	}, delivery.Nonce, privateKey)
 	return map[string]interface{}{
 		"nonce":       delivery.Nonce,
@@ -4068,30 +4476,14 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 		handleUninstall(cfg, deviceID, taskID, delivery)
 		return // handleUninstall exits the process after detaching cleanup
 	}
+	// F05/F09 real precheck/postcheck/rollback handlers
 	if action == "run_scan" {
 		log.Printf("Scan requested by operator - collecting fresh device information...")
-		inv := collectInventory(cfg)
-		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
-		scanPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
-		resp, err := tryPostBulk(cfg, scanPath, b) // full scan payload: bulk timeout
-		if err != nil || resp.StatusCode >= 300 {
-			log.Printf("run_scan inventory push failed: %v status %v", err, resp)
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
-			_ = enqueueTo(cfg, scanPath, b)
-			return
-		}
-		if noteDeviceStatus(cfg, scanPath, resp.StatusCode) {
-			_ = resp.Body.Close()
-			os.Exit(1) // stale identity wiped above; supervisor restart re-enrolls
-		}
-		_ = resp.Body.Close()
-		log.Printf("Scan results sent to the VMR platform (%.1f KB).", float64(len(b))/1024)
-		return
-	}
-	// F05/F09 real precheck/postcheck/rollback handlers
-	if action == "precheck" {
+		// The handler RETURNS the verdict so this branch falls through to
+		// reportCommandResult like every other action. It used to `return` from
+		// here, which is why a run_scan task never left `dispatched`.
+		stdout, exitCode = handleRunScan(cfg, deviceID)
+	} else if action == "precheck" {
 		stdout, exitCode = handlePrecheck(cfg, params)
 	} else if action == "postcheck" {
 		stdout, exitCode = handlePostCheck(params)
@@ -4120,6 +4512,21 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 			stdout, exitCode = execWindows(cfg.DataDir, action, pkg, kb, name, svc, regKey, regValue, regData, regType, port, dirFW, script, params, artifacts)
 		default: // linux
 			stdout, exitCode = execLinux(cfg, action, pkg, name, svc, port, script, params)
+		}
+	}
+
+	// F-02 candidate fact: probe AFTER the install attempt, while the host's apt
+	// metadata and installed database are settled. It is telemetry, never a new
+	// action and never a reason to skip the install. Non-apt hosts and old
+	// managers carry no fact, which the server treats as fail-open.
+	var pkgPreflight map[string]interface{}
+	if action == "pkg_update" && runtime.GOOS == "linux" {
+		targetPkg := strings.TrimSpace(pkg)
+		if targetPkg == "" {
+			targetPkg = strings.TrimSpace(name)
+		}
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			pkgPreflight = pkgPreflightForResult(action, targetPkg)
 		}
 	}
 
@@ -4155,6 +4562,9 @@ func execute(cfg Config, deviceID, action string, params map[string]interface{},
 	payload["resultKind"] = executionResultKind
 	payload["simulated"] = false
 	payload["dryRun"] = false
+	if pkgPreflight != nil {
+		payload["pkgPreflight"] = pkgPreflight
+	}
 	if swapErrClass != "" {
 		// The NAME of the branch, on the wire. `exitCode: 1` alone is
 		// indistinguishable from a download that failed, and an operator
@@ -6137,6 +6547,45 @@ func handleOfflinePkgInstallWithEnv(cfg Config, params map[string]interface{}, e
 // LVM snapshots use a fixed 2G size (-L 2G). Windows uses Checkpoint-Computer
 // (restore points must be enabled or the checkpoint fails with exit 1).
 
+// snapshotLvmRequiredBytes is the fixed snapshot size plus 10% headroom for
+// metadata/extent rounding. `lvcreate -L 2G` needs at least this much free in
+// the volume group.
+const snapshotLvmRequiredBytes int64 = 2*1024*1024*1024 + 1024*1024*1024/5
+
+// parseVgFreeBytes reads `vgs --noheadings --units b -o vg_free` output.
+//
+// The command prints e.g. "  5368709120B\n" (some builds add a leading space
+// and a trailing unit). Returns ok=false when the output is not a number, so
+// the caller can FAIL OPEN (a missing vgs must not block every snapshot) while
+// a positively-too-small volume group is refused.
+func parseVgFreeBytes(out string) (int64, bool) {
+	s := strings.TrimSpace(out)
+	s = strings.TrimSuffix(s, "B")
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, "b")
+	s = strings.ReplaceAll(s, ",", "")
+	if s == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// snapshotFreeSpaceRefusal is the preflight decision: a non-empty message means
+// REFUSE, an empty one means proceed. Pure so the threshold is testable.
+func snapshotFreeSpaceRefusal(vg string, freeBytes int64, ok bool) string {
+	if !ok {
+		return ""
+	}
+	if freeBytes >= snapshotLvmRequiredBytes {
+		return ""
+	}
+	return fmt.Sprintf("snapshot preflight refused: volume group %s has %d bytes free; a 2G snapshot plus headroom needs %d bytes. Free space on the volume group (or extend it), then retry.", vg, freeBytes, snapshotLvmRequiredBytes)
+}
+
 func isBtrfsRoot(statOut string, subvolumeShowOK bool) bool {
 	return strings.TrimSpace(statOut) == "btrfs" && subvolumeShowOK
 }
@@ -6207,6 +6656,23 @@ func handleSnapshotLinux() (string, int) {
 		source := strings.TrimSpace(findmntOut)
 		shortid := fmt.Sprintf("%d", time.Now().UnixNano()%1000000)
 		name := lvmSnapshotName(shortid)
+		// F-17: preflight the volume group's free extents BEFORE `lvcreate`.
+		// The Ubuntu host failed with exit 5 ("Volume group has insufficient
+		// free space") only AFTER the task was dispatched and approved, which
+		// burns an operator approval and reports a failure the platform could
+		// have predicted. Only a POSITIVE too-small reading refuses: a missing
+		// `vgs` or an unparseable number fails open and lets lvcreate decide.
+		if vgOut, vgCode := runCmd(10*time.Second, "lvs", "--noheadings", "-o", "vg_name", source); vgCode == 0 {
+			vg := strings.TrimSpace(vgOut)
+			if vg != "" {
+				if freeOut, freeCode := runCmd(10*time.Second, "vgs", "--noheadings", "--units", "b", "-o", "vg_free", vg); freeCode == 0 {
+					free, ok := parseVgFreeBytes(freeOut)
+					if refusal := snapshotFreeSpaceRefusal(vg, free, ok); refusal != "" {
+						return fmt.Sprintf("snapshotId=%s\nkind=lvm\nsource=%s\npreflight=insufficient-vg-free\nvg=%s\nfreeBytes=%d\nrequiredBytes=%d\n%s", name, source, vg, free, snapshotLvmRequiredBytes, refusal), 5
+					}
+				}
+			}
+		}
 		// Fixed 2G snapshot size (documented): covers pre-remediation churn.
 		out, code := runCmd(5*time.Minute, "lvcreate", "-s", "-n", name, "-L", "2G", source)
 		stdout := fmt.Sprintf("snapshotId=%s\nkind=lvm\nsource=%s\nsize=2G\n%s", name, source, out)
@@ -7701,6 +8167,26 @@ func markExecuted(id string) {
 	}
 }
 
+// enrollRetryDelay is the in-process pause before the process exits to be
+// restarted. A supervisor's RestartSec is short (5s in the shipped unit), so a
+// failed enrollment used to restart immediately and hammer /api/v1/enroll
+// until the per-IP limiter answered 429 to everything - including the retry
+// that would have succeeded. A 429 or a 5xx is retryable and waits; a 4xx
+// (bad or expired token) is not, and exits at once so the operator can act.
+func enrollRetryDelay(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "http 429") && !strings.Contains(msg, "http 5") && !strings.Contains(msg, "transport") {
+		return 0
+	}
+	// Jitter keeps two hosts enrolled at the same moment from retrying in
+	// lockstep against the same limiter window.
+	jitter := time.Duration(time.Now().UnixNano() % int64(30*time.Second))
+	return 30*time.Second + jitter
+}
+
 func enroll(cfg Config) (string, string, string, error) {
 	// Generate real RSA keypair + CSR (like Wazuh agent enrollment).
 	// Every failure returns a non-nil error alongside the "dev_stub"
@@ -7822,7 +8308,7 @@ func enroll(cfg Config) (string, string, string, error) {
 	// and tenant. Failure here is NOT fatal - the device is enrolled, it just
 	// cannot claim a successful result until this succeeds (fail-closed).
 	if strings.TrimSpace(res.ResultKeyChallenge) != "" {
-		if err := registerResultKey(cfg, res.DeviceId, res.ResultKeyChallenge, resultPrivate, resultPublic); err != nil {
+		if err := registerResultKeyWithRotation(cfg, res.DeviceId, res.ResultKeyChallenge, resultPrivate, resultPublic); err != nil {
 			log.Printf("enroll: WARNING result key not registered (%v) - this device cannot report a successful result until it is", err)
 		} else {
 			log.Printf("result key registered (fingerprint %s…)", resultKeyFingerprintHex(resultPublic)[:16])
@@ -7837,6 +8323,38 @@ func enroll(cfg Config) (string, string, string, error) {
 		return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, fmt.Errorf("enroll persist failures: %w", persistErr)
 	}
 	return res.DeviceId, res.ServerPublicKey, res.CertFingerprint, nil
+}
+
+// registerResultKeyWithRotation redeems the enrollment challenge, and on the ONE
+// refusal that means "this key already belongs to another device" it generates a
+// fresh key and tries once more.
+//
+// A cloned VM image carries the source host's result key, so the server refuses
+// to bind the same public half to a second device - the key IS the signing
+// identity, and honouring it would let one host sign successful results for the
+// other. The shipped agent only logged a warning and carried on, so the clone
+// could never report a successful result: the live campaign had to move the key
+// row between devices in the database by hand. Regenerating on this refusal is
+// what makes a clone self-heal - the new host gets its own identity, and the
+// host that already owned the key keeps it.
+func registerResultKeyWithRotation(cfg Config, deviceID, challenge string, privateKey ed25519.PrivateKey, publicKey ed25519.PublicKey) error {
+	err := registerResultKey(cfg, deviceID, challenge, privateKey, publicKey)
+	if err == nil || !strings.Contains(err.Error(), "RESULT_KEY_ALREADY_BOUND") {
+		return err
+	}
+	log.Printf("enroll: this host's result key is bound to another device - generating a key of its own and retrying.")
+	newPub, newPriv, genErr := ed25519.GenerateKey(nil)
+	if genErr != nil {
+		return fmt.Errorf("%v; regenerating a result key failed: %w", err, genErr)
+	}
+	if perr := persistIdentitySet(cfg.DataDir, resultIdentityFiles(newPriv, newPub)); perr != nil {
+		return fmt.Errorf("%v; persisting the new result key failed: %w", err, perr)
+	}
+	if rerr := registerResultKey(cfg, deviceID, challenge, newPriv, newPub); rerr != nil {
+		return fmt.Errorf("%v; retry with a fresh key failed: %w", err, rerr)
+	}
+	log.Printf("result key registered with a freshly generated key (fingerprint %s…)", resultKeyFingerprintHex(newPub)[:16])
+	return nil
 }
 
 // registerResultKey redeems the enrollment challenge for the device's result
@@ -8509,6 +9027,21 @@ func fetchTrivyManifest(cfg Config) (*trivyManifest, error) {
 	return &mf, nil
 }
 
+// ensureExecutable makes a staged binary runnable. Windows has no exec bit, so
+// the answer there is always true. On Unix the mode is set explicitly: the
+// download core stages 0600, which is correct for a private intermediate file
+// and wrong for a program the agent is about to execute.
+func ensureExecutable(path string) bool {
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	if err := os.Chmod(path, 0755); err != nil {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().Perm()&0111 != 0
+}
+
 func ensureTrivyFromServer(cfg Config) (string, bool) {
 	dataDir := cfg.DataDir
 	name := "trivy"
@@ -8517,7 +9050,17 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 	}
 	staged := filepath.Join(dataDir, name)
 	if _, err := os.Stat(staged); err == nil {
-		return "present", true
+		// A staged binary is only "present" when it can actually be EXECUTED.
+		// The shared download core stages 0600 (private until its hash is
+		// verified) and that mode survives the rename, so trivy was reported
+		// ready while the kernel refused to exec it and every scan died with
+		// permission denied. Repair the mode on every boot; an unrepairable
+		// file is removed so the download below replaces it.
+		if ensureExecutable(staged) {
+			return "present", true
+		}
+		log.Printf("Staged trivy binary is not executable - removing it and re-provisioning.")
+		_ = os.Remove(staged)
 	}
 	// Manifest: what does the server mirror for our platform?
 	mf, err := fetchTrivyManifest(cfg)
@@ -8541,6 +9084,11 @@ func ensureTrivyFromServer(cfg Config) (string, bool) {
 	if mf.Binary.Sha256 != "" && got != strings.ToLower(mf.Binary.Sha256) {
 		os.Remove(staged)
 		log.Printf("Trivy download failed its integrity check (expected %.12s, got %.12s) - deleted and will retry later.", mf.Binary.Sha256, got)
+		return "", false
+	}
+	if !ensureExecutable(staged) {
+		os.Remove(staged)
+		log.Printf("Trivy download is not executable after staging - deleted and will retry later.")
 		return "", false
 	}
 	log.Printf("Trivy %s installed from the VMR server (%.1f MB) - scanner is ready.", mf.Version, float64(mf.Binary.SizeBytes)/1048576)
@@ -9073,7 +9621,14 @@ func ensureToolsLinux(cfg Config, trivyFound, osqueryFound bool) {
 	execStep := linuxArgvRunner(isRoot, hasSudo)
 
 	if hasApt {
-		trivyFound, osqueryFound = ensureAptToolsWith(trivyFound, osqueryFound, aptToolEnv{Run: execStep})
+		trivyFound, osqueryFound = ensureAptToolsWith(trivyFound, osqueryFound, aptToolEnv{
+			Run: execStep,
+			// Air-gapped Linux: the distro has no osquery package, so the
+			// server-mirrored .deb is tried BEFORE apt (which answers 404 for
+			// a package it does not carry) and before the public fallback
+			// (which AG-009 correctly refuses without an operator key).
+			MirrorOsqueryDeb: func() (string, bool) { return fetchOsqueryDebFromServer(cfg) },
+		})
 	} else if hasDnf || hasYum {
 		mgr := redHatManager(hasDnf, hasYum)
 		log.Printf("ensureTools: %s detected, installing trivy/osquery...", mgr)
@@ -9205,6 +9760,11 @@ func osqueryDirectDebSteps(dir, url string) ([]debToolStep, error) {
 type aptToolEnv struct {
 	TempBase string
 	Run      func(name string, args []string, timeout time.Duration) error
+	// MirrorOsqueryDeb stages the server-mirrored osquery .deb and returns its
+	// path. nil (or ("", false)) keeps the apt/public fallback order; it is a
+	// callback rather than a path because the download belongs to the caller
+	// that holds the server config. Linux only.
+	MirrorOsqueryDeb func() (string, bool)
 }
 
 // ensureAptToolsWith provisions the scanner and the query tool on an apt host
@@ -9281,6 +9841,22 @@ func ensureAptToolsWith(trivyFound, osqueryFound bool, env aptToolEnv) (bool, bo
 			trivyFound = true
 		} else {
 			log.Printf("ensureTools: trivy GitHub download failed")
+		}
+	}
+
+	if !osqueryFound && env.MirrorOsqueryDeb != nil {
+		// The server mirror first: it is the only source that works on an
+		// air-gapped Debian/Ubuntu host, where apt has no osquery package and
+		// the public .deb is refused by AG-009 without an operator signing key.
+		if path, ok := env.MirrorOsqueryDeb(); ok {
+			log.Printf("ensureTools: installing osquery from the VMR server mirror...")
+			if installOsqueryFromMirroredDebWith(env, path) {
+				log.Printf("ensureTools: osquery installed from the server mirror")
+				osqueryFound = true
+			} else {
+				log.Printf("ensureTools: osquery server-mirror install failed - falling back")
+			}
+			_ = os.Remove(path)
 		}
 	}
 
@@ -9363,6 +9939,25 @@ func installTrivyFromReleaseWith(env aptToolEnv, dlURL string) bool {
 		return false
 	}
 	return runDebToolSteps(env.Run, steps[1:]) == nil
+}
+
+// installOsqueryFromMirroredDebWith installs a .deb the server mirror already
+// staged (and whose sha256 fetchOsqueryDebFromServer verified). It is NOT the
+// public-fallback path: no URL is fetched here, so the AG-009 public gate does
+// not apply. A dependency fix-up is attempted after dpkg; a failure there is
+// logged but does not undo the installed package (dpkg has committed it).
+func installOsqueryFromMirroredDebWith(env aptToolEnv, path string) bool {
+	if env.Run == nil || strings.TrimSpace(path) == "" {
+		return false
+	}
+	if err := env.Run("dpkg", []string{"-i", path}, 180*time.Second); err != nil {
+		log.Printf("ensureTools: osquery dpkg -i failed: %v", err)
+		return false
+	}
+	if err := env.Run("apt-get", []string{"install", "-y", "-f"}, 180*time.Second); err != nil {
+		log.Printf("ensureTools: osquery dependency fix-up failed (package is installed): %v", err)
+	}
+	return true
 }
 
 // installOsqueryFromDirectDebWith is privileged staging SITE 2 of 4: fetch the
@@ -9762,7 +10357,7 @@ func parsePublicToolManifest(body []byte, keyFP string) (*publicToolManifest, er
 		pins++
 	}
 	if pins == 0 {
-		return nil, fmt.Errorf("it pins no artifact at all, so every lookup would miss and a miss "+
+		return nil, fmt.Errorf("it pins no artifact at all, so every lookup would miss and a miss " +
 			"must not be read as approval")
 	}
 	return m, nil
@@ -10699,6 +11294,10 @@ func main() {
 				// supervisor restarts us with backoff and retries enrollment.
 				// (Expired token? Reinstall with a fresh one from the console.)
 				log.Printf("ERROR: enrollment failed (server unreachable or token expired?) - exiting to retry; reinstall with a fresh token if this persists")
+				if d := enrollRetryDelay(enrollErr); d > 0 {
+					log.Printf("Waiting %v before the restart so the server's enrollment rate limiter can clear.", d)
+					time.Sleep(d)
+				}
 				os.Exit(1)
 			}
 			if err := os.WriteFile(filepath.Join(cfg.DataDir, "device_id"), []byte(deviceID), 0600); err != nil {

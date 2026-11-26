@@ -844,7 +844,6 @@ describe('BE-059: the sweeper is wired into the shipped boot and arms through th
           DATABASE_URL: 'file:./be059-nonexistent/absent.db',
           MSRC_DISABLED: '1',
           EPSS_REFRESH: 'off',
-          NATS_URL: '',
           ...env,
         },
       });

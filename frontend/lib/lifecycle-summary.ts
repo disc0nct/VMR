@@ -34,6 +34,24 @@ export function readLifecycleSummary(value: unknown): LifecycleSummaryRead {
   return { ok: true, summary };
 }
 
+/**
+ * The Lifecycle page's default inventory scope: hosts at, near, or past the
+ * end of their vendor's support window.
+ *
+ * `extended_support` is INCLUDED. It describes a host that is past standard
+ * support but inside an extended window - exactly the population this page
+ * exists to surface. Excluding it (the shipped list was eol, approaching_eol,
+ * eol_grace) hid an Ubuntu 20.04 host 537 days past EOL behind a `?state=`
+ * deep link while the page's empty state claimed every host was "still inside
+ * its vendor support window".
+ */
+export const DEFAULT_EOL_SCOPE = ["eol", "approaching_eol", "eol_grace", "extended_support"] as const;
+
+/** True when a lifecycle state belongs in the page's default table. */
+export function inDefaultEolScope(state: unknown): boolean {
+  return typeof state === "string" && (DEFAULT_EOL_SCOPE as readonly string[]).includes(state);
+}
+
 /** Display value for a count the API never answered. Never a bare `0`. */
 export function countOrDash(value: unknown): string {
   if (value === null || value === undefined || value === "") return "—";

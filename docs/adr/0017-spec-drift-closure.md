@@ -2,6 +2,11 @@
 
 Date: 2026-09-18
 Status: Accepted (phased delivery, all behind env flags, zero behavior break when unset)
+Status note (2026-11-26): the NATS delivery portion is superseded by
+`docs/decisions/2026-11-25-command-delivery-local-plus-redis.md`. The local
+long-poll is authoritative, NATS is removed, and `backend/src/lib/nats.ts` no
+longer exists; the rest of this ADR remains the delivery record for its original
+scope.
 Scope: `docs/superpowers/specs/2026-08-28-vmr-platform-design.md`
 L14/L19/L29/L53-L54/L63/L81-L96/L115-L132/L145-L159/L179-L182
 Plan: `docs/superpowers/plans/2026-09-17-full-review-remediation.md` Task 6
@@ -15,7 +20,14 @@ Json-on-pg); test isolation (`test.db` only, `fileParallelism:false`
 intact); canonical statuses/packages/risk/policy derivations untouched;
 agent-gate contract (403/404/401/503) verified green after every phase.
 
-## Phase A — NATS command bus (DONE)
+## Phase A — NATS command bus (SUPERSEDED 2026-11-25)
+
+> **Superseded:** the NATS module, package, Compose service, environment wiring,
+> and broker lifecycle have been removed. The current contract is
+> `docs/decisions/2026-11-25-command-delivery-local-plus-redis.md`: local
+> long-poll delivery is authoritative and Redis is the only optional second hop.
+> The text below is retained solely as the historical record of what Phase A
+> shipped; it is not current operational guidance.
 
 Delivered: `backend/src/lib/nats.ts` (subject `commands.{deviceId}` per spec
 L53, lazy optional-`nats` load, unreachable-broker degradation, negative
@@ -175,17 +187,13 @@ No migrations (Phase C needs none); no `frontend/` changes; no new npm/Go deps.
 
 ## Residual concerns (for the integrator)
 
-1. `backend/.env` sets `NATS_URL=nats://nats:4222` while the `nats` package
-   is absent → every boot logs one warn and every dispatch does one failed
-   probe (latched). Harmless but noisy; either install the package or unset
-   the URL in `.env` (left untouched — local dev config).
-2. mTLS `rejectUnauthorized:false` is migration-mode by design; enforce-mode
+1. mTLS `rejectUnauthorized:false` is migration-mode by design; enforce-mode
    (`rejectUnauthorized:true` + cert→device mapping) is a follow-up with a
    rollout plan, not a flag flip.
-3. Agentless tasks on non-AWX fleets sit `dispatched` until timeout+retry;
+2. Agentless tasks on non-AWX fleets sit `dispatched` until timeout+retry;
    operators should watch `remediation.*` audit volume after registering
    agentless hosts.
-4. Playbook trigger headers (`- trigger:`) do not exist yet in real
+3. Playbook trigger headers (`- trigger:`) do not exist yet in real
    `ansible/playbooks/*.yml` — `findByTrigger` over the real dir returns []
    until authors add them; the KEV automation that consumes triggers is the
    next wiring step (loader + gate are done).

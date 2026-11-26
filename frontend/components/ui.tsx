@@ -207,7 +207,7 @@ export function Skeleton({ className = "h-4 w-full" }: { className?: string }) {
 }
 
 /* ── Copy Button ── */
-export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+export function CopyButton({ text, label = "Copy", compact = false }: { text: string; label?: string; compact?: boolean }) {
   const [state, setState] = useState<"idle" | "ok" | "fail">("idle");
   async function copy() {
     // Modern async clipboard first, execCommand textarea fallback (non-secure contexts / denied permission).
@@ -234,10 +234,17 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
     setTimeout(() => setState("idle"), 1500);
   }
   return (
-    <Button variant="ghost" size="sm" className="h-auto px-1" onPress={copy}>
+    <Button
+      variant="ghost"
+      size="sm"
+      className="h-auto px-1"
+      onPress={copy}
+      aria-label={compact ? (state === "ok" ? `${label}: copied` : state === "fail" ? `${label}: failed` : label) : undefined}
+      title={compact ? label : undefined}
+    >
       <span className="inline-flex items-center gap-1">
         {state === "ok" ? <Check size={12} className="shrink-0" /> : state === "fail" ? <X size={12} className="shrink-0" /> : <Copy size={12} className="shrink-0" />}
-        {state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label}
+        {!compact && (state === "ok" ? "Copied ✓" : state === "fail" ? "Copy failed" : label)}
       </span>
     </Button>
   );

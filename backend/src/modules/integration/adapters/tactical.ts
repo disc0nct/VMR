@@ -4,6 +4,8 @@
  * Each adapter exposes testConnection(): {ok, latency, stub?} and dispatch(event,payload): {delivered, provider, stub?}
  */
 
+import { readIntegrationConfig } from '../../../lib/integration-credentials.js';
+
 export interface TacticalTestResult {
   ok: boolean;
   latency: number;
@@ -73,9 +75,10 @@ export interface TacticalScriptResult {
   endpoint?: "runscript" | "cmd";
 }
 
-function getTacticalConfig(): { url: string; token: string; apiBase: string } | null {
-  const rawUrl = (process.env.TACTICAL_URL || process.env.TACTICAL_RMM_URL || "").trim().replace(/\/+$/, "");
-  const token = (process.env.TACTICAL_TOKEN || process.env.TACTICAL_API_TOKEN || "").trim();
+async function getTacticalConfig(): Promise<{ url: string; token: string; apiBase: string } | null> {
+  const cfg = await readIntegrationConfig('tactical');
+  const rawUrl = (cfg.url || "").trim().replace(/\/+$/, "");
+  const token = (cfg.token || "").trim();
   if (!rawUrl || !token) return null;
   const apiBase = /\/api\/v3$/i.test(rawUrl) ? rawUrl : `${rawUrl}/api/v3`;
   return { url: rawUrl, token, apiBase };
@@ -146,7 +149,7 @@ function mapSoftware(s: any): TacticalSoftware | null {
 
 export async function testConnection(): Promise<TacticalTestResult> {
   const start = Date.now();
-  const cfg = getTacticalConfig();
+  const cfg = await getTacticalConfig();
   if (!cfg) {
     return { ok: true, latency: Date.now() - start, stub: true, url: "stub://tactical" };
   }
@@ -187,7 +190,7 @@ export async function getHealth(): Promise<TacticalTestResult> {
 }
 
 export async function fetchAgents(opts?: { timeoutMs?: number }): Promise<TacticalAgent[]> {
-  const cfg = getTacticalConfig();
+  const cfg = await getTacticalConfig();
   if (!cfg) return [];
   const headers = authHeaders(cfg.token);
   const timeoutMs = opts?.timeoutMs ?? 4000;
@@ -205,7 +208,7 @@ export async function fetchAgents(opts?: { timeoutMs?: number }): Promise<Tactic
 }
 
 async function resolveAgentId(raw: string): Promise<string> {
-  const cfg = getTacticalConfig();
+  const cfg = await getTacticalConfig();
   if (!cfg) return raw;
   const v = String(raw).trim();
   if (!v) return raw;
@@ -264,7 +267,7 @@ export async function runScript(
   script: string,
   opts?: { shell?: string; timeoutMs?: number; timeout?: number }
 ): Promise<TacticalScriptResult> {
-  const cfg = getTacticalConfig();
+  const cfg = await getTacticalConfig();
   // 1. The call was NEVER MADE. Reported as a success with a minted id, which
   //    is the lie this closes.
   if (!cfg) {
@@ -344,7 +347,7 @@ export async function runScript(
 }
 
 export async function getSoftware(agentId: string, opts?: { timeoutMs?: number }): Promise<TacticalSoftware[]> {
-  const cfg = getTacticalConfig();
+  const cfg = await getTacticalConfig();
   if (!cfg) return [];
   const headers = authHeaders(cfg.token);
   const timeoutMs = opts?.timeoutMs ?? 4000;
@@ -373,7 +376,7 @@ export async function getSoftware(agentId: string, opts?: { timeoutMs?: number }
 }
 
 export async function dispatch(event: string, payload: any): Promise<TacticalDispatchResult> {
-  const cfg = getTacticalConfig();
+  const cfg = await getTacticalConfig();
   if (!cfg) {
     // BE-045: no request was made, so nothing was delivered. The old arm said
     // `delivered: true, status: 200` and minted a `tactical-stub-<epoch>` id.

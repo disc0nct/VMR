@@ -3,6 +3,7 @@ import { prisma } from '../lib/prisma.js';
 import { sweepTimedOutTasks, taskTimeoutsShuttingDown, __setTaskTimeoutsShutdownForTests } from './task-timeouts.js';
 import { MAX_AUTO_RETRIES } from '../modules/remediation/timeouts.js';
 import { requireDb } from '../../tests/require-db.js';
+import { withTaskResultLock } from '../lib/task-result-lock.js';
 
 // fix15 behavioral pin: the retry/park decision counts terminal tasks in a
 // 24h window ONLY (updatedAt >= since). Ancient history must neither park
@@ -31,6 +32,7 @@ async function mkTask(dev: any, finding: any, status: string, updatedAgoMs: numb
 }
 
 async function cleanup(dev: any, finding: any, vuln: any) {
+  await prisma.commandResultReceipt.deleteMany({ where: { deviceId: dev.id } }).catch(() => {});
   await prisma.remediationTask.deleteMany({ where: { deviceId: dev.id } }).catch(() => {});
   await prisma.finding.deleteMany({ where: { id: finding.id } }).catch(() => {});
   await prisma.device.deleteMany({ where: { id: dev.id } }).catch(() => {});
@@ -76,6 +78,37 @@ describe('task-timeouts 24h retry window (fix15)', () => {
       expect(after).toBe(before);
       const failed = await prisma.remediationTask.findUnique({ where: { id: active.id } });
       expect(failed?.status).toBe('failed');
+    } finally {
+      await cleanup(dev, finding, vuln);
+    }
+  }, 30000);
+
+  it('does not time out a task whose durable result receipt is waiting to be replayed', async () => {
+    await requireDb('task-timeouts/receipt-replay-veto');
+    const { dev, finding, vuln } = await setup();
+    try {
+      // Positive control: this sweeper really does fail an overdue task with
+      // no receipt. Without it, the zero count below could mean no work ran.
+      const control = await mkTask(dev, finding, 'dispatched', 2 * H);
+      const controlOut = await sweepTimedOutTasks();
+      expect(controlOut.timedOut).toBeGreaterThanOrEqual(1);
+      expect((await prisma.remediationTask.findUnique({ where: { id: control.id } }))?.status).toBe('failed');
+      await prisma.remediationTask.deleteMany({ where: { deviceId: dev.id } });
+
+      const awaitingReplay = await mkTask(dev, finding, 'dispatched', 2 * H);
+      await prisma.commandResultReceipt.create({
+        data: {
+          nonceHash: 'timeout-receipt-' + uid(), taskId: awaitingReplay.id, deviceId: dev.id,
+          tenantId: dev.tenantId, action: 'pkg_update', resultKind: 'execution', simulated: false,
+          exitCode: 0, attestation: 'device', signature: 'ed25519:test', completedAt: new Date(),
+        } as any,
+      });
+
+      const out = await sweepTimedOutTasks();
+      expect(out.timedOut).toBe(0);
+      expect((await prisma.remediationTask.findUnique({ where: { id: awaitingReplay.id } }))?.status).toBe('dispatched');
+      expect(await prisma.remediationTask.count({ where: { deviceId: dev.id, status: 'scheduled' } })).toBe(0);
+      expect(await prisma.commandResultReceipt.count({ where: { taskId: awaitingReplay.id } })).toBe(1);
     } finally {
       await cleanup(dev, finding, vuln);
     }
@@ -137,6 +170,40 @@ describe('task-timeouts refuses to act once shutdown has begun', () => {
       expect(scheduledAfter).toBe(scheduledBefore);
     } finally {
       __setTaskTimeoutsShutdownForTests(false);
+      await cleanup(dev, finding, vuln);
+    }
+  }, 30000);
+
+  it('waits for an in-flight receipt writer before claiming the task', async () => {
+    await requireDb('task-timeouts/receipt-writer-race');
+    const { dev, finding, vuln } = await setup();
+    try {
+      const active = await mkTask(dev, finding, 'dispatched', 2 * H);
+      let release!: () => void;
+      let started!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const entered = new Promise<void>((resolve) => { started = resolve; });
+      const receiptWriter = withTaskResultLock(active.id, async () => {
+        started();
+        await gate;
+        await prisma.commandResultReceipt.create({
+          data: {
+            nonceHash: 'timeout-race-' + uid(), taskId: active.id, deviceId: dev.id,
+            tenantId: dev.tenantId, action: 'pkg_update', resultKind: 'execution', simulated: false,
+            exitCode: 0, attestation: 'device', signature: 'ed25519:test', completedAt: new Date(),
+          } as any,
+        });
+      });
+      await entered;
+      const sweep = sweepTimedOutTasks();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect((await prisma.remediationTask.findUnique({ where: { id: active.id } }))?.status).toBe('dispatched');
+      release();
+      await Promise.all([receiptWriter, sweep]);
+      expect((await prisma.remediationTask.findUnique({ where: { id: active.id } }))?.status).toBe('dispatched');
+      expect(await prisma.commandResultReceipt.count({ where: { taskId: active.id } })).toBe(1);
+      expect(await prisma.remediationTask.count({ where: { deviceId: dev.id, status: 'scheduled' } })).toBe(0);
+    } finally {
       await cleanup(dev, finding, vuln);
     }
   }, 30000);

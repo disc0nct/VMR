@@ -100,6 +100,15 @@ type managersManifest struct {
 	Winget      *managerManifestEntry `json:"winget"`
 	Choco       *managerManifestEntry `json:"choco"`
 	ChocoLegacy *managerManifestEntry `json:"chocoLegacy,omitempty"`
+	// Linux osquery .debs, one per arch. Windows agents ignore this block;
+	// Linux agents use it INSTEAD of the (correctly refused) public .deb,
+	// because Debian/Ubuntu main carry no osquery package.
+	Osquery osqueryManifest `json:"osquery"`
+}
+
+type osqueryManifest struct {
+	Amd64 *managerManifestEntry `json:"amd64"`
+	Arm64 *managerManifestEntry `json:"arm64"`
 }
 
 // dotnet48MinRelease is the NDP\v4\Full Release DWORD for .NET 4.8 (528040).
@@ -162,6 +171,8 @@ func chocoKindForHost(mirrorHasLegacy, dotnet48 bool) string {
 	return "choco"
 }
 
+// fetchManagersManifest reads the server's manager manifest (winget/choco plus
+// the Linux osquery .debs). A missing manifest is a log line, never a fatal.
 func fetchManagersManifest(cfg Config) *managersManifest {
 	mfURL := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/managers/manifest"
 	client := pinnedMirrorClient(cfg, 20*time.Second)
@@ -181,6 +192,56 @@ func fetchManagersManifest(cfg Config) *managersManifest {
 		return nil
 	}
 	return &mf
+}
+
+// osqueryEntryForArch picks the mirrored osquery entry for a GOARCH. Pure so
+// the arch routing is testable without a server or a Debian host.
+func osqueryEntryForArch(mf *managersManifest, arch string) (*managerManifestEntry, string) {
+	if mf == nil {
+		return nil, ""
+	}
+	switch arch {
+	case "amd64":
+		return mf.Osquery.Amd64, "osquery-amd64"
+	case "arm64":
+		return mf.Osquery.Arm64, "osquery-arm64"
+	}
+	return nil, ""
+}
+
+// fetchOsqueryDebFromServer stages the mirrored Linux osquery .deb into the
+// agent's private managers directory and verifies the sha256 the server's
+// manifest advertises. It is the air-gapped replacement for the public .deb
+// that AG-009 correctly refuses without an operator signing key.
+//
+// Returns ("", false) when the mirror carries no entry for this arch; the
+// caller then keeps its apt/public-fallback behaviour. A download that fails
+// its integrity check is deleted rather than installed.
+func fetchOsqueryDebFromServer(cfg Config) (string, bool) {
+	mf := fetchManagersManifest(cfg)
+	entry, kind := osqueryEntryForArch(mf, runtime.GOARCH)
+	if entry == nil || strings.TrimSpace(entry.File) == "" || strings.TrimSpace(entry.Sha256) == "" {
+		return "", false
+	}
+	dir := filepath.Join(cfg.DataDir, "managers")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		log.Printf("osquery mirror: cannot create staging dir: %v", err)
+		return "", false
+	}
+	dst := filepath.Join(dir, filepath.Base(entry.File))
+	url := strings.TrimRight(cfg.ServerURL, "/") + "/api/v1/agent/managers/" + kind
+	got, err := downloadFileHashedPinned(cfg, dst, url, 256*1024*1024)
+	if err != nil {
+		_ = os.Remove(dst)
+		log.Printf("osquery mirror: %s download failed (%v).", kind, err)
+		return "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(got), strings.TrimSpace(entry.Sha256)) {
+		_ = os.Remove(dst)
+		log.Printf("osquery mirror: %s download failed its integrity check - deleted.", kind)
+		return "", false
+	}
+	return dst, true
 }
 
 func readManagersProvisioned(cfg Config) map[string]string {

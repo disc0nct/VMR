@@ -32,7 +32,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // writeSmallTarGz builds a real .tar.gz from a name->content map.
@@ -254,6 +256,10 @@ func TestAG012NoReaderEverSeesAPartiallyWrittenFile(t *testing.T) {
 	stop := make(chan struct{})
 	stats := make(chan readerStats, 1)
 	done := make(chan struct{})
+	warm := make(chan struct{})
+	sawNew := make(chan struct{})
+	var warmOnce sync.Once
+	var newOnce sync.Once
 	go func() {
 		defer close(done)
 		var s readerStats
@@ -290,10 +296,36 @@ func TestAG012NoReaderEverSeesAPartiallyWrittenFile(t *testing.T) {
 				}
 			}
 			s.walks++
+			if s.walks >= 5 {
+				warmOnce.Do(func() { close(warm) })
+			}
+			if s.newComplete > 0 {
+				newOnce.Do(func() { close(sawNew) })
+			}
 		}
 	}()
 
+	// Start only after the reader has completed several full passes. Without
+	// this barrier a loaded scheduler can finish publication before the reader
+	// is meaningfully running; the old guard correctly rejected that vacuous
+	// run, but the fix is deterministic overlap rather than a weaker claim.
+	select {
+	case <-warm:
+	case <-time.After(10 * time.Second):
+		close(stop)
+		<-done
+		t.Fatal("reader did not complete its warm-up passes")
+	}
 	publishErr := publishTarGz(arch, live, defaultArchiveBudget)
+	if publishErr == nil {
+		select {
+		case <-sawNew:
+		case <-time.After(10 * time.Second):
+			close(stop)
+			<-done
+			t.Fatal("reader did not observe the published tree")
+		}
+	}
 	close(stop)
 	<-done
 	s := <-stats

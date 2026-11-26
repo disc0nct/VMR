@@ -110,7 +110,11 @@ describe('no test derives a path from the working directory', () => {
       walk(BACKEND).length,
       'POSITIVE CONTROL: the walk must actually reach the test files, or an empty result means nothing',
     ).toBeGreaterThan(300);
-  });
+    // Measured 2026-11-25: the walk took 5.9s over the 374-file tree once the
+    // evidence/test fixtures grew, against vitest's 5s default. The walk is the
+    // assertion (it must reach >300 files), so it gets a measured budget rather
+    // than failing on a slow disk.
+  }, 30000);
 
   it('every test file derives its paths from its own module URL', () => {
     const found = scanDerivations();
@@ -125,5 +129,6 @@ describe('no test derives a path from the working directory', () => {
         'fixes here, including a six-candidate existsSync probe and a six-level walk that were ' +
         'both correct only by accident of where vitest was launched from.',
     ).toEqual([]);
-  });
+    // Same measured walk as the positive control above (5.9s over 374 files).
+  }, 30000);
 });

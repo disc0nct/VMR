@@ -6,18 +6,162 @@
  * fresh inventory arrives (toggle: platformSetting auto_verify_remediation).
  */
 import { prisma, isDbAvailable } from './prisma.js';
-import { isSqliteUrl } from './db.js';
-import { FINDING_OPERATOR_CLOSED } from './statuses.js';
+import { isDeepStrictEqual } from 'node:util';
+import { isSqliteUrl, withDurableWrite } from './db.js';
+import { FINDING_OPERATOR_CLOSED, FINDING_SETTLED } from './statuses.js';
 import { isVersionLess, compareVersions, dialectForVendor } from './version.js';
 import type { VersionDialect } from './version.js';
 import { isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } from './finding-risk.js';
 import { deriveFindingPackage, deriveSoftwareName } from './finding-package.js';
+import { computePkgPreflightHash } from './result-proof.js';
 
 function parseJsonField(v: any): any {
   if (v == null) return null;
   if (typeof v === 'object') return v;
   if (typeof v === 'string') { try { return JSON.parse(v); } catch { return null; } }
   return null;
+}
+
+/**
+ * A candidate fact is host evidence only when a non-dry-run task carries the
+ * exact preflight and signature persisted by a durable, non-simulated device
+ * execution receipt. Receipt presence alone is insufficient: an operator result
+ * and a later genuine receipt can share one task id. Shared by result ingest,
+ * dispatch, manual verify and auto-verify so no path invents a weaker rule.
+ */
+export async function hasAuthenticatedCandidateFact(task: any, result: any): Promise<boolean> {
+  if (!task?.id || !task?.deviceId || task?.dryRun === true) return false;
+  if (!result?.pkgPreflight || typeof result.pkgPreflight !== 'object' || Array.isArray(result.pkgPreflight)) return false;
+  if (result.attestation !== 'device' || typeof result.attestationSig !== 'string' || !result.attestationSig.startsWith('ed25519:')) return false;
+  if (result.resultProof?.version !== 2 || result.pkgPreflightHash !== computePkgPreflightHash(result.pkgPreflight)) return false;
+  if (result.resultProof?.signature !== result.attestationSig || result.resultProof?.pkgPreflightHash !== result.pkgPreflightHash) return false;
+  const receipt: any = await prisma.commandResultReceipt.findFirst({
+    where: { taskId: String(task.id), deviceId: String(task.deviceId), resultKind: 'execution', simulated: false, attestation: 'device' },
+    select: { resultJson: true, signature: true, exitCode: true },
+  });
+  if (!receipt) return false;
+  const receiptResult = parseJsonField(receipt.resultJson) || {};
+  return isDeepStrictEqual(receiptResult.pkgPreflight, result.pkgPreflight)
+    && String(receiptResult.pkgPreflightHash || '') === String(result.pkgPreflightHash || '')
+    && String(receipt.signature || '') === String(result.attestationSig || '')
+    && Number(receipt.exitCode) === Number(result.exitCode);
+}
+
+/** A candidate observation older than six hours is advisory history, not a
+ * dispatch-time fact. The same bound is used by preview, dispatch and verify. */
+export const CANDIDATE_FACT_TTL_MS = 6 * 60 * 60 * 1000;
+
+export type CandidateVerdictReason =
+  | 'no-fact'
+  | 'reboot-exempt'
+  | 'invalid-fact'
+  | 'package-mismatch'
+  | 'stale'
+  | 'candidate-unreachable'
+  | 'no-target'
+  | 'no-candidate'
+  | 'candidate-below-target'
+  | 'candidate-meets-target'
+  | 'installed-below-candidate'
+  | 'installed-not-candidate'
+  | 'installed-moved'
+  | 'inventory-newer-than-fact';
+
+export interface CandidateVerdict {
+  blocks: boolean;
+  reason: CandidateVerdictReason;
+  candidate?: string;
+  installed?: string;
+  target?: string;
+  observedAt?: string;
+  detail?: string;
+}
+
+export interface CandidateVerdictInput {
+  pkgPreflight?: unknown;
+  targetVersion?: unknown;
+  targetPkg?: unknown;
+  /** Current device-inventory identity. When absent, the fact's own installed
+   * identity is used (result ingest happens before the requested rescan). */
+  installedVersion?: unknown;
+  rebootRequired?: unknown;
+  now?: Date | string | number;
+  maxAgeMs?: number;
+  versionDialect?: VersionDialect;
+}
+
+function candidateText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Host-specific target precedence shared by auto-verify, result ingest,
+ * dispatch and manual verify. Blank values are absent, not a target. */
+export function candidateTargetVersionFor(params: any, evidence: any, vulnerability: any): string {
+  const explicit = candidateText(params?.targetVersion);
+  if (explicit) return explicit;
+  const ev = evidence && typeof evidence === 'object' && !Array.isArray(evidence) ? evidence : {};
+  return candidateText(ev.fixed) || candidateText(ev.fixedVersion) || candidateText(vulnerability?.fixedVersion);
+}
+
+/**
+ * One structured candidate decision for result ingest, dispatch and manual
+ * verify. A readable apt fact wins over stdout prose. Missing, stale,
+ * mismatched or unreadable facts fail OPEN; only a candidate below the target
+ * whose installed identity IS that candidate blocks a retry.
+ */
+export function candidateVerdict(input: CandidateVerdictInput): CandidateVerdict {
+  if (input.rebootRequired === true) return { blocks: false, reason: 'reboot-exempt' };
+  const raw = input.pkgPreflight;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { blocks: false, reason: 'no-fact' };
+  const fact: any = raw;
+  if (fact.source !== 'apt-cache-policy' || typeof fact.status !== 'string') {
+    return { blocks: false, reason: 'invalid-fact' };
+  }
+  const targetPkg = candidateText(input.targetPkg);
+  const factPkg = candidateText(fact.package);
+  if (targetPkg && factPkg !== targetPkg) return { blocks: false, reason: 'package-mismatch' };
+
+  const observedAt = candidateText(fact.observedAt);
+  const observedMs = Date.parse(observedAt);
+  const nowMs = input.now instanceof Date ? input.now.getTime() : typeof input.now === 'number' ? input.now : Date.parse(String(input.now ?? ''));
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const maxAge = Number.isFinite(input.maxAgeMs) && Number(input.maxAgeMs) >= 0 ? Number(input.maxAgeMs) : CANDIDATE_FACT_TTL_MS;
+  if (!observedAt || !Number.isFinite(observedMs) || observedMs > now || now - observedMs > maxAge) {
+    return { blocks: false, reason: 'stale', observedAt: observedAt || undefined };
+  }
+  if (fact.status !== 'ok') {
+    return { blocks: false, reason: 'candidate-unreachable', observedAt, detail: candidateText(fact.detail) || undefined };
+  }
+
+  const target = candidateText(input.targetVersion);
+  if (!target || target === 'latest') return { blocks: false, reason: 'no-target', observedAt };
+  const candidate = candidateText(fact.candidate);
+  if (!candidate) return { blocks: false, reason: 'no-candidate', observedAt };
+  const factInstalled = candidateText(fact.installed);
+  const currentInstalled = candidateText(input.installedVersion);
+  const dialect: VersionDialect = input.versionDialect || 'debian';
+  try {
+    const candidateCompare = compareVersions(candidate, target, dialect);
+    if (candidateCompare >= 0) {
+      return { blocks: false, reason: 'candidate-meets-target', candidate, installed: factInstalled, target, observedAt };
+    }
+    if (currentInstalled && currentInstalled !== factInstalled) {
+      return { blocks: false, reason: 'installed-moved', candidate, installed: currentInstalled, target, observedAt };
+    }
+    if (!factInstalled) {
+      return { blocks: false, reason: 'installed-not-candidate', candidate, target, observedAt };
+    }
+    if (factInstalled !== candidate) {
+      return {
+        blocks: false,
+        reason: compareVersions(factInstalled, candidate, dialect) < 0 ? 'installed-below-candidate' : 'installed-not-candidate',
+        candidate, installed: factInstalled, target, observedAt,
+      };
+    }
+    return { blocks: true, reason: 'candidate-below-target', candidate, installed: factInstalled, target, observedAt };
+  } catch {
+    return { blocks: false, reason: 'invalid-fact', candidate, installed: factInstalled, target, observedAt };
+  }
 }
 
 export interface VerifyOutcome {
@@ -237,9 +381,11 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
   evidence.cve = finding.vulnerability?.cveId;
 
   const parsedParams = parseJsonField(task.paramsJson) || {};
-  const targetVersion = parsedParams.targetVersion || finding.vulnerability?.fixedVersion;
-  const pkgName: string = parsedParams.pkg || parsedParams.name || '';
   const evJson = parseJsonField(finding.evidenceJson) || {};
+  const targetVersion = candidateTargetVersionFor(parsedParams, evJson, finding.vulnerability);
+  const pkgName: string = parsedParams.pkg || parsedParams.name || '';
+  evidence.targetVersion = targetVersion || null;
+  evidence.searchedPkg = pkgName || deriveSoftwareName(evJson) || null;
   // Canonical derivation incl. OS/EOL labels + priorEvidence (see lib/finding-package).
   // Narrow software name for the row lookup below (OS labels are not rows).
   const evName: string = deriveSoftwareName(evJson);
@@ -351,7 +497,7 @@ export async function verifyTaskSemantics(task: any): Promise<VerifyOutcome> {
  * - all satisfied findings flip in ONE atomic transaction (plus their linked
  *   success tasks, which would otherwise park as success-awaiting-verify
  *   while their finding reads verified_fixed);
- * - audits recorded post-commit (best-effort, like every other writer).
+ * - the per-finding and per-task audit rows commit in that SAME transaction;
  * Respects the auto_verify_remediation toggle (default ON), same as
  * autoVerifySuccessTasks. No worker, no queue — called inline from ingest.
  */
@@ -405,7 +551,7 @@ export async function verifyPackageFindings(
   try {
     linked = await prisma.remediationTask.findMany({
       where: { deviceId, findingId: { in: hitIds }, status: 'success' },
-      select: { id: true, findingId: true, resultJson: true },
+      select: { id: true, findingId: true, tenantId: true, resultJson: true },
     });
   } catch { linked = []; }
   const isSqlite = isSqliteUrl();
@@ -418,6 +564,7 @@ export async function verifyPackageFindings(
     pkg: want,
     checkedAt: now.toISOString(),
   });
+  const auditMod: any = await import('../modules/audit/routes.js');
   await prisma.$transaction(async (tx: any) => {
     for (const f of hits) {
       await tx.finding.update({ where: { id: f.id }, data: { status: 'verified_fixed' } });
@@ -430,18 +577,21 @@ export async function verifyPackageFindings(
         data: { status: 'verified', resultJson: (isSqlite ? JSON.stringify(merged) : merged) as any },
       });
     }
-  }, { timeout: 15000 });
+    const audits: any[] = [
+      ...hits.map((f: any) => ({
+        action: 'finding.verified', targetType: 'finding', targetId: f.id, actorId: null, tenantId: f.tenantId,
+        afterJson: { cve: f.vulnerability?.cveId, method: 'version-compare-batch', installedVersion: installed, deviceId },
+      })),
+      ...linked.map((t: any) => ({
+        action: 'remediation.auto_verified', targetType: 'remediation', targetId: t.id, actorId: null,
+        tenantId: t.tenantId || hits.find((f: any) => String(f.id) === String(t.findingId))?.tenantId,
+        afterJson: { method: 'version-compare-batch', deviceId },
+      })),
+    ];
+    await auditMod.appendAuditBatchDurable(tx, audits);
+  }, { timeout: 30000 });
   out.verifiedFindings = hitIds;
   out.verifiedTasks = linked.map((t: any) => String(t.id));
-  try {
-    const a: any = await import('../modules/audit/routes.js');
-    for (const f of hits) {
-      await a.appendAudit({ action: 'finding.verified', targetType: 'finding', targetId: f.id, afterJson: { cve: f.vulnerability?.cveId, method: 'version-compare-batch', installedVersion: installed, deviceId } }).catch(() => {});
-    }
-    for (const t of linked) {
-      await a.appendAudit({ action: 'remediation.auto_verified', targetType: 'remediation', targetId: t.id, afterJson: { method: 'version-compare-batch', deviceId } }).catch(() => {});
-    }
-  } catch {}
   return out;
 }
 
@@ -456,6 +606,148 @@ export async function verifyPackageFindings(
  * surfaced to operators) instead of being re-checked on every scan forever.
  */
 export const MAX_AUTO_VERIFY_ATTEMPTS = 2;
+
+export interface TerminalVerificationFailureInput {
+  task: any;
+  parsed: any;
+  reason: 'no-op-update' | 'candidate-below-target';
+  detail: string;
+  attempts: number;
+  evidence: Record<string, any>;
+  stdout?: string;
+  errorCode?: string;
+  candidate?: CandidateVerdict;
+}
+
+function terminalFailureAuditEntries(
+  task: any,
+  result: any,
+  reason: 'no-op-update' | 'candidate-below-target',
+  evidence: Record<string, any>,
+  findingFlipped: number,
+  beforeStatus: string | null,
+): any[] {
+  const entries: any[] = [];
+  if (findingFlipped && task.findingId) {
+    entries.push({
+      action: 'finding.auto_failed', targetType: 'finding', targetId: task.findingId, actorId: null,
+      tenantId: (task as any).tenantId,
+      beforeJson: { status: beforeStatus || '' },
+      afterJson: {
+        status: 'failed', reason: reason === 'candidate-below-target' ? 'verify_candidate_below_target' : 'verify_no_op_update',
+        taskId: task.id, cve: result?.verification?.cve ?? evidence?.cve ?? null, deviceId: task.deviceId,
+      },
+    });
+  }
+  entries.push({
+    action: 'remediation.verify_failed', targetType: 'remediation', targetId: task.id, actorId: null,
+    tenantId: (task as any).tenantId,
+    afterJson: {
+      reason, attempts: result?.verificationAttempts ?? 0, findingFlipped,
+      cve: result?.verification?.cve ?? evidence?.cve ?? null,
+      installedVersion: evidence?.installedVersion ?? result?.verifyFailed?.installed ?? null,
+      targetVersion: evidence?.targetVersion ?? result?.verifyFailed?.target ?? null,
+      candidateVersion: result?.verifyFailed?.candidate ?? null,
+      deviceId: task.deviceId,
+    },
+  });
+  return entries;
+}
+
+/** Transaction-scoped half of a terminal park. The finding mutation and both
+ * required audit events commit together; a failed append rolls the status back. */
+export async function recordTerminalVerificationFailureInTx(
+  tx: any,
+  task: any,
+  result: any,
+  reason: 'no-op-update' | 'candidate-below-target',
+  evidence: Record<string, any>,
+): Promise<number> {
+  let findingFlipped = 0;
+  let beforeStatus: string | null = null;
+  if (task.findingId && task.deviceId) {
+    const before: any = await tx.finding.findUnique({ where: { id: task.findingId }, select: { status: true } });
+    beforeStatus = before ? String(before.status) : null;
+    const update = await tx.finding.updateMany({
+      where: {
+        id: task.findingId, deviceId: task.deviceId,
+        ...(task.tenantId ? { tenantId: task.tenantId } : {}),
+        status: { notIn: [...FINDING_SETTLED, 'mitigated'] },
+      },
+      data: { status: 'failed' } as any,
+    });
+    findingFlipped = Number(update?.count || 0);
+  }
+  const auditMod: any = await import('../modules/audit/routes.js');
+  for (const entry of terminalFailureAuditEntries(task, result, reason, evidence, findingFlipped, beforeStatus)) {
+    await auditMod.appendAuditDurable(tx, entry);
+  }
+  return findingFlipped;
+}
+
+/**
+ * Record the finding + audit half of a terminal verification park. The task
+ * transition itself belongs to the caller: auto-verify owns its conditional
+ * update, while result ingest includes its live-status compare-and-set in the
+ * same durable transaction.
+ */
+export async function recordTerminalVerificationFailure(
+  task: any,
+  result: any,
+  reason: 'no-op-update' | 'candidate-below-target',
+  evidence: Record<string, any>,
+): Promise<number> {
+  return withDurableWrite(
+    (tx) => recordTerminalVerificationFailureInTx(tx, task, result, reason, evidence),
+    () => null,
+    async () => {
+      // Explicit demo mode has an in-memory audit chain and no durable finding
+      // mutation. Record the remediation verdict without claiming a DB flip.
+      const auditMod: any = await import('../modules/audit/routes.js');
+      for (const entry of terminalFailureAuditEntries(task, result, reason, evidence, 0, null)) {
+        await auditMod.appendAudit(entry);
+      }
+      return 0;
+    },
+    { op: 'remediation terminal verification failure' },
+  );
+}
+
+/** Auto-verify's terminal park: claim the still-success row, persist the proof,
+ * and apply the finding/audit half in ONE transaction. A concurrent verifier
+ * that already moved the task wins; this path performs no failure side effects. */
+export async function parkTerminalVerificationFailure(input: TerminalVerificationFailureInput): Promise<number> {
+  const verifyFailed: Record<string, any> = { reason: input.reason, detail: input.detail };
+  if (input.stdout) verifyFailed.stdout = input.stdout.slice(0, 400);
+  if (input.candidate) {
+    verifyFailed.candidate = input.candidate.candidate;
+    verifyFailed.target = input.candidate.target;
+    verifyFailed.installed = input.candidate.installed;
+    verifyFailed.observedAt = input.candidate.observedAt;
+  }
+  const merged = {
+    ...input.parsed,
+    verificationAttempts: input.attempts + 1,
+    lastVerifyCheck: input.evidence,
+    verifyInconclusive: false,
+    verifyFailed,
+    parkedAt: new Date().toISOString(),
+    ...(input.errorCode ? { errorCode: input.errorCode } : {}),
+  };
+  return withDurableWrite(
+    async (tx: any) => {
+      const claimed = await tx.remediationTask.updateMany({
+        where: { id: input.task.id, status: 'success' },
+        data: { status: 'verify_failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
+      });
+      if (Number(claimed?.count || 0) !== 1) return 0;
+      return recordTerminalVerificationFailureInTx(tx, input.task, merged, input.reason, input.evidence);
+    },
+    () => null,
+    () => 0,
+    { op: 'remediation auto-verify park' },
+  );
+}
 
 export async function autoVerifySuccessTasks(deviceId: string): Promise<number> {
   if (!(await isDbAvailable())) return 0;
@@ -483,56 +775,151 @@ export async function autoVerifySuccessTasks(deviceId: string): Promise<number> 
         // the COMMAND succeeded (exit 0); only VERIFICATION was inconclusive
         // after the attempt cap. Marking the whole task `failed` conflated the
         // two and (production readiness 2026-09-15) lost the honest success.
-        await prisma.remediationTask.update({
-          where: { id: t.id },
-          data: { status: 'verify_failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
-        });
-        // The finding falls back to 'failed' (needs operator review) unless an
-        // operator already closed it — canonical set from lib/statuses.ts
-        // (plus verified_fixed: already proven, never re-failed by a park).
-        if (t.findingId) {
-          await prisma.finding.updateMany({
-            where: { id: t.findingId, status: { notIn: [...FINDING_OPERATOR_CLOSED, 'verified_fixed'] } },
-            data: { status: 'failed' } as any,
-          }).catch(() => {});
-        }
-        try {
-          const a: any = await import('../modules/audit/routes.js');
-          await a.appendAudit({ action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, afterJson: { reason: 'verify_inconclusive', attempts, cve: parsed?.verification?.cve, taskId: t.id, deviceId: (t as any).deviceId } });
-        } catch {}
+        await withDurableWrite(
+          async (tx: any) => {
+            const claimed = await tx.remediationTask.updateMany({
+              where: { id: t.id, status: 'success' },
+              data: { status: 'verify_failed', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
+            });
+            if (Number(claimed?.count || 0) !== 1) return false;
+            const auditMod: any = await import('../modules/audit/routes.js');
+            let auditTenantId = String((t as any).tenantId || '');
+            if (t.findingId && (t as any).deviceId) {
+              const before: any = await tx.finding.findUnique({
+                where: { id: t.findingId },
+                select: { status: true, tenantId: true },
+              });
+              auditTenantId = String(before?.tenantId || (t as any).tenantId || '');
+              const flipped = await tx.finding.updateMany({
+                where: {
+                  id: t.findingId, deviceId: (t as any).deviceId,
+                  ...((t as any).tenantId ? { tenantId: (t as any).tenantId } : {}),
+                  status: { notIn: [...FINDING_SETTLED, 'mitigated'] },
+                },
+                data: { status: 'failed' } as any,
+              });
+              if (Number(flipped?.count || 0) === 1) {
+                await auditMod.appendAuditDurable(tx, {
+                  action: 'finding.auto_failed', targetType: 'finding', targetId: t.findingId, actorId: null,
+                  tenantId: auditTenantId,
+                  beforeJson: { status: String(before?.status || '') },
+                  afterJson: { status: 'failed', reason: 'verify_inconclusive', attempts, taskId: t.id, cve: parsed?.verification?.cve ?? null, deviceId: (t as any).deviceId },
+                });
+              }
+            }
+            await auditMod.appendAuditDurable(tx, {
+              action: 'remediation.needs_attention', targetType: 'remediation', targetId: t.id, actorId: null,
+              tenantId: auditTenantId,
+              afterJson: { reason: 'verify_inconclusive', attempts, cve: parsed?.verification?.cve, taskId: t.id, deviceId: (t as any).deviceId },
+            });
+            return true;
+          },
+          () => null,
+          () => false,
+          { op: 'remediation auto-verify attempt cap' },
+        );
         continue;
       }
       const outcome = await verifyTaskSemantics(t);
-      if (!outcome.verified) {
-        // count the failed verification attempt on the task metadata
-        const bumped = { ...parsed, verificationAttempts: attempts + 1, lastVerifyCheck: outcome.evidence };
-        await prisma.remediationTask.update({
-          where: { id: t.id },
-          data: { resultJson: (isSqliteUrl() ? JSON.stringify(bumped) : bumped) as any },
+      const rj = parseJsonField(t.resultJson) || {};
+      const stdout = typeof rj.stdout === 'string' ? rj.stdout : '';
+      const parsedParams = parseJsonField((t as any).paramsJson) || {};
+      const candidateFactProven = await hasAuthenticatedCandidateFact(t, rj).catch(() => false);
+      const candidate = candidateVerdict({
+        pkgPreflight: candidateFactProven ? rj.pkgPreflight : undefined,
+        targetVersion: outcome.evidence.targetVersion,
+        targetPkg: parsedParams.pkg || parsedParams.name || outcome.evidence.searchedPkg,
+        installedVersion: outcome.evidence.installedVersion,
+        rebootRequired: Number(rj.exitCode) === 3010 || rj.rebootRequired === true,
+      });
+
+      // Structured candidate evidence has precedence over manager prose and
+      // over a stdout-token false positive. A below-target candidate that is
+      // already installed is terminal now; a readable candidate at/above target
+      // (or newer than installed) must not be parked because an unrelated stdout
+      // line said "already newest".
+      if (candidate.blocks) {
+        await parkTerminalVerificationFailure({
+          task: t, parsed, reason: 'candidate-below-target', attempts,
+          detail: `the host's configured apt candidate ${candidate.candidate} is below the required ${candidate.target}, and that candidate is already installed`,
+          evidence: outcome.evidence, stdout, errorCode: 'CANDIDATE_BELOW_TARGET', candidate,
         });
         continue;
       }
-      const merged = { ...parsed, verification: outcome.evidence, verified: true };
-      await prisma.remediationTask.update({
-        where: { id: t.id },
-        data: { status: 'verified', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
-      });
-      if (t.findingId) {
-        // Respect the verifier's own finding verdict (e.g. an unrelated KB
-        // keeps the finding open) instead of blanket verified_fixed; operator
-        // terminal decisions are never overwritten.
-        const nextStatus = String(outcome.findingStatus || 'verified_fixed');
-        await prisma.finding.updateMany({
-          where: { id: t.findingId, status: { notIn: [...FINDING_OPERATOR_CLOSED] } },
-          data: { status: nextStatus } as any,
+      if (!outcome.verified) {
+        const structuredCandidate = ['candidate-meets-target', 'installed-below-candidate', 'installed-not-candidate'].includes(candidate.reason);
+
+        // Legacy agents carry no structured fact. Keep the proven no-op park
+        // for them (and for unreadable/stale facts), but never let it override
+        // a readable candidate that says an upgrade is available.
+        const positiveUpgrade = /Setting up |Unpacking |Upgrading |Installing |Successfully installed|Successfully updated|Preparing to unpack/i.test(stdout);
+        const noOpUpdate = !positiveUpgrade && /already the newest version|is already the newest|already installed with the same version|is up to date -- reinstalling|is up[- ]to[- ]date|nothing to do|no packages? (?:were )?upgraded|already up[- ]?to[- ]?date|Requirement already satisfied/i.test(stdout);
+        if (!structuredCandidate && noOpUpdate) {
+          await parkTerminalVerificationFailure({
+            task: t, parsed, reason: 'no-op-update', attempts,
+            detail: 'the package manager reported nothing to install, so the required fix is not available from this host\'s configured sources',
+            evidence: outcome.evidence, stdout,
+          });
+          continue;
+        }
+        // Inconclusive: count the failed verification attempt on the task
+        // metadata (the park-at-cap branch above owns the terminal state).
+        const bumped = { ...parsed, verificationAttempts: attempts + 1, lastVerifyCheck: outcome.evidence };
+        const bumpClaim = await prisma.remediationTask.updateMany({
+          where: { id: t.id, status: 'success' },
+          data: { resultJson: (isSqliteUrl() ? JSON.stringify(bumped) : bumped) as any },
         });
+        if (Number(bumpClaim?.count || 0) !== 1) continue;
+        continue;
       }
-      try {
-        const a: any = await import('../modules/audit/routes.js');
-        await a.appendAudit({ action: 'remediation.auto_verified', targetType: 'remediation', targetId: t.id, afterJson: { cve: outcome.evidence.cve, method: outcome.evidence.method } });
-      } catch {}
+      const merged = { ...parsed, verification: outcome.evidence, verified: true };
+      const nextStatus = String(outcome.findingStatus || 'verified_fixed');
+      const verifiedCommitted = await withDurableWrite(
+        async (tx: any) => {
+          const claimed = await tx.remediationTask.updateMany({
+            where: { id: t.id, status: 'success' },
+            data: { status: 'verified', resultJson: (isSqliteUrl() ? JSON.stringify(merged) : merged) as any },
+          });
+          if (Number(claimed?.count || 0) !== 1) return false;
+          const auditMod: any = await import('../modules/audit/routes.js');
+          if (t.findingId && (t as any).deviceId) {
+            const before: any = await tx.finding.findUnique({ where: { id: t.findingId }, select: { status: true } });
+            const flipped = await tx.finding.updateMany({
+              where: {
+                id: t.findingId, deviceId: (t as any).deviceId,
+                ...((t as any).tenantId ? { tenantId: (t as any).tenantId } : {}),
+                status: { notIn: [...FINDING_OPERATOR_CLOSED] },
+              },
+              data: { status: nextStatus } as any,
+            });
+            if (Number(flipped?.count || 0) > 0 && String(before?.status || '') !== nextStatus) {
+              await auditMod.appendAuditDurable(tx, {
+                action: 'finding.auto_resolved', targetType: 'finding', targetId: t.findingId, actorId: null,
+                tenantId: (t as any).tenantId,
+                beforeJson: { status: String(before?.status || '') },
+                afterJson: { status: nextStatus, reason: 'auto-verify', method: outcome.evidence.method, taskId: t.id, cve: outcome.evidence.cve ?? null, installedVersion: outcome.evidence.installedVersion ?? null, targetVersion: outcome.evidence.targetVersion ?? null, deviceId: (t as any).deviceId },
+              });
+            }
+          }
+          await auditMod.appendAuditDurable(tx, {
+            action: 'remediation.auto_verified', targetType: 'remediation', targetId: t.id, actorId: null,
+            tenantId: (t as any).tenantId,
+            afterJson: { cve: outcome.evidence.cve, method: outcome.evidence.method, deviceId: (t as any).deviceId },
+          });
+          return true;
+        },
+        () => null,
+        () => false,
+        { op: 'remediation auto-verify success' },
+      );
+      if (!verifiedCommitted) continue;
       count++;
-    } catch { /* never fail ingest over verification */ }
+    } catch (e) {
+      // Never fail ingest over verification, but never hide a rolled-back
+      // transition either: the task/finding state is unchanged and the warning
+      // is the evidence that the required audit could not be written.
+      console.warn('[auto-verify] task verification failed', String(e).slice(0, 200));
+    }
   }
   return count;
 }

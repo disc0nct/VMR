@@ -1,0 +1,302 @@
+# VMR API — Route Map
+
+Full route inventory of the Express backend (`backend/src/modules/**/routes.ts`), mounted under `/api/v1` by `backend/src/main.ts`.
+
+## How to read the table
+
+- **Auth** column: `pre` = unauthenticated by design (enrollment/login bootstrap); `user` = user JWT + role check; `agent` = device identity (mTLS fingerprint / enroll token / device JWT fallback); `none` = open endpoint.
+- Router-level RBAC noted inline: `read` = any authenticated role, `write` = SuperAdmin/TenantAdmin/Analyst/Operator (Auditor/Viewer excluded).
+- The global gate (`backend/src/main.ts`): agent paths (`agents/:id/(heartbeat|inventory|result|posture)`, `remediations/:id/result`, `agent/*`) use device identity; exact `PRE_AUTH_ROUTES` are pre-auth; `POST /auth/logout` is pre-auth by design; other GETs are public unless `VMR_PUBLIC_READ=true`.
+
+## Mounted routers
+
+| Router (module) | Mount |
+|---|---|
+| `authRouter` | `/api/v1/auth` |
+| `enrollRouter` (auth) | `/api/v1/enroll` |
+| `inventoryRouter` | `/api/v1/devices` **and** `/api/v1/agents` |
+| `vulnRouter` | `/api/v1/findings` |
+| `lifecycleRouter` | `/api/v1/lifecycle` |
+| `remediationRouter` + `offlinePkgRouter` | `/api/v1/remediations`, `/api/v1/agent/offline-pkg` |
+| `policyRouter` | `/api/v1/policies` |
+| `scanRouter` | `/api/v1/scans` |
+| `reportRouter` | `/api/v1/reports` |
+| `auditRouter` | `/api/v1/audit` |
+| `integrationRouter` | `/api/v1/integrations` |
+| `intelRouter` | `/api/v1/intel` |
+| `agentRouter` | `/api/v1/agent` |
+| `estRouter` (agent/est.ts) | `/api/v1/agent/est` |
+| `postureRouter` | `/api/v1/posture` |
+| `usersRouter` | `/api/v1/users` |
+| `settingsRouter` | `/api/v1/settings` |
+
+App-level routes: `GET /api/v1/health` (no auth).
+
+## Route map by domain
+
+### Auth (`/api/v1/auth`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| POST | `/login` | pre | Email + password; optional TOTP code when MFA is enabled. 5/5-min per-IP+email brute-force guard. |
+| POST | `/logout` | pre | Revokes the presented credential and clears the `vmr_token` cookie. |
+| POST | `/mfa/setup` | user, write | Disabled account: stages a new TOTP seed. Enabled account: password or current TOTP required; stages only `mfaPendingSecret`. |
+| POST | `/mfa/enable` | user, write | Verifies the pending/active TOTP seed and conditionally promotes it. |
+| POST | `/mfa/disable` | user, write | Password required; clears active and pending seeds. |
+| GET | `/me` | user, read | Current session user. |
+| POST | `/enroll-token` | user, write | Issues an enroll token for device enrollment. |
+| POST | `/enroll` | pre (enroll-IP guard) | Device enrollment (CSR + basic info). |
+| POST | `/enroll/validate` | pre | Validates an enroll token. |
+| POST | `/verify-cert` | pre (enroll-IP guard) | Pin a device by cert fingerprint. |
+
+### Enrollment alias (`/api/v1/enroll`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| POST | `/` | pre (enroll-IP guard) | Enrollment entry point (alias surface). |
+| POST | `/enroll` | pre (enroll-IP guard) | Enrollment entry point. |
+| POST | `/enroll/validate` | pre | Validates an enroll token. |
+
+### Devices — inventory (`/api/v1/devices` and `/api/v1/agents`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Device list. |
+| GET | `/:id` | read | Device detail (os, online state, last heartbeat, software, ports, services, self-update status). |
+| POST | `/` | user, write | Create device. |
+| PUT | `/:id` | user, write | Update device (e.g. hostname). |
+| DELETE | `/:id` | user, write | Delete device (cascades agent/software/findings/tasks/scans). |
+| GET | `/ingest/:jobId` | read | Inventory ingest job status. |
+| GET | `/:id/posture` | read | Stored posture audit for the device. |
+| POST | `/:id/inventory` | agent | Device pushes full inventory payload. |
+| POST | `/:id/posture` | agent | Device pushes posture audit. |
+| POST | `/:id/heartbeat` | agent | Device heartbeat (long-poll, `?wait=25000`); carries pushed commands. |
+
+### Findings (`/api/v1/findings`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Findings list (filters: severity, kev, q, deviceId, group, includeDismissed, …). |
+| GET | `/:id` | read | Finding detail. |
+| GET | `/vulns/kev-by-device` | read | KEV-listed findings grouped/ranked per device. |
+| GET | `/vulns/list` | read | Plain vulnerability catalog view. |
+| POST | `/bulk` | user, write | Bulk-apply status transitions to findings. |
+| POST | `/:id/triage` | user, write | Triage a finding. |
+| POST | `/correlate` | user, write | Correlate findings with a software package. |
+
+### Lifecycle (`/api/v1/lifecycle`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | user, read | JSON index of lifecycle subpaths. |
+| GET | `/releases` | user, read | LifecycleRelease catalog (`?product=`). |
+| GET | `/feed` | user, read | endoflife.date sync freshness. |
+| GET | `/summary` | user, read | Fleet lifecycle rollup (EOL share, exception coverage). |
+| GET | `/horizons` | user, read | Approaching-EOL devices (`?within=90|180|365`). |
+| GET | `/kb-lookup/:cveId` | user, read | Windows update KB for a CVE (cached, `?deviceId=` ranking). |
+| GET | `/exceptions` | user, read | EOL exceptions (`?deviceId=`). |
+| POST | `/exceptions` | user, write | File a per-device EOL exception. |
+| POST | `/exceptions/:id/approve` | user, write | Second-human quorum approval of an exception. |
+| POST | `/evaluate/:deviceId` | user, write | Manual Windows-OS lifecycle evaluation. |
+| GET | `/kb-fetch/job/:jobId` | user, write | Poll an MSU fetch job by durable id. |
+| GET | `/kb-fetch/:kb` | user, write | Poll MSU fetch status by KB. |
+| POST | `/kb-fetch/:kb` | user, write | Accept an MSU fetch (202 + durable job). |
+| POST | `/msrc/refresh` | user, write | Trigger MSRC feed refresh. |
+| POST | `/msu-upload` | user, write | Air-gap MSU upload (2 GB cap). |
+
+### Remediation (`/api/v1/remediations`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Remediation task list. |
+| GET | `/counts` | read | Task counts per device. |
+| GET | `/breaker` | read | Auto-remediation circuit breaker state. |
+| GET | `/digest` | read | Remediation digest. |
+| GET | `/:id` | read | Task detail. |
+| POST | `/preview` | Operator+ | Signed dry-run preview of a dispatch. |
+| POST | `/bulk-create` | Operator+ | Create multiple tasks. |
+| POST | `/breaker/reset` | user, write | Reset the auto-remediation circuit breaker. |
+| POST | `/` | user, write | Create a remediation task. |
+| POST | `/:id/approve` | user, write | Approve a task for dispatch. |
+| POST | `/:id/reject` | user, write | Reject a task. |
+| POST | `/:id/cancel` | user, write | Cancel a task. |
+| POST | `/bulk` | user, write | Bulk actions over task ids (`dispatch`, `delete`). |
+| POST | `/:id/schedule` | user, write | Schedule a task dispatch. |
+| POST | `/:id/result` | agent | Device reports a terminal result (device identity). |
+| POST | `/:id/rollback` | user, write | Roll a task back. |
+| POST | `/:id/retry` | user, write | Retry a failed task. |
+| POST | `/:id/verify` | user, write | Mark a task verified. |
+| POST | `/:id/fallback-resolve` | user, write | Resolve via fallback path. |
+
+### Offline packages (`/api/v1/agent/offline-pkg`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/:sha256` | agent | Serve a mirrored deb/rpm/apk/arch package by pinned sha256. |
+
+### Policies (`/api/v1/policies`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Policy list. |
+| GET | `/orchestrator/status` | read | AWX orchestrator status. |
+| POST | `/` | user, write | Create a policy. |
+| PATCH | `/:id` | user, write | Update a policy. |
+| DELETE | `/:id` | user, write | Delete a policy. |
+| POST | `/:id/trigger` | user, write | Trigger a policy. |
+
+### Scans (`/api/v1/scans`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Scan history. |
+| GET | `/:id` | read | Scan detail. |
+| POST | `/trigger` | user, write | Trigger a fleet scan. |
+
+### Reports (`/api/v1/reports`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/summary` | read | Report summary. |
+| GET | `/compliance` | read | Compliance rollup. |
+| GET | `/trends` | read | Trend series. |
+| GET | `/evidence/:deviceId/:findingId/diff` | read | Evidence diff for one device/finding. |
+| GET | `/evidence/bundle.zip` | read | Evidence bundle download. |
+| GET | `/export/csv` | write | Findings CSV export (`vmr-findings-all.csv`). |
+| GET | `/compliance/pdf` | read | Compliance PDF export. |
+| POST | `/evidence` | read | Post/update evidence. |
+| POST | `/compliance/persist` | read | Persist a compliance period. |
+
+### Audit (`/api/v1/audit`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Audit events. |
+| GET | `/verify` | user, read (Auditor) | Verify the hash chain. |
+| POST | `/` | user, write (SuperAdmin) | Append an audit event (SuperAdmin). |
+
+### Integrations (`/api/v1/integrations`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Integration summary. |
+| GET | `/webhooks` | read | Webhook list. |
+| GET | `/siem/test` | read | SIEM connection test. |
+| GET | `/ticketing/test` | read | Ticketing connection test. |
+| GET | `/dispatches` | read | Dispatch history. |
+| GET | `/logs` | read | Integration logs. |
+| GET | `/providers` | read | Available providers. |
+| GET | `/:provider/test` | read | Test a specific provider. |
+| GET | `/n8n/workflow` | read | n8n workflow definition. |
+| POST | `/webhooks` | user, write | Create a webhook. |
+| POST | `/webhooks/:id/test` | user, write | Test a webhook. |
+| POST | `/ticketing/jira` | user, write | Ticket a finding in Jira. |
+| POST | `/awx/dispatch` | user, write | AWX dispatch. |
+| POST | `/:provider/dispatch` | user, write | Dispatch to a specific provider. |
+| POST | `/n8n/test` | user, write | Test the n8n integration. |
+
+### Intel (`/api/v1/intel`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/status` | read | Intel/security status summary. |
+| GET | `/kev` | read | KEV feed entries (paginated). |
+| POST | `/import` | user, write | Import a threat-intel bundle (multipart). |
+| POST | `/refresh` | user, write | Trigger a feed refresh. |
+
+### Agent (`/api/v1/agent`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/install.ps1` | none | Windows installer script. |
+| GET | `/install-win7.ps1` | none | Legacy (Win7) installer script. |
+| GET | `/install.sh` | none | Linux installer script. |
+| GET | `/server-urls` | device identity | Server URL list (enrollment allow-list). |
+| GET | `/collector.py` | none | Pre-enrollment inventory collector. |
+| GET | `/install-manifest` | none | Signed install manifest. |
+| GET | `/download/:file` | device identity | Download a staged agent binary/tool. |
+| GET | `/downloads` | device identity | List staged downloads. |
+| GET | `/msu/:kb` | device identity | Stream a mirrored MSU file. |
+| GET | `/msu-catalog` | device identity | MSU catalog. |
+| GET | `/health` | none | Agent binary health check. |
+| GET | `/trivy/manifest`, `/trivy/binary`, `/trivy/db` | device identity | Trivy tool mirror. |
+| GET | `/posture/manifest`, `/posture/lynis`, `/posture/apotrope` | device identity | Posture tool mirror. |
+| GET | `/managers/manifest`, `/managers/:kind` | device identity | Built-in package-manager mirror. |
+| GET | `/packages/manifest`, `/packages/:app` | device identity | Offline package mirror. |
+| POST | `/result-key/challenge` | agent | Result-key enrollment challenge. |
+| POST | `/result-key` | agent | Redeem result-key challenge (AG-003). |
+
+### EST (`/api/v1/agent/est`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| POST | `/simpleenroll` | none (enroll-IP guard) | mTLS-style enrollment via CSR (`clientCert` presented). |
+| POST | `/simplereenroll` | none (enroll-IP guard) | Certificate renewal. |
+
+### Posture (`/api/v1/posture`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/devices/:id/remediations` | read | Posture-remediations for a device. |
+| GET | `/remediations` | read | Posture remediation list. |
+| GET | `/catalog` | read | Posture check catalog. |
+| GET | `/findings` | read | Posture findings. |
+| GET | `/devices/:id/history` | read | Posture audit history for a device. |
+| GET | `/uncatalogued-top` | read | Highest-severity uncatalogued posture findings. |
+| POST | `/devices/:id/audit-request` | agent | Device requests a posture audit. |
+| POST | `/devices/:id/remediations` | agent | Device posts posture remediations. |
+| POST | `/remediations/:id/approve` | user, write | Approve a posture remediation. |
+| POST | `/remediations/:id/reject` | user, write | Reject a posture remediation. |
+
+### Users (`/api/v1/users`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | User list. |
+| POST | `/` | user, write | Create a user. |
+| PATCH | `/:id` | user, write | Update a user. |
+| DELETE | `/:id` | user, write | Delete a user. |
+
+### Settings (`/api/v1/settings`)
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/` | read | Settings summary. |
+| GET | `/auto-remediation` | read | Auto-remediation policy config. |
+| GET | `/trivy` | read | Trivy settings. |
+| GET | `/trivy/install/status` | read | Trivy install status. |
+| GET | `/posture` | read | Posture settings. |
+| GET | `/posture/install/status` | read | Posture tool install status. |
+| GET | `/reset-preview` | user, write | Preview of a settings reset. |
+| PUT | `/` | user, write (SuperAdmin) | Update settings. |
+| POST | `/trivy/check`, `/trivy/install` | user, write (SuperAdmin) | Trivy version check / install. |
+| POST | `/posture/install` | user, write (SuperAdmin) | Install the posture tool. |
+| POST | `/packages/stage` | user, write (SuperAdmin) | Stage an offline package installer. |
+| GET | `/integrations` | user, read (SuperAdmin) | Integration credential status; secret values are never returned. |
+| PUT | `/integrations/:provider` | user, write (SuperAdmin) | Set/clear vault-backed integration credentials; empty clears to env fallback. |
+| POST | `/vault/rotate` | user, write (SuperAdmin) | Rewrap all `SecretVault` rows under the active key ring. |
+| POST | `/reset` | user, write (SuperAdmin) | Reset settings. |
+
+## Route count by domain
+
+| Domain | Routes |
+|---|---|
+| Auth (`/api/v1/auth`) | 10 |
+| Enrollment alias (`/api/v1/enroll`) | 3 |
+| Devices (`/api/v1/devices` + `/api/v1/agents`) | 10 |
+| Findings (`/api/v1/findings`) | 7 |
+| Lifecycle (`/api/v1/lifecycle`) | 15 |
+| Remediation (`/api/v1/remediations`) | 19 |
+| Offline packages (`/api/v1/agent/offline-pkg`) | 1 |
+| Policies (`/api/v1/policies`) | 6 |
+| Scans (`/api/v1/scans`) | 3 |
+| Reports (`/api/v1/reports`) | 9 |
+| Audit (`/api/v1/audit`) | 3 |
+| Integrations (`/api/v1/integrations`) | 15 |
+| Intel (`/api/v1/intel`) | 4 |
+| Agent (`/api/v1/agent`) | 24 |
+| EST (`/api/v1/agent/est`) | 2 |
+| Posture (`/api/v1/posture`) | 10 |
+| Users (`/api/v1/users`) | 4 |
+| Settings (`/api/v1/settings`) | 16 |
+| **Total** | **158** |

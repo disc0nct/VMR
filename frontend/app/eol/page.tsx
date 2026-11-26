@@ -26,11 +26,14 @@ import {
   queryEnum,
 } from "../../lib/filter-query";
 import { describeApiFailure, fetchApi, isApiContractError, requireArrayBody, requireArrayField } from "../../components/api";
+import { inDefaultEolScope } from "../../lib/lifecycle-summary";
 
 
-// Default inventory scope: hosts past or near end of life. ?state= can narrow
-// to any of the 6 lifecycle states (deep links like /eol?state=eol).
-const INVENTORY_STATES = ["eol", "approaching_eol", "eol_grace"];
+// Default inventory scope: hosts at, near, or past the end of their vendor's
+// support window, INCLUDING `extended_support` (past standard support, inside
+// an extended window). The predicate lives in lib/lifecycle-summary.ts so the
+// scope is one derivation with a behavioural test; ?state= can still narrow to
+// any of the 6 lifecycle states (deep links like /eol?state=eol).
 
 // Lifecycle-state chip colors (HeroUI semantic palette): the same 6-state
 // vocabulary EOL_STATE_META covers, mapped to Chip colors for the table.
@@ -215,14 +218,18 @@ function readFeedHealth(value: unknown, now: number): FeedLine[] {
 
   if (f.status === "degraded") {
     const why = detail || (typeof cause === "string" ? ` First failure: ${cause}` : "");
+    const runNote = typeof f.runId === "string" && f.runId ? ` · run ${f.runId}` : "";
     const lines: FeedLine[] = [{
       tone: "warn",
-      text: `Lifecycle feed degraded — only part of the catalog synced${run}, so the dates on this page are not all current.${why}`,
+      // Lead with the operator consequence; the run id and per-product detail
+      // follow, instead of a developer-shaped "degraded (run lf_…)" sentence
+      // opening the page every day until upstream recovers.
+      text: `Lifecycle feed degraded — some dates on this page are not current.${why}`,
     }];
     if (affected.size > 0) {
       lines.push({
         tone: "warn",
-        text: `Dates not current for: ${affectedList}${affectedNote ? ` (${affectedNote})` : ""}.`,
+        text: `Dates not current for: ${affectedList}${affectedNote ? ` (${affectedNote})` : ""}.${runNote}`,
       });
     }
     return lines;
@@ -443,7 +450,7 @@ export default function EolPage() {
   const rows = useMemo(() => {
     const base = stateFilter
       ? devices.filter((d: any) => d.lifecycle?.state === stateFilter)
-      : devices.filter((d: any) => INVENTORY_STATES.includes(d.lifecycle?.state));
+      : devices.filter((d: any) => inDefaultEolScope(d.lifecycle?.state));
     // worst first: most days past EOL on top
     return [...base].sort((a: any, b: any) => (b.lifecycle?.daysSinceEol ?? -1) - (a.lifecycle?.daysSinceEol ?? -1));
   }, [devices, stateFilter]);
@@ -794,7 +801,7 @@ export default function EolPage() {
               title={stateFilter ? `No hosts in "${EOL_STATE_META[stateFilter]?.label || stateFilter}"` : "No end-of-life hosts"}
               description={stateFilter
                 ? "No host currently reports this lifecycle state — clear the filter to see hosts at or near end of life."
-                : "Every host runs an OS release still inside its vendor support window. Horizon bands below show what expires next."}
+                : "No host is approaching, at, or past the end of its vendor support window. Hosts still inside their support window are not listed here — the horizon bands below show what expires next."}
             />
             )
           ) : (

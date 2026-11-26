@@ -158,6 +158,57 @@ describe('GET /api/v1/agent/managers/* (winget + choco mirror)', () => {
       restore(managersMeta(), realMeta);
     }
   });
+
+  // Linux osquery .debs (air-gapped): Debian/Ubuntu main carry no osquery
+  // package, so the mirror is the only source that works without an operator
+  // signing key. The manifest nests them by arch; the agent picks GOARCH.
+  it('manifest lists staged Linux osquery .debs per arch with server-computed sha256', async () => {
+    fs.mkdirSync(managersDir(), { recursive: true });
+    const realMeta = save(managersMeta());
+    fs.writeFileSync(path.join(managersDir(), 'osquery-test-amd64.deb'), 'OSQUERY-AMD64-FIXTURE');
+    fs.writeFileSync(managersMeta(), JSON.stringify({ osqueryAmd64: { version: '5.12.1', file: 'osquery-test-amd64.deb' } }));
+    try {
+      const r = await request(app).get('/api/v1/agent/managers/manifest').set('Authorization', authed());
+      expect(r.status).toBe(200);
+      expect(r.body.osquery.amd64.version).toBe('5.12.1');
+      expect(r.body.osquery.amd64.sha256).toBe(crypto.createHash('sha256').update('OSQUERY-AMD64-FIXTURE').digest('hex'));
+      // An unmirrored arch is null, not an invented entry.
+      expect(r.body.osquery.arm64).toBeNull();
+      // The Windows entries are unaffected by the Linux block.
+      expect(r.body.choco).toBeNull();
+    } finally {
+      restore(managersMeta(), realMeta);
+    }
+  });
+
+  it('serves the mirrored osquery .deb under its kind with the pinned hash header', async () => {
+    fs.mkdirSync(managersDir(), { recursive: true });
+    const realMeta = save(managersMeta());
+    fs.writeFileSync(path.join(managersDir(), 'osquery-test-amd64.deb'), 'OSQUERY-AMD64-FIXTURE');
+    fs.writeFileSync(managersMeta(), JSON.stringify({ osqueryAmd64: { version: '5.12.1', file: 'osquery-test-amd64.deb' } }));
+    try {
+      const r = await request(app).get('/api/v1/agent/managers/osquery-amd64');
+      expect(r.status).toBe(200);
+      expect(String(r.headers['x-manager-sha256'])).toBe(
+        crypto.createHash('sha256').update('OSQUERY-AMD64-FIXTURE').digest('hex'),
+      );
+    } finally {
+      restore(managersMeta(), realMeta);
+    }
+  });
+
+  it('404s an unmirrored osquery arch instead of serving another arch', async () => {
+    fs.mkdirSync(managersDir(), { recursive: true });
+    const realMeta = save(managersMeta());
+    fs.writeFileSync(managersMeta(), JSON.stringify({}));
+    try {
+      const r = await request(app).get('/api/v1/agent/managers/osquery-arm64');
+      expect(r.status).toBe(404);
+      expect(r.body.hint).toContain('sync-managers');
+    } finally {
+      restore(managersMeta(), realMeta);
+    }
+  });
 });
 
 // Per-app package mirror (v2, on-demand): nothing pre-staged; apps enter via

@@ -5,8 +5,11 @@ import {
   RESULT_PROOF_DOMAIN,
   RESULT_PROOF_V1_FIELDS,
   canonicalResultProofText,
+  canonicalResultProofV2Text,
+  computePkgPreflightHash,
   normalizeResultProofBody,
   signResultProof,
+  signResultProofV2,
   verifyResultProof,
   verifyEnrollmentResultKeyProof,
   enrollmentResultKeyProofText,
@@ -149,6 +152,53 @@ describe("canonical result proof", () => {
     const proof = signResultProof(body, body.nonce, privateKeyB64);
     expect(proof.signature).toBe("ed25519:0Ew-snlSUFWFGtnMLyP523PCtqs4WHNpn43WyniIDnMTiwiPXPfrWqXWC4UOe71-tZLeSjR2E0_Ai96TYuDFCg");
     expect(verifyResultProof(proof, { ...body }, "Hkt5WfutgwZAOQKA6ote8DLbeC7VORbj0BuRvxkkKIc")).toBe(true);
+  });
+
+  it("matches the Go canonical pkgPreflight hash vector", () => {
+    const value = {
+      source: "apt-cache-policy", package: "openssl", installed: "1.0", candidate: "1.0", status: "ok",
+      observedAt: "2026-09-25T00:00:01.000Z", detail: "café — 東京 🔐\u2028\u2029",
+      nested: { z: 2, a: [true, null, -3], zero: -0, "😀": 1, "\ue000": 2 },
+    };
+    expect(computePkgPreflightHash(value)).toBe("b1fcc7b676ceefa5834ed35ef717ee7c0409f90eb76a306d2a5da27098f43d9d");
+    expect(computePkgPreflightHash({ nested: { "\ue000": 2, "😀": 1, zero: 0, a: [true, null, -3], z: 2 }, detail: value.detail, status: "ok", observedAt: value.observedAt, candidate: "1.0", installed: "1.0", package: "openssl", source: "apt-cache-policy" }))
+      .toBe("b1fcc7b676ceefa5834ed35ef717ee7c0409f90eb76a306d2a5da27098f43d9d");
+    expect(computePkgPreflightHash(undefined)).toBe("");
+    expect(computePkgPreflightHash(null)).toBe("");
+  });
+
+  it("binds a v2 candidate-preflight digest and rejects any digest mutation", () => {
+    const preflightHash = "49be87c26dabe8a174216576400bf91f265f608ca2f7247e61d8c5d45a6d76d7";
+    const expectedText = "vmr-result-proof-v2\n" + [
+      "taskId=task-vector-1",
+      "deviceId=device-vector-1",
+      "tenantId=tenant-vector-1",
+      "action=software_remove",
+      "nonce=nonce-vector-1",
+      "resultKind=execution",
+      "simulated=false",
+      "kernelState=not-running",
+      "exitCode=0",
+      "rawExitCode=0",
+      "rebootRequired=false",
+      "completedAt=2026-09-25T00:00:01.000Z",
+      `pkgPreflightHash=${preflightHash}`,
+      "",
+    ].join("\n");
+    const vectorSeed = Buffer.from("3fd1f4b0dd1e4c2ba1a4b5a5f6d7c8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f", "hex");
+    const vectorPrivateKey = createPrivateKey({
+      key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), vectorSeed]),
+      format: "der",
+      type: "pkcs8",
+    });
+    const signature = `ed25519:${sign(null, Buffer.from(expectedText, "utf8"), vectorPrivateKey).toString("base64url")}`;
+    const vectorPublic = (createPublicKey(vectorPrivateKey).export({ format: "jwk" }) as any).x as string;
+    const proof = { version: 2, ...body, pkgPreflightHash: preflightHash, signature };
+    expect(canonicalResultProofV2Text(proof)).toBe(expectedText);
+    expect(signResultProofV2({ ...body, pkgPreflightHash: preflightHash }, body.nonce, vectorSeed.toString("base64url")).signature).toBe("ed25519:QIIhe4fqL_DHmrRSxxrdW6IgR9rV4rqziiozkRj3lzyR3oFVh4FPsJpLaKiWm3mfAvBKuLK04et3Pb3M8QBSDw");
+    expect(proof.signature).toBe("ed25519:QIIhe4fqL_DHmrRSxxrdW6IgR9rV4rqziiozkRj3lzyR3oFVh4FPsJpLaKiWm3mfAvBKuLK04et3Pb3M8QBSDw");
+    expect(verifyResultProof(proof, { ...body }, vectorPublic)).toBe(true);
+    expect(verifyResultProof({ ...proof, pkgPreflightHash: "0".repeat(64) }, { ...body }, vectorPublic)).toBe(false);
   });
 
   it("emits the signed fields in the declared order and nothing else", () => {

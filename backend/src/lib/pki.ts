@@ -25,6 +25,7 @@ const DEFAULT_CA_DIR = path.join(defaultBackendRoot(), 'data', 'pki');
 const CA_CERT_FILE = 'ca.crt';
 const CA_KEY_FILE = 'ca.key';
 const COMMAND_KEY_FILE = 'commands.ed25519.json';
+export const AUDIT_CHECKPOINT_KEYRING_FILE = 'audit-checkpoint.ed25519.json';
 
 export interface IssuedCert {
   certPem: string;
@@ -59,7 +60,23 @@ function trustPaths(dir: string) {
     caCert: path.join(root, CA_CERT_FILE),
     caKey: path.join(root, CA_KEY_FILE),
     command: path.join(root, COMMAND_KEY_FILE),
+    auditCheckpoint: path.join(root, AUDIT_CHECKPOINT_KEYRING_FILE),
   };
+}
+
+/**
+ * A DER INTEGER is two's-complement: a serial whose top bit is set encodes as
+ * a NEGATIVE number. node-forge and most TLS stacks accept that, but strict
+ * parsers (Go's x509) reject the whole certificate with "negative serial
+ * number" — which silently disabled CA-pin derivation on enrolled agents.
+ * Random 8 bytes hit the sign bit half the time. Keep 63 bits of entropy and
+ * force the value positive and non-zero (zero is invalid for a CA serial).
+ */
+export function positiveSerialHex(random: (size: number) => Buffer = crypto.randomBytes): string {
+  const bytes = Buffer.from(random(8));
+  bytes[0] &= 0x7f;
+  if (bytes[0] === 0) bytes[0] = 0x01;
+  return bytes.toString('hex');
 }
 
 function isProduction(): boolean {
@@ -446,7 +463,7 @@ export function getOrCreateCa(): { cert: forge.pki.Certificate; key: forge.pki.P
   const keys = forge.pki.rsa.generateKeyPair(2048);
   const cert = forge.pki.createCertificate();
   cert.publicKey = keys.publicKey;
-  cert.serialNumber = crypto.randomBytes(8).toString('hex');
+  cert.serialNumber = positiveSerialHex();
   cert.validity.notBefore = new Date();
   cert.validity.notAfter = new Date();
   cert.validity.notAfter.setFullYear(cert.validity.notAfter.getFullYear() + 10);
@@ -636,7 +653,7 @@ export function issueDeviceCert(csrPem: string, deviceId: string): IssuedCert {
 
   const cert = forge.pki.createCertificate();
   cert.publicKey = csr.publicKey;
-  cert.serialNumber = crypto.randomBytes(8).toString('hex');
+  cert.serialNumber = positiveSerialHex();
   cert.validity.notBefore = new Date();
   cert.validity.notAfter = new Date();
   cert.validity.notAfter.setFullYear(cert.validity.notAfter.getFullYear() + 1);
@@ -706,6 +723,192 @@ export function verifyCommandSig(payloadHash: string, sig: string): boolean {
 
 export function serverPublicKeyB64(): string {
   return getOrCreateSigningKey().publicKeyB64;
+}
+
+// --- Dedicated audit-checkpoint signing keyring (separate from command keys) ---
+
+export interface AuditCheckpointKeyRecord {
+  version: 1;
+  keyId: string;
+  publicKeyB64: string;
+  privateKeyB64: string | null;
+  keyFingerprint: string;
+  status: 'active' | 'retired';
+  retiredAt: string | null;
+}
+
+export interface AuditCheckpointKeyringV1 {
+  version: 1;
+  activeKeyId: string;
+  keys: AuditCheckpointKeyRecord[];
+}
+
+function canonicalTrustInstant(value: unknown): boolean {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+function checkpointKeyFromRecord(value: any): AuditCheckpointKeyRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint key record is invalid');
+  }
+  if (value.version !== 1) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'unsupported audit checkpoint key record version');
+  const keyId = typeof value.keyId === 'string' ? value.keyId.trim() : '';
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(keyId)) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint key id is invalid');
+  if (value.status !== 'active' && value.status !== 'retired') throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint key status is invalid');
+  if (value.status === 'active' && value.retiredAt !== null) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'active audit checkpoint key cannot have retiredAt');
+  if (value.status === 'retired' && !canonicalTrustInstant(value.retiredAt)) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'retired audit checkpoint key requires retiredAt');
+  let publicBytes: Buffer;
+  try {
+    publicBytes = ed25519PublicKeyBytes(value.publicKeyB64, 'audit checkpoint public key');
+  } catch {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint public key is not a 32-byte Ed25519 key');
+  }
+  if (publicBytes.toString('base64url') !== value.publicKeyB64) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint public key is not canonical base64url');
+  let privateKeyB64: string | null = null;
+  if (value.privateKeyB64 != null) {
+    const privateBytes = decodeBase64Url(value.privateKeyB64, 32);
+    if (!privateBytes || privateBytes.toString('base64url') !== value.privateKeyB64) {
+      throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint private key is not a canonical 32-byte Ed25519 seed');
+    }
+    let derived: string;
+    try {
+      const privateKey = crypto.createPrivateKey({
+        key: { kty: 'OKP', crv: 'Ed25519', x: value.publicKeyB64, d: value.privateKeyB64 } as any,
+        format: 'jwk',
+      });
+      derived = String((crypto.createPublicKey(privateKey).export({ format: 'jwk' }) as any).x);
+    } catch {
+      throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint key is not a valid Ed25519 keypair');
+    }
+    if (derived !== value.publicKeyB64) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint public/private halves do not match');
+    privateKeyB64 = value.privateKeyB64;
+  } else if (value.status === 'active') {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'active audit checkpoint key requires private material');
+  }
+  const keyFingerprint = keyFingerprintHex(publicBytes);
+  if (value.keyFingerprint !== keyFingerprint) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint key fingerprint does not match');
+  return {
+    version: 1,
+    keyId,
+    publicKeyB64: value.publicKeyB64,
+    privateKeyB64,
+    keyFingerprint,
+    status: value.status,
+    retiredAt: value.retiredAt,
+  };
+}
+
+function parseAuditCheckpointKeyring(raw: string): AuditCheckpointKeyringV1 {
+  let value: any;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint keyring is not valid JSON');
+  }
+  if (!value || value.version !== 1 || !Array.isArray(value.keys) || value.keys.length === 0) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint keyring shape is invalid');
+  }
+  const keys = (value.keys as any[]).map(checkpointKeyFromRecord);
+  const ids = new Set<string>();
+  const fingerprints = new Set<string>();
+  for (const key of keys) {
+    if (ids.has(key.keyId)) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint key ids must be unique');
+    if (fingerprints.has(key.keyFingerprint)) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint key fingerprints must be unique');
+    ids.add(key.keyId);
+    fingerprints.add(key.keyFingerprint);
+  }
+  const active = keys.filter((key) => key.status === 'active');
+  if (active.length !== 1 || value.activeKeyId !== active[0].keyId) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint keyring must name exactly one active key');
+  }
+  return { version: 1, activeKeyId: active[0].keyId, keys };
+}
+
+/** Strictly load the dedicated keyring. It never creates or repairs a file. */
+export function loadAuditCheckpointKeyring(dir: string): AuditCheckpointKeyringV1 {
+  if (typeof dir !== 'string' || !dir.trim()) throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'trust directory is required');
+  return parseAuditCheckpointKeyring(readTrustFile(trustPaths(dir).auditCheckpoint, 'TRUST_MATERIAL_MISSING'));
+}
+
+/**
+ * Test-only first creation. Production/service code must load a provisioned
+ * keyring and fail closed when it is absent; it must never mint a replacement
+ * after checkpoints might exist. The DB model is deliberately outside this
+ * slice, so the service integration owns the "checkpoints exist" refusal.
+ */
+export function ensureAuditCheckpointKeyring(dir: string): AuditCheckpointKeyringV1 {
+  const paths = trustPaths(dir);
+  if (fs.existsSync(paths.auditCheckpoint)) return loadAuditCheckpointKeyring(dir);
+  const testOnly = process.env.NODE_ENV === 'test' && process.env.VITEST === 'true';
+  const configured = process.env.VMR_CA_DIR?.trim();
+  if (!testOnly || !configured || path.resolve(configured) !== paths.dir) {
+    throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'audit checkpoint keyring must be provisioned; automatic creation is test-only with explicit VMR_CA_DIR');
+  }
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pub = publicKey.export({ format: 'jwk' }) as any;
+  const priv = privateKey.export({ format: 'jwk' }) as any;
+  const publicKeyB64 = String(pub.x);
+  const record: AuditCheckpointKeyRecord = {
+    version: 1,
+    keyId: `acp-${crypto.randomBytes(6).toString('hex')}`,
+    publicKeyB64,
+    privateKeyB64: String(priv.d),
+    keyFingerprint: keyFingerprintHex(Buffer.from(publicKeyB64, 'base64url')),
+    status: 'active',
+    retiredAt: null,
+  };
+  const keyring: AuditCheckpointKeyringV1 = { version: 1, activeKeyId: record.keyId, keys: [record] };
+  writeTrustAtomic(paths.auditCheckpoint, JSON.stringify(keyring, null, 2) + '\n', 0o600);
+  return keyring;
+}
+
+export function auditCheckpointKeyFingerprint(publicKeyB64: string): string {
+  return keyFingerprintHex(ed25519PublicKeyBytes(publicKeyB64, 'audit checkpoint public key'));
+}
+
+function activeAuditCheckpointKey(dir?: string): AuditCheckpointKeyRecord {
+  const keyring = loadAuditCheckpointKeyring(dir || trustDir());
+  const key = keyring.keys.find((candidate) => candidate.keyId === keyring.activeKeyId);
+  if (!key || key.status !== 'active' || !key.privateKeyB64) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint active signing key is missing');
+  return key;
+}
+
+/** Sign exact checkpoint bytes with the active key; command-key semantics are untouched. */
+export function signAuditCheckpointBytes(bytes: Uint8Array, dir?: string): { signature: string; keyId: string; keyFingerprint: string } {
+  const key = activeAuditCheckpointKey(dir);
+  const privateKey = crypto.createPrivateKey({
+    key: { kty: 'OKP', crv: 'Ed25519', x: key.publicKeyB64, d: key.privateKeyB64 } as any,
+    format: 'jwk',
+  });
+  const signature = crypto.sign(null, Buffer.from(bytes), privateKey).toString('base64url');
+  return { signature: `ed25519:${signature}`, keyId: key.keyId, keyFingerprint: key.keyFingerprint };
+}
+
+/** Verify by key id across active AND retired records; unknown ids fail closed. */
+export function verifyAuditCheckpointBytes(
+  bytes: Uint8Array,
+  signature: string,
+  keyId: string,
+  keyFingerprint?: string,
+  dir?: string,
+): boolean {
+  try {
+    if (typeof signature !== 'string' || !/^ed25519:[A-Za-z0-9_-]{86}$/.test(signature)) return false;
+    const keyring = loadAuditCheckpointKeyring(dir || trustDir());
+    const key = keyring.keys.find((candidate) => candidate.keyId === keyId);
+    if (!key) return false;
+    if (keyFingerprint !== undefined) {
+      const expected = Buffer.from(key.keyFingerprint, 'utf8');
+      const presented = Buffer.from(String(keyFingerprint), 'utf8');
+      if (expected.length !== presented.length || !crypto.timingSafeEqual(expected, presented)) return false;
+    }
+    const publicKey = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: key.publicKeyB64 } as any, format: 'jwk' });
+    return crypto.verify(null, Buffer.from(bytes), publicKey, Buffer.from(signature.slice(8), 'base64url'));
+  } catch {
+    return false;
+  }
 }
 
 /** Verify peer certificate pin matches expected hex sha256 of leaf Raw ( DER ) — hardened mTLS pin.

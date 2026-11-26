@@ -5,6 +5,8 @@
  * Lab stub returns [] if OCS not reachable (Windows-native without Docker still works).
  */
 
+import { readIntegrationConfig } from '../../../lib/integration-credentials.js';
+
 export interface OCSDevice {
   id: string;
   hostname: string;
@@ -42,7 +44,8 @@ export async function fetchOCSInventory(host: string, opts?: {
   basePath?: string;
 }): Promise<Device[]> {
   // host may be "ocsinventory", "ocsinventory:80", "http://ocsinventory:80", or "192.168.56.10"
-  let base = host.trim();
+  const cfg = await readIntegrationConfig('ocs');
+  let base = (host || cfg.url || '').trim();
   if (!base.startsWith("http://") && !base.startsWith("https://")) {
     base = `http://${base}`;
   }
@@ -57,10 +60,11 @@ export async function fetchOCSInventory(host: string, opts?: {
     "User-Agent": "VMR-OCS-Adapter/0.1.0",
   };
 
-  // Auth: prefer explicit opts, then env, then unauthenticated
-  const username = opts?.username ?? process.env.OCS_USER;
-  const password = opts?.password ?? process.env.OCS_PASS;
-  const token = opts?.token ?? process.env.OCS_TOKEN;
+  // Auth: prefer explicit opts, then the encrypted integration settings, then
+  // the environment fallback exposed by the same registry.
+  const username = opts?.username ?? cfg.user ?? undefined;
+  const password = opts?.password ?? cfg.pass ?? undefined;
+  const token = opts?.token ?? cfg.token ?? undefined;
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   } else if (username && password) {
@@ -163,7 +167,8 @@ function mapOCSComputerToDevice(c: any): Device | null {
  */
 export async function testConnection(opts?: { host?: string; timeoutMs?: number }): Promise<{ ok: boolean; latency: number; stub?: boolean; url?: string; error?: string }> {
   const start = Date.now();
-  const host = opts?.host || process.env.OCS_URL || process.env.OCS_HOST || "";
+  const cfg = await readIntegrationConfig('ocs');
+  const host = opts?.host || cfg.url || "";
   if (!host) {
     return { ok: true, latency: Date.now() - start, stub: true, url: "stub://ocs" };
   }
@@ -212,7 +217,8 @@ export interface OCSDispatchResult {
 }
 
 export async function dispatch(event: string, payload: any): Promise<OCSDispatchResult> {
-  const host = process.env.OCS_URL || process.env.OCS_HOST || "";
+  const cfg = await readIntegrationConfig('ocs');
+  const host = cfg.url || "";
   if (!host) {
     // BE-045: no request was made, so nothing was delivered. The old arm said
     // `delivered: true, status: 200`.

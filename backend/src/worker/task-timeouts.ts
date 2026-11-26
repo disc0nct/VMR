@@ -24,6 +24,7 @@ import { taskIndexFields } from '../lib/finding-index.js';
 // task's outcome still uncertain?" identically or one of them is lying.
 import { unresolvedAttemptCounts, deviceInContactAt, DEVICE_CONTACT_WINDOW_MS } from '../modules/agent/attempt-lease.js';
 import { registerWorker, scheduleWorkerTick } from './worker-registry.js';
+import { lockTaskRow, withTaskResultLock } from '../lib/task-result-lock.js';
 
 const ACTIVE_STATUSES = ['dispatched', 'executing'];
 
@@ -348,7 +349,18 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
     let retriesAlready = 0;
     let retryId: string | null = null;
     if (claimHookForTests) await claimHookForTests(t.id);
-    await prisma.$transaction(async (tx) => {
+    await withTaskResultLock(String(t.id), () => prisma.$transaction(async (tx) => {
+      await lockTaskRow(tx, String(t.id));
+      // A durable result receipt may have committed just before a crash even
+      // though the task transition did not. Timing out that row would make the
+      // authenticated replay unrecoverable (replay only resumes open tasks).
+      // Receipt presence is therefore a timeout veto, checked in the same
+      // transaction as the claim.
+      const existingReceipt = await tx.commandResultReceipt.findFirst({
+        where: { taskId: t.id },
+        select: { id: true },
+      });
+      if (existingReceipt) return;
       const res = await tx.remediationTask.updateMany({
         where: { id: t.id, updatedAt: { lte: t.updatedAt }, status: { in: ACTIVE_STATUSES } },
         data: { status: 'failed', resultJson: resultData, updatedAt: new Date(now) },
@@ -404,7 +416,7 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
         retryId = String((created as any)?.id || '');
         if (!retryId) retryId = null;
       }
-    });
+    }));
     if (!claimed) continue;
     out.timedOut++;
 
@@ -422,7 +434,17 @@ export async function sweepTimedOutTasks(now: number = Date.now()): Promise<Swee
           // AG-002: re-sign the retry with ITS OWN signed dry-run value. The
           // clone row is the source of truth (it inherited it at create above),
           // so the sweep can never re-sign a simulation as a real command.
-          const envelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery', dryRun: Boolean(clone.dryRun) });
+          //
+          // recordAttempt:false (wave 1). This stamp is a PLACEHOLDER signature
+          // on a `scheduled` row - the real wire envelope is minted at dispatch
+          // by the task-attempt path, which reserves its own nonce. Recording a
+          // `delivery` attempt here inserted a commandNonce row in state
+          // `ready` with the delivery TTL (300 s), and createReservation treats
+          // any unexpired ready/reserved row for the task as a LIVE attempt: the
+          // retry then answered COMMAND_ATTEMPT_ACTIVE to every dispatch for
+          // five minutes and was swept to failed without ever being delivered
+          // (live: 108 attempt_lease_held rows on one run_scan retry).
+          const envelope = await issueTaskCommand({ task: clone, params, persistence: 'delivery', dryRun: Boolean(clone.dryRun), recordAttempt: false });
           await stampTaskSignature(clone.id, envelope);
         }
       } catch (e) {

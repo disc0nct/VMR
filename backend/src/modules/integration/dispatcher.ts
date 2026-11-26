@@ -5,6 +5,7 @@ import {
   requestPinnedPublicUrl,
   type PinnedRequestInit,
 } from '../../lib/public-destination.js';
+import { readIntegrationConfig } from '../../lib/integration-credentials.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -228,19 +229,22 @@ export async function dispatch(eventOrOpts: any, data?: any, opts?: any): Promis
 
   const results: any[] = [];
 
+  // F-14: the signing secret can live in the encrypted vault; the environment is
+  // the deployment fallback. Read it once per fan-out, not once per webhook.
+  const configuredWhSecret = (await readIntegrationConfig('webhook')).secret;
+
   for (const wh of matching) {
-    // Webhook signing secret: per-webhook secret > WEBHOOK_SECRET env.
+    // Webhook signing secret: per-webhook secret > configured WEBHOOK_SECRET.
     // The 'dev_webhook_secret' fallback is dev/test-only — in production a
     // missing secret fails closed (delivery refused) rather than silently
     // signing with a public constant.
-    const envWhSecret = process.env.WEBHOOK_SECRET;
-    const prodNoSecret = process.env.NODE_ENV === 'production' && !envWhSecret && !(wh.secret && wh.secret !== '***');
+    const prodNoSecret = process.env.NODE_ENV === 'production' && !configuredWhSecret && !(wh.secret && wh.secret !== '***');
     if (prodNoSecret) {
       results.push({ webhookId: wh.id, status: 0, ok: false, body: 'WEBHOOK_SECRET not configured — refusing to sign with dev default (production fail-closed)', error: true });
       logger.warn({ event, webhook: wh.id }, 'webhook skipped: no WEBHOOK_SECRET in production');
       continue;
     }
-    const secret = wh.secret && wh.secret !== '***' ? wh.secret : envWhSecret || 'dev_webhook_secret';
+    const secret = wh.secret && wh.secret !== '***' ? wh.secret : configuredWhSecret || 'dev_webhook_secret';
     const sig = hmacSign(payload, secret);
     // On-prem stub: siem.local / jira.local / hook-test-* are simulated without network (air-gapped)
     // Also stub any .local, example.com, email, servicenow/snow, grafana, wazuh, glpi, ocs, tactical
@@ -427,10 +431,11 @@ export interface TicketCreationFact {
 }
 
 export async function createJiraTicket(finding: any): Promise<TicketCreationFact> {
-  const jiraUrl = (process.env.JIRA_URL || '').trim();
-  const jiraEmail = (process.env.JIRA_EMAIL || '').trim();
-  const jiraToken = (process.env.JIRA_API_TOKEN || '').trim();
-  const jiraProject = process.env.JIRA_PROJECT || 'VMR';
+  const cfg = await readIntegrationConfig('jira');
+  const jiraUrl = (cfg.url || '').trim();
+  const jiraEmail = (cfg.email || '').trim();
+  const jiraToken = (cfg.apiToken || '').trim();
+  const jiraProject = cfg.project || 'VMR';
   const provider = 'jira';
 
   const summary = `[VMR] ${finding?.cve || finding?.cveId || 'Vulnerability'} risk ${finding?.risk ?? finding?.riskScore ?? '?'}`;
@@ -540,10 +545,11 @@ export async function updateJiraTicket(key: string, status: string): Promise<voi
 // this campaign, so it is reported as `error-shaped-response` through the shared
 // receipt — no new reason, no second table.
 export async function createServiceNowTicket(payload: any): Promise<TicketCreationFact> {
-  const snowUrl = (process.env.SNOW_URL || process.env.SERVICENOW_URL || '').trim().replace(/\/+$/, '');
-  const snowUser = process.env.SNOW_USER || process.env.SERVICENOW_USER;
-  const snowPass = process.env.SNOW_PASS || process.env.SERVICENOW_PASS;
-  const snowToken = process.env.SNOW_TOKEN || process.env.SERVICENOW_TOKEN;
+  const cfg = await readIntegrationConfig('servicenow');
+  const snowUrl = (cfg.url || '').trim().replace(/\/+$/, '');
+  const snowUser = cfg.user;
+  const snowPass = cfg.pass;
+  const snowToken = cfg.token;
   const provider = 'servicenow';
   const summary = payload?.short_description || payload?.summary || `[VMR] ${payload?.cve || payload?.finding?.cve || 'Vulnerability'} risk ${payload?.risk ?? ''}`.trim();
   const description = payload?.description || `VMR finding: ${JSON.stringify(payload).slice(0, 800)}`;
@@ -618,18 +624,19 @@ export async function createServiceNowTicket(payload: any): Promise<TicketCreati
 
 // GLPI — uses adapter when env set; else stub (also exported for routes)
 export async function createGlpiTicket(payload: any): Promise<{ id: number | string; url: string; real: boolean; stub?: boolean }> {
+  const cfg = await readIntegrationConfig('glpi');
   try {
     const mod: any = await import('./adapters/glpi.js');
     if (mod && typeof mod.dispatch === 'function') {
       const r = await mod.dispatch(payload?.event || 'ticket.created', payload);
       if (r && typeof r.id !== 'undefined') {
-        const glpiUrl = process.env.GLPI_URL || 'https://glpi.local';
+        const glpiUrl = cfg.url || 'https://glpi.local';
         return { id: r.id, url: `${glpiUrl}/front/ticket.form.php?id=${r.id}`, real: !r.stub, stub: !!r.stub };
       }
     }
   } catch {}
   const id = Math.floor(Math.random() * 9000) + 1000;
-  const glpiUrl = process.env.GLPI_URL || 'https://glpi.local';
+  const glpiUrl = cfg.url || 'https://glpi.local';
   const url = `${glpiUrl}/front/ticket.form.php?id=${id}`;
   logger.info({ payload: payload?.cve || payload?.finding?.cve, id }, 'GLPI ticket created (stub)');
   await dispatch('ticket.created', { id, payload, url, provider: 'glpi' }).catch(() => {});

@@ -25,6 +25,7 @@
 import fs from 'node:fs';
 import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { normalizePublicOrigin } from './net.js';
+import { loadVaultKeyRing } from './secret-box.js';
 
 export type DeployEnv = Record<string, string | undefined>;
 
@@ -52,6 +53,7 @@ export type PreflightCode =
   | 'TLS_CERT_NOT_YET_VALID'
   | 'TLS_SAN_MISSING'
   | 'VAULT_KEY_MISSING'
+  | 'VAULT_KEY_INVALID'
   | 'WEBHOOK_SECRET_MISSING';
 
 export type WarningCode =
@@ -401,12 +403,31 @@ export function resolveDeploymentContract(env: DeployEnv = process.env, now: Dat
   if (enforce) {
     checkSecret(env, 'JWT_SECRET', problems);
     checkSecret(env, 'ENROLL_TOKEN_SECRET', problems);
-    if (!value(env, 'VAULT_MASTER_KEY')) {
+    const vaultMasterKey = value(env, 'VAULT_MASTER_KEY');
+    const vaultKeys = value(env, 'VAULT_KEYS');
+    if (!vaultMasterKey) {
       problems.push({
         code: 'VAULT_KEY_MISSING',
         message: 'VAULT_MASTER_KEY is required in production — the at-rest vault key is otherwise derived from JWT_SECRET (or refused at import time)',
         hint: 'generate one: openssl rand -hex 32',
       });
+    }
+    // VAULT_KEYS is authoritative at runtime. Validate that same ring here so a
+    // strong but ignored VAULT_MASTER_KEY cannot hide an unsafe active/retired
+    // entry, a malformed id, or low-entropy production material.
+    if (vaultMasterKey || vaultKeys) {
+      try {
+        // The contract resolves case variants such as PRODUCTION as production,
+        // while the runtime loader intentionally keys off the exact string.
+        // Normalize here so preflight applies the same production validation.
+        loadVaultKeyRing({ ...env, NODE_ENV: 'production' });
+      } catch (error) {
+        problems.push({
+          code: 'VAULT_KEY_INVALID',
+          message: `the configured vault key ring is invalid: ${String((error as Error)?.message || error)}`,
+          hint: 'set every VAULT_KEYS entry to random 64-hex material and VAULT_ACTIVE_KEY_ID to an existing entry',
+        });
+      }
     }
     // Webhooks are enabled by configuring an n8n automation URL. When they are,
     // the HMAC signing secret is required: without it every dispatch is

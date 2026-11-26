@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -175,6 +176,75 @@ func TestResultProofCrossLanguageVector(t *testing.T) {
 	command := CommandEnvelopeV1{TaskID: proof.TaskID, DeviceID: proof.DeviceID, TenantID: proof.TenantID, Action: proof.Action, Nonce: proof.Nonce}
 	if err := verifyResultProof(signed, command, publicKey); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPkgPreflightHashCrossLanguageVector(t *testing.T) {
+	payload := map[string]interface{}{
+		"pkgPreflight": map[string]interface{}{
+			"source": "apt-cache-policy", "package": "openssl", "installed": "1.0", "candidate": "1.0", "status": "ok",
+			"observedAt": "2026-09-25T00:00:01.000Z", "detail": "café — 東京 🔐\u2028\u2029",
+			"nested": map[string]interface{}{"z": 2, "a": []interface{}{true, nil, -3}, "zero": math.Copysign(0, -1), "😀": 1, "\ue000": 2},
+		},
+	}
+	got, err := pkgPreflightHashForPayload(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "b1fcc7b676ceefa5834ed35ef717ee7c0409f90eb76a306d2a5da27098f43d9d"
+	if got != want {
+		t.Fatalf("pkgPreflight hash drifted:\n got %s\nwant %s", got, want)
+	}
+	for _, empty := range []map[string]interface{}{{}, {"pkgPreflight": nil}} {
+		got, err := pkgPreflightHashForPayload(empty)
+		if err != nil || got != "" {
+			t.Fatalf("absent pkgPreflight = %q, %v; want empty", got, err)
+		}
+	}
+}
+
+func TestResultProofV2CrossLanguageVector(t *testing.T) {
+	seed, err := hex.DecodeString("3fd1f4b0dd1e4c2ba1a4b5a5f6d7c8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f")
+	if err != nil || len(seed) != ed25519.SeedSize {
+		t.Fatalf("vector seed: %v", err)
+	}
+	privateKey := ed25519.NewKeyFromSeed(seed)
+	publicKey := privateKey.Public().(ed25519.PublicKey)
+	proof := ResultProofV2{
+		Version: 2, TaskID: "task-vector-1", DeviceID: "device-vector-1", TenantID: "tenant-vector-1",
+		Action: "software_remove", Nonce: "nonce-vector-1", ResultKind: ResultKindExecution,
+		KernelState: KernelStateNotRunning, CompletedAt: "2026-09-25T00:00:01.000Z",
+		PkgPreflightHash: "49be87c26dabe8a174216576400bf91f265f608ca2f7247e61d8c5d45a6d76d7",
+	}
+	want := "vmr-result-proof-v2\n" +
+		"taskId=task-vector-1\n" +
+		"deviceId=device-vector-1\n" +
+		"tenantId=tenant-vector-1\n" +
+		"action=software_remove\n" +
+		"nonce=nonce-vector-1\n" +
+		"resultKind=execution\n" +
+		"simulated=false\n" +
+		"kernelState=not-running\n" +
+		"exitCode=0\n" +
+		"rawExitCode=0\n" +
+		"rebootRequired=false\n" +
+		"completedAt=2026-09-25T00:00:01.000Z\n" +
+		"pkgPreflightHash=49be87c26dabe8a174216576400bf91f265f608ca2f7247e61d8c5d45a6d76d7\n"
+	if got := string(canonicalResultProofV2Bytes(proof, proof.Nonce)); got != want {
+		t.Fatalf("v2 canonical bytes drifted:\n got %q\nwant %q", got, want)
+	}
+	signed := signResultProofV2(proof, proof.Nonce, privateKey)
+	wantSignature := "ed25519:QIIhe4fqL_DHmrRSxxrdW6IgR9rV4rqziiozkRj3lzyR3oFVh4FPsJpLaKiWm3mfAvBKuLK04et3Pb3M8QBSDw"
+	if signed.Signature != wantSignature {
+		t.Fatalf("v2 vector signature mismatch:\n got %s\nwant %s", signed.Signature, wantSignature)
+	}
+	command := CommandEnvelopeV1{TaskID: proof.TaskID, DeviceID: proof.DeviceID, TenantID: proof.TenantID, Action: proof.Action, Nonce: proof.Nonce}
+	if err := verifyResultProofV2(signed, command, publicKey); err != nil {
+		t.Fatal(err)
+	}
+	signed.PkgPreflightHash = "0000000000000000000000000000000000000000000000000000000000000000"
+	if err := verifyResultProofV2(signed, command, publicKey); err == nil {
+		t.Fatal("a mutated v2 preflight digest was accepted")
 	}
 }
 

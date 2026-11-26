@@ -225,10 +225,16 @@ export interface AuditEventInput {
   action: string;
   targetType: string;
   targetId?: string;
-  actorId?: string;
+  /** `null` is the system actor; omitted and the legacy pseudo id normalize to null. */
+  actorId?: string | null;
   beforeJson?: any;
   afterJson?: any;
   tenantId?: string;
+}
+
+/** The one actor normalization rule for memory, single and batch appends. */
+export function normalizeAuditActorId(actorId: string | null | undefined): string | null {
+  return actorId === undefined || actorId === null || actorId === 'system' ? null : String(actorId);
 }
 
 /**
@@ -246,9 +252,7 @@ export interface AuditEventInput {
  * about the appended row or the chain shape changes for existing callers.
  */
 export async function appendAuditDurable(client: any, event: AuditEventInput): Promise<any> {
-  const e: any = { ...event };
-  // actorId has FK to User — only real cuid user ids stored (else null)
-  if (e.actorId && !String(e.actorId).startsWith('cmt')) e.actorId = null;
+  const e: any = { ...event, actorId: normalizeAuditActorId(event.actorId) };
   // BE-013: normalise the OPTIONAL field to an explicit `null` before it is
   // hashed, and for the same reason `targetId` and the JSON columns already are.
   //
@@ -280,7 +284,6 @@ export async function appendAuditDurable(client: any, event: AuditEventInput): P
   // prevHash values. That change was therefore REVERTED and `lib/db.ts` is
   // untouched by this lane. The cross-process guarantee remains what it always
   // was: the transaction-scoped advisory lock above, for Postgres.
-  if (e.actorId === undefined) e.actorId = null;
   if (!isSqliteUrl()) {
     // W3: two backend processes on Postgres could read the same chain head
     // and commit two rows with identical prevHash (fork). Serialize
@@ -395,7 +398,7 @@ export async function appendAudit(event: AuditEventInput) {
     const entry: any = await appendMemory({
       id: 'a_' + Math.random().toString(36).slice(2, 6),
       tenantId: event.tenantId || 't_default',
-      actorId: event.actorId || 'system',
+      actorId: normalizeAuditActorId(event.actorId),
       action: event.action,
       targetType: event.targetType,
       targetId: event.targetId,
@@ -418,7 +421,10 @@ export async function appendAudit(event: AuditEventInput) {
     // id/createdAt are minted inside appendDbOnce (uuid + monotonic timestamp)
     const appended: any = await appendDb({
       tenantId: event.tenantId || 't_default',
-      actorId: event.actorId || 'system',
+      // The shared normalizer maps only omitted and the legacy pseudo id to
+      // null; every other id is persisted so the User FK can reject a bad
+      // attribution instead of silently erasing it.
+      actorId: normalizeAuditActorId(event.actorId),
       action: event.action,
       targetType: event.targetType,
       targetId: event.targetId,
@@ -439,6 +445,140 @@ export async function appendAudit(event: AuditEventInput) {
     console.warn('[audit] durable append failed; NOT falling back to memory', String(e).slice(0, 150));
     throw new VmrError('DB_UNAVAILABLE', 'Audit append could not be made durable - retry the request', String(e).slice(0, 200));
   }
+}
+
+/**
+ * Append MANY audit events as ONE chained transaction.
+ *
+ * The per-finding audit rows F-03 added to the inventory resolvers would
+ * otherwise cost ~3N serial transactions on the highest-N ingest path (a
+ * 4,074-finding purge is on record). The chain semantics are identical to
+ * `appendAudit`: one head read, one advisory lock, createdAt strictly
+ * increasing, each row's prevHash the previous row's hash. The queue and the
+ * retry-on-lock behaviour are shared with the single-append path.
+ *
+ * Returns the number appended. Throws (never falls back to memory) when a
+ * configured database cannot take the batch, exactly like `appendAudit`.
+ */
+export async function appendAuditBatch(events: AuditEventInput[]): Promise<{ count: number; durable: boolean }> {
+  const list = Array.isArray(events) ? events.filter(Boolean) : [];
+  if (!list.length) return { count: 0, durable: hasConfiguredDatabase() };
+  if (!hasConfiguredDatabase()) {
+    for (const e of list) await appendAudit(e);
+    return { count: list.length, durable: false };
+  }
+  if (!(await isDbAvailable())) {
+    durableFailures++;
+    lastDegradedReason = 'database-unavailable';
+    throw new VmrError('DB_UNAVAILABLE', 'Audit batch could not be made durable - retry the request');
+  }
+  try {
+    const count = await appendDbBatch(list);
+    return { count, durable: true };
+  } catch (e) {
+    if ((e as any)?.status === 429) {
+      durableFailures++;
+      lastDegradedReason = 'queue-full';
+      throw e;
+    }
+    durableFailures++;
+    lastDegradedReason = 'append-failed';
+    console.warn('[audit] durable batch append failed; NOT falling back to memory', String(e).slice(0, 150));
+    throw new VmrError('DB_UNAVAILABLE', 'Audit batch could not be made durable - retry the request', String(e).slice(0, 200));
+  }
+}
+
+/**
+ * Append MANY audit events on a caller-supplied transaction client.
+ *
+ * This is the batch twin of `appendAuditDurable`: callers that change a chunk
+ * of findings can commit those changes and every required per-finding event in
+ * ONE transaction. It deliberately performs no transaction of its own and no
+ * availability/fallback handling; the caller owns commit/rollback.
+ */
+export async function appendAuditBatchDurable(client: any, events: AuditEventInput[]): Promise<number> {
+  const list = Array.isArray(events) ? events.filter(Boolean) : [];
+  if (!list.length) return 0;
+  if (!isSqliteUrl()) {
+    await client.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('vmr_audit_chain'))`;
+  }
+  const prevRow: any = await client.auditEvent.findFirst({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+  let prev = prevRow?.hashChain || CHAIN_GENESIS;
+  let lastAt = prevRow ? new Date(prevRow.createdAt).getTime() : 0;
+  const sqlite = isSqliteUrl();
+  const rows: any[] = [];
+  for (const event of list) {
+    const id = 'a' + crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+    let ms = Date.now();
+    if (ms <= lastAt) ms = lastAt + 1;
+    const createdAt = new Date(ms);
+    lastAt = ms;
+    const actorId = normalizeAuditActorId(event.actorId);
+    const beforeStored = event.beforeJson == null ? null : (sqlite ? JSON.stringify(event.beforeJson) : event.beforeJson);
+    const afterStored = event.afterJson == null ? null : (sqlite ? JSON.stringify(event.afterJson) : event.afterJson);
+    const hashEvent = {
+      id,
+      tenantId: event.tenantId || 't_default',
+      actorId,
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId || null,
+      beforeJson: event.beforeJson ?? null,
+      afterJson: event.afterJson ?? null,
+      createdAt: createdAt.toISOString(),
+      prevHash: prev,
+    };
+    const hash = crypto.createHash('sha256').update(chainPayload(hashEvent, prev)).digest('hex');
+    rows.push({
+      id,
+      tenantId: event.tenantId || 't_default',
+      actorId,
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId || null,
+      beforeJson: beforeStored,
+      afterJson: afterStored,
+      createdAt,
+      hashChain: hash,
+      prevHash: prev,
+    });
+    prev = hash;
+  }
+  await client.auditEvent.createMany({ data: rows });
+  return rows.length;
+}
+
+async function appendDbBatchOnce(events: AuditEventInput[]): Promise<number> {
+  return prisma.$transaction((tx: any) => appendAuditBatchDurable(tx, events), { timeout: 30000 });
+}
+
+async function appendDbBatch(events: AuditEventInput[]): Promise<number> {
+  if (appendQueueDepth >= APPEND_QUEUE_MAX) {
+    throw Object.assign(new Error('audit queue full — retry after 1s'), { status: 429, code: 'RATE_LIMITED', retryAfter: 1 });
+  }
+  const isLockError = (e: any): boolean => {
+    const msg = String(e?.message ?? e ?? '');
+    const code = String(e?.code ?? '');
+    return code === 'P2024' || /database is locked|database table is locked/i.test(msg);
+  };
+  const maxAttempts = 3;
+  const backoffMs = [500, 1500];
+  let lastErr: any;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    appendQueueDepth++;
+    const run = appendQueue.then(() => appendDbBatchOnce(events)).finally(() => { appendQueueDepth = Math.max(0, appendQueueDepth - 1); });
+    appendQueue = run.catch(() => {});
+    try {
+      return await run;
+    } catch (e) {
+      lastErr = e;
+      if ((e as any)?.status === 429) throw e;
+      if (!isLockError(e) || attempt === maxAttempts) throw e;
+      console.warn(`[audit] SQLite lock contention (batch), retry ${attempt}/${maxAttempts - 1}`, String(e).slice(0, 120));
+      await new Promise((r) => setTimeout(r, backoffMs[attempt - 1]));
+    }
+  }
+  throw lastErr;
 }
 
 /**
@@ -674,6 +814,121 @@ function auditInstant(raw: unknown, name: string, edge: 'start' | 'end' | 'point
   if (Number.isNaN(ms)) throw new VmrError('VALIDATION', `${name} is not a valid date`, { name, value: text });
   return new Date(ms);
 }
+
+/**
+ * GET /audit/export?format=jsonl|csv - the whole filtered ledger, streamed.
+ *
+ * The page footer used to say "Export via /api/v1/audit for SIEM" with no
+ * control behind it. A client-side export of the visible page would silently
+ * export 20 of ~115k events, so this route streams the FULL scoped set:
+ *
+ *  - the same filters as GET / (`action`, `target`, `q`, `from`, `to`), the
+ *    same tenant scope (`auditScope`), and the same `asOf` pin, so the set
+ *    cannot grow while it is read;
+ *  - keyset pagination on `(createdAt, id)` ascending, 1,000 rows per batch,
+ *    honouring backpressure - no `skip` walk over a moving set;
+ *  - the STORED record (id/seq/createdAt/action/target/actor/hashChain/
+ *    prevHash/before/after), deliberately NOT the list's presentation
+ *    enrichment, so an external verifier can recompute the chain;
+ *  - a count and the pin in headers, and from/to in the filename context.
+ *
+ * Demo mode (no configured database) refuses: an export of the in-memory
+ * chain would look like the ledger while the configured primary was simply
+ * unreachable, which is the "two stores, one answer" defect this module
+ * already removed from the read path.
+ */
+auditRouter.get('/export', asyncHandler(async (req, res) => {
+  const action = String(req.query.action ?? '').trim() || undefined;
+  const targetType = String(req.query.targetType ?? req.query.target ?? '').trim() || undefined;
+  const q = String(req.query.q ?? '').trim();
+  const from = auditInstant(req.query.from, 'from', 'start');
+  const to = auditInstant(req.query.to, 'to', 'end');
+  const asOfParam = auditInstant(req.query.asOf, 'asOf', 'point');
+  const format = String(req.query.format ?? 'jsonl').trim().toLowerCase();
+  if (format !== 'jsonl' && format !== 'csv') {
+    return res.status(400).json({ error: 'format must be jsonl or csv', code: 'VALIDATION' });
+  }
+  if (!(await isDbAvailable())) {
+    return res.status(503).json({ error: 'Audit export requires the database (the in-memory chain is not the ledger)', code: 'DB_UNAVAILABLE' });
+  }
+  const scope = await auditScope(req);
+  const base: any = { ...scope.where };
+  if (action) base.action = action;
+  if (targetType) base.targetType = targetType;
+  if (q) base.AND = [{ OR: auditSearchWhere(q, isSqliteUrl() ? 'sqlite' : 'postgres') }];
+  if (from || to) base.createdAt = { ...(from ? { gte: from } : {}), ...(to ? { lte: to } : {}) };
+  const pinned: Date | null = asOfParam ?? (
+    await prisma.auditEvent.findFirst({ where: base, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { createdAt: true } })
+  )?.createdAt ?? null;
+  const where: any = pinned ? { AND: [base, { createdAt: { lte: pinned } }] } : base;
+  const total = await prisma.auditEvent.count({ where });
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
+  res.setHeader('Content-Type', format === 'csv' ? 'text/csv; charset=utf-8' : 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="vmr-audit-${stamp}.${format}"`);
+  res.setHeader('X-VMR-Audit-Count', String(total));
+  res.setHeader('X-VMR-Audit-AsOf', pinned ? pinned.toISOString() : '');
+
+  const csvCell = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  if (format === 'csv') {
+    res.write('id,createdAt,action,targetType,targetId,actorId,hashChain,prevHash,beforeJson,afterJson\n');
+  }
+  const write = (chunk: string) => new Promise<void>((resolve, reject) => {
+    if (res.write(chunk)) return resolve();
+    const onDrain = () => { res.off('error', onError); resolve(); };
+    const onError = (err: Error) => { res.off('drain', onDrain); reject(err); };
+    res.once('drain', onDrain);
+    res.once('error', onError);
+  });
+  const BATCH = 1000;
+  let cursor: { createdAt: Date; id: string } | null = null;
+  try {
+    for (;;) {
+      const pageWhere: any = cursor
+        ? {
+            AND: [where, {
+              OR: [
+                { createdAt: { gt: cursor.createdAt } },
+                { AND: [{ createdAt: cursor.createdAt }, { id: { gt: cursor.id } }] },
+              ],
+            }],
+          }
+        : where;
+      const rows: any[] = await prisma.auditEvent.findMany({
+        where: pageWhere,
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: BATCH,
+      });
+      if (!rows.length) break;
+      const chunk = rows.map((e) => {
+        const record = {
+          id: e.id,
+          createdAt: e.createdAt.toISOString(),
+          action: e.action,
+          targetType: e.targetType,
+          targetId: e.targetId,
+          actorId: e.actorId,
+          hashChain: e.hashChain,
+          prevHash: e.prevHash,
+          beforeJson: parseJsonField(e.beforeJson),
+          afterJson: parseJsonField(e.afterJson),
+        };
+        if (format === 'csv') {
+          return [record.id, record.createdAt, record.action, record.targetType, record.targetId, record.actorId, record.hashChain, record.prevHash, JSON.stringify(record.beforeJson), JSON.stringify(record.afterJson)].map(csvCell).join(',');
+        }
+        return JSON.stringify(record);
+      }).join('\n');
+      await write(chunk + '\n');
+      if (rows.length < BATCH) break;
+      const last = rows[rows.length - 1];
+      cursor = { createdAt: last.createdAt, id: String(last.id) };
+    }
+    res.end();
+  } catch (e) {
+    // Headers are already sent by the first row; destroying the socket is the
+    // only honest signal left, rather than a truncated file that looks whole.
+    try { res.destroy(e as Error); } catch { /* socket already gone */ }
+  }
+}));
 
 auditRouter.get('/', asyncHandler(async (req, res) => {
   const action = String(req.query.action ?? '').trim() || undefined;

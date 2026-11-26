@@ -220,9 +220,11 @@ describe('WK-025: a release asset is verified against the release manifest befor
     const r = await syncTrivyMirror(VERSION, env({
       dir,
       fetch: stub.fetch,
-      exec: (async (_file: string, args: readonly string[], _o: any, cb: any) => {
+      exec: (async (_file: string, args: readonly string[], o: any, cb: any) => {
         seenExtractDirs.push(args.join(' '));
-        const dest = String(args[args.length - 1]);
+        // The extraction destination crosses as an env var on the PowerShell
+        // branch (extractZip); tar keeps its argv form.
+        const dest = String(o?.env?.VMR_TRIVY_DEST || args[args.length - 1]);
         fs.mkdirSync(dest, { recursive: true });
         fs.writeFileSync(path.join(dest, 'trivy.exe'), Buffer.from('extracted'));
         fs.writeFileSync(path.join(dest, 'trivy'), Buffer.from('extracted'));
@@ -261,6 +263,43 @@ describe('WK-025: a release asset is verified against the release manifest befor
     expect(r.ok, 'an asset with no manifest entry was installed').toBe(false);
     expect(r.stage).toBe('verify');
     expect(String((r as any).error || '')).toMatch(/no sha256 in/);
+  }, 60000);
+
+  it('a manifest that spells an asset name in a DIFFERENT CASE still verifies it', async () => {
+    // Measured live (2026-11-24, trivy 0.76.2): upstream renamed the release
+    // asset `trivy_<v>_Windows-64bit.zip` to `trivy_<v>_windows-64bit.zip` in
+    // the checksum manifest. GitHub's download URL serves either case, so the
+    // bytes arrive — and an exact-name digest lookup then refused a perfectly
+    // verified asset at the `verify` stage, so the explicit install of every
+    // newer engine failed. The manifest's job is binding BYTES to a name; the
+    // name's case is not part of that binding.
+    const dir = tmp();
+    const stage = path.join(dir, 'stage');
+    fs.mkdirSync(stage, { recursive: true });
+    const digests: Record<string, string> = {};
+    for (const a of ASSETS) digests[a] = createHash('sha256').update(assetBytes(a)).digest('hex');
+    // The manifest spells the Windows asset exactly the way trivy 0.76.2 does.
+    const lower: Record<string, string> = { ...digests };
+    delete lower[ASSETS[0]];
+    lower[ASSETS[0].toLowerCase()] = digests[ASSETS[0]];
+    const stub = stubOrigin({ digests: lower });
+    const seenExtractDirs: string[] = [];
+    const r = await syncTrivyMirror(VERSION, env({
+      dir,
+      fetch: stub.fetch,
+      exec: (async (_file: string, args: readonly string[], o: any, cb: any) => {
+        seenExtractDirs.push(args.join(' '));
+        // The extraction destination now crosses as an env var (extractZip):
+        // tar keeps argv, PowerShell gets VMR_TRIVY_DEST.
+        const dest = String(o?.env?.VMR_TRIVY_DEST || args[args.length - 1]);
+        fs.mkdirSync(dest, { recursive: true });
+        fs.writeFileSync(path.join(dest, 'trivy.exe'), Buffer.from('extracted'));
+        fs.writeFileSync(path.join(dest, 'trivy'), Buffer.from('extracted'));
+        cb(null);
+      }) as any,
+    }));
+    expect(r.stage, `a case-renamed manifest entry was treated as missing: ${JSON.stringify(r).slice(0, 300)}\nextracts: ${seenExtractDirs.join(' | ')}`).not.toBe('verify');
+    expect(fs.existsSync(path.join(dir, 'trivy-meta.json')), 'a verified, case-renamed release never reached publication').toBe(true);
   }, 60000);
 
   it('a redirect to an off-host origin is refused before the bytes are fetched', async () => {
@@ -399,8 +438,10 @@ describe('WK-025 (wave 4): the checksum manifest is bounded like the assets it v
       dir,
       fetch: fetchImpl,
       maxManifestBytes: 1024 * 1024,
-      exec: (async (_file: string, _args: readonly string[], _o: any, cb: any) => {
-        const dest = String(_args[_args.length - 1]);
+      exec: (async (_file: string, _args: readonly string[], o: any, cb: any) => {
+        // The extraction destination crosses as an env var on the PowerShell
+        // branch (extractZip); tar keeps its argv form.
+        const dest = String(o?.env?.VMR_TRIVY_DEST || _args[_args.length - 1]);
         fs.mkdirSync(dest, { recursive: true });
         fs.writeFileSync(path.join(dest, 'trivy.exe'), Buffer.from('extracted'));
         fs.writeFileSync(path.join(dest, 'trivy'), Buffer.from('extracted'));

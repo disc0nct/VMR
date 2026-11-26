@@ -296,8 +296,10 @@ describe("FE-024 — the posture audit request is role-gated like every sibling 
 
 describe("FE-031 — Remediate / Snapshot / Reboot are single-flight", () => {
   it("a double-clicked Snapshot creates ONE task", async () => {
-    // Never-resolving POST: the second press lands while the first is in
-    // flight, which is exactly the double-click window.
+    // Snapshot now confirms first (LVM-030), like Rollback/Reboot. The
+    // single-flight invariant still holds: while the POST is in flight a
+    // reopened dialog's confirm control is disabled, and the handler refuses a
+    // second invocation anyway.
     const gate: Array<() => void> = [];
     api.mockImplementation(async (path: string, init: any) => {
       if (String(path) === "/remediations" && (init as any)?.method === "POST") {
@@ -308,13 +310,27 @@ describe("FE-031 — Remediate / Snapshot / Reboot are single-flight", () => {
     const host = mount();
     await pump(host);
 
-    // (a) what actually stops the second real click: the button disables.
-    host.act(() => click(host, "Snapshot"));
-    expect(control(host, "Snapshot").props.disabled).toBe(true);
+    const snapDialog = () => {
+      const dlg = findNode(host.tree(), (e) => e.props["aria-label"] === "Capture snapshot");
+      if (!dlg) throw new Error("device page: snapshot modal not found");
+      return dlg;
+    };
+    const confirm = () => control(host, "Create snapshot task", snapDialog());
 
-    // (b) and the handler refuses anyway if invoked again.
+    // Open the confirmation and start the ONE task.
     host.act(() => click(host, "Snapshot"));
+    await pump(host);
+    expect(snapDialog()).toBeTruthy();
+    host.act(() => confirm().props.onClick());
+    await pump(host);
+
+    // Re-open while the first POST is in flight: the confirm is disabled...
     host.act(() => click(host, "Snapshot"));
+    await pump(host);
+    expect(confirm().props.disabled).toBe(true);
+    // ...and invoking it anyway is refused by the handler's guard.
+    host.act(() => confirm().props.onClick());
+    host.act(() => confirm().props.onClick());
     await pump(host);
 
     const posts = () => api.mock.calls.filter((c) => String(c[0]) === "/remediations" && (c[1] as any)?.method === "POST");
@@ -325,6 +341,8 @@ describe("FE-031 — Remediate / Snapshot / Reboot are single-flight", () => {
     gate[0]();
     await pump(host);
     host.act(() => click(host, "Snapshot"));
+    await pump(host);
+    host.act(() => confirm().props.onClick());
     await pump(host);
     expect(posts()).toHaveLength(2);
   });

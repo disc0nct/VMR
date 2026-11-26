@@ -2,6 +2,33 @@
 @import "@heroui/styles"; /* HeroUI v3 trial — must stay after tailwindcss */
 @import "@fortawesome/fontawesome-free/css/all.min.css"; /* FontAwesome icons for platform badges */
 
+/* Self-hosted UI fonts (SIL Open Font License 1.1 — see public/fonts/README.md).
+   These used to load from fonts.googleapis.com at runtime, which breaks the
+   on-prem/air-gapped promise: offline, the console silently fell back to
+   system fonts. The files are variable fonts served from this origin, and the
+   CSP no longer allows a remote font host. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/fonts/inter.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Space Grotesk";
+  font-style: normal;
+  font-weight: 500 700;
+  font-display: swap;
+  src: url("/fonts/space-grotesk.woff2") format("woff2");
+}
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* Tailwind v4 CSS-first theme — mirrors legacy tailwind.config.js so every

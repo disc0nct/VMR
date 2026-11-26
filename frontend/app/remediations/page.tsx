@@ -9,6 +9,9 @@ import { humanStatus } from "../../components/format";
 import { Pager } from "../../components/pager";
 import { capabilityFor, type Capability, useRole } from "../../components/rbac";
 import { reasonText } from "../../lib/unavailable-action";
+import { fallbackResolveError } from "../../lib/fallback-resolve";
+import { canVerifyTask } from "../../lib/remediation-verify";
+import { MIN_JUSTIFICATION_CHARS } from "../../lib/findings-triage";
 import {
   Alert,
   AlertDialog,
@@ -53,7 +56,7 @@ import {
   parseQueryState,
   queryEnum,
 } from "../../lib/filter-query";
-import { dispatchOutcome, resultStatusChip } from "../../lib/remediation-contract";
+import { dispatchOutcome, remediationStatusChip } from "../../lib/remediation-contract";
 import { safeAgentOutput, outputScopeNote, proofSummary } from "../../lib/remediation-output";
 import { ResultAttestationChip, ResultProofSummary } from "../../components/remediation-proof";
 
@@ -535,7 +538,10 @@ export default function RemediationsPage() {
         const blocks: string[] = [];
         if (gp.managers && gp.managers.ok === false) blocks.push("manager gate would block dispatch");
         if (gp.kb && gp.kb.ok === false) blocks.push("KB gate would block dispatch");
-        flash(`Task approved.${need}${blocks.length ? ` Warning: ${blocks.join("; ")} (${gp.managers?.reason || gp.kb?.reason || "see task"}).` : ""}`);
+        if (gp.candidate && gp.candidate.ok === false) blocks.push("candidate gate would block dispatch");
+        const blocker = [gp.candidate, gp.managers, gp.kb].find((gate: any) => gate && gate.ok === false) as any;
+        const blockerFix = typeof blocker?.fixPath === "string" && blocker.fixPath.trim() ? ` Fix: ${blocker.fixPath.slice(0, 160)}` : "";
+        flash(`Task approved.${need}${blocks.length ? ` Warning: ${blocks.join("; ")} (${blocker?.reason || "see task"}).${blockerFix}` : ""}`);
       } else if (verb === "reject") {
         flash("Task rejected. This is final — the finding stays open.");
       } else if (verb === "cancel") {
@@ -574,9 +580,7 @@ export default function RemediationsPage() {
       const res = await fetchRaw(`/remediations/${t.id}/fallback-resolve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (res.status === 404) flash("Fallback resolution is not available on this server yet (unknown endpoint) - Track C backend is required.");
-        else if (res.status === 403) flash(`Could not resolve a fallback bundle${j && (j.reason || j.error) ? `: ${String(j.reason || j.error).slice(0, 120)}` : ""} (permission or tenant policy).`);
-        else flash(`Could not resolve a fallback bundle${j && j.error ? `: ${String(j.error).slice(0, 120)}` : ""}.`);
+        flash(fallbackResolveError(res.status, j));
       } else {
         // Track C shape: { taskId, params: {pkg,kind,sha256,url,targetVersion},
         // bundle: {sha256,size,origin,url,upstreamUrl} } - merged so the review
@@ -673,7 +677,7 @@ export default function RemediationsPage() {
 
   function confirmBulkReject() {
     const reason = rejectReason.trim();
-    if (reason.length < 5) return;
+    if (reason.length < MIN_JUSTIFICATION_CHARS) return;
     setBulkRejectOpen(false);
     bulkAct("reject", { reason });
   }
@@ -681,7 +685,7 @@ export default function RemediationsPage() {
   function confirmReject() {
     if (!rejectTarget) return;
     const reason = rejectReason.trim();
-    if (reason.length < 5) return; // button is disabled below 5 chars; guard here too
+    if (reason.length < MIN_JUSTIFICATION_CHARS) return; // button is disabled below 5 chars; guard here too
     const id = rejectTarget.id;
     setRejectTarget(null);
     act(id, "reject", { reason });
@@ -690,7 +694,7 @@ export default function RemediationsPage() {
   function confirmCancel() {
     if (!cancelTarget) return;
     const reason = cancelReason.trim();
-    if (reason.length < 5) return; // button is disabled below 5 chars; guard here too
+    if (reason.length < MIN_JUSTIFICATION_CHARS) return; // button is disabled below 5 chars; guard here too
     const id = cancelTarget.id;
     setCancelTarget(null);
     act(id, "cancel", { reason });
@@ -984,6 +988,11 @@ export default function RemediationsPage() {
                       const rj = typeof t.resultJson === "string" ? (() => { try { return JSON.parse(t.resultJson); } catch { return null; } })() : t.resultJson;
                       const hasResult = Boolean(rj && (rj.stdout || rj.verification || rj.exitCode !== undefined || rj.preHash || rj.postHash || rj.receivedAt));
                       const target = p.pkg || p.kb || p.name || p.service || p.key || "—";
+                      // A succeeded task that names no finding has nothing to
+                      // verify. That explanation used to sit in the sticky
+                      // Actions cell, crowding the icon rail; it belongs beside
+                      // the status it explains.
+                      const noVerifyTarget = t.status === "success" && !canVerifyTask(t);
                       const cve = (t.findingId && findingCve[t.findingId]) || (t as any).finding?.vulnerability?.cveId || (t as any).finding?.cveId || (t as any).finding?.cve || (t as any).vulnerability?.cveId || p.cve || p.cveId || "";
                       const open = expanded === t.id;
                       // "failed" after a clean exit + failed verification means NOT FIXED,
@@ -1000,7 +1009,7 @@ export default function RemediationsPage() {
                       // never restated here: the P0 wave changed the server's
                       // vocabulary and a local copy silently rendered every
                       // device-signed success as "Unverified".
-                      const chip = resultStatusChip({ status: t.status, statusLabel, resultJson: rj });
+                      const chip = remediationStatusChip({ status: t.status, statusLabel, resultJson: rj, verifyTarget: canVerifyTask(t) });
                       // AG-024: the console renders only the REDACTED, bounded
                       // part of an agent's output, and says which of the two
                       // caused the shortening. Derived in lib/remediation-output
@@ -1057,13 +1066,17 @@ export default function RemediationsPage() {
                             )}
                           </Table.Cell>
                           <Table.Cell className="mono text-xs text-text-primary">{t.action.replace(/_/g, " ")}</Table.Cell>
-                          <Table.Cell className="mono text-2xs text-text-secondary max-w-[180px]">
+                          <Table.Cell className="mono text-2xs text-text-secondary max-w-[180px] overflow-hidden">
                             <Tooltip>
-                              <Tooltip.Trigger><span className="block truncate">{target}</span></Tooltip.Trigger>
+                              <Tooltip.Trigger><span className="block truncate max-w-full">{target}</span></Tooltip.Trigger>
                               <Tooltip.Content>{String(target)}</Tooltip.Content>
                             </Tooltip>
                           </Table.Cell>
-                          <Table.Cell className="mono text-2xs whitespace-nowrap">{cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link> : <span className="text-text-muted">—</span>}</Table.Cell>
+                          <Table.Cell className="mono text-2xs whitespace-nowrap">
+                            {cve ? <Link href={`/findings?q=${cve}`} className="text-accent hover:underline">{cve}</Link>
+                              : noVerifyTarget ? <span className="text-text-muted block truncate" title="This task names no finding, so there is nothing to verify.">no finding linked</span>
+                              : <span className="text-text-muted">—</span>}
+                          </Table.Cell>
                           <Table.Cell className="mono text-2xs whitespace-nowrap">{t.deviceId ? <Link href={`/devices/${t.deviceId}`} className="text-accent hover:underline">{deviceName[t.deviceId] || String(t.deviceId).slice(-8)}</Link> : "—"}</Table.Cell>
                           <Table.Cell className="mono text-2xs text-text-muted whitespace-nowrap">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</Table.Cell>
                           <Table.Cell className="sticky right-0 bg-surface">
@@ -1147,7 +1160,9 @@ export default function RemediationsPage() {
                                 )
                               ) : t.status === "success" ? (
                                 <>
-                                  {capVerify.allowed ? (
+                                  {!canVerifyTask(t) ? (
+                                    <span className="mono text-2xs text-text-muted self-center">—</span>
+                                  ) : capVerify.allowed ? (
                                     <Tooltip>
                                       <Tooltip.Trigger>
                                         <Button variant="primary" isIconOnly aria-label="Verify" loading={busyId === t.id + "verify"} onClick={() => act(t.id, "verify")}><BadgeCheck size={14} className="shrink-0" /></Button>
@@ -1404,12 +1419,12 @@ export default function RemediationsPage() {
                     placeholder="e.g. Superseded by change window CW-42, or wrong target host"
                     className="mono text-xs resize-none"
                   />
-                  <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
+                  <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= MIN_JUSTIFICATION_CHARS ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/{MIN_JUSTIFICATION_CHARS} characters minimum</div>
                 </TextField>
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setRejectTarget(null)}>Cancel</Button>
-                <Button variant="primary" loading={busyId === rejectTarget?.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < 5}><X size={14} className="shrink-0" />Reject task</Button>
+                <Button variant="primary" loading={busyId === rejectTarget?.id + "reject"} onClick={confirmReject} disabled={rejectReason.trim().length < MIN_JUSTIFICATION_CHARS}><X size={14} className="shrink-0" />Reject task</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>
@@ -1433,13 +1448,13 @@ export default function RemediationsPage() {
                     placeholder="e.g. Wrong maintenance window, superseded by CW-42"
                     className="mono text-xs resize-none"
                   />
-                  <div className={`text-2xs mono mt-1 ${cancelReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{cancelReason.trim().length}/5 min characters</div>
+                  <div className={`text-2xs mono mt-1 ${cancelReason.trim().length >= MIN_JUSTIFICATION_CHARS ? "text-text-muted" : "text-vermilion"}`}>{cancelReason.trim().length}/{MIN_JUSTIFICATION_CHARS} characters minimum</div>
                 </TextField>
                 <div className="text-2xs text-text-secondary mt-2">Queued work will not start. Work already executing on the host runs out — late results are kept for forensics but cannot flip this task. The finding goes back open.</div>
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setCancelTarget(null)}>Keep task</Button>
-                <Button variant="primary" loading={busyId === cancelTarget?.id + "cancel"} onClick={confirmCancel} disabled={cancelReason.trim().length < 5}><Ban size={14} className="shrink-0" />Cancel task</Button>
+                <Button variant="primary" loading={busyId === cancelTarget?.id + "cancel"} onClick={confirmCancel} disabled={cancelReason.trim().length < MIN_JUSTIFICATION_CHARS}><Ban size={14} className="shrink-0" />Cancel task</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>
@@ -1460,12 +1475,12 @@ export default function RemediationsPage() {
                     placeholder="e.g. Superseded by change window CW-42"
                     className="mono text-xs resize-none"
                   />
-                  <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= 5 ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/5 min characters</div>
+                  <div className={`text-2xs mono mt-1 ${rejectReason.trim().length >= MIN_JUSTIFICATION_CHARS ? "text-text-muted" : "text-vermilion"}`}>{rejectReason.trim().length}/{MIN_JUSTIFICATION_CHARS} characters minimum</div>
                 </TextField>
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={() => setBulkRejectOpen(false)}>Cancel</Button>
-                <Button variant="primary" loading={bulkBusy} onClick={confirmBulkReject} disabled={rejectReason.trim().length < 5}><X size={14} className="shrink-0" />Reject {selected.size}</Button>
+                <Button variant="primary" loading={bulkBusy} onClick={confirmBulkReject} disabled={rejectReason.trim().length < MIN_JUSTIFICATION_CHARS}><X size={14} className="shrink-0" />Reject {selected.size}</Button>
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>

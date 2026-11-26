@@ -65,6 +65,31 @@ describe('diagnoseTaskFailure', () => {
     expect(d?.code).toBe('VERSION_SHORT');
     expect(d?.cause).toMatch(/1\.0.*2\.0/);
   });
+  it('candidate probe failure is non-retryable and wins over version shortfall', () => {
+    const d = diagnoseTaskFailure(base({
+      status: 'verify_failed',
+      resultJson: {
+        exitCode: 0,
+        pkgPreflight: { source: 'apt-cache-policy', status: 'unreachable', detail: 'apt-cache policy failed' },
+        verification: { installedVersion: '1.0', targetVersion: '2.0' },
+      },
+    }));
+    expect(d?.code).toBe('CANDIDATE_UNREACHABLE');
+    expect(d?.retryable).toBe(false);
+    expect(d?.action).toMatch(/apt-get update|repositor/i);
+  });
+  it('an explicit below-target candidate is non-retryable until sources change', () => {
+    const d = diagnoseTaskFailure(base({
+      status: 'verify_failed',
+      resultJson: {
+        errorCode: 'CANDIDATE_BELOW_TARGET',
+        pkgPreflight: { source: 'apt-cache-policy', status: 'ok', installed: '1.0', candidate: '1.0' },
+        verification: { installedVersion: '1.0', targetVersion: '2.0' },
+      },
+    }));
+    expect(d?.code).toBe('CANDIDATE_BELOW_TARGET');
+    expect(d?.retryable).toBe(false);
+  });
   it('verify_failed parks with review guidance', () => {
     const d = diagnoseTaskFailure(base({ status: 'verify_failed', resultJson: { verifyInconclusive: true, absenceReason: 'absence-without-positive-evidence' } }));
     expect(d?.code).toBe('VERIFY_INCONCLUSIVE');

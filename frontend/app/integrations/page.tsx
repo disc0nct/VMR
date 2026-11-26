@@ -161,7 +161,7 @@ export default function IntegrationsPage() {
     let alive = true;
     setOpenFindingsState("loading");
     setOpenFindingsError("");
-    fetchApi("/findings?status=open&limit=10")
+    fetchApi("/findings?status=open&limit=50")
       .then((d: any) => {
         if (!alive) return;
         // A body with no `findings` list is a FAILED read, not an empty fleet:
@@ -171,7 +171,7 @@ export default function IntegrationsPage() {
         const list = requireArrayField(d, "findings", "/findings?status=open");
         const open = list.filter((f: any) => f.status === "open" || !f.status);
         setOpenFindingsTotal(typeof d.total === "number" && Number.isFinite(d.total) ? d.total : open.length);
-        setOpenFindings(open.slice(0, 10));
+        setOpenFindings(open.slice(0, 50));
         setOpenFindingsState("ready");
         if (open.length && !pickedFindingId) setPickedFindingId(open[0].id);
       })
@@ -330,9 +330,9 @@ export default function IntegrationsPage() {
                 </Select.Popover>
               </Select>
               {/* The picker draws from a PAGINATED read (`GET /findings`, cap
-                  500), so the count stated here is the pre-pagination `total`
+                  1000), so the count stated here is the pre-pagination `total`
                   and the page says when the list on offer is a subset of it. A
-                  picker silently holding 10 of 600 reads as a fleet of 10. */}
+                  picker silently holding 50 of 600 reads as a fleet of 50. */}
               {openFindingsTotal != null && openFindingsTotal > openFindings.length && (
                 <div className="mt-1 text-2xs mono text-text-muted">Showing the first {openFindings.length} of {openFindingsTotal} open findings — the CEF event names one of these, not the fleet.</div>
               )}

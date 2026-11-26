@@ -30,6 +30,8 @@ import { ed25519PublicKeyBytes, keyFingerprintHex } from "./pki.js";
 /** Domain separator. A signature over these bytes is a result proof and nothing else. */
 export const RESULT_PROOF_DOMAIN = "vmr-result-proof-v1";
 export const RESULT_PROOF_VERSION = 1 as const;
+export const RESULT_PROOF_V2_DOMAIN = "vmr-result-proof-v2";
+export const RESULT_PROOF_V2_VERSION = 2 as const;
 
 /** The signed field set, in the exact order the canonical bytes emit them. */
 export const RESULT_PROOF_V1_FIELDS = [
@@ -119,6 +121,52 @@ export interface ResultProofV1 {
 /** The unsigned body: everything the signature covers, plus nothing else. */
 export type ResultProofBodyV1 = Omit<ResultProofV1, "signature" | "version">;
 
+export const RESULT_PROOF_V2_FIELDS = [
+  ...RESULT_PROOF_V1_FIELDS,
+  "pkgPreflightHash",
+] as const;
+
+export interface ResultProofV2 extends Omit<ResultProofV1, "version"> {
+  version: 2;
+  /** Lowercase SHA-256 over canonical UTF-8 JSON of pkgPreflight; empty when absent. */
+  pkgPreflightHash: string;
+}
+
+export type ResultProofBodyV2 = Omit<ResultProofV2, "signature" | "version">;
+
+/** Canonical JSON shared with the Go agent: sorted keys, no whitespace, UTF-8. */
+function canonicalJson(value: unknown, seen: Set<object> = new Set()): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) invalid("RESULT_PROOF_FIELD", "pkgPreflight numbers must be safe integers");
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) invalid("RESULT_PROOF_INVALID", "pkgPreflight contains a cycle");
+    seen.add(value);
+    try { return `[${value.map((entry) => canonicalJson(entry, seen)).join(",")}]`; }
+    finally { seen.delete(value); }
+  }
+  if (typeof value === "object") {
+    if (seen.has(value)) invalid("RESULT_PROOF_INVALID", "pkgPreflight contains a cycle");
+    seen.add(value);
+    try {
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record).sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
+      return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key], seen)}`).join(",")}}`;
+    } finally { seen.delete(value); }
+  }
+  return invalid("RESULT_PROOF_INVALID", "pkgPreflight contains an unsupported value");
+}
+
+/** Empty when absent; otherwise lowercase SHA-256 over canonical JSON bytes. */
+export function computePkgPreflightHash(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  return crypto.createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+}
+
 /** The authoritative command identity a proof is checked against. */
 export interface ResultProofCommandBinding {
   taskId: string;
@@ -207,6 +255,29 @@ export function normalizeResultProofBody(
   };
 }
 
+/** V2 keeps every V1 field and adds the canonical candidate-fact digest. */
+export function normalizeResultProofV2Body(
+  body: unknown,
+  authoritativeNonce?: string,
+): ResultProofBodyV2 {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    invalid("RESULT_PROOF_INVALID", "result proof must be an object");
+  }
+  const record = body as Record<string, any>;
+  const allowed = new Set<string>([...RESULT_PROOF_V2_FIELDS, ...RESULT_PROOF_V1_METADATA_FIELDS]);
+  const unknown = Object.keys(record).filter((key) => !allowed.has(key));
+  if (unknown.length > 1 || (unknown.length === 1 && unknown[0] !== "signature")) {
+    invalid("RESULT_PROOF_INVALID", `result proof contains unsupported fields: ${unknown.sort().join(",")}`);
+  }
+  const { pkgPreflightHash: _hash, ...v1Record } = record;
+  const base = normalizeResultProofBody(v1Record, authoritativeNonce);
+  const hash = record.pkgPreflightHash;
+  if (typeof hash !== "string" || !/^(?:[0-9a-f]{64})?$/.test(hash)) {
+    invalid("RESULT_PROOF_FIELD", "resultProof.pkgPreflightHash must be empty or a lowercase SHA-256 digest");
+  }
+  return { ...base, pkgPreflightHash: hash };
+}
+
 function fieldValue(field: string, value: unknown): string {
   if (value === null || value === undefined) {
     // The wire has no null integer, so an ABSENT raw exit code is 0 in the
@@ -238,6 +309,19 @@ export function canonicalResultProofText(body: unknown, authoritativeNonce?: str
 
 export function canonicalResultProofBytes(body: unknown, authoritativeNonce?: string): Buffer {
   return Buffer.from(canonicalResultProofText(body, authoritativeNonce), "utf8");
+}
+
+export function canonicalResultProofV2Text(body: unknown, authoritativeNonce?: string): string {
+  const normalized = normalizeResultProofV2Body(body, authoritativeNonce);
+  const lines: string[] = [RESULT_PROOF_V2_DOMAIN];
+  for (const field of RESULT_PROOF_V2_FIELDS) {
+    lines.push(`${field}=${fieldValue(field, (normalized as Record<string, unknown>)[field])}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function canonicalResultProofV2Bytes(body: unknown, authoritativeNonce?: string): Buffer {
+  return Buffer.from(canonicalResultProofV2Text(body, authoritativeNonce), "utf8");
 }
 
 function privateKeyFromB64(privateKeyB64: string): crypto.KeyObject {
@@ -278,6 +362,17 @@ export function signResultProof(
   return { version: RESULT_PROOF_VERSION, ...normalized, signature };
 }
 
+export function signResultProofV2(
+  body: ResultProofBodyV2 | Record<string, any>,
+  authoritativeNonce: string,
+  privateKeyB64: string,
+): ResultProofV2 {
+  const normalized = normalizeResultProofV2Body(body, authoritativeNonce);
+  const bytes = canonicalResultProofV2Bytes(normalized, authoritativeNonce);
+  const signature = `ed25519:${crypto.sign(null, bytes, privateKeyFromB64(privateKeyB64)).toString("base64url")}`;
+  return { version: RESULT_PROOF_V2_VERSION, ...normalized, signature };
+}
+
 /**
  * Verify a device result proof against the AUTHORITATIVE command binding.
  *
@@ -295,15 +390,19 @@ export function verifyResultProof(
   try {
     const record = proof as Record<string, any>;
     if (!record || typeof record !== "object" || Array.isArray(record)) return false;
-    if (record.version !== undefined && record.version !== RESULT_PROOF_VERSION) return false;
+    if (record.version !== undefined && record.version !== RESULT_PROOF_VERSION && record.version !== RESULT_PROOF_V2_VERSION) return false;
     if (typeof record.signature !== "string" || !ED25519_SIGNATURE.test(record.signature)) return false;
-    const body = normalizeResultProofBody(record, binding.nonce);
+    const body = record.version === RESULT_PROOF_V2_VERSION
+      ? normalizeResultProofV2Body(record, binding.nonce)
+      : normalizeResultProofBody(record, binding.nonce);
     if (body.taskId !== binding.taskId) return false;
     if (body.deviceId !== binding.deviceId) return false;
     if ((body.tenantId ?? null) !== (binding.tenantId ?? null)) return false;
     if (body.action !== binding.action) return false;
     if (record.nonce !== binding.nonce) return false;
-    const bytes = canonicalResultProofBytes(body, binding.nonce);
+    const bytes = record.version === RESULT_PROOF_V2_VERSION
+      ? canonicalResultProofV2Bytes(body, binding.nonce)
+      : canonicalResultProofBytes(body, binding.nonce);
     const signature = Buffer.from(record.signature.slice("ed25519:".length), "base64url");
     if (signature.length !== 64) return false;
     return crypto.verify(null, bytes, publicKeyFromB64(publicKeyB64), signature);

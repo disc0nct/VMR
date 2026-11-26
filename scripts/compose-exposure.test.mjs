@@ -34,6 +34,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -132,7 +133,7 @@ const OPERATOR_FACING = {
 };
 
 /** Data services that must never be published off-host. */
-const INFRASTRUCTURE = ['postgres', 'redis', 'nats', 'minio', 'awx-db', 'awx-redis', 'awx'];
+const INFRASTRUCTURE = ['postgres', 'redis', 'minio', 'awx-db', 'awx-redis', 'awx'];
 
 function parsePublished(entry) {
   if (typeof entry !== 'string') {
@@ -218,15 +219,21 @@ test('the operator access path (console, API, console TLS) is still reachable of
   }
 });
 
-test('unused service ports are removed, and nothing on the host used them', () => {
+test('the removed broker service and its backend wiring stay absent', () => {
   const model = loadModel();
   const published = publishedPorts(model);
   const byServiceTarget = (s, t) => published.some((p) => p.service === s && String(p.target) === String(t));
 
-  // NATS is reserved/unwired (no backend client): its client + monitoring ports
-  // have no consumer at all.
-  assert.ok(!byServiceTarget('nats', 4222), 'NATS has no client and must not publish its client port');
-  assert.ok(!byServiceTarget('nats', 8222), 'NATS monitoring must not be published on the host');
+  // Positive controls: this is a real Compose model with the services that
+  // remain, not an empty object that would satisfy every absence assertion.
+  assert.ok(model.compose.services?.backend, 'the backend service must still exist');
+  assert.ok(model.compose.services?.redis, 'the Redis service must still exist');
+  assert.equal(Object.hasOwn(model.compose.services, 'nats'), false, 'the removed NATS service must not be recreated');
+  assert.equal(Object.hasOwn(envOf(model, 'backend'), 'NATS_URL'), false, 'the backend must not receive NATS_URL');
+  assert.equal(Object.hasOwn(model.compose.services.backend.depends_on ?? {}, 'nats'), false, 'the backend must not depend on NATS');
+  assert.ok(!byServiceTarget('nats', 4222), 'no NATS client port may be published');
+  assert.ok(!byServiceTarget('nats', 8222), 'no NATS monitoring port may be published');
+
   // MinIO's S3 API is reached over the compose network (S3_ENDPOINT) and by the
   // installer's `mc` bootstrap, which joins the container's network namespace
   // — the host publication was dead weight.
@@ -477,6 +484,10 @@ test('an installed production stack authenticates every data service with a gene
     assert.equal(run.status, 0, `installer failed:\n${run.stdout}\n${run.stderr}`);
 
     const installed = parseEnvFile(sandbox.envFile);
+    const installedBackend = parseEnvFile(join(sandbox.dir, 'backend', '.env'));
+    assert.equal(Object.hasOwn(installed, 'NATS_URL'), false, 'the installer must not write NATS_URL into the top-level env');
+    assert.equal(Object.hasOwn(installedBackend, 'NATS_URL'), false, 'the installer must not write NATS_URL into backend/.env');
+    assert.doesNotMatch(sandbox.dockerCalls().join('\n'), /\bnats\b/i, 'the installer must not start or reference a NATS service');
     // Resolve the compose model with the environment the installer wrote: this
     // is the deployment an operator actually gets.
     const model = loadModel(installed);
@@ -511,6 +522,48 @@ test('an installed production stack authenticates every data service with a gene
       mcCall.includes(installed.MINIO_ROOT_PASSWORD),
       'the bucket bootstrap must authenticate with the generated object-store secret',
     );
+  } finally {
+    rmSync(sandbox.dir, { recursive: true, force: true });
+  }
+});
+
+test('an acknowledged upgrade drops legacy NATS env and removes orphan services', (t) => {
+  if (!SHELL) {
+    t.skip('no bash available — the installer runtime gate needs a POSIX shell');
+    return;
+  }
+  const sandbox = makeSandbox();
+  try {
+    const first = runInstaller(sandbox, { args: ['--no-docker'], env: { VMR_PUBLIC_HOST: 'vmr.corp.example' } });
+    assert.equal(first.status, 0, `initial installer failed:\n${first.stdout}\n${first.stderr}`);
+    const originalJwt = parseEnvFile(sandbox.envFile).JWT_SECRET;
+    assert.ok(originalJwt, 'the initial install must have generated a JWT secret to preserve');
+
+    // Model the state left by the pre-removal installer: both env files carried
+    // the dead broker URL and Compose still had a project-scoped nats container.
+    appendFileSync(sandbox.envFile, '\nNATS_URL=nats://legacy-nats:4222\n');
+    appendFileSync(join(sandbox.dir, 'backend', '.env'), '\nNATS_URL=nats://legacy-nats:4222\n');
+    const firstDockerCallCount = sandbox.dockerCalls().length;
+
+    const upgrade = runInstaller(sandbox, {
+      args: ['--no-docker'],
+      env: { VMR_PUBLIC_HOST: 'vmr.corp.example', VMR_UPGRADE_ACK: 'upgrade' },
+    });
+    assert.equal(upgrade.status, 0, `acknowledged upgrade failed:\n${upgrade.stdout}\n${upgrade.stderr}`);
+
+    const upgraded = parseEnvFile(sandbox.envFile);
+    const upgradedBackend = parseEnvFile(join(sandbox.dir, 'backend', '.env'));
+    assert.equal(upgraded.JWT_SECRET, originalJwt, 'the acknowledged upgrade must preserve existing secrets');
+    assert.equal(Object.hasOwn(upgraded, 'NATS_URL'), false, 'the upgrade must scrub the legacy top-level NATS_URL');
+    assert.equal(Object.hasOwn(upgradedBackend, 'NATS_URL'), false, 'the upgrade must scrub the legacy backend NATS_URL');
+
+    const upgradeCalls = sandbox.dockerCalls().slice(firstDockerCallCount);
+    const upCalls = upgradeCalls.filter((line) => /\bup\b/.test(line));
+    assert.ok(upCalls.length >= 3, `the upgrade must run infrastructure, migrate, and application up commands:\n${upgradeCalls.join('\n')}`);
+    for (const call of upCalls) {
+      assert.match(call, /--remove-orphans/, `every project-scoped up must remove containers orphaned by removed services: ${call}`);
+    }
+    assert.doesNotMatch(upgradeCalls.join('\n'), /\bnats\b/i, 'the upgrade must not recreate NATS wiring');
   } finally {
     rmSync(sandbox.dir, { recursive: true, force: true });
   }

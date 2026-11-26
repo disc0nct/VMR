@@ -7,6 +7,7 @@ import { currentTenantId, resolveTenantScope, unresolvedScopeResponse, isPlatfor
 import { defaultTenantId, policiesListed } from '../../lib/policy.js';
 import { warn } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { readIntegrationConfig } from '../../lib/integration-credentials.js';
 export const policyRouter = Router();
 
 // Fallback when DB not available — real data is in Prisma (seeded)
@@ -223,7 +224,8 @@ policyRouter.delete('/:id', asyncHandler(authRequired), requireRole('SuperAdmin'
 //   POST /policies/:id/trigger — manually launch a playbook via AWX (or stub) for a limit.
 //   GET  /policies/orchestrator/status — report AWX stub vs real (AWX_URL)
 policyRouter.get('/orchestrator/status', asyncHandler(async (_req, res) => {
-  const awxUrl = process.env.AWX_URL || null;
+  const cfg = await readIntegrationConfig('awx');
+  const awxUrl = cfg.url || null;
   res.json({
     orchestrator: awxUrl ? 'awx' : 'agent',
     stub: !awxUrl,

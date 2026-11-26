@@ -328,6 +328,15 @@ function Cleanup-FakeRoot($Root) {
   Get-Process -ErrorAction SilentlyContinue | Where-Object {
     $_.MainWindowTitle -like 'VMR Backend*' -and $_.StartTime -ge $script:TestStartedAt
   } | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue } catch {} }
+  # A console window started by `cmd /k title VMR Backend && npm ...` keeps the
+  # fake root as its CWD but often has no MainWindowTitle in a headless/remote
+  # session, and its CommandLine names no path under the root. Kill those too,
+  # scoped to windows this suite created, or the final "no roots left" check
+  # reports a directory that is only held open by the service window.
+  Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" -ErrorAction SilentlyContinue | Where-Object {
+    $_.CommandLine -like '*title VMR Backend*' -and
+      (Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue).StartTime -ge $script:TestStartedAt
+  } | ForEach-Object { cmd /c "taskkill /PID $($_.ProcessId) /T /F >nul 2>&1" | Out-Null }
 
   if (Test-Path -LiteralPath $Root) {
     # node_modules is a JUNCTION: remove the link non-recursively so the real

@@ -187,8 +187,8 @@ describe('epssToMaturity tiers', () => {
  * the outcome was a bare `failed` counter in a log line.
  *
  * The rule is asserted directly (a wall-clock assertion cannot be made
- * trustworthy here: every fetch in this file is a stub). The same shape as the
- * NATS broker negative cache, for the same reason.
+ * trustworthy here: every fetch in this file is a stub). The same bounded
+ * cooldown shape applies to other unavailable upstream dependencies.
  */
 describe('EPSS upstream negative cache', () => {
   let tmp: string;

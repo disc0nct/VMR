@@ -70,6 +70,8 @@ export const WORKER_SOURCE_DIR = path.dirname(fileURLToPath(import.meta.url));
  * what a future reader needs in order to know the exclusion is still true.
  */
 export const NON_REGISTERING_WORKER_MODULES: Readonly<Record<string, string>> = Object.freeze({
+  'command-bus.ts':
+    'The local long-poll command-delivery helper. It verifies signed envelopes and calls realtime.pushCommands; it owns no timer, subscription, or worker registration.',
   'epss-config.ts':
     'Bounded, validated EPSS refresh CONFIGURATION. The scheduler is epss-refresh.ts; this file only parses and bounds the environment it reads.',
   'ingest-lease.ts':

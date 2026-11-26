@@ -296,8 +296,34 @@ authRouter.post('/mfa/setup', asyncHandler(async (req, res, next) => {
   try {
     const dbOk = await isDbAvailable();
     if (!dbOk) return res.status(503).json({ error: 'MFA setup requires DB' });
+    const user: any = await prisma.user.findUnique({ where: { id: p.sub } });
+    if (!user) return res.status(401).json({ error: 'Invalid session', code: 'AUTH_REQUIRED' });
+
+    // Reenrollment changes which future codes can authenticate the account. A
+    // session alone is therefore insufficient while MFA is active: require the
+    // password or the CURRENT factor before staging anything. The active seed
+    // and enabled flag remain untouched until /mfa/enable confirms the pending
+    // seed, so a stolen session cannot install an attacker-known factor.
+    if (user.mfaEnabled) {
+      const { password, totpCode } = req.body ?? {};
+      const passwordOk = typeof password === 'string' && password.length > 0
+        ? await bcrypt.compare(password, user.passwordHash).catch(() => false)
+        : false;
+      const totpOk = typeof totpCode === 'string' && !!user.mfaSecret
+        && verifyTotp(user.mfaSecret, totpCode);
+      if (!passwordOk && !totpOk) {
+        return res.status(401).json({ error: 'Password or current MFA code required to set up MFA', code: 'AUTH_REQUIRED' });
+      }
+    }
+
     const secret = generateMfaSecret();
-    await prisma.user.update({ where: { id: p.sub }, data: { mfaSecret: secret, mfaEnabled: false } });
+    if (user.mfaEnabled) {
+      await prisma.user.update({ where: { id: p.sub }, data: { mfaPendingSecret: secret } });
+    } else {
+      // First-time enrollment keeps the existing API shape: mfaSecret is the
+      // staged seed until a valid code enables it.
+      await prisma.user.update({ where: { id: p.sub }, data: { mfaSecret: secret, mfaPendingSecret: null } });
+    }
     res.json({ secret, otpauthUrl: otpauthUrl(secret, p.email) });
   } catch (e) { next(e); }
 }));
@@ -306,13 +332,30 @@ authRouter.post('/mfa/enable', asyncHandler(async (req, res, next) => {
   const p: any = await mfaVerify(req, res);
   if (!p) return;
   try {
-    const { code } = req.body;
+    const { code } = req.body ?? {};
     const dbOk = await isDbAvailable();
     if (!dbOk) return res.status(503).json({ error: 'MFA requires DB' });
     const user = await prisma.user.findUnique({ where: { id: p.sub } });
-    if (!user?.mfaSecret) return res.status(400).json({ error: 'Run /mfa/setup first' });
-    if (!verifyTotp(user.mfaSecret, code)) return res.status(401).json({ error: 'Invalid code — check authenticator app', code: 'AUTH_REQUIRED' });
-    await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: true } });
+    const pendingSecret = user?.mfaPendingSecret ?? null;
+    const secret = pendingSecret || user?.mfaSecret;
+    if (!secret) return res.status(400).json({ error: 'Run /mfa/setup first' });
+    if (!verifyTotp(secret, typeof code === 'string' ? code : '')) return res.status(401).json({ error: 'Invalid code — check authenticator app', code: 'AUTH_REQUIRED' });
+
+    // Promote a pending reenrollment in ONE conditional write. If another
+    // request replaced or cleared the pending seed after our read, the old code
+    // cannot promote it and the caller is told to retry with the current setup.
+    const promoted = pendingSecret
+      ? await prisma.user.updateMany({
+        where: { id: p.sub, mfaPendingSecret: pendingSecret },
+        data: { mfaSecret: pendingSecret, mfaPendingSecret: null, mfaEnabled: true },
+      })
+      : await prisma.user.updateMany({
+        where: { id: p.sub, mfaSecret: secret, mfaPendingSecret: null },
+        data: { mfaEnabled: true },
+      });
+    if (promoted.count !== 1) {
+      return res.status(409).json({ error: 'MFA setup changed — run setup again', code: 'MFA_SETUP_CHANGED' });
+    }
     res.json({ ok: true, mfaEnabled: true });
   } catch (e) { next(e); }
 }));
@@ -339,14 +382,14 @@ authRouter.post('/mfa/disable', asyncHandler(async (req, res, next) => {
     const user: any = await findUserReal(p.email);
     if (!user || !(await bcrypt.compare(password || '', user.passwordHash))) return res.status(401).json({ error: 'Password required to disable MFA', code: 'AUTH_REQUIRED' });
     try {
-      await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null } });
+      await prisma.user.update({ where: { id: p.sub }, data: { mfaEnabled: false, mfaSecret: null, mfaPendingSecret: null } });
     } catch (e) {
       console.warn('[auth] MFA disable did not persist', String(e).slice(0, 160));
       return res.status(503).json({ error: 'MFA state could not be saved — retry shortly', code: 'MFA_PERSIST_FAILED' });
     }
     // Read back what was committed rather than echoing the intent.
-    const stored: any = await prisma.user.findUnique({ where: { id: p.sub }, select: { mfaEnabled: true, mfaSecret: true } });
-    if (!stored || stored.mfaEnabled !== false) {
+    const stored: any = await prisma.user.findUnique({ where: { id: p.sub }, select: { mfaEnabled: true, mfaSecret: true, mfaPendingSecret: true } });
+    if (!stored || stored.mfaEnabled !== false || stored.mfaSecret !== null || stored.mfaPendingSecret !== null) {
       return res.status(503).json({ error: 'MFA state could not be confirmed — retry shortly', code: 'MFA_PERSIST_FAILED' });
     }
     res.json({ ok: true, mfaEnabled: false });
@@ -367,7 +410,7 @@ authRouter.get('/me', asyncHandler(async (req, res) => {
     // from the CURRENT user row so a demotion is visible immediately.
     const session = await resolveSessionUser(p);
     if (!session.ok) return res.status(session.status).json({ error: session.error, code: session.code });
-    res.json({ id: session.user.id, email: session.user.email, role: session.user.role, tenantId: session.user.tenantId });
+    res.json({ id: session.user.id, email: session.user.email, role: session.user.role, tenantId: session.user.tenantId, mfaEnabled: !!session.user.mfaEnabled });
   } catch { res.status(401).json({ error: 'Invalid token', code: 'AUTH_REQUIRED' }); }
 }));
 

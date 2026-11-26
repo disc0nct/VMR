@@ -25,6 +25,7 @@
  * job nobody is watching. It now reports the provider receipt and a null id.
  */
 import pino from 'pino';
+import { readIntegrationConfig } from './integration-credentials.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -33,8 +34,9 @@ function env(name: string): string | null {
   return v ? v : null;
 }
 
-export function siemEndpoint(): string | null {
-  return env('SIEM_CEF_URL') || env('WAZUH_URL');
+export async function siemEndpoint(): Promise<string | null> {
+  const cfg = await readIntegrationConfig('wazuh');
+  return cfg.url || env('SIEM_CEF_URL');
 }
 
 export interface SiemResult {
@@ -47,7 +49,7 @@ export interface SiemResult {
 
 /** Emit a SIEM event as CEF; stub-delivers (no network) when unconfigured. */
 export async function deliverSIEM(event: string, data: any): Promise<SiemResult> {
-  const endpoint = siemEndpoint();
+  const endpoint = await siemEndpoint();
   try {
     const { dispatch } = await import('../modules/integration/dispatcher.js');
     const r: any = await dispatch({ event, data, format: 'CEF' });
@@ -59,16 +61,14 @@ export async function deliverSIEM(event: string, data: any): Promise<SiemResult>
   }
 }
 
-function jiraConfigured(): boolean {
-  return !!(env('JIRA_URL') && env('JIRA_EMAIL') && env('JIRA_API_TOKEN'));
+async function jiraConfigured(): Promise<boolean> {
+  const cfg = await readIntegrationConfig('jira');
+  return !!(cfg.url && cfg.email && cfg.apiToken);
 }
 
-function snowConfigured(): boolean {
-  const url = env('SNOW_URL') || env('SERVICENOW_URL');
-  const token = env('SNOW_TOKEN') || env('SERVICENOW_TOKEN');
-  const user = env('SNOW_USER') || env('SERVICENOW_USER');
-  const pass = env('SNOW_PASS') || env('SERVICENOW_PASS');
-  return !!(url && (token || (user && pass)));
+async function snowConfigured(): Promise<boolean> {
+  const cfg = await readIntegrationConfig('servicenow');
+  return !!(cfg.url && (cfg.token || (cfg.user && cfg.pass)));
 }
 
 export interface TicketResult {
@@ -122,11 +122,11 @@ export async function deliverTicket(finding: any): Promise<TicketResult> {
         ? { provider, stub: !real, key: id, url, real, reason: receipt.reason }
         : { provider, stub: !real, number: id, url, real, reason: receipt.reason };
     };
-    if (jiraConfigured()) {
+    if (await jiraConfigured()) {
       const t = await createJiraTicket(finding);
       return shape('jira', t.fact, t.key, t.url, t.real);
     }
-    if (snowConfigured()) {
+    if (await snowConfigured()) {
       const t = await createServiceNowTicket(finding);
       return shape('servicenow', t.fact, t.key, t.url, t.real);
     }

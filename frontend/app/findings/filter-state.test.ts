@@ -612,7 +612,8 @@ describe("findings pagination shows a DIFFERENT row set per page", () => {
     // would pass on a page that rendered nothing.
     expect(hasText(host.tree(), "HOST-P1-01"), "page 1 rendered no rows").toBe(true);
     expect(hasText(host.tree(), "HOST-P1-15")).toBe(true);
-    expect(footerLine(host)).toContain("Rows 1–15 of 20");
+    expect(footerLine(host)).toContain("Rows 1–15");
+    expect(footerLine(host)).toContain("20 findings");
     expect(footerLine(host)).toContain("page 1/2");
     expect(pagerWindow(host)).toEqual({ page: 1, totalPages: 2, pageSize: 15, total: 20 });
     expect(hasText(host.tree(), "HOST-P2-16"), "page 2's rows were already on page 1").toBe(false);
@@ -623,7 +624,8 @@ describe("findings pagination shows a DIFFERENT row set per page", () => {
     expect(hasText(host.tree(), "HOST-P2-16"), "page 2 did not render its own rows").toBe(true);
     expect(hasText(host.tree(), "HOST-P2-20")).toBe(true);
     expect(pagerWindow(host).page).toBe(2);
-    expect(footerLine(host)).toContain("Rows 16–20 of 20");
+    expect(footerLine(host)).toContain("Rows 16–20");
+    expect(footerLine(host)).toContain("20 findings");
     expect(footerLine(host)).toContain("page 2/2");
     expect(hasText(host.tree(), "HOST-P1-01"), "page 2 still shows page 1's rows").toBe(false);
   });
@@ -634,7 +636,7 @@ describe("findings pagination shows a DIFFERENT row set per page", () => {
     await pump(host);
     // POSITIVE CONTROL: the 15-row window, its pager props, and the row that
     // the wider window will bring into view.
-    expect(footerLine(host)).toContain("Rows 1–15 of 20");
+    expect(footerLine(host)).toContain("Rows 1–15");
     expect(pagerWindow(host)).toEqual({ page: 1, totalPages: 2, pageSize: 15, total: 20 });
     expect(hasText(host.tree(), "HOST-P1-01")).toBe(true);
     expect(hasText(host.tree(), "HOST-P2-20"), "the twentieth row is not page 1's to show").toBe(false);
@@ -644,7 +646,7 @@ describe("findings pagination shows a DIFFERENT row set per page", () => {
 
     expect(pagerWindow(host), "the row window did not follow the page-size control")
       .toEqual({ page: 1, totalPages: 1, pageSize: 25, total: 20 });
-    expect(footerLine(host)).toContain("Rows 1–20 of 20");
+    expect(footerLine(host)).toContain("Rows 1–20");
     // 20 rows is more than 15, so the last page-2 row is now on screen: the
     // control did not merely relabel the same fifteen rows.
     expect(hasText(host.tree(), "HOST-P2-20"), "the wider window did not bring the twentieth row on screen").toBe(true);

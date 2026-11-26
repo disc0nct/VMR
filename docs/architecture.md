@@ -9,7 +9,7 @@ How VMR is built: an on-prem vulnerability management and remediation platform �
 | Console | Next 16 (App Router), React 19.2, HeroUI 3.2 (React Aria + Tailwind 4), Tailwind CSS 4.3, Recharts 3.10, lucide-react + react-icons |
 | API | Express 4.19, Prisma 5.14, Zod 3.23, pino 9, helmet 7, jsonwebtoken 9, bcryptjs, undici 8, pdfkit, archiver |
 | Agent | Go 1.27, single static binary, one dependency (`golang.org/x/sys`) |
-| Data | SQLite (Windows/dev) **or** PostgreSQL 16; Redis, NATS, MinIO all optional |
+| Data | SQLite (Windows/dev) **or** PostgreSQL 16; Redis and MinIO optional |
 | Contracts | TypeScript in `shared/` + mirrored Go; no runtime between them |
 | Runtime | Node `>=22.19.0` (root `engines`, which the workspaces inherit; images `node:22.19-alpine`) |
 
@@ -48,11 +48,11 @@ Three processes, two of them on the server host:
 2. **API** — Express on `:3001` (HTTP in development, HTTPS when `TLS_KEY_PATH`/`TLS_CERT_PATH` exist).
 3. **Agent** — one binary per managed host, long-polling the API. Never dialled inbound.
 
-Optional stores: Redis (cross-instance realtime fan-out and shared cache), NATS (extra command transport), S3-compatible storage such as MinIO (evidence and exports). Every one of them is additive: with the env var unset the in-process/file path is byte-identical (`lib/realtime.ts`, `lib/nats.ts`, `worker/command-bus.ts`).
+Optional stores: Redis (cross-instance realtime fan-out and shared cache) and S3-compatible storage such as MinIO (evidence and exports). Both are additive: with the env var unset the in-process/file path is unchanged (`lib/realtime.ts`, `worker/command-bus.ts`). Command delivery itself is always the local long-poll; Redis can only wake a waiter on another API instance.
 
-**One launcher, two boot modes.** `run-windows.ps1` (with `run-windows.bat` as a thin forwarder) does install → migrate → build → start both processes in separate windows. Default is **local development**: compiled production *builds*, but `NODE_ENV` is not `production`, secrets may be defaults, and traffic is plain HTTP — it prints that it is not a security boundary. `-Production` sets `NODE_ENV=production` and refuses to start until the deployment contract holds (see below). `scripts/rebuild.ps1` is the post-change path: build first, restart only on success, health-check, and `-BuildOnly` when the caller owns the process.
+**One launcher, two boot modes.** `run-windows.ps1` (with `run-windows.bat` as a thin forwarder) does install → migrate → build → start both processes in separate windows. Default is **local development**: compiled production *builds*, but `NODE_ENV` is not `production`, secrets may be defaults, and traffic is plain HTTP — it prints that it is not a security boundary. `-Production` sets `NODE_ENV=production` and refuses launcher-prerequisite misconfiguration before install/build/launch. The backend then applies the fuller deployment contract before listening and may still refuse for vault, webhook, API-base, or TLS-pair/SAN problems. `scripts/rebuild.ps1` is the post-change path: build first, restart only on success, health-check, and `-BuildOnly` when the caller owns the process.
 
-Docker is the Linux alternative: `docker compose up --build` runs Postgres + backend + frontend; `--profile full` adds Redis/NATS/MinIO, `--profile tls` adds the nginx console terminator, `--profile awx` adds a local AWX for orchestrator testing.
+Docker is the Linux alternative: `docker compose up --build` runs Postgres + backend + frontend; `--profile full` adds Redis/MinIO, `--profile tls` adds the nginx console terminator, `--profile awx` adds a local AWX for orchestrator testing.
 
 ## Backend (`backend/src/`)
 
@@ -62,7 +62,7 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 |---|---|
 | `modules/` | 15 domain routers: `auth`, `inventory`, `vuln`, `lifecycle`, `remediation`, `policy`, `scan`, `report`, `audit`, `integration`, `intel`, `agent`, `posture`, `users`, `settings` |
 | `lib/` | Every cross-cutting derivation and contract — see below |
-| `worker/` | Background workers: 12 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) — see the table below |
+| `worker/` | Background workers: 12 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
 | `middleware/` | `auth.ts` (JWT + RBAC), `async-handler.ts`, `rateLimit.ts`, `errorHandler.ts` |
 | `security/` | Adversarial regression suites (paranoia tests), not runtime code |
 
@@ -72,7 +72,7 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 - **Single derivations** — `statuses.ts` (finding lifecycle), `finding-package.ts`, `finding-risk.ts` / `risk.ts`, `version.ts` (dialect-aware compare), `windows-os.ts`, `policy.ts`, `tenant.ts`, `agent-binary.ts`.
 - **Security** — `pki.ts` (CA, command key, CRL), `mtls.ts`, `csrf.ts`, `csp.ts`, `vault.ts` / `vault-transit.ts`, `session.ts`, `totp.ts`, `cap.ts`, `idempotency.ts`, `errors.ts`, `deploy-contract.ts`.
 - **Wire contracts** — `command-envelope.ts`, `result-proof.ts`, `remediation-contract.ts`, `artifact-manifest.ts`.
-- **Operations** — `operation-run.ts`, `audit-chain.ts`, `realtime.ts`, `nats.ts`, `agent-mirror.ts`, `msu-*.ts`, `offline-pkg-sources.ts`.
+- **Operations** — `operation-run.ts`, `audit-chain.ts`, `realtime.ts`, `agent-mirror.ts`, `msu-*.ts`, `offline-pkg-sources.ts`.
 
 ### Mounts (`main.ts:720-761`)
 
@@ -140,9 +140,10 @@ Two conventions matter more than the list. **Denormalized index columns** (`Find
 1. A task is created from a finding or in bulk. Duplicate open work for the same device/action/target is refused (`DUPLICATE_OPEN_TASK`); freeze, maintenance window, exclusion, and auto-remediate policy are evaluated at dispatch, before a command envelope is minted. The task row may already exist and stays `scheduled` when a gate refuses.
 2. Approval/scheduling calls `dispatchTaskCore` (`modules/remediation/routes.ts:2696`) — shared by the manual route and the auto-dispatch worker so both gates live in one place.
 3. Dispatch builds a `CommandEnvelopeV1` (`shared/types.ts:70`): fixed top-level field order, lexicographic nested keys, ECMAScript number rendering, `payloadHash = sha256(canonical bytes)`, `signature = ed25519:<base64url>` over the same bytes. There is deliberately no unsigned form.
-4. Delivery is **local-first**: the agent is already long-polling `heartbeat?wait=25000`, so a local waiter takes the command in under a second. NATS/Redis are additive second hops; `delivered:false` means "still queued", not "lost" (`worker/command-bus.ts`).
-5. The agent verifies the signature, action allow-list, and nonce format, applies the action's timeout budget, executes, journals the attempt, and posts a **device-signed result proof** (`shared/result-proof.ts`: domain-separated `field=value` lines binding task, device, tenant, action, nonce, result kind, exit codes, reboot flag, and completion time).
-6. The server verifies the proof against the enrolled result key, records a `CommandResultReceipt`, and stamps `attestation` (`device | none | operator-claimed`) plus `proofVerifiedAt`. Only `device` is evidence; an operator-typed result is a claim, and the console renders that distinction from one shared vocabulary (`shared/remediation-contract.ts`).
+4. Delivery is **local-long-poll authoritative**: the agent is already long-polling `heartbeat?wait=25000`, so a local waiter takes the command in under a second. Redis is an optional second hop for another API instance's waiter; `delivered:false` means "still queued", not "lost" (`worker/command-bus.ts`).
+5. The agent verifies the signature, action allow-list, and nonce format, applies the action's timeout budget, executes, journals the attempt, and posts a **device-signed result proof v2** (`shared/result-proof.ts`: domain-separated `field=value` lines binding task, device, tenant, action, nonce, result kind, exit codes, reboot flag, completion time, and `pkgPreflightHash`). V2 appends `pkgPreflightHash` as one final signed field. The hash is SHA-256 over canonical UTF-8 JSON of `pkgPreflight`: object keys recursively sorted by UTF-8 byte order, JSON string escaping, no whitespace, arrays in order, safe integers, and `-0 → 0`; it is empty when absent.
+6. The server verifies the proof against the enrolled result key and independently compares the top-level `exitCode` with the signed value. Supplied optional top-level `resultKind`, `simulated`, `kernelState`, `rawExitCode`, and `rebootRequired` must exactly match `resultProof` at the route precheck; blank and null `kernelState` normalize identically, and omitted optional fields are derived from the proof. The route passes the supplied or derived values to the command store, which independently compares them with the signed body. The server records a `CommandResultReceipt` and stamps `attestation` (`device | none | operator-claimed`) plus `proofVerifiedAt`. Only `device` is evidence; an operator-typed result is a claim, and the console renders that distinction from one shared vocabulary (`shared/remediation-contract.ts`). Structured candidate facts require a v2 proof and a durable, non-simulated execution receipt whose stored preflight, signature, and exit code match.
+7. Result acceptance and timeout claiming share a per-task lock (plus a PostgreSQL row lock). If the timeout wins, the later result is refused because the task is no longer open. If the receipt wins, the timeout transaction sees it and vetoes the claim; an exact authenticated replay can resume an open task. New receipts persist the authenticating public key; receipts created before migration `20261126090000_result_receipt_key` do not, so replay after device result-key rotation may be unverifiable.
 
 ### Flow 3 — the audit chain
 
@@ -150,11 +151,12 @@ Two conventions matter more than the list. **Denormalized index columns** (`Find
 
 ## Background workers
 
-Imported for side effects by `main.ts:46-57`; each is registered with `worker-registry.ts`, which stops them before Prisma disconnects on shutdown and bounds the drain. `worker/trivy-release.ts` is started explicitly (`main.ts:58`) rather than self-scheduled, because it exists to watch for a release artifact; it still polls the release feed on a 12 h interval. `worker/lifecycle-feed.ts` is a 14th worker: it self-registers from `modules/lifecycle/routes.ts:20` on a 7 d interval.
+Imported for side effects by `main.ts:46-57`; each is registered with `worker-registry.ts`, which stops them before Prisma disconnects on shutdown and bounds the drain. `worker/trivy-release.ts` is started explicitly (`main.ts:59`) rather than self-scheduled, because it exists to watch for a release artifact; it still polls the release feed on a 12 h interval. `worker/lifecycle-feed.ts` is the 14th worker: it self-registers from `modules/lifecycle/routes.ts:20` on a 7 d interval.
 
 | Worker | Cadence | Job |
 |---|---|---|
-| `slaChecker` | 1 h (`SLA_CHECK_INTERVAL_MS`) | Mark overdue findings, honour EOL exceptions |
+| `slaChecker` | 1 h (`SLA_CHECK_INTERVAL_MS`) | Mark overdue findings (earlier of SLA and CISA KEV due), honour EOL exceptions; audit real vs stub delivery |
+| `exception-expiry` | 15 min (`EXCEPTION_EXPIRY_INTERVAL_MS`) | Reopen `dismissed`/`risk_accepted` findings whose `dismissedUntil` has passed |
 | `ingest-queue` | event-driven + tick | Drain the inventory backlog, file-lease ownership |
 | `task-timeouts` | 60 s | Fail dispatched/executing tasks whose agent went silent |
 | `auto-dispatch` | 60 s | Move approved/scheduled work to the fleet |
@@ -165,7 +167,6 @@ Imported for side effects by `main.ts:46-57`; each is registered with `worker-re
 | `msrc-refresh` | 10 min | Pull Microsoft security updates + KB oracle |
 | `posture-sweep` | 24 h | Retain the latest posture audit per device |
 | `offline-bundle-gc` | 24 h | Delete unreferenced bundles, never active ones |
-| `command-bus` | event-driven | NATS fan-out/fan-in when configured |
 | `trivy-release` | 12 h (explicit start) | Watch for a new trivy release artifact and refresh the mirror |
 | `lifecycle-feed` | 7 d (registered from `modules/lifecycle/routes.ts:20`) | Refresh the lifecycle/EOL feed |
 
@@ -182,6 +183,8 @@ Imported for side effects by `main.ts:46-57`; each is registered with `worker-re
 | `/eol` | Lifecycle / end-of-life releases (nav label "Lifecycle") |
 | `/policies`, `/users`, `/audit`, `/reports`, `/integrations`, `/settings` | Configuration and evidence surfaces |
 | `/login` | Login, MFA, and deep-link resume via `?next=` |
+
+Frontend feature docs (routes, API client, UI system) live in [`docs/frontend/`](frontend/).
 
 **Providers** (outer to inner): `ThemeProvider` → `AuthProvider` → page. `ThemeProvider` applies the saved/OS theme before first paint via an inline script in `layout.tsx`, so there is no light flash. `AuthProvider` deliberately starts with `user = null` on both server and client and loads localStorage in an effect; initializing from storage causes a hydration mismatch on every authenticated page (`components/auth.tsx:43`).
 
@@ -234,12 +237,28 @@ The deployment contract (`lib/deploy-contract.ts`) is resolved once at boot and 
 | `VMR_PUBLIC_URL` | The one public API origin (`SERVER_URL` is its alias) |
 | `VMR_CONSOLE_URL`, `VMR_PUBLIC_API_URL` | Console origin for CORS; baked console API base (must equal `<public>/api/v1`) |
 | `TLS_CERT_PATH`, `TLS_KEY_PATH` | HTTPS listener; production requires existing, matching, SAN-covering files |
-| `VAULT_MASTER_KEY` | Secret encryption; production requires it |
+| `VAULT_MASTER_KEY` | Legacy/no-ring vault key; production requires it |
+| `VAULT_KEYS`, `VAULT_ACTIVE_KEY_ID` | Optional authoritative key ring and sealing-key id; backend production preflight validates every ring entry |
 | `MTLS_CA_PATH`, `VMR_CRL_DP_URL` | Optional client-cert request and CRL distribution point (default off) |
-| `REDIS_URL`, `NATS_URL`, `S3_ENDPOINT` / `S3_BUCKET` | Optional HA/realtime/evidence backends |
+| `REDIS_URL`, `S3_ENDPOINT` / `S3_BUCKET` | Optional shared cache/realtime fan-out and evidence backends; with both `DATABASE_URL` and `REDIS_URL` configured, a Redis outage fails vault cache operations closed |
 | `VMR_PUBLIC_READ`, `CORS_ORIGIN` | Read-gate opt-out; additional console origins |
 
-**Production refuses to boot** on: shipped/placeholder/short secrets, a non-absolute or plain-http public origin, a missing console origin, a console/API scheme mismatch, a baked API URL that does not match, missing or mismatched TLS, a missing vault key, or an enabled webhook without its signing secret. The same checks run in `run-windows.ps1 -Production` **before** install/build, so the operator is not told after a five-minute build. `scripts/check-run-windows-contract.ps1` static-checks that gate.
+**Production refuses to boot** on: shipped/placeholder secrets and short
+JWT/enrollment secrets, a non-absolute or plain-http public origin, a missing
+console origin, a console/API scheme mismatch, a baked API URL that does not
+match, missing or mismatched TLS, a missing `VAULT_MASTER_KEY`, an invalid
+authoritative `VAULT_KEYS` ring (including production repeated-byte keys), or an
+enabled webhook without its signing secret. The backend applies these checks
+before it listens. `run-windows.ps1 -Production` runs a separate prerequisite
+gate **before** install/build, but that launcher gate does not yet validate
+`VAULT_KEYS`; ring errors therefore surface at backend boot.
+`scripts/check-run-windows-contract.ps1` static-checks the launcher gate.
+
+Integration credentials are stored as `SecretVault` rows keyed
+`integration:<provider>:<field>` and are managed by the SuperAdmin
+`/api/v1/settings/integrations` routes. Adapters read the vault first and use the
+documented environment variable only when the row is absent; the authenticated
+`POST /api/v1/settings/vault/rotate` route is the key-ring rewrap entry point.
 
 Docker is the Linux path: Postgres + `migrate` + backend + frontend, with `full`/`tls`/`awx` profiles. `setup-onprem.sh` generates secrets, provisions `./tls`, writes `.env`, then starts the profile set (`--profile full --profile tls`; the non-TLS path exists only when TLS is declined). `ansible/` carries signed playbooks (precheck, patch, postcheck, rollback, validation) used by the AWX orchestrator path.
 
@@ -261,7 +280,7 @@ Two rules follow from the failure modes this repository has actually hit. **A te
 Stated so a reader does not infer capability from a file name:
 
 - **SQLite is the shipped Windows path**; Postgres is the Docker/HA path and is exercised by parity tests, not by the default launcher.
-- **Redis/NATS/MinIO are optional.** With them unset, realtime is in-process plus a file journal, and command delivery is the local long-poll. NATS stays inert unless `NATS_URL` is set and loads its client lazily, so an unreachable broker degrades to the local path instead of failing a dispatch.
+- **Redis/MinIO are optional.** With them unset, realtime is in-process plus a file journal, and command delivery is the local long-poll. Redis is only a second hop for another API instance's waiter. Rate limiting already uses Redis when `REDIS_URL` is set; otherwise it is process-local.
 - **mTLS is migration mode by default**: the server may *request* a client certificate, but the app-layer fingerprint pin remains authoritative. Enforced tenants are an explicit opt-in.
 - **AWX is optional, and its absence is not papered over.** When policy selects AWX and the launch is refused, the task stays `scheduled` and the operator gets a flat `{error, code}` with an `awx` discriminator — the command is never re-routed onto the agent behind the operator's back. A signed dry run that cannot be evaluated refuses with `503 DRY_RUN_UNAVAILABLE` rather than claiming success.
 - **Win7 support** is a separate legacy build (Go 1.20) with its own artifact; the modern binary targets current Windows/Linux.

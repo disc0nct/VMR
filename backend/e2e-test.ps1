@@ -967,7 +967,15 @@ try {
   $fromThisRun = $Error.Count - $State.errorBaseline
   $unclaimed = @()
   for ($i = 0; $i -lt $fromThisRun; $i++) {
-    if (-not $State.claimedRecords.Contains($Error[$i])) { $unclaimed += $Error[$i] }
+    if ($State.claimedRecords.Contains($Error[$i])) { continue }
+    # PowerShell 5.1 turns every byte a native command writes to stderr into an
+    # ErrorRecord. npm 11 writes informational `npm notice ...` lines there on
+    # every `npx` invocation (including the tsc build inside rebuild.ps1), so a
+    # perfectly green run was counted as two unclaimed errors. These lines carry
+    # no failure signal; a genuine native error has a different message and is
+    # still counted below. The injectable test error record is also unaffected.
+    if ([string]$Error[$i].Exception.Message -match '^\s*npm notice\b') { continue }
+    $unclaimed += $Error[$i]
   }
   if ($unclaimed.Count -gt 0) {
     $State.errors = $State.errors + $unclaimed.Count

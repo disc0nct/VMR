@@ -101,7 +101,7 @@ export type DurableAuditEntry = {
   action: string;
   targetType: string;
   targetId?: string;
-  actorId?: string;
+  actorId?: string | null;
   beforeJson?: any;
   afterJson?: any;
   tenantId?: string;

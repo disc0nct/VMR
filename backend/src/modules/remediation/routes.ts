@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import {
@@ -24,12 +25,13 @@ import { signCommand, isRevoked, serverKeyId } from '../../lib/pki.js';
 // bitten five times by a restated expression.
 import { redactDiagnosticStream, type RedactedStream } from '../../lib/diagnostic-redaction.js';
 import { deriveCommandArtifacts, type CommandArtifactV1, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
-import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-store.js';
+import { issueCommandEnvelope, acceptCommandResult, findDeviceResultKey } from '../../lib/command-store.js';
+import { verifyResultProof, computePkgPreflightHash } from '../../lib/result-proof.js';
 import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
 import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
 import { hashPayloadShort } from '../../lib/hash.js';
 import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/version.js';
-import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion, dialectForAbsenceEvidence } from '../../lib/auto-verify.js';
+import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion, dialectForAbsenceEvidence, candidateVerdict, candidateTargetVersionFor, CANDIDATE_FACT_TTL_MS, hasAuthenticatedCandidateFact, recordTerminalVerificationFailure, recordTerminalVerificationFailureInTx, type CandidateVerdict } from '../../lib/auto-verify.js';
 import { deriveFindingPackage, deriveSoftwareName } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
 import { diagnoseTaskFailure } from '../../lib/failure-diagnosis.js';
@@ -1616,14 +1618,126 @@ remediationRouter.post('/', asyncHandler(async (req, res) => {
   res.status(201).json({ ...data, suggestedFindingIds });
 }));
 
+export interface CandidateDispatchGate {
+  ok: boolean;
+  code?: 'CANDIDATE_BELOW_TARGET';
+  reason?: string;
+  message?: string;
+  fixPath?: string;
+  candidate?: string;
+  installed?: string;
+  targetVersion?: string;
+  observedAt?: string;
+  sourceTaskId?: string;
+  verdict?: CandidateVerdict;
+}
+
+/**
+ * Latest same-device/same-package pkg_update fact, bounded to six hours and
+ * accepted only while the device's installed identity still matches the fact.
+ * The lookup uses the existing (deviceId, action, targetPkg) index; it never
+ * scans paramsJson/resultJson. Unknown or unreadable evidence fails open.
+ */
+export async function checkCandidateAvailable(task: any, now: Date = new Date()): Promise<CandidateDispatchGate> {
+  if (String(task?.action || '') !== 'pkg_update' || !task?.deviceId) return { ok: true };
+  const params: any = parseJsonField(task.paramsJson) || {};
+  const targetPkg = String(params.pkg || params.name || '').trim();
+  let targetVersion = candidateTargetVersionFor(params, null, null);
+  if (!targetVersion && task.findingId) {
+    try {
+      if (await isDbAvailable()) {
+        const finding: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
+        targetVersion = candidateTargetVersionFor(params, parseJsonField(finding?.evidenceJson), finding?.vulnerability);
+      }
+    } catch { /* no target means the candidate fact cannot block */ }
+  }
+  if (!targetPkg || !targetVersion || targetVersion === 'latest') return { ok: true };
+  try {
+    if (!(await isDbAvailable())) return { ok: true };
+    let cursor: string | undefined;
+    while (true) {
+      const batch: any[] = await prisma.remediationTask.findMany({
+        where: {
+          deviceId: String(task.deviceId), action: 'pkg_update', targetPkg,
+          id: { not: String(task.id) }, resultJson: { not: null },
+          status: { in: ['success', 'failed', 'verified', 'verified_fixed', 'rolled_back', 'verify_failed'] },
+          updatedAt: { gte: new Date(now.getTime() - CANDIDATE_FACT_TTL_MS) },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 100,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+        select: { id: true, resultJson: true, updatedAt: true, dryRun: true },
+      });
+      if (!batch.length) return { ok: true };
+      for (const prior of batch) {
+        const result: any = parseJsonField(prior.resultJson) || {};
+        if (!result.pkgPreflight || typeof result.pkgPreflight !== 'object' || Array.isArray(result.pkgPreflight)) continue;
+        // A newer unauthenticated/no-fact/dry-run result must not mask an older
+        // genuine block. Skip it and keep looking within the TTL window.
+        if (prior.dryRun === true) continue;
+        const receiptAuthenticated = await hasAuthenticatedCandidateFact({ id: prior.id, deviceId: task.deviceId, dryRun: prior.dryRun }, result);
+        if (!receiptAuthenticated) continue;
+        const software: any = await pickSoftwareRow(String(task.deviceId), targetPkg);
+        if (!software || !String(software.version || '').trim()) return { ok: true };
+        // Repository repair cannot produce a new pkg_update fact while this gate
+        // blocks the update. A completed inventory scan is the operator's refresh
+        // signal: once the device has reported inventory after the fact was
+        // observed, retire the fact rather than waiting for the six-hour TTL. A
+        // heartbeat only proves contact and must not clear repository evidence.
+        const latestInventory: any = await prisma.scan.findFirst({
+          where: { deviceId: String(task.deviceId), status: 'completed', finishedAt: { not: null } },
+          orderBy: { finishedAt: 'desc' },
+          select: { finishedAt: true },
+        });
+        const factObservedMs = Date.parse(String(result.pkgPreflight.observedAt || prior.updatedAt));
+        if (latestInventory?.finishedAt && Number.isFinite(factObservedMs) && new Date(latestInventory.finishedAt).getTime() > factObservedMs) {
+          return { ok: true, verdict: { blocks: false, reason: 'inventory-newer-than-fact', observedAt: String(result.pkgPreflight.observedAt || prior.updatedAt) } };
+        }
+        const verdict = candidateVerdict({
+          pkgPreflight: result.pkgPreflight,
+          targetVersion,
+          targetPkg,
+          installedVersion: software?.version,
+          rebootRequired: Number(result.exitCode) === 3010 || result.rebootRequired === true,
+          now,
+        });
+        if (!verdict.blocks) return { ok: true, verdict };
+        const fixPath = `Refresh the host's apt metadata (apt-get update) or configure a repository that offers ${targetVersion} or newer, then run an inventory scan and re-dispatch.`;
+        return {
+          ok: false, code: 'CANDIDATE_BELOW_TARGET', reason: 'candidate-below-target',
+          message: `The host's configured apt candidate ${verdict.candidate} is below the required ${targetVersion}, and that candidate is already installed. Refusing a dispatch that cannot fix the finding.`,
+          fixPath,
+          candidate: verdict.candidate,
+          installed: verdict.installed,
+          targetVersion,
+          observedAt: verdict.observedAt,
+          sourceTaskId: String(prior.id),
+          verdict,
+        };
+      }
+      cursor = String(batch[batch.length - 1].id);
+    }
+  } catch {
+    return { ok: true };
+  }
+}
+
 // F1 pre-approval readiness preview: run the schedule-time gates dry-run so
 // approvers see dispatch blockers BEFORE approval (live E2E: two humans
 // approved a doomed KB + a manager-less pkg_update that could only fail at
 // schedule). Advisory only — NEVER blocks approval (host state, mirror
 // contents, and policies may all change before dispatch). Fail-soft: any
 // preview error yields nulls, never a 500. Pure-ish helper, exported for tests.
-export async function previewDispatchGates(task: any): Promise<{ kb: { ok: boolean; reason?: string } | null; managers: { ok: boolean; reason?: string } | null }> {
-  const out: { kb: { ok: boolean; reason?: string } | null; managers: { ok: boolean; reason?: string } | null } = { kb: null, managers: null };
+export async function previewDispatchGates(task: any): Promise<{
+  kb: { ok: boolean; reason?: string } | null;
+  managers: { ok: boolean; reason?: string } | null;
+  candidate: { ok: boolean; reason?: string; message?: string; fixPath?: string } | null;
+}> {
+  const out: {
+    kb: { ok: boolean; reason?: string } | null;
+    managers: { ok: boolean; reason?: string } | null;
+    candidate: { ok: boolean; reason?: string; message?: string; fixPath?: string } | null;
+  } = { kb: null, managers: null, candidate: null };
   try {
     const params: any = parseJsonField((task as any)?.paramsJson) || {};
     if ((task as any)?.action === 'patch_install' && params?.kb) {
@@ -1637,6 +1751,13 @@ export async function previewDispatchGates(task: any): Promise<{ kb: { ok: boole
         const gate = await checkPkgManagerCapable(task);
         out.managers = gate.ok ? { ok: true } : { ok: false, reason: String((gate as any).message || 'manager gate would block') };
       } catch { out.managers = null; }
+    }
+    if ((task as any)?.action === 'pkg_update') {
+      try {
+        const gate = await checkCandidateAvailable(task);
+        if (!gate.ok) out.candidate = { ok: false, reason: gate.reason, message: gate.message, fixPath: gate.fixPath };
+        else if (gate.verdict) out.candidate = { ok: true, reason: gate.verdict.reason };
+      } catch { out.candidate = null; }
     }
   } catch { /* advisory only */ }
   return out;
@@ -2745,6 +2866,26 @@ export async function dispatchTaskCore(req: any, res: any): Promise<void> {
       }
     } catch { /* gate failure must never block a legitimate dispatch */ }
   }
+  // --- F-02 candidate gate: a recent, identity-matched apt fact proving the
+  // configured candidate is already installed and still below target makes a
+  // retry pointless. This is deliberately before `force` is read: force may
+  // override windows/mutex policy, never the absence of a fixing package. ---
+  if (task.action === 'pkg_update') {
+    const candidateGate = await checkCandidateAvailable(task);
+    if (!candidateGate.ok) {
+      await audit('remediation.dispatch_conflict', task.id, {
+        from: task.status, attempted: 'dispatched', reason: 'candidate-below-target',
+        deviceId: task.deviceId, sourceTaskId: candidateGate.sourceTaskId,
+        candidate: candidateGate.candidate, installed: candidateGate.installed, targetVersion: candidateGate.targetVersion,
+      });
+      return res.status(409).json({
+        error: candidateGate.message, code: candidateGate.code,
+        candidate: candidateGate.candidate, installed: candidateGate.installed,
+        targetVersion: candidateGate.targetVersion, observedAt: candidateGate.observedAt,
+        sourceTaskId: candidateGate.sourceTaskId, fixPath: candidateGate.fixPath,
+      });
+    }
+  }
   // --- Track D: third-party fallback gate (offline_pkg_install) ---
   // The offline bundle is third-party bytes (Track C fallback-resolve), so
   // dispatch requires explicit per-tenant opt-in: the DEVICE tenant's own
@@ -3556,7 +3697,7 @@ async function selfUpdateRolloutAt(deviceId: string, pushedAtMs: number): Promis
 }
 
 remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
-  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig', 'nonce', 'kernelState'], objects: ['managers', 'resultProof'] });
+  const bodyErr = validateBody(req.body, { strings: ['stdout', 'preHash', 'postHash', 'attestationSig', 'nonce', 'kernelState', 'resultKind'], numbers: ['rawExitCode'], booleans: ['simulated', 'rebootRequired'], objects: ['managers', 'resultProof', 'pkgPreflight'] });
   if (bodyErr) return res.status(400).json({ error: bodyErr, code: 'VALIDATION' });
   if (typeof req.body?.exitCode !== 'number' || !Number.isFinite(req.body.exitCode)) return res.status(400).json({ error: 'exitCode must be a finite number', code: 'VALIDATION' });
   // AG-003: provenance is now a DEVICE-SIGNED PROOF over the canonical result
@@ -3661,11 +3802,43 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
       warn('posture result dispatch', e, 200);
       throw e;
     }
+    // A delivery-only scan envelope uses the Scan row id as its `taskId`
+    // (modules/scan/routes.ts). The agent posts a result for every executed
+    // action, so every operator-triggered scan used to end with
+    // `reported <scanId> -> 404` even though the inventory push had already
+    // completed it. Acknowledge the result for the scan's OWN device, and only
+    // for a device-authenticated request. The scan's lifecycle stays owned by
+    // the inventory push (and the watchdog), so this writes no status: a
+    // result that arrives before the inventory is not proof the scan landed.
+    const authDeviceId = String((req as any).authDeviceId || '').trim();
+    if (authDeviceId) {
+      const scan = await withDb(
+        () => prisma.scan.findUnique({ where: { id: req.params.id }, select: { id: true, deviceId: true } }),
+        async () => null,
+      );
+      if (scan && String(scan.deviceId) === authDeviceId) {
+        markAlive(authDeviceId);
+        try {
+          const a: any = await import('../audit/routes.js');
+          await a.appendAudit({
+            action: 'scan.result_acknowledged',
+            targetType: 'scan',
+            targetId: scan.id,
+            afterJson: {
+              deviceId: authDeviceId,
+              exitCode: req.body.exitCode,
+              note: 'delivery-only scan envelope; completion is recorded by the inventory push',
+            },
+          });
+        } catch { /* audit is fail-closed elsewhere; an ack must not 503 on it */ }
+        return res.json({ ok: true, kind: 'scan', exitCode: req.body.exitCode });
+      }
+    }
     return res.status(404).json({ error: 'Not found', code: 'NOT_FOUND' });
   }
   const { task, where } = found;
   if (!(await assertTaskInTenant(task, req, res))) return;
-  const { exitCode, stdout, preHash, postHash } = req.body;
+  let { exitCode, stdout, preHash, postHash } = req.body;
   // Correct preHash = sha256(JSON(preState)) — not action string (F05 fix)
   const parsedRollback: any = parseJsonField(task.rollbackJson);
   const parsedParams: any = parseJsonField(task.paramsJson);
@@ -3725,6 +3898,8 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   const signedKernelState = proofBody && typeof proofBody.kernelState === 'string' ? proofBody.kernelState : '';
   let receipt: any = null;
   let deviceProven = false;
+  let resultPkgPreflight = req.body?.pkgPreflight;
+  let resultManagers = req.body?.managers;
   if (purgeParams && claimsSuccess) {
     if (signedKernelState === 'unknown') {
       try { await audit('remediation.result_proof_rejected', task.id, { code: 'KERNEL_STATE_UNKNOWN', deviceId: task.deviceId, action: task.action, exitCode, kernelState: 'unknown' }); } catch {}
@@ -3748,6 +3923,26 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
       if (bodyNonce && bodyNonce !== claimedNonce) {
         return refuse(400, 'RESULT_NONCE_MISMATCH', 'body nonce does not match the signed resultProof nonce');
       }
+      const acceptedResultKind = String(proofBody.resultKind || (req.body?.resultKind === 'dry_run' ? 'dry_run' : 'execution'));
+      const signedFieldsMismatch =
+        (req.body?.resultKind !== undefined && req.body.resultKind !== acceptedResultKind)
+        || (req.body?.simulated !== undefined && req.body.simulated !== (proofBody.simulated === true))
+        || (req.body?.kernelState !== undefined && String(req.body.kernelState ?? '') !== String(proofBody.kernelState ?? ''))
+        || (req.body?.rawExitCode !== undefined && req.body.rawExitCode !== (proofBody.rawExitCode ?? null))
+        || (req.body?.rebootRequired !== undefined && req.body.rebootRequired !== (proofBody.rebootRequired === true));
+      if (signedFieldsMismatch) {
+        return refuse(409, 'COMMAND_RESULT_CONFLICT', 'signed result fields do not match the submitted result');
+      }
+      const hasPkgPreflight = !!req.body?.pkgPreflight && typeof req.body.pkgPreflight === 'object' && !Array.isArray(req.body.pkgPreflight);
+      if (hasPkgPreflight && proofBody.version !== 2) {
+        return refuse(400, 'PKG_PREFLIGHT_UNSIGNED', 'Structured pkgPreflight requires a version 2 device-signed result proof');
+      }
+      const pkgPreflightHash = hasPkgPreflight ? computePkgPreflightHash(req.body.pkgPreflight) : '';
+      const receiptResult: any = {
+        exitCode, stdout: redactPersistedStream(stdout, 'result.evidence', task.id), preHash: finalPreHash, postHash: finalPostHash,
+        ...(hasPkgPreflight ? { pkgPreflight: req.body.pkgPreflight, pkgPreflightHash } : {}),
+      };
+      if (req.body?.managers && typeof req.body.managers === 'object' && !Array.isArray(req.body.managers)) receiptResult.managers = req.body.managers;
       try {
         const accepted = await acceptCommandResult({
           taskId: String(task.id),
@@ -3755,26 +3950,68 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
           tenantId: task.tenantId ?? null,
           action: String(task.action),
           nonce: claimedNonce,
-          resultKind: String(proofBody.resultKind || (req.body?.resultKind === 'dry_run' ? 'dry_run' : 'execution')),
-          simulated: proofBody.simulated === true,
-          kernelState: proofBody.kernelState ?? null,
+          resultKind: req.body?.resultKind ?? acceptedResultKind,
+          simulated: req.body?.simulated ?? (proofBody.simulated === true),
+          kernelState: String(req.body?.kernelState ?? proofBody.kernelState ?? '') || null,
           exitCode: Number(exitCode),
-          rawExitCode: proofBody.rawExitCode ?? null,
-          rebootRequired: proofBody.rebootRequired === true,
+          rawExitCode: req.body?.rawExitCode ?? proofBody.rawExitCode ?? null,
+          rebootRequired: req.body?.rebootRequired ?? (proofBody.rebootRequired === true),
+          pkgPreflightHash,
           preHash: finalPreHash,
           postHash: finalPostHash,
           proof: proofBody,
           attestation: 'device',
-          resultJson: { exitCode, stdout: redactPersistedStream(stdout, 'result.evidence', task.id), preHash: finalPreHash, postHash: finalPostHash },
+          resultJson: receiptResult,
         }, {});
         receipt = accepted.receipt;
         deviceProven = true;
         if (accepted.replay) {
-          // One nonce, one receipt: a replay returns the ORIGINAL receipt and
-          // performs no second state transition.
-          markAlive(task.deviceId);
-          try { await audit('remediation.result_replay', task.id, { deviceId: task.deviceId, receiptId: receipt?.id || null, exitCode }); } catch {}
-          return res.status(409).json({ error: 'This command delivery already carries a result receipt', code: 'RESULT_REPLAY', receiptId: receipt?.id || null, status: task.status, task: serializeTask(task) });
+          const storedResult = parseJsonField(receipt?.resultJson);
+          const replayTask = accepted.task || task;
+          const receiptIdentity = String(receipt?.taskId || '') === String(task.id)
+            && String(receipt?.deviceId || '') === String(task.deviceId)
+            && String(receipt?.tenantId ?? '') === String(task.tenantId ?? '');
+          const currentKey = receiptIdentity ? await findDeviceResultKey({ deviceId: String(task.deviceId) }) : null;
+          // F-07/replay: the receipt remembers the public key that authenticated
+          // it. A device may rotate before an unapplied receipt is replayed;
+          // verifying with only the CURRENT key would strand the real result.
+          const replayPublicKey = String(receipt?.resultPublicKeyB64 || '') || String(currentKey?.publicKeyB64 || '');
+          const proofAuthenticated = !!replayPublicKey && verifyResultProof(proofBody, {
+            taskId: String(task.id), deviceId: String(task.deviceId), tenantId: task.tenantId ?? null,
+            action: String(task.action), nonce: claimedNonce,
+          }, replayPublicKey);
+          const receiptCompletedAt = receipt?.completedAt instanceof Date
+            ? receipt.completedAt.toISOString()
+            : String(receipt?.completedAt || '');
+          const sameResult = receiptIdentity
+            && proofAuthenticated
+            && !!storedResult
+            && isDeepStrictEqual(storedResult, receiptResult)
+            && Number(receipt?.exitCode) === Number(exitCode)
+            && String(receipt?.signature || '') === String(proofBody.signature || '')
+            && Date.parse(receiptCompletedAt) === Date.parse(String(proofBody.completedAt || ''))
+            && Number(receipt?.rawExitCode ?? exitCode) === Number(proofBody.rawExitCode ?? exitCode)
+            && String(receipt?.action || '') === String(task.action)
+            && String(receipt?.resultKind || '') === acceptedResultKind
+            && Boolean(receipt?.simulated) === (proofBody.simulated === true)
+            && Boolean(receipt?.rebootRequired) === (proofBody.rebootRequired === true)
+            && String(receipt?.kernelState || '') === String(proofBody.kernelState || '')
+            && String(receipt?.preHash || '') === finalPreHash
+            && String(receipt?.postHash || '') === finalPostHash;
+          if (sameResult && (OPEN_TASK_STATUSES as readonly string[]).includes(String(replayTask?.status || ''))) {
+            // The receipt committed but the preceding state transition did not
+            // (for example its durable audit failed). Resume only from the
+            // already-authenticated stored payload, never the replay request.
+            stdout = String(storedResult.stdout || '');
+            resultPkgPreflight = storedResult.pkgPreflight;
+            resultManagers = storedResult.managers;
+            markAlive(task.deviceId);
+            try { await audit('remediation.result_replay', task.id, { deviceId: task.deviceId, receiptId: receipt?.id || null, exitCode, recovered: true }); } catch {}
+          } else {
+            markAlive(task.deviceId);
+            try { await audit('remediation.result_replay', task.id, { deviceId: task.deviceId, receiptId: receipt?.id || null, exitCode, recovered: false }); } catch {}
+            return res.status(409).json({ error: 'This command delivery already carries a result receipt', code: 'RESULT_REPLAY', receiptId: receipt?.id || null, status: replayTask?.status || task.status, task: serializeTask(replayTask || task) });
+          }
         }
       } catch (e: any) {
         const code = String(e?.code || 'COMMAND_RESULT_PROOF_INVALID');
@@ -3824,9 +4061,13 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   const attestation = attestationFor({ deviceProven, deviceIdentity });
   const finalSig = deviceProven ? String(proofBody?.signature || '') : '';
   const resultJson: any = {
-    exitCode, stdout, preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation,
+    exitCode, stdout: redactPersistedStream(stdout, 'result.evidence', task.id), preHash: finalPreHash, postHash: finalPostHash, attestationSig: finalSig, attestation,
     receivedAt: new Date().toISOString(),
   };
+  if (resultPkgPreflight && typeof resultPkgPreflight === 'object' && !Array.isArray(resultPkgPreflight)) {
+    resultJson.pkgPreflight = resultPkgPreflight;
+    resultJson.pkgPreflightHash = computePkgPreflightHash(resultPkgPreflight);
+  }
   if (receipt) {
     resultJson.resultReceiptId = receipt.id || null;
     resultJson.proofVerifiedAt = receipt.verifiedAt ? new Date(receipt.verifiedAt).toISOString() : null;
@@ -3850,13 +4091,47 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   let errorCode: string | null = null;
   {
     const { stdoutIndicatesMissingTool, isToolMissingExit } = await import('../../lib/auto-verify.js');
-    const stdoutStr = String(stdout || '');
+    const stdoutStr = String(resultJson.stdout || '');
     const toolMissing = stdoutIndicatesMissingTool(stdoutStr) || isToolMissingExit(exitCode);
     if (toolMissing) {
       if (status === 'success') status = 'failed';
       errorCode = 'TOOL_MISSING';
       resultJson.errorCode = errorCode;
       resultJson.errorDetail = 'Result stdout/exit shows the package manager command was not found — nothing was installed. Install winget/choco (Windows) or check PATH, then retry.';
+    }
+  }
+  // F-02: a successful apt update whose post-attempt policy says the installed
+  // identity is also the candidate, and that candidate is below the task's
+  // target, cannot fix the finding. Park it immediately rather than waiting for
+  // a rescan. A 3010 is exempt: the installed change is real and only activation
+  // is pending. Missing/old-agent facts fail open.
+  let candidateFailure: CandidateVerdict | null = null;
+  if (!errorCode && status === 'success' && task.action === 'pkg_update' && !rebootRequired && resultJson.pkgPreflight && deviceProven && receipt && task.dryRun !== true && proofBody?.simulated !== true) {
+    const targetPkg = String((parsedParams as any)?.pkg || (parsedParams as any)?.name || '').trim();
+    let targetVersion = candidateTargetVersionFor(parsedParams, null, null);
+    if (!targetVersion && task.findingId && where === 'db' && await isDbAvailable()) {
+      try {
+        const findingForTarget: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
+        targetVersion = candidateTargetVersionFor(parsedParams, parseJsonField(findingForTarget?.evidenceJson), findingForTarget?.vulnerability);
+      } catch { /* no target means the candidate fact cannot block */ }
+    }
+    const verdict = candidateVerdict({ pkgPreflight: resultJson.pkgPreflight, targetVersion, targetPkg });
+    if (verdict.blocks) {
+      candidateFailure = verdict;
+      status = 'verify_failed';
+      errorCode = 'CANDIDATE_BELOW_TARGET';
+      const detail = `the host's configured apt candidate ${verdict.candidate} is below the required ${verdict.target}, and that candidate is already installed`;
+      resultJson.errorCode = errorCode;
+      resultJson.errorDetail = detail;
+      resultJson.verification = {
+        checkedAt: new Date().toISOString(), taskId: task.id, method: 'candidate-preflight', verified: false,
+        installedVersion: verdict.installed, targetVersion: verdict.target, candidateVersion: verdict.candidate,
+        candidateVerdict: verdict,
+      };
+      resultJson.verifyFailed = {
+        reason: 'candidate-below-target', detail,
+        candidate: verdict.candidate, target: verdict.target, installed: verdict.installed, observedAt: verdict.observedAt,
+      };
     }
   }
   // R3 MSU applicability classification: a patch_install whose host proves
@@ -3940,7 +4215,28 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   // (finding promotion, breaker feed) already ran, so this path returns.
   const RESULT_LIVE: string[] = [...OPEN_TASK_STATUSES];
   let updated: any = null;
-  if (where === 'db' && await isDbAvailable()) {
+  let candidateFailureCommitted = false;
+  if (where === 'db' && candidateFailure) {
+    const isSqlite = isSqliteUrl();
+    const committed = await withDurableWrite(
+      async (tx: any) => {
+        const claimed = await tx.remediationTask.updateMany({
+          where: { id: task.id, status: { in: RESULT_LIVE } },
+          data: { resultJson: (isSqlite ? JSON.stringify(resultJson) : resultJson) as any, status, updatedAt: new Date() },
+        });
+        if (Number(claimed?.count || 0) !== 1) return false;
+        await recordTerminalVerificationFailureInTx(tx, task, resultJson, 'candidate-below-target', resultJson.verification || {});
+        return true;
+      },
+      () => null,
+      () => false,
+      { op: 'remediation candidate result ingest' },
+    );
+    if (committed) {
+      candidateFailureCommitted = true;
+      updated = await prisma.remediationTask.findUnique({ where: { id: task.id } }).then(t => t && serializeTask(t));
+    }
+  } else if (where === 'db' && await isDbAvailable()) {
     try {
       const isSqlite = isSqliteUrl();
       const r = await prisma.remediationTask.updateMany({
@@ -3977,14 +4273,18 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
   // NOT_APPLICABLE is excluded by contract: a build-mismatched update was never
   // an attempt on THIS finding - the finding keeps its state so another KB can
   // be picked (see not-applicable.test.ts).
-  if (status === 'failed' && resultJson.errorCode !== 'NOT_APPLICABLE') await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
+  if (status === 'verify_failed' && errorCode === 'CANDIDATE_BELOW_TARGET') {
+    if (!candidateFailureCommitted) await recordTerminalVerificationFailure(task, resultJson, 'candidate-below-target', resultJson.verification || {});
+  } else if (status === 'failed' && resultJson.errorCode !== 'NOT_APPLICABLE') {
+    await promoteLinkedFinding(task, 'failed', ['in_progress', 'remediation_approved']);
+  }
   // R1 manager-capability feedback loop: the agent may carry fresh manager
   // facts in the result (it just mirror-provisioned a manager mid-task).
   // Reconcile them into Agent.managersJson so the NEXT schedule-gate read
   // sees reality — no agent restart needed. Best-effort telemetry: never
   // fails the result post.
   try {
-    const freshManagers = sanitizeManagerFacts((req.body as any)?.managers);
+    const freshManagers = sanitizeManagerFacts(resultManagers);
     if (freshManagers && where === 'db' && await isDbAvailable()) {
       const devRow: any = await prisma.device.findUnique({ where: { id: task.deviceId }, include: { agent: true } });
       const agentRow: any = (devRow as any)?.agent;
@@ -3994,8 +4294,10 @@ remediationRouter.post('/:id/result', asyncHandler(async (req, res) => {
       }
     }
   } catch { /* telemetry reconcile must never break result ingest */ }
-  audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash, ...(errorCode ? { errorCode } : {}) });
-  dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
+  if (status !== 'verify_failed') {
+    audit(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', task.id, { exitCode, preHash: finalPreHash, ...(errorCode ? { errorCode } : {}) });
+    dispatch(status === 'success' ? 'remediation.succeeded' : 'remediation.failed', { task: updated });
+  }
   // Circuit breaker feed: every terminal outcome feeds the auto-rem breaker
   // (successes roll the per-device consecutive counter back; failures/timeouts
   // advance it and count toward the fleet failure-rate window). uninstall_agent
@@ -4507,6 +4809,30 @@ remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
   const { task, where } = found;
   if (!(await assertTaskInTenant(task, req, res))) return;
   if (task.status !== 'success') return res.status(409).json({ error: `Cannot verify from ${task.status}, need success`, code: 'CONFLICT' });
+  // A finding-less task has nothing to re-correlate. `precheck`, `run_scan`,
+  // `posture_audit` and every other finding-less action used to fall through to
+  // a `no-finding` verdict of `verified: false` - and the tail then flipped a
+  // command that had exited 0 to `failed` and told the operator "The command
+  // exited with code 0 and no recognized error pattern." A refusal BEFORE any
+  // write is the honest answer: the task's own result already recorded what
+  // happened, and verification is not a thing that can be done to it.
+  //
+  // The two exceptions read device truth the agent reported (agent version,
+  // attested package version), so they verify without a finding.
+  //
+  // MIRRORED, deliberately: the console's half is
+  // `frontend/lib/remediation-verify.ts` (`canVerifyTask`). THIS list is
+  // authoritative - the UI mirror only decides whether to render a button, and
+  // drift there can only offer a button this route refuses. Any action NOT
+  // listed here reaches the throw below instead of being silently treated as
+  // verifiable, so adding an action cannot quietly create a false verdict.
+  const FINDINGLESS_VERIFIABLE = new Set(['self_update', 'offline_pkg_install']);
+  if (!task.findingId && !FINDINGLESS_VERIFIABLE.has(String(task.action))) {
+    return res.status(409).json({
+      error: `This ${String(task.action)} task has no linked finding - there is nothing to re-correlate. Its recorded result already states the outcome.`,
+      code: 'NO_FINDING',
+    });
+  }
 
   let verified = false;
   let evidence: any = { checkedAt: new Date().toISOString(), taskId: task.id, method: 're-correlation' };
@@ -4568,7 +4894,12 @@ remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
         verified = ok;
         return { verified, finding: null };
       }
-      evidence.method = 'no-finding'; return { verified: false, finding: null };
+      // Unreachable while the pre-write guard above lists every verifiable
+      // finding-less action. THROW rather than return a `verified: false`
+      // verdict: a verdict reaches the tail, and the tail flips a successful
+      // command to `failed`. A new action added without being classified here
+      // must fail loudly, not silently mislabel a working host.
+      throw new VmrError('CONFLICT', `No verification path for finding-less action ${String(task.action)}`);
     }
     const finding: any = await prisma.finding.findUnique({ where: { id: task.findingId }, include: { vulnerability: true } });
     if (!finding) { evidence.method = 'finding-missing'; return { verified: false, finding: null }; }
@@ -4686,7 +5017,14 @@ remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
       }
       return { verified, finding: findingRecord };
     }
-    const targetVersion = parsedParams.targetVersion || finding.vulnerability.fixedVersion;
+    // The finding's OWN evidence wins over the Vulnerability row. That row
+    // holds ONE fixedVersion per CVE, so on a multi-distro catalog it is
+    // whatever the last writer saw - the campaign verified a genuinely patched
+    // host against an unrelated upstream version and reported the fix as
+    // failed. `evidenceJson.fixed` (trivy) and `evidenceJson.fixedVersion`
+    // (correlation) describe THIS host's package.
+    const evidenceJson = parseJsonField(finding.evidenceJson) || {};
+    const targetVersion = candidateTargetVersionFor(parsedParams, evidenceJson, finding.vulnerability);
     const pkgName: string = parsedParams.pkg || parsedParams.name || '';
     // Check current software version on device — semantic compare, EXACT name
     // match. A `contains` query here matched lxqt-sudo for a sudo task and
@@ -4701,8 +5039,28 @@ remediationRouter.post('/:id/verify', asyncHandler(async (req, res) => {
       const evName = deriveFindingPackage(evJson);
       if (evName) sw = await pickSoftwareRow(task.deviceId, evName);
     }
-    const evidenceJson = parseJsonField(finding.evidenceJson) || {};
     const evidenceSoftwareName: string | null = deriveSoftwareName(evidenceJson) || null;
+    const resultForCandidate: any = parseJsonField(task.resultJson) || {};
+    if (task.action === 'pkg_update' && task.dryRun !== true && resultForCandidate.pkgPreflight && typeof resultForCandidate.pkgPreflight === 'object' && !Array.isArray(resultForCandidate.pkgPreflight)) {
+      const candidateFactProven = await hasAuthenticatedCandidateFact(task, resultForCandidate).catch(() => false);
+      if (candidateFactProven) {
+        const verdict = candidateVerdict({
+          pkgPreflight: resultForCandidate.pkgPreflight,
+          targetVersion,
+          targetPkg: pkgName || String(deriveSoftwareName(evidenceJson) || ''),
+          installedVersion: sw?.version,
+          rebootRequired: Number(resultForCandidate.exitCode) === 3010 || resultForCandidate.rebootRequired === true,
+        });
+        evidence.candidateVerdict = verdict;
+        if (verdict.blocks) {
+          evidence.method = 'candidate-preflight';
+          evidence.installedVersion = verdict.installed;
+          evidence.targetVersion = verdict.target;
+          evidence.candidateVersion = verdict.candidate;
+          return { verified: false, finding: findingRecord };
+        }
+      }
+    }
 
     if (!sw) {
       // Software not found → verified_fixed only if evidenceJson.software.name removed (F08 spec)

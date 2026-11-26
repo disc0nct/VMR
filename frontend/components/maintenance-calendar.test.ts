@@ -494,17 +494,18 @@ describe("the weekly grid addresses Sunday by column", () => {
     // four entries. Zero here is exactly the FE-029 regression.
     expect(found).toHaveLength(4);
 
-    // Resolve each to the nearest occurrence from today, so a window that
-    // straddles a year boundary still works.
-    const now = new Date();
-    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    // Resolve each to the nearest occurrence from the PINNED clock, not from
+    // today's wall clock: the component was rendered with `now: NOW`, so a
+    // wall-clock base reinterprets "04 Oct" as 2027 once September has passed
+    // and calls a correct Sunday a Monday.
+    const base = Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth(), NOW.getUTCDate());
     const dates = found.map((f) => {
       expect(MONTHS[f.month], `unrecognised month in ${next}`).not.toBe(-1);
       for (const yearOffset of [0, 1]) {
-        const d = new Date(midnight.getFullYear() + yearOffset, f.month, f.day);
-        if (d >= midnight) return d;
+        const d = new Date(Date.UTC(NOW.getUTCFullYear() + yearOffset, f.month, f.day));
+        if (d.getTime() >= base) return d;
       }
-      return new Date(midnight.getFullYear() + 1, f.month, f.day);
+      return new Date(Date.UTC(NOW.getUTCFullYear() + 1, f.month, f.day));
     });
 
     // Each entry is labelled with the weekday its own date actually has. This
@@ -519,10 +520,10 @@ describe("the weekly grid addresses Sunday by column", () => {
     // future multi-day or per-date change, not claimed as evidence. The
     // assertions below it ARE proven: see the 7-day spacing and the length.
     for (const [i, d] of dates.entries()) {
-      expect(WD[d.getDay()], `entry ${i} is labelled ${found[i].weekday} but ${d.toDateString()} is a ${WD[d.getDay()]}`).toBe(
+      expect(WD[d.getUTCDay()], `entry ${i} is labelled ${found[i].weekday} but ${d.toUTCString()} is a ${WD[d.getUTCDay()]}`).toBe(
         found[i].weekday,
       );
-      expect(d.getTime(), `entry ${i} is not in the future`).toBeGreaterThanOrEqual(midnight.getTime());
+      expect(d.getTime(), `entry ${i} is not in the future relative to the pinned clock`).toBeGreaterThanOrEqual(base);
     }
     // And they are consecutive Sundays, seven days apart, not four arbitrary
     // dates that happen to be labelled.

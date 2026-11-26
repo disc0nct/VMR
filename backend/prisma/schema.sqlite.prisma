@@ -26,6 +26,7 @@ model User {
   role         String // SuperAdmin, TenantAdmin, Analyst, Operator, Auditor, Viewer
   mfaEnabled   Boolean      @default(false)
   mfaSecret    String?
+  mfaPendingSecret String?
   // Session revocation (P1 Task 3 / BE-005). Every login JWT carries the
   // sessionVersion it was minted at; authRequired reloads the user and
   // requires a match, so a delete/disable/demote/password change kills live
@@ -158,6 +159,8 @@ model CommandResultReceipt {
   postHash       String?
   attestation    String
   signature      String
+  resultKeyId    String?
+  resultPublicKeyB64 String?
   completedAt    DateTime
   receivedAt     DateTime @default(now())
   verifiedAt     DateTime?
@@ -311,6 +314,13 @@ model Finding {
   evidenceJson    String?
   dismissedReason String?
   dismissedUntil  DateTime?
+  // F-06: individual owner (a User in the SAME tenant, validated by the API).
+  // Scalar, not a Prisma relation, so both provider schemas stay identical.
+  assigneeId      String?
+  // F-05: compensating-control evidence for a `mitigated` finding. JSON text on
+  // sqlite / Json on pg, the same duality every structured column here uses.
+  mitigationJson  String?
+  mitigationExpiresAt DateTime?
   // Round-6 dialect-safe index columns (evidenceJson is String here / Json on
   // pg, so substring filters on it are sqlite-only). Populated at write time,
   // backfilled by scripts/round6-denormalize.ts; lock test src/lib/pg-parity.
@@ -334,6 +344,8 @@ model Finding {
   @@index([deviceId, evidenceKind])
   @@index([evidencePkg])
   @@index([evidenceKb])
+  @@index([assigneeId])
+  @@index([mitigationExpiresAt])
 }
 
 model Policy {

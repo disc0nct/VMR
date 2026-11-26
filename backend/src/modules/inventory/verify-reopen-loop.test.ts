@@ -105,6 +105,9 @@ describe('verify/reopen loop (correlation)', () => {
     const found3 = await prisma.finding.findFirst({ where: { deviceId: DEVICE_ID, vulnerability: { cveId: CVE } } });
     expect(found3?.status).toBe('open');
     expect(found3?.id).toBe(found1!.id); // same row reused, not a duplicate
+    // F-03: the automatic reopen is in the audit chain, not only in evidenceJson.
+    const reopenAudit: any[] = await prisma.auditEvent.findMany({ where: { action: 'finding.reopened', targetId: found1!.id } });
+    expect(reopenAudit.length, 'the automatic reopen was not written to the audit chain').toBeGreaterThanOrEqual(1);
     const rows = await prisma.finding.findMany({ where: { deviceId: DEVICE_ID, vulnerability: { cveId: CVE } } });
     expect(rows.length).toBe(1);
   }, 20000);

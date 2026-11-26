@@ -737,12 +737,28 @@ export async function getEvidenceBundle(deviceId?: string): Promise<EvidenceBund
     truncated = true;
     if (!truncationReason) truncationReason = reason;
   };
+  // The walk has TWO phases. Until the file cap it lstats every entry (symlink
+  // safety, staging exclusion, regular-file check) and collects. After the cap
+  // it only counts dirents, because `matched` is a reported number ("505 files
+  // matched, 500 were included") but lstat on every remaining file is what made
+  // a 33k-file lab evidence tree take >8s on Windows.
+  let stopped = false;
 
   async function walk(dir: string, depth: number): Promise<void> {
     if (depth > EVIDENCE_WALK_MAX_DEPTH) return;
     const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const e of entries as any[]) {
       const p = path.join(dir, e.name);
+      // A device-scoped bundle only descends into that device's directory at
+      // the root; without this the walk traversed every other device's tree to
+      // discard it one file at a time.
+      if (depth === 0 && wanted && e.isDirectory() && e.name !== wanted) continue;
+      if (stopped) {
+        // Counting phase: dirent types only. No lstat, no archive work.
+        if (e.isDirectory()) { if (!isEvidenceStagingName(e.name)) await walk(p, depth + 1); }
+        else if (e.isFile()) matched += 1;
+        continue;
+      }
       // `withFileTypes` reports the dirent type, but a SYMLINK must never be
       // followed and never be archived: a link planted inside one device's
       // directory pointing at another device's directory would put that
@@ -766,9 +782,9 @@ export async function getEvidenceBundle(deviceId?: string): Promise<EvidenceBund
       if (!stat.isFile()) { refused.irregular += 1; continue; }
       if (wanted && !ownedEvidenceFile(root, wanted, p)) continue;
       matched += 1;
-      if (selected.length >= EVIDENCE_BUNDLE_CAPS.maxFiles) { note('file-count'); continue; }
+      if (selected.length >= EVIDENCE_BUNDLE_CAPS.maxFiles) { note('file-count'); stopped = true; continue; }
       if (stat.size > EVIDENCE_BUNDLE_CAPS.maxFileBytes) { note('file-bytes'); continue; }
-      if (bytes + stat.size > EVIDENCE_BUNDLE_CAPS.maxTotalBytes) { note('total-bytes'); continue; }
+      if (bytes + stat.size > EVIDENCE_BUNDLE_CAPS.maxTotalBytes) { note('total-bytes'); stopped = true; continue; }
       // ZIP paths are POSIX-separated by specification. `path.relative` returns
       // the platform separator, so on Windows the old code wrote entries named
       // `dev_1\evidence.json`, which most extractors treat as ONE opaque file

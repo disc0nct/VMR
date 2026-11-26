@@ -133,6 +133,42 @@ describe("FE-001 - findings evidence modal: the verdict comes from the record", 
     expect(seen).not.toContain("No evidence recorded yet");
   });
 
+  it("reconciles an operator status of Verified fixed with a proof that did not verify", () => {
+    // Live: a finding showed "Verified fixed" in the modal header and
+    // "NOT FIXED" in the diff an inch below, with Remediate disabled. Both
+    // statements were true (the status can be set by hand), but nothing joined
+    // them, so the operator was left with a contradiction.
+    const seen = text(modal({ target: finding, data: unverifiedRecord, hostname: "web-07" }));
+    expect(seen).toContain("Status and proof disagree");
+    expect(seen).toContain("Verified fixed");
+    expect(seen).toContain("NOT FIXED");
+    expect(seen).toMatch(/re-verify|reopen/i);
+  });
+
+  it("reconciles a legacy hashValid:false record too", () => {
+    // `evidenceVerdict` reads `verified ?? hashValid`; keying the warning on
+    // `verified === false` alone would leave every legacy row contradictory.
+    const legacy = { ...unverifiedRecord, verified: undefined, hashValid: false };
+    const seen = text(modal({ target: finding, data: legacy, hostname: "web-07" }));
+    expect(seen).toContain("Status and proof disagree");
+  });
+
+  it("stays silent when the finding is not in a settled status", () => {
+    const seen = text(modal({ target: { ...finding, status: "open" }, data: unverifiedRecord, hostname: "web-07" }));
+    expect(seen).not.toContain("Status and proof disagree");
+  });
+
+  it("does not claim a disagreement when the proof verified", () => {
+    const seen = text(modal({ target: finding, data: verifiedRecord, hostname: "web-07" }));
+    expect(seen).not.toContain("Status and proof disagree");
+  });
+
+  it("does not claim a disagreement from a record with no verdict at all", () => {
+    // "We have no verdict" is not "the proof failed" (FE-001's own rule).
+    const seen = text(modal({ target: finding, data: noVerdictRecord, hostname: "web-07" }));
+    expect(seen).not.toContain("Status and proof disagree");
+  });
+
   it("no record at all is reported as absent, not as a failed fix", () => {
     expect(hasEvidenceRecord(null)).toBe(false);
     const seen = text(

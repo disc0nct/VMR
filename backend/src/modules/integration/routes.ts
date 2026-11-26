@@ -7,6 +7,7 @@ import { withDb } from '../../lib/db.js';
 import { resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { warn } from '../../lib/errors.js';
+import { readIntegrationConfig } from '../../lib/integration-credentials.js';
 export const integrationRouter = Router();
 
 /**
@@ -386,7 +387,8 @@ integrationRouter.post('/ticketing/jira', asyncHandler(async (req, res) => {
 }));
 
 integrationRouter.get('/siem/test', asyncHandler(async (_req, res) => {
-  const url = (process.env.WAZUH_URL || process.env.SIEM_URL || '').trim();
+  const cfg = await readIntegrationConfig('wazuh');
+  const url = (cfg.url || '').trim();
   const lastEvent = new Date().toISOString();
   if (!url) {
     return res.json({ siem: 'not_configured', stub: true, lastEvent, message: 'SIEM is not configured (set WAZUH_URL); no live connection was made.' });
@@ -403,17 +405,24 @@ integrationRouter.get('/siem/test', asyncHandler(async (_req, res) => {
     return res.json({ siem: 'error', ok: false, stub: false, lastEvent, error: 'The SIEM connection check could not be completed.', ...internalTrace('integration/siem/test', e) });
   }
 }));
-integrationRouter.get('/ticketing/test', (_req, res) => {
-  const jiraUrl = (process.env.JIRA_URL || '').trim();
-  const glpiUrl = (process.env.GLPI_URL || '').trim();
-  const lastTicket = 'VMR-101';
+integrationRouter.get('/ticketing/test', asyncHandler(async (_req, res) => {
+  const jiraCfg = await readIntegrationConfig('jira');
+  const glpiCfg = await readIntegrationConfig('glpi');
+  const jiraUrl = (jiraCfg.url || '').trim();
+  const glpiUrl = (glpiCfg.url || '').trim();
+  // F-07: there is no stored "last ticket" to report. The old body returned a
+  // hardcoded `VMR-101` even while UNCONFIGURED, which reads as a ticket that
+  // was created and can be clicked. Null is the honest answer; a real last
+  // ticket needs the per-finding ticket state that this integration does not
+  // yet have (two-way sync is a separate, larger change).
+  const lastTicket = null;
   if (!jiraUrl && !glpiUrl) {
-    return res.json({ ticketing: 'not_configured', stub: true, lastTicket, message: 'Ticketing is not configured (set JIRA_URL + JIRA_EMAIL + JIRA_API_TOKEN, or GLPI_URL + tokens); no live connection was made.' });
+    return res.json({ ticketing: 'not_configured', stub: true, lastTicket, message: 'Ticketing is not configured (set JIRA_URL + JIRA_EMAIL + JIRA_API_TOKEN, or GLPI_URL + tokens); no live connection was made and no ticket exists.' });
   }
   const which = jiraUrl ? 'jira' : 'glpi';
   const url = jiraUrl || glpiUrl;
   return res.json({ ticketing: `${which} configured`, stub: false, lastTicket, url, message: `Ticketing endpoint configured (${which}); use POST /ticketing/jira or the GLPI dispatch for a live ticket.` });
-});
+}));
 
 // --- Dispatch log — last 5 dispatches (for hub table), tenant-scoped (S1):
 // SuperAdmin sees all; a tenant sees untagged fleet entries plus its own.
@@ -879,12 +888,12 @@ integrationRouter.post('/n8n/test', asyncHandler(async (req, res) => {
     const crypto = await import('node:crypto');
     const payload = JSON.stringify({ event: 'finding.created', timestamp: new Date().toISOString(), data: probe });
     // Production fail-closed: never HMAC-sign with the public dev default.
-    const envWhSecret = process.env.WEBHOOK_SECRET;
-    if (process.env.NODE_ENV === 'production' && !envWhSecret) {
+    const configuredWhSecret = (await readIntegrationConfig('webhook')).secret;
+    if (process.env.NODE_ENV === 'production' && !configuredWhSecret) {
       return res.status(400).json({ error: 'WEBHOOK_SECRET not configured (required in production for n8n HMAC signing)' });
     }
-    const secret = envWhSecret || 'dev_webhook_secret';
-    if (!envWhSecret && process.env.NODE_ENV !== 'production' && !url.includes('.local') && !url.includes('example.com') && !url.includes('hook-test')) {
+    const secret = configuredWhSecret || 'dev_webhook_secret';
+    if (!configuredWhSecret && process.env.NODE_ENV !== 'production' && !url.includes('.local') && !url.includes('example.com') && !url.includes('hook-test')) {
       try { console.warn('[webhook] signing real URL with dev default secret — set WEBHOOK_SECRET for any non-local target'); } catch {}
     }
     const sig = 'sha256=' + crypto.createHmac('sha256', secret).update(payload).digest('hex');

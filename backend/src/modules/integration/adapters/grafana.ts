@@ -3,6 +3,8 @@
  * Air-gapped stub when GRAFANA_URL not set.
  */
 
+import { readIntegrationConfig } from '../../../lib/integration-credentials.js';
+
 export interface GrafanaTestResult {
   ok: boolean;
   latency: number;
@@ -26,16 +28,17 @@ export interface GrafanaDispatchResult {
   bodyOk?: boolean;
 }
 
-function getGrafanaConfig(): { url: string; token?: string } | null {
-  const raw = (process.env.GRAFANA_URL || "").trim().replace(/\/+$/, "");
+async function getGrafanaConfig(): Promise<{ url: string; token?: string } | null> {
+  const cfg = await readIntegrationConfig('grafana');
+  const raw = (cfg.url || "").trim().replace(/\/+$/, "");
   if (!raw) return null;
-  const token = (process.env.GRAFANA_API_KEY || process.env.GRAFANA_TOKEN || process.env.GF_SECURITY_ADMIN_APIKEY || "").trim();
+  const token = (cfg.apiKey || "").trim();
   return { url: raw, token: token || undefined };
 }
 
 export async function testConnection(): Promise<GrafanaTestResult> {
   const start = Date.now();
-  const cfg = getGrafanaConfig();
+  const cfg = await getGrafanaConfig();
   if (!cfg) {
     return { ok: true, latency: Date.now() - start, stub: true, url: "stub://grafana" };
   }
@@ -109,7 +112,7 @@ function buildBurndownDashboard(payload: any): any {
 }
 
 export async function dispatch(event: string, payload: any): Promise<GrafanaDispatchResult> {
-  const cfg = getGrafanaConfig();
+  const cfg = await getGrafanaConfig();
   if (!cfg) {
     // BE-045: no request was made, so nothing was delivered. The old arm said
     // `delivered: true, status: 200` and minted a `grafana-stub-<epoch>` id.

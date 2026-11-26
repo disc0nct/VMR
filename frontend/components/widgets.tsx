@@ -184,23 +184,29 @@ export function RiskBurndown({ trends, burndown, loading }: { trends?: any; burn
   );
 }
 
-export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]; hostById?: Record<string, string>; nextKev?: { id?: string; cveId?: string | null; description?: string | null; deviceId?: string; hostname?: string | null; slaDue?: string | null; riskScore?: number | null } | null }) {
+export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]; hostById?: Record<string, string>; nextKev?: { id?: string; cveId?: string | null; description?: string | null; deviceId?: string; hostname?: string | null; slaDue?: string | null; kevDueDate?: string | null; effectiveDue?: string | null; riskScore?: number | null } | null }) {
   // Mount gate: the countdown derives from wall-clock `new Date()`, which
   // always differs between SSR prerender and client hydration (React #418).
   // Render a stable placeholder first, tick after mount.
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
-  // Real KEV countdown from earliest KEV SLA. Prefer the exact fleet-wide
-  // pointer from /reports/summary (nextKev); fall back to the loaded slice.
-  const sliceKev = (findings || []).filter((f: any) => f.vulnerability?.kev).sort((a: any, b: any) => new Date(a.slaDue).getTime() - new Date(b.slaDue).getTime())[0];
+  // Real KEV countdown from the EARLIER of the SLA and CISA clocks (F-01).
+  // Prefer the exact fleet-wide pointer from /reports/summary (nextKev); fall
+  // back to the loaded slice. Sorting on `slaDue` alone made a KEV whose CISA
+  // deadline had passed show a 30-day countdown here while the queue called it
+  // overdue.
+  const dueOf = (f: any): string | null => f?.effectiveDue ?? f?.slaDue ?? null;
+  const sliceKev = (findings || [])
+    .filter((f: any) => f.vulnerability?.kev)
+    .sort((a: any, b: any) => (Date.parse(dueOf(a) || '') || Infinity) - (Date.parse(dueOf(b) || '') || Infinity))[0];
   const kev = nextKev !== undefined ? (nextKev ? {
     vulnerability: { cveId: nextKev.cveId, description: nextKev.description },
     deviceId: nextKev.deviceId,
     hostname: nextKev.hostname || undefined,
     device: nextKev.hostname ? { hostname: nextKev.hostname } : undefined,
-    slaDue: nextKev.slaDue,
+    dueIso: nextKev.effectiveDue ?? nextKev.slaDue ?? null,
     riskScore: nextKev.riskScore,
-  } : null) : (sliceKev || null);
+  } : null) : (sliceKev ? { ...sliceKev, dueIso: dueOf(sliceKev) } : null);
   if (!kev) {
     return (
       <Card>
@@ -214,7 +220,20 @@ export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]
       </Card>
     );
   }
-  const slaDue = new Date(kev.slaDue);
+  const dueIso = (kev as any).dueIso ?? kev.slaDue ?? null;
+  if (!dueIso) {
+    // A KEV row with neither clock must not render as 1970 / "00h 00m".
+    return (
+      <Card className="border-danger/30 bg-danger/10">
+        <Card.Content className="p-4">
+          <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-danger" /> KEV COUNTDOWN</div>
+          <div className="mt-2 mono text-lg">{kev.vulnerability.cveId}</div>
+          <div className="text-xs text-text-secondary mt-1">No deadline recorded for this KEV — open the queue to triage it.</div>
+        </Card.Content>
+      </Card>
+    );
+  }
+  const slaDue = new Date(dueIso);
   const now = mounted ? new Date() : slaDue;
   const diffMs = slaDue.getTime() - now.getTime();
   const diffH = Math.max(0, Math.floor(diffMs / 3600000));
@@ -226,8 +245,8 @@ export function KevCountdown({ findings, hostById, nextKev }: { findings?: any[]
         <Card.Content className="p-4">
           <div className="text-sm font-semibold flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-danger transition-opacity" /> KEV COUNTDOWN {overdue && <Chip color="danger" size="sm" variant="soft">OVERDUE</Chip>}</div>
           <div className="mt-2 mono text-2xl font-bold">{overdue ? '00' : String(diffH).padStart(2,'0')}<span className="text-sm text-text-secondary">h</span> {overdue ? '00' : String(diffM).padStart(2,'0')}<span className="text-sm text-text-secondary">m</span></div>
-          <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} • SLA {slaDue.toLocaleDateString()}</div>
-          <div className="mt-2 mono text-xs bg-bg-app border border-danger/20 rounded px-2 py-1 text-text-secondary">SLA {slaDue.toLocaleString()} {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
+          <div className="text-xs text-text-secondary mt-1">{kev.vulnerability.cveId} • {kev.vulnerability.description?.slice(0,40)} • {kev.hostname || kev.device?.hostname || hostById?.[kev.deviceId] || kev.deviceId} • Due {slaDue.toLocaleDateString()}</div>
+          <div className="mt-2 mono text-xs bg-bg-app border border-danger/20 rounded px-2 py-1 text-text-secondary">Due {slaDue.toLocaleString()} {kev.riskScore ? `• risk ${kev.riskScore}` : ''} • click to open KEV queue →</div>
         </Card.Content>
       </Card>
     </Link>

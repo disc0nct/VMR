@@ -17,7 +17,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { X509Certificate } from 'node:crypto';
+import { X509Certificate, randomBytes } from 'node:crypto';
 import forge from 'node-forge';
 import {
   resolveDeploymentContract,
@@ -76,7 +76,9 @@ function writeCertPair(
 
 const SECRET_JWT = '2f4c1d9a8b7e6f5a3c2d1e0b9a8f7e6d5c4b3a2918f7e6d5c4b3a29183746f5e';
 const SECRET_ENROLL = '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c';
-const SECRET_VAULT = 'a'.repeat(64);
+const SECRET_VAULT = randomBytes(32).toString('hex');
+const SECRET_VAULT_RING_1 = randomBytes(32).toString('hex');
+const SECRET_VAULT_RING_2 = randomBytes(32).toString('hex');
 const SECRET_WEBHOOK = '3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d';
 
 /** A complete, valid PRODUCTION deployment: everything an operator must set. */
@@ -255,6 +257,75 @@ describe('deployment contract — production refuses an incomplete deployment', 
   it('a production boot with no vault master key', () => {
     const c = resolveDeploymentContract(prodEnv({ VAULT_MASTER_KEY: undefined }));
     expect(codes(c)).toContain('VAULT_KEY_MISSING');
+  });
+
+  it.each(['00', '11', 'a5', 'ff'])('refuses a production ring entry made from repeated byte %s even with a strong ignored master key', (byte) => {
+    const lowEntropy = byte.repeat(32);
+    const c = resolveDeploymentContract(prodEnv({
+      VAULT_KEYS: `1:${SECRET_VAULT_RING_1},2:${lowEntropy}`,
+      VAULT_ACTIVE_KEY_ID: '1',
+      VAULT_MASTER_KEY: SECRET_VAULT_RING_2,
+    }));
+
+    expect(codes(c)).toContain('VAULT_KEY_INVALID');
+    expect(deploymentBlocked(c)).toBe(true);
+    expect(formatPreflightReport(c)).not.toContain(lowEntropy);
+    expect(formatPreflightReport(c)).not.toContain(SECRET_VAULT_RING_1);
+    expect(formatPreflightReport(c)).not.toContain(SECRET_VAULT_RING_2);
+  });
+
+  it('validates the whole ring rather than only checking that VAULT_MASTER_KEY exists', () => {
+    const c = resolveDeploymentContract(prodEnv({
+      VAULT_KEYS: `1:${SECRET_VAULT_RING_1}`,
+      VAULT_ACTIVE_KEY_ID: 'missing',
+      VAULT_MASTER_KEY: SECRET_VAULT_RING_2,
+    }));
+
+    expect(codes(c)).toContain('VAULT_KEY_INVALID');
+    expect(deploymentBlocked(c)).toBe(true);
+  });
+
+  it('applies production ring validation when NODE_ENV is a case variant', () => {
+    const c = resolveDeploymentContract(prodEnv({
+      NODE_ENV: 'PRODUCTION',
+      VAULT_KEYS: `1:${SECRET_VAULT_RING_1},2:${'00'.repeat(32)}`,
+      VAULT_ACTIVE_KEY_ID: '1',
+      VAULT_MASTER_KEY: SECRET_VAULT_RING_2,
+    }));
+
+    expect(c.production).toBe(true);
+    expect(codes(c)).toContain('VAULT_KEY_INVALID');
+    expect(deploymentBlocked(c)).toBe(true);
+  });
+
+  it('accepts a valid random production ring with the legacy key still present', () => {
+    const c = resolveDeploymentContract(prodEnv({
+      VAULT_KEYS: `1:${SECRET_VAULT_RING_1},2:${SECRET_VAULT_RING_2}`,
+      VAULT_ACTIVE_KEY_ID: '2',
+      VAULT_MASTER_KEY: SECRET_VAULT,
+    }));
+
+    expect(c.problems).toEqual([]);
+    expect(deploymentBlocked(c)).toBe(false);
+  });
+
+  it('keeps the documented legacy-key requirement while a production ring is configured', () => {
+    const c = resolveDeploymentContract(prodEnv({
+      VAULT_KEYS: `1:${SECRET_VAULT_RING_1},2:${SECRET_VAULT_RING_2}`,
+      VAULT_ACTIVE_KEY_ID: '2',
+      VAULT_MASTER_KEY: undefined,
+    }));
+
+    expect(codes(c)).toContain('VAULT_KEY_MISSING');
+    expect(codes(c)).not.toContain('VAULT_KEY_INVALID');
+  });
+
+  it('the boot gate refuses an invalid ring even when the ignored legacy key is strong', () => {
+    expect(() => enforceDeploymentContract(prodEnv({
+      VAULT_KEYS: `1:${SECRET_VAULT_RING_1},2:${'00'.repeat(32)}`,
+      VAULT_ACTIVE_KEY_ID: '1',
+      VAULT_MASTER_KEY: SECRET_VAULT_RING_2,
+    }))).toThrow(/VAULT_KEY_INVALID/);
   });
 
   it('an enabled n8n automation webhook with no signing secret', () => {
