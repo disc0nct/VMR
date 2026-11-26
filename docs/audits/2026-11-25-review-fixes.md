@@ -258,3 +258,44 @@ and observing `expected null not to be null` four times), then pass on the fix.
 This tree was then committed locally. No push, fleet rollout, password change, or
 credential migration was performed; the temporary Jira credential was removed by
 the proof's cleanup.
+
+## Quality-pass follow-up (2026-11-26, final)
+
+An independent read-only pass over the first commit (`eda9944`) found one
+dangerous documentation inversion, one pre-existing credential leak in the
+access log, and several F-14/Redis edge cases. The actionable items were fixed
+in a follow-up commit; the cross-instance cache TTL is a documented design
+residual, not silently changed.
+
+| ID | Severity | Status | Files changed | Notes |
+|---|---|---|---|---|
+| QP-1 | High | **Fixed** | `docs/api/README.md`, `backend/src/main.ts`, `scripts/documentation-contract.test.mjs` | The API route map said "other GETs are public unless `VMR_PUBLIC_READ=true`", inverting the gate: `VMR_PUBLIC_READ=true` OPENS anonymous reads. Corrected the doc and the stale `main.ts` comment, and added a docs-contract test that cross-checks the code's actual `if (PUBLIC_READ && req.method === 'GET')` form. |
+| QP-2 | High (pre-existing) | **Fixed** | `backend/src/lib/http-logging.ts` (new), `http-logging.test.ts`, `backend/src/main.ts` | `pinoHttp({ logger })` logged every `Authorization: Bearer …` and session `Cookie` in clear. The shared options now redact both paths; the test runs a real pino-http middleware and fails if either secret appears. |
+| QP-3 | Medium | **Fixed** | `backend/src/lib/redis-shared.ts`, `redis-shared.test.ts` | Concurrent `getSharedSubscriber()` callers each created a `duplicate()` before readiness and leaked all but the last. One in-flight `subscriberWait` promise is now shared; a two-caller test asserts one command connection plus exactly one subscriber. |
+| QP-4 | Medium | **Fixed** | `backend/src/lib/integration-credentials.ts`, `modules/settings/integration-credentials.test.ts` | `providerDef.fields[field]` accepted `constructor`/`toString` from Zod's record, sealing an undeclared `integration:jira:constructor` row. The lookup now requires an own property; the test rejects both names. |
+| QP-5 | Medium | **Fixed** | `backend/src/modules/settings/routes.ts`, `modules/settings/integration-credentials.test.ts` | Rotation answered `200 ok:true` even when `counts.failed > 0`. Failed or conflicting rows now answer `409 VAULT_ROTATION_INCOMPLETE` and are audited as `vault.rotation_incomplete`; the success test asserts a scanned row, no failures/conflicts, and the count identity. |
+| QP-6 | Medium | **Fixed (doc)** | `docs/modules/integration.md` | Production preflight still requires `WEBHOOK_SECRET` in the environment when `N8N_WEBHOOK_URL` is set; the vault copy is read first at dispatch but does not replace the boot check. Documented explicitly. |
+| QP-7 | Low | **Fixed** | `backend/src/modules/settings/routes.ts`, test | `GET /settings/integrations` was any-authenticated while the docs said SuperAdmin. The route now requires SuperAdmin; a Viewer/Operator gets 403. |
+| QP-8 | Low | **Fixed** | `backend/src/lib/vault.ts`, settings test | A clear of an absent field still appended `integration.credential_cleared`. The delete now audits only when `deleteMany().count > 0`; the test performs a second empty clear and requires the audit count to stay unchanged. |
+| QP-9 | Low | **Fixed** | `backend/src/lib/redis-shared.ts`, test | The 30 s negative cache was not keyed to the URL. It now stores `negativeUrl` and only reuses a refusal for the same endpoint; tests cover a changed URL and the same-URL time window. |
+| QP-10 | Low | **Fixed** | `backend/src/lib/write-durability.test.ts` | Rotation was classified `ALREADY_BEHIND_THE_BOUNDARY` although its completion audit is a separate append. Moved to `NOT_A_DURABLE_WRITE` with the honest reason. |
+| QP-11 | Low | **Fixed** | settings test | The rotation test asserted only `expect.any(Number)`, so an all-zero no-op passed. It now seeds an active row and asserts `scanned >= 1`, `alreadyActive >= 1`, `failed === 0`, `conflicts === 0`, and `rewrapped + alreadyActive + conflicts + failed === scanned`. |
+| QP-12 | Low | **Fixed** | `backend/src/lib/integration-credentials.ts`, settings route | A mid-body failure committed earlier fields but answered a bare 503. The error now carries the committed `changed` list, the response includes it, and internal error text (`detail`) is no longer returned to the client. |
+| QP-13 | Medium | **Documented residual** | `docs/security.md`, `backend/src/lib/integration-credentials.ts` | Invalidation is immediate in the writing process and for the shared Redis key, but another backend process can serve its own plaintext memory entry for up to the five-minute TTL. Immediate cross-instance revocation needs pub/sub or versioned cache keys; the docs now state this instead of implying instant global effect. |
+
+### Final automated verification (follow-up)
+
+- **Backend:** `npx vitest run --fileParallelism false` -> **392 files, 3,461 passed, 5 skipped, 0 failed** (897 s); provisioned `test-final2-20261126.db`; `agent/dist` unchanged by the suite.
+- **Backend typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**, including the new public-read direction check.
+- **Revert-proof:** restoring `redis-shared.ts`, `integration-credentials.ts`, `settings/routes.ts`, and `vault.ts` to the previous commit produced 5 failures (subscriber dedup, URL-keyed negative cache, status-read RBAC, no-op clear audit, rotation 409); the prototype field was accepted with `200` on the old file; removing `redact` emitted the raw bearer token and cookie.
+
+### Final live proof (follow-up)
+
+- Rebuild restarted backend PID **33760** and frontend PID **5528**, both health-attributed.
+- `PUT /settings/integrations/jira` -> **200**; the status read reported `apiToken` `configured:true source:"vault"` with no value; SQLite held exactly 3 `v2` rows; cleanup left **0**; no secret appeared in either response.
+- `POST /settings/vault/rotate` -> **409 `VAULT_NOT_CONFIGURED`** (this dev process has no operator key ring), the typed refusal rather than a false success.
+- An Operator login received **403 `FORBIDDEN`** on `GET /settings/integrations`, confirming the SuperAdmin read gate live.
+- Browser regression: Findings, Remediations, Devices, Audit and the Account Security modal rendered with **no page or console errors**; audit `valid:true`; 5,654 findings and 2 devices. Both lab hosts correctly read **Offline** with their last heartbeat at 19:10, before the stack was stopped for the test gate - a fleet-state fact, not a UI regression. Evidence: `.openchamber/screenshots/final-closure-findings-1795724110204.png`, `...-devices-1795724113518.png`, `...-audit-1795724115146.png`.
+- The access log now shows `"authorization":"[redacted]"` and `"cookie":"[redacted]"` on the same requests that previously carried the bearer token and session cookie (visible in the full-suite output).
+- No agent binaries were rebuilt or published. The published Linux artifact remains SHA-256 `16F0E2988EC33B6B7E4322424859690FCD944F728DAAFB4134FEFBC3F91A1594`.

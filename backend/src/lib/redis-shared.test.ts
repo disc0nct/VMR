@@ -18,7 +18,7 @@
  * for ioredis, so the assertion covers the actual client state machine rather
  * than a mock that cannot reproduce "command sent before ready".
  */
-import { describe, it, expect, afterEach, beforeEach } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { createServer, type Server, type Socket } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import {
@@ -33,6 +33,7 @@ let fake: FakeRedis | null = null;
 interface FakeRedis {
   url: string;
   commands: string[][];
+  connections: number;
   close(): Promise<void>;
 }
 
@@ -65,10 +66,12 @@ function readCommand(buf: Buffer): { args: string[]; consumed: number } | null {
   return { args, consumed: at };
 }
 
-function startFakeRedis(): Promise<FakeRedis> {
+function startFakeRedis(port = 0): Promise<FakeRedis> {
   const commands: string[][] = [];
   const sockets = new Set<Socket>();
+  let connections = 0;
   const server: Server = createServer((socket) => {
+    connections += 1;
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
     let pending = Buffer.alloc(0);
@@ -86,11 +89,12 @@ function startFakeRedis(): Promise<FakeRedis> {
   });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as AddressInfo;
+    server.listen(port, '127.0.0.1', () => {
+      const bound = (server.address() as AddressInfo).port;
       resolve({
-        url: `redis://127.0.0.1:${port}`,
+        url: `redis://127.0.0.1:${bound}`,
         commands,
+        get connections() { return connections; },
         close: () => new Promise<void>((done) => {
           for (const socket of sockets) socket.destroy();
           server.close(() => done());
@@ -170,5 +174,58 @@ describe('the shared Redis accessor reports readiness, not configuration', () =>
     // `wait` forever and the old polling loop timed out and returned null.
     expect(subscriber).not.toBeNull();
     expect(subscriber.status).toBe('ready');
+  });
+
+  it('deduplicates concurrent first clients and concurrent subscriber attempts', async () => {
+    fake = await startFakeRedis();
+    process.env.REDIS_URL = fake.url;
+
+    const [first, second] = await Promise.all([getSharedRedis(), getSharedRedis()]);
+    expect(first).not.toBeNull();
+    expect(second).toBe(first);
+    expect(fake.connections).toBe(1);
+
+    const [subA, subB] = await Promise.all([getSharedSubscriber(), getSharedSubscriber()]);
+    expect(subA).not.toBeNull();
+    expect(subB).toBe(subA);
+    // One shared command connection plus exactly one subscriber duplicate. The
+    // pre-dedup code created one duplicate per concurrent caller and leaked all
+    // but the last.
+    expect(fake.connections).toBe(2);
+  });
+
+  it('does not carry a negative cache across a changed REDIS_URL', async () => {
+    const closed = await startFakeRedis();
+    const closedUrl = closed.url;
+    await closed.close();
+    process.env.REDIS_URL = closedUrl;
+    expect(await getSharedRedis()).toBeNull();
+
+    // No reset and no clock advance: a different endpoint must be attempted.
+    fake = await startFakeRedis();
+    process.env.REDIS_URL = fake.url;
+    expect(await getSharedRedis()).not.toBeNull();
+  });
+
+  it('retries the same URL after the negative-cache window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const first = await startFakeRedis();
+      const port = Number(new URL(first.url).port);
+      const url = first.url;
+      await first.close();
+      process.env.REDIS_URL = url;
+      expect(await getSharedRedis()).toBeNull();
+
+      // Same URL, still inside the 30 s window: the refusal is reused.
+      fake = await startFakeRedis(port);
+      process.env.REDIS_URL = fake.url;
+      expect(await getSharedRedis()).toBeNull();
+
+      vi.setSystemTime(Date.now() + 31_000);
+      expect(await getSharedRedis()).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

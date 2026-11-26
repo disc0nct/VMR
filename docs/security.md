@@ -104,7 +104,11 @@ environment fallback. Durable set/delete/rewrap also refuse when the configured
 database is unavailable or its model is missing. With both `DATABASE_URL` and
 `REDIS_URL` configured, Redis `GET`/`SETEX`/`DEL`/`SCAN` failures fail closed
 rather than silently using process-local plaintext. The per-key lock is
-process-local, so cross-process races remain. A post-commit `SETEX` failure
+process-local, so cross-process races remain. Invalidation on set/delete/rewrap
+is immediate in the writing process and for the shared Redis key, but another
+backend process that already holds a plaintext memory entry may serve it for up
+to the five-minute TTL; immediate cross-instance revocation needs pub/sub or
+versioned cache keys, which remain out of scope. A post-commit `SETEX` failure
 leaves the new row durable but reports an ambiguous failure to the caller.
 Rotation guidance and the exact residuals are in
 [`decisions/2026-11-25-secret-key-hierarchy.md`](decisions/2026-11-25-secret-key-hierarchy.md).

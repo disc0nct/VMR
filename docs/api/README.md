@@ -6,7 +6,7 @@ Full route inventory of the Express backend (`backend/src/modules/**/routes.ts`)
 
 - **Auth** column: `pre` = unauthenticated by design (enrollment/login bootstrap); `user` = user JWT + role check; `agent` = device identity (mTLS fingerprint / enroll token / device JWT fallback); `none` = open endpoint.
 - Router-level RBAC noted inline: `read` = any authenticated role, `write` = SuperAdmin/TenantAdmin/Analyst/Operator (Auditor/Viewer excluded).
-- The global gate (`backend/src/main.ts`): agent paths (`agents/:id/(heartbeat|inventory|result|posture)`, `remediations/:id/result`, `agent/*`) use device identity; exact `PRE_AUTH_ROUTES` are pre-auth; `POST /auth/logout` is pre-auth by design; other GETs are public unless `VMR_PUBLIC_READ=true`.
+- The global gate (`backend/src/main.ts`): agent paths (`agents/:id/(heartbeat|inventory|result|posture)`, `remediations/:id/result`, `agent/*`) use device identity; exact `PRE_AUTH_ROUTES` are pre-auth; `POST /auth/logout` is pre-auth by design; other GETs require a JWT unless `VMR_PUBLIC_READ=true` (a development-only opt-in that makes read endpoints anonymous).
 
 ## Mounted routers
 

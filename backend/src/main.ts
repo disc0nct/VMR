@@ -32,6 +32,7 @@ import https from 'node:https';
 import fs from 'node:fs';
 import jwt from 'jsonwebtoken';
 import { getCspConfig } from './lib/csp.js';
+import { httpLoggerOptions } from './lib/http-logging.js';
 import { csrfOriginVerdict } from './lib/csrf.js';
 import { revocationStateForAny, fingerprintsEqual } from './lib/pki.js';
 import { mtlsCaPath, mtlsServerOptions, isClientCertRevokedAsync, mtlsEnforceDeniesDevice } from './lib/mtls.js';
@@ -176,7 +177,7 @@ app.use((req: any, res, next) => {
 app.use(express.json({ limit: '1mb' }));
 // Handle preflight quickly
 app.options('*', cors(corsOptions));
-app.use(pinoHttp({ logger }));
+app.use(pinoHttp(httpLoggerOptions(logger)));
 app.use(asyncHandler(rateLimitMiddleware));
 
 let lastDenormalize: { findingsSeen: number; findingsUpdated: number; tasksSeen: number; tasksUpdated: number; failed: number; at: string } | null = null;
@@ -197,7 +198,7 @@ app.get('/health', asyncHandler(async (_req, res) => {
 }));
 app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
 
-// --- AUTH GUARD: all writes require JWT + RBAC; agent endpoints use device identity; GETs public unless VMR_PUBLIC_READ=false ---
+// --- AUTH GUARD: all writes require JWT + RBAC; agent endpoints use device identity; GETs require a JWT unless VMR_PUBLIC_READ=true ---
 // Agent-facing paths (device identity via enroll token / device id, no user JWT):
 // agents/<id>/(heartbeat|inventory|result) — result is the agent's command-report endpoint
 // and remediations/<id>/result is its alias (agent posts there per shared protocol)

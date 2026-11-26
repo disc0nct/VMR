@@ -34,6 +34,7 @@
 
 - Jira (`url`, `email`, `apiToken`, `project`), ServiceNow (`url`, `user`, `pass`, `token`), AWX (`url`, `token`), Wazuh/SIEM (`url`, `user`, `pass`, `token`), Tactical (`url`, `token`), OCS (`url`, `user`, `pass`, `token`), GLPI (`url`, `appToken`, `userToken`), Grafana (`url`, `apiKey`), and the outbound webhook signing secret are vault-backed when set through settings.
 - The environment fallback remains for deployment-managed credentials and existing installations. Clearing a vault value with `""` restores that fallback.
+- Production preflight still requires `WEBHOOK_SECRET` in the environment when `N8N_WEBHOOK_URL` is set, even if the signing secret is also stored in the vault: the preflight runs before the database is available. Keep the environment value in production; the vault copy is read first at dispatch time but does not replace the boot check.
 - A configured database/vault read failure is fail-closed; adapters do not silently substitute a stale environment credential when a durable row exists.
 
 ## Related files

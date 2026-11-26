@@ -2095,3 +2095,31 @@ const CLAIMS_FIXED = SHARED_CLAIMS_FIXED;
   }
   assert.ok(checked >= 5, `only ${checked} reservation rows checked - the sweep proved nothing`);
 });
+
+test('the API route map states the public-read gate in the same direction as the code', () => {
+  const doc = read('docs/api/README.md');
+  const code = read('backend/src/main.ts');
+
+  // Positive control: this is the code's actual form. If the gate is refactored,
+  // the contract must be updated with it rather than passing vacuously.
+  assert.match(
+    code,
+    /if \(PUBLIC_READ && req\.method === 'GET'\) return next\(\);/,
+    'the global gate no longer has the expected PUBLIC_READ form; update this check with the code',
+  );
+  assert.match(
+    doc,
+    /other GETs require a JWT unless `VMR_PUBLIC_READ=true`/,
+    'docs/api/README.md must state that GETs require a JWT unless VMR_PUBLIC_READ=true',
+  );
+  assert.doesNotMatch(
+    doc,
+    /other GETs are public unless `VMR_PUBLIC_READ=true`/,
+    'docs/api/README.md inverts the gate: VMR_PUBLIC_READ=true OPENS reads, it does not close them',
+  );
+  assert.doesNotMatch(
+    code,
+    /GETs public unless VMR_PUBLIC_READ=false/,
+    'the main.ts comment inverts the gate: VMR_PUBLIC_READ=true OPENS reads, it does not close them',
+  );
+});

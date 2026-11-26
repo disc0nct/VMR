@@ -1108,7 +1108,6 @@ describe('the classified mutation surface has no unwritten route', () => {
     ['PUT /api/v1/devices/:id', 'inventory/routes.ts: withDurableWrite, `device.updated` in the same transaction (P1 Task 8)'],
     ['PUT /api/v1/settings', 'settings/routes.ts: withDurableWrite, `setting.updated` in the same transaction (P1 Task 8)'],
     ['PUT /api/v1/settings/integrations/:provider', 'settings/routes.ts -> lib/integration-credentials.ts -> lib/vault.ts setSecretAudited/deleteSecretAudited: the SecretVault mutation and `integration.credential_set`/`integration.credential_cleared` audit commit in ONE transaction (F-14)'],
-    ['POST /api/v1/settings/vault/rotate', 'lib/vault.ts rewrapAllSecrets: every row is updated with a compare-and-set on its exact old ciphertext, store outage/opening failure throws before a success, and the route records `vault.keys_rewrapped` fail-closed after completion (AUDIT_UNAVAILABLE on audit failure); rotation is an idempotent maintenance pass, not a business-state mutation'],
     ['POST /api/v1/findings/:id/triage', 'vuln/routes.ts: withDurableWrite, `finding.triage` in the same transaction (P1 Task 8)'],
     ['POST /api/v1/findings/assign', 'vuln/routes.ts assignFindingById: withDurableWrite, `finding.assigned` in the same transaction (F-06)'],
     ['PATCH /api/v1/findings/:id/assign', 'vuln/routes.ts assignFindingById: withDurableWrite, `finding.assigned` in the same transaction (F-06)'],
@@ -1150,6 +1149,14 @@ describe('the classified mutation surface has no unwritten route', () => {
     // Stages engine BYTES into the filesystem mirror. Same shape as
     // /settings/packages/stage above, one release newer.
     ['POST /api/v1/settings/trivy/install', 'the mutation is FILESYSTEM state — the engine binary and trivy-meta.json — published by a DETACHED job this request answers 202 for, so no database transaction can share its fate. The route refuses BEFORE touching anything (unknown tool, unparseable version, a version that is not newer, an install already in flight), the publish is a single atomic rename, and an agent therefore never reads a half-staged engine. trivy_meta is a file, not a row'],
+    // Rotation is an idempotent maintenance pass over ciphertext, not a
+    // business-state mutation. Every row is compare-and-set on its exact old
+    // ciphertext, and a failed/conflicting row is reported in `counts` (the route
+    // answers 409 VAULT_ROTATION_INCOMPLETE rather than a false 200). The
+    // completion audit is fail-closed (503 AUDIT_UNAVAILABLE), but it is a
+    // separate append after the rewraps, so this route does NOT meet the
+    // one-transaction contract of ALREADY_BEHIND_THE_BOUNDARY.
+    ['POST /api/v1/settings/vault/rotate', 'an idempotent maintenance pass: each row is compare-and-set on its exact old ciphertext, incomplete runs are counted and answered 409 VAULT_ROTATION_INCOMPLETE, and the post-completion audit is fail-closed but NOT in the same transaction as the rewraps'],
     // Same shape as the trivy install above, but PER TOOL: one of two
     // independently versioned auditors at a time, and Apotrope bytes are published
     // only after matching the release SHA256SUMS manifest.

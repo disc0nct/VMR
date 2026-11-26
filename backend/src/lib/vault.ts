@@ -437,8 +437,11 @@ export async function deleteSecretAudited(key: string, audit: VaultAuditEntry): 
     if (!db.secretVault) throw new Error('SecretVault model is unavailable');
     await clearVaultCache(key);
     await db.$transaction(async (tx: any) => {
-      await tx.secretVault.deleteMany({ where: { key } });
-      await appendVaultAudit(tx, audit);
+      const removed = await tx.secretVault.deleteMany({ where: { key } });
+      // A clear of a field that was never stored changes no state and must not
+      // claim a deletion in the chain. The earlier code audited unconditionally,
+      // so a repeated empty PUT produced a second `credential_cleared` event.
+      if (removed.count > 0) await appendVaultAudit(tx, audit);
     }, { timeout: 15000 });
     fallbackStore.delete(key);
   });

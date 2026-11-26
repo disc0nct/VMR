@@ -12,9 +12,11 @@ import { getSecret, setSecretAudited, deleteSecretAudited } from './vault.js';
  * status read.
  *
  * Precedence is VAULT FIRST, then environment. That order is deliberate: a
- * credential written through the settings route must take effect immediately,
- * even if the old environment value is still present. Clearing a vault value
- * restores the environment fallback for deployment-managed credentials.
+ * credential written through the settings route takes effect without an
+ * environment edit or restart, even if the old environment value is still
+ * present. A process that already cached the previous plaintext may serve it for
+ * up to the five-minute TTL (docs/security.md). Clearing a vault value restores
+ * the environment fallback for deployment-managed credentials.
  */
 
 export type IntegrationProvider =
@@ -135,7 +137,13 @@ function definition(provider: IntegrationProvider, field: string): IntegrationFi
   if (!providerDef) {
     throw new IntegrationCredentialError('UNKNOWN_PROVIDER', `Unknown integration provider: ${provider}`);
   }
-  const fieldDef = providerDef.fields[field];
+  // OWN properties only. `providerDef.fields[field]` would also resolve
+  // Object.prototype keys, and Zod's record preserves `constructor`/`toString`
+  // as own keys, so an undeclared field could be sealed and audited as if it
+  // were part of the provider contract.
+  const fieldDef = Object.prototype.hasOwnProperty.call(providerDef.fields, field)
+    ? providerDef.fields[field]
+    : undefined;
   if (!fieldDef) {
     throw new IntegrationCredentialError('UNKNOWN_FIELD', `Unknown field '${field}' for ${provider}`);
   }
@@ -289,25 +297,34 @@ export async function setIntegrationValues(
     prepared.push({ field, value, fieldDef });
   }
   for (const { field, value, fieldDef } of prepared) {
-    if (!value) {
-      await deleteSecretAudited(integrationCredentialKey(provider, field), {
-        action: 'integration.credential_cleared',
+    try {
+      if (!value) {
+        await deleteSecretAudited(integrationCredentialKey(provider, field), {
+          action: 'integration.credential_cleared',
+          targetType: 'integration',
+          targetId: provider,
+          actorId: context.actorId,
+          afterJson: { provider, field, secret: fieldDef.secret, configured: false },
+        });
+        changed.push({ field, cleared: true });
+        continue;
+      }
+      await setSecretAudited(integrationCredentialKey(provider, field), value, {
+        action: 'integration.credential_set',
         targetType: 'integration',
         targetId: provider,
         actorId: context.actorId,
-        afterJson: { provider, field, secret: fieldDef.secret, configured: false },
+        afterJson: { provider, field, secret: fieldDef.secret, configured: true },
       });
-      changed.push({ field, cleared: true });
-      continue;
+      changed.push({ field, cleared: false });
+    } catch (error) {
+      // Each field is its own audited transaction, so a later failure leaves the
+      // earlier fields committed. Attach what actually changed to the error so
+      // the route can tell the operator which fields are already stored instead
+      // of implying nothing was written.
+      (error as any).changed = changed;
+      throw error;
     }
-    await setSecretAudited(integrationCredentialKey(provider, field), value, {
-      action: 'integration.credential_set',
-      targetType: 'integration',
-      targetId: provider,
-      actorId: context.actorId,
-      afterJson: { provider, field, secret: fieldDef.secret, configured: true },
-    });
-    changed.push({ field, cleared: false });
   }
   return { provider, changed };
 }

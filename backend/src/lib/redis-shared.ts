@@ -26,8 +26,10 @@ const NEGATIVE_CACHE_MS = 30000;
 let client: any = null;
 let subscriber: any = null;
 let readyWait: Promise<unknown> | null = null;
+let subscriberWait: Promise<any | null> | null = null;
 let warned = false;
 let negativeUntil = 0;
+let negativeUrl = '';
 
 function logWarnOnce(msg: string): void {
   if (warned) return;
@@ -69,6 +71,7 @@ function dropSubscriber(): void {
     try { subscriber.disconnect(); } catch { /* already gone */ }
     subscriber = null;
   }
+  subscriberWait = null;
 }
 
 /**
@@ -80,7 +83,9 @@ export async function getSharedRedis(): Promise<any | null> {
   if (!url) return null;
   if (client && client.status === 'ready') return client;
   if (client && (client.status === 'end' || client.status === 'close')) dropClient();
-  if (Date.now() < negativeUntil) return null;
+  // The negative cache is keyed to the URL that failed. Switching REDIS_URL must
+  // not inherit a refusal from the previous endpoint.
+  if (Date.now() < negativeUntil && negativeUrl === url) return null;
   try {
     if (!client) client = createClient(url);
     if (client.status !== 'ready') {
@@ -94,10 +99,13 @@ export async function getSharedRedis(): Promise<any | null> {
     }
     if (!client || client.status !== 'ready') throw new Error('redis did not reach ready');
     warned = false; // healthy again — a future outage may log once more
+    negativeUntil = 0;
+    negativeUrl = '';
     return client;
   } catch {
     logWarnOnce('[redis] REDIS_URL set but unreachable — using in-memory fallbacks (single instance mode)');
     negativeUntil = Date.now() + NEGATIVE_CACHE_MS;
+    negativeUrl = url;
     dropClient();
     return null;
   }
@@ -111,35 +119,45 @@ export async function getSharedRedis(): Promise<any | null> {
  */
 export async function getSharedSubscriber(): Promise<any | null> {
   if (subscriber && subscriber.status === 'ready') return subscriber;
-  // A cached subscriber that is not ready is never handed out: callers receive a
-  // connection they can use immediately, or null. Rebuild rather than return a
-  // socket that is still connecting.
+  // A concurrent caller must join the in-flight attempt. Assigning `subscriber`
+  // only after readiness meant every poller that arrived before that point
+  // created its own duplicate(), and only the last one was stored — the losers
+  // stayed connected (and later psubscribed) as orphan consumers.
+  if (subscriberWait) return subscriberWait;
   if (subscriber) dropSubscriber();
-  const shared = await getSharedRedis();
-  if (!shared || typeof shared.duplicate !== 'function') return null;
-  let sub: any = null;
+  const pending = (async () => {
+    const shared = await getSharedRedis();
+    if (!shared || typeof shared.duplicate !== 'function') return null;
+    let sub: any = null;
+    try {
+      sub = shared.duplicate();
+      sub.on('error', () => { /* non-fatal; waiters fall back to timeout + DB re-check */ });
+      // duplicate() inherits lazyConnect, so the copy starts in `wait` and would
+      // otherwise never connect (the old polling loop only waited for `ready`).
+      if (sub.status === 'wait') await sub.connect();
+      await Promise.race([
+        (async () => {
+          for (;;) {
+            const st = sub.status;
+            if (st === 'ready') return;
+            if (st === 'end' || st === 'close') throw new Error('subscriber closed');
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        })(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('subscriber timeout')), CONNECT_TIMEOUT_MS)),
+      ]);
+      subscriber = sub;
+      return sub;
+    } catch {
+      if (sub) { try { sub.disconnect(); } catch { /* already gone */ } }
+      return null;
+    }
+  })();
+  subscriberWait = pending;
   try {
-    sub = shared.duplicate();
-    sub.on('error', () => { /* non-fatal; waiters fall back to timeout + DB re-check */ });
-    // duplicate() inherits lazyConnect, so the copy starts in `wait` and would
-    // otherwise never connect (the old polling loop only waited for `ready`).
-    if (sub.status === 'wait') await sub.connect();
-    await Promise.race([
-      (async () => {
-        for (;;) {
-          const st = sub.status;
-          if (st === 'ready') return;
-          if (st === 'end' || st === 'close') throw new Error('subscriber closed');
-          await new Promise((r) => setTimeout(r, 50));
-        }
-      })(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error('subscriber timeout')), CONNECT_TIMEOUT_MS)),
-    ]);
-    subscriber = sub;
-    return sub;
-  } catch {
-    if (sub) { try { sub.disconnect(); } catch { /* already gone */ } }
-    return null;
+    return await pending;
+  } finally {
+    if (subscriberWait === pending) subscriberWait = null;
   }
 }
 
@@ -149,4 +167,5 @@ export function __resetSharedRedisForTests(): void {
   dropClient();
   warned = false;
   negativeUntil = 0;
+  negativeUrl = '';
 }

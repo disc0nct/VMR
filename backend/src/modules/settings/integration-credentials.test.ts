@@ -83,6 +83,13 @@ describe('F-14 settings: encrypted integration credentials', () => {
     expect(JSON.stringify(audit)).not.toContain('f14-secret-value');
   });
 
+  it('requires SuperAdmin to read integration status', async () => {
+    const deniedRead = await request(app)
+      .get('/api/v1/settings/integrations')
+      .set('Authorization', operatorToken);
+    expect(deniedRead.status).toBe(403);
+  });
+
   it('refuses non-SuperAdmin writes and invalid endpoints', async () => {
     const denied = await request(app)
       .put('/api/v1/settings/integrations/jira')
@@ -109,6 +116,19 @@ describe('F-14 settings: encrypted integration credentials', () => {
       .set('Authorization', adminToken)
       .send({ values: { token: 'x' } });
     expect(unknown.status).toBe(404);
+
+    // Zod's record preserves Object.prototype names as own keys; a provider
+    // contract lookup that does not check own-property membership would seal and
+    // audit an undeclared `integration:jira:constructor` row.
+    for (const field of ['constructor', 'toString']) {
+      const proto = await request(app)
+        .put('/api/v1/settings/integrations/jira')
+        .set('Authorization', adminToken)
+        .send({ values: { [field]: 'must-not-persist' } });
+      expect(proto.status, `${field}: ${JSON.stringify(proto.body)}`).toBe(400);
+      expect(proto.body.code).toBe('UNKNOWN_FIELD');
+      expect(await prisma.secretVault.findUnique({ where: { key: integrationCredentialKey('jira', field) } })).toBeNull();
+    }
   });
 
   it('clears a field and restores the environment fallback for the next read', async () => {
@@ -133,11 +153,35 @@ describe('F-14 settings: encrypted integration credentials', () => {
     expect(field).toMatchObject({ configured: true, source: 'environment', secret: true });
     expect(field).not.toHaveProperty('value');
     expect(await prisma.secretVault.findUnique({ where: { key: integrationCredentialKey('jira', 'apiToken') } })).toBeNull();
+
+    // A second clear of the same absent row is a no-op, not a second deletion
+    // claim in the audit chain.
+    const clearsBefore = await prisma.auditEvent.count({
+      where: { action: 'integration.credential_cleared', targetType: 'integration', targetId: 'jira' },
+    });
+    expect(clearsBefore).toBeGreaterThan(0);
+    await request(app)
+      .put('/api/v1/settings/integrations/jira')
+      .set('Authorization', adminToken)
+      .send({ values: { apiToken: '' } })
+      .expect(200);
+    const clearsAfter = await prisma.auditEvent.count({
+      where: { action: 'integration.credential_cleared', targetType: 'integration', targetId: 'jira' },
+    });
+    expect(clearsAfter).toBe(clearsBefore);
   });
 
   it('exposes a trusted SuperAdmin-only key-rotation route with an audit record', async () => {
     const denied = await request(app).post('/api/v1/settings/vault/rotate').set('Authorization', operatorToken).send({});
     expect(denied.status).toBe(403);
+
+    // Seed at least one active row so an all-zero no-op cannot pass the
+    // scanned/alreadyActive assertions below.
+    await request(app)
+      .put('/api/v1/settings/integrations/jira')
+      .set('Authorization', adminToken)
+      .send({ values: { apiToken: 'rotate-me' } })
+      .expect(200);
 
     const ring = loadVaultKeyRing();
     const active = ring.keys.get(ring.activeKeyId);
@@ -155,10 +199,44 @@ describe('F-14 settings: encrypted integration credentials', () => {
       conflicts: expect.any(Number),
       failed: expect.any(Number),
     });
+    expect(rotated.body.counts.scanned).toBeGreaterThanOrEqual(1);
+    expect(rotated.body.counts.alreadyActive).toBeGreaterThanOrEqual(1);
+    expect(rotated.body.counts.failed).toBe(0);
+    expect(rotated.body.counts.conflicts).toBe(0);
+    expect(
+      rotated.body.counts.rewrapped
+      + rotated.body.counts.alreadyActive
+      + rotated.body.counts.conflicts
+      + rotated.body.counts.failed,
+    ).toBe(rotated.body.counts.scanned);
     const audit: any = await prisma.auditEvent.findFirst({
       where: { action: 'vault.keys_rewrapped', targetType: 'vault', targetId: 'secret-vault' },
       orderBy: { createdAt: 'desc' },
     });
     expect(audit?.actorId).toBe(ADMIN);
+  });
+
+  it('refuses to report a clean rotation when a row could not be rewrapped', async () => {
+    const ring = loadVaultKeyRing();
+    const active = ring.keys.get(ring.activeKeyId);
+    expect(active).toBeTruthy();
+    process.env.VAULT_KEYS = `${ring.activeKeyId}:${Buffer.from(active!).toString('hex')}`;
+    process.env.VAULT_ACTIVE_KEY_ID = ring.activeKeyId;
+
+    const brokenKey = 'integration:jira:broken-rotation';
+    await prisma.secretVault.create({ data: { key: brokenKey, value: 'not-a-vault-ciphertext' } });
+    try {
+      const rotated = await request(app).post('/api/v1/settings/vault/rotate').set('Authorization', adminToken).send({});
+      expect(rotated.status, JSON.stringify(rotated.body)).toBe(409);
+      expect(rotated.body.code).toBe('VAULT_ROTATION_INCOMPLETE');
+      expect(rotated.body.counts.failed).toBeGreaterThanOrEqual(1);
+      const audit: any = await prisma.auditEvent.findFirst({
+        where: { action: 'vault.rotation_incomplete', targetType: 'vault', targetId: 'secret-vault' },
+        orderBy: { createdAt: 'desc' },
+      });
+      expect(audit?.actorId).toBe(ADMIN);
+    } finally {
+      await prisma.secretVault.deleteMany({ where: { key: brokenKey } });
+    }
   });
 });

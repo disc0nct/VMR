@@ -146,7 +146,7 @@ const integrationValuesSchema = z.object({
   values: z.record(z.union([z.string(), z.null()])),
 });
 
-settingsRouter.get('/integrations', asyncHandler(async (_req: any, res) => {
+settingsRouter.get('/integrations', requireRole('SuperAdmin'), asyncHandler(async (_req: any, res) => {
   if (!(await isDbAvailable())) return res.status(503).json({ error: 'Integration credentials require DB', code: 'DB_UNAVAILABLE' });
   const providers = await allIntegrationProviderStatuses();
   res.json({
@@ -178,8 +178,14 @@ settingsRouter.put('/integrations/:provider', requireRole('SuperAdmin'), asyncHa
       return res.status(400).json({ error: e.message, code: e.code });
     }
     // Vault writes are fail-closed; do not translate an unavailable/unaudited
-    // vault into a successful credential change.
-    return res.status(503).json({ error: 'Integration credential could not be stored durably', code: 'VAULT_WRITE_FAILED', detail: String(e).slice(0, 200) });
+    // vault into a successful credential change. Fields committed before the
+    // failure are reported so a retry does not look like a total no-op. The
+    // internal error text stays out of the client response.
+    return res.status(503).json({
+      error: 'Integration credential could not be stored durably',
+      code: 'VAULT_WRITE_FAILED',
+      changed: Array.isArray(e?.changed) ? e.changed : [],
+    });
   }
 }));
 
@@ -188,10 +194,11 @@ settingsRouter.post('/vault/rotate', requireRole('SuperAdmin'), asyncHandler(asy
     return res.status(409).json({ error: 'VAULT_KEYS/VAULT_ACTIVE_KEY_ID are not configured; there is no operator key ring to rotate', code: 'VAULT_NOT_CONFIGURED' });
   }
   const counts = await rewrapAllSecrets();
+  const incomplete = counts.failed > 0 || counts.conflicts > 0;
   try {
     const a: any = await import('../audit/routes.js');
     await a.appendAudit({
-      action: 'vault.keys_rewrapped',
+      action: incomplete ? 'vault.rotation_incomplete' : 'vault.keys_rewrapped',
       targetType: 'vault',
       targetId: 'secret-vault',
       actorId: req.user?.id ?? null,
@@ -201,6 +208,13 @@ settingsRouter.post('/vault/rotate', requireRole('SuperAdmin'), asyncHandler(asy
     return res.status(503).json({
       error: 'Key rotation completed, but its audit entry could not be written',
       code: 'AUDIT_UNAVAILABLE',
+      counts,
+    });
+  }
+  if (incomplete) {
+    return res.status(409).json({
+      error: 'Key rotation did not complete cleanly; do not retire the previous key until a later rotation reports zero failures and conflicts',
+      code: 'VAULT_ROTATION_INCOMPLETE',
       counts,
     });
   }
