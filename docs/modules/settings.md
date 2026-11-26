@@ -22,7 +22,7 @@
 | POST | /packages/stage | Stage a per-app installer into the packages mirror (`app-<version>.ext`, `packages-meta.json` update; streamed digest) | SuperAdmin |
 | GET | /integrations | Integration credential status (provider/field configured + source; secret values never returned) | SuperAdmin |
 | PUT | /integrations/:provider | Set or clear provider credentials (vault-backed, audited; empty string restores env fallback) | SuperAdmin |
-| POST | /vault/rotate | Rewrap every SecretVault row under the active `VAULT_KEYS` ring; audited (`vault.keys_rewrapped`) | SuperAdmin |
+| POST | /vault/rotate | Rewrap every SecretVault row under the active `VAULT_KEYS` ring; audited (`vault.keys_rewrapped`), or 409 `VAULT_ROTATION_INCOMPLETE` (`vault.rotation_incomplete`) when any row failed or conflicted | SuperAdmin |
 
 ## Main flows
 

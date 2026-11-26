@@ -8,9 +8,11 @@
  * the same leak.
  *
  * WHAT IS ASSERTED. A real pino-http middleware runs against a real request
- * carrying a Bearer token and a session cookie; the captured pino output must
- * contain the redaction marker and neither secret. Removing `redact` makes both
- * secrets appear, so the test fails with the fix absent.
+ * carrying a Bearer token, a proxy credential, and a session cookie, and a
+ * response that sets the session cookie. The captured pino output must contain
+ * the redaction marker and none of the secrets. pino-http serializes BOTH
+ * `req.headers` and `res.headers`, so the response `Set-Cookie` is a replayable
+ * session JWT unless it is redacted too.
  */
 import { describe, expect, it } from 'vitest';
 import express from 'express';
@@ -23,7 +25,7 @@ import { httpLoggerOptions } from './http-logging.js';
 const pinoHttp: any = (pinoHttpMod as any).default ?? pinoHttpMod;
 
 describe('HTTP access-log redaction', () => {
-  it('redacts the Authorization header and session cookie', async () => {
+  it('redacts request credentials and the session Set-Cookie', async () => {
     const lines: string[] = [];
     const sink = new Writable({
       write(chunk, _encoding, callback) {
@@ -34,17 +36,23 @@ describe('HTTP access-log redaction', () => {
     const logger = pino({ level: 'info' }, sink);
     const app = express();
     app.use(pinoHttp(httpLoggerOptions(logger)));
-    app.get('/probe', (_req, res) => res.json({ ok: true }));
+    app.get('/probe', (_req, res) => {
+      res.cookie('vmr_token', 'replayable-set-cookie-value', { httpOnly: true, path: '/' });
+      res.json({ ok: true });
+    });
 
     await request(app)
       .get('/probe')
       .set('Authorization', 'Bearer replayable-token-value')
+      .set('Proxy-Authorization', 'Basic replayable-proxy-value')
       .set('Cookie', 'vmr_token=replayable-cookie-value')
       .expect(200);
 
     const output = lines.join('\n');
     expect(output).toContain('[redacted]');
     expect(output).not.toContain('replayable-token-value');
+    expect(output).not.toContain('replayable-proxy-value');
     expect(output).not.toContain('replayable-cookie-value');
+    expect(output).not.toContain('replayable-set-cookie-value');
   });
 });

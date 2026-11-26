@@ -274,7 +274,7 @@ App-level routes: `GET /api/v1/health` (no auth).
 | POST | `/packages/stage` | user, write (SuperAdmin) | Stage an offline package installer. |
 | GET | `/integrations` | user, read (SuperAdmin) | Integration credential status; secret values are never returned. |
 | PUT | `/integrations/:provider` | user, write (SuperAdmin) | Set/clear vault-backed integration credentials; empty clears to env fallback. |
-| POST | `/vault/rotate` | user, write (SuperAdmin) | Rewrap all `SecretVault` rows under the active key ring. |
+| POST | `/vault/rotate` | user, write (SuperAdmin) | Rewrap all `SecretVault` rows under the active key ring; 409 `VAULT_ROTATION_INCOMPLETE` if any row failed or conflicted. |
 | POST | `/reset` | user, write (SuperAdmin) | Reset settings. |
 
 ## Route count by domain

@@ -96,6 +96,9 @@ vault row before the environment value, so an operator rotation takes effect
 without an environment edit or restart. Status reads never return secret
 plaintext. The authenticated SuperAdmin `POST /api/v1/settings/vault/rotate`
 route is the key-ring rewrap entry point and records `vault.keys_rewrapped`.
+A run with any failed or conflicting row answers `409 VAULT_ROTATION_INCOMPLETE`,
+records `vault.rotation_incomplete`, and must not be treated as safe to retire
+the previous key.
 
 On a cache hit, a secret may be served for up to five minutes. On a cache miss,
 a configured database outage, read error, missing `SecretVault` model, or

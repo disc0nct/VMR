@@ -270,7 +270,7 @@ residual, not silently changed.
 | ID | Severity | Status | Files changed | Notes |
 |---|---|---|---|---|
 | QP-1 | High | **Fixed** | `docs/api/README.md`, `backend/src/main.ts`, `scripts/documentation-contract.test.mjs` | The API route map said "other GETs are public unless `VMR_PUBLIC_READ=true`", inverting the gate: `VMR_PUBLIC_READ=true` OPENS anonymous reads. Corrected the doc and the stale `main.ts` comment, and added a docs-contract test that cross-checks the code's actual `if (PUBLIC_READ && req.method === 'GET')` form. |
-| QP-2 | High (pre-existing) | **Fixed** | `backend/src/lib/http-logging.ts` (new), `http-logging.test.ts`, `backend/src/main.ts` | `pinoHttp({ logger })` logged every `Authorization: Bearer …` and session `Cookie` in clear. The shared options now redact both paths; the test runs a real pino-http middleware and fails if either secret appears. |
+| QP-2 | High (pre-existing) | **Fixed** | `backend/src/lib/http-logging.ts` (new), `http-logging.test.ts`, `backend/src/main.ts` | `pinoHttp({ logger })` logged every request `Authorization`/`Proxy-Authorization`/`Cookie` AND every response `Set-Cookie` in clear; the response path carries the same eight-hour `vmr_token` session JWT as the cookie. The shared options now redact all four paths; the test runs a real pino-http middleware, sets a response session cookie, and fails if any credential appears. |
 | QP-3 | Medium | **Fixed** | `backend/src/lib/redis-shared.ts`, `redis-shared.test.ts` | Concurrent `getSharedSubscriber()` callers each created a `duplicate()` before readiness and leaked all but the last. One in-flight `subscriberWait` promise is now shared; a two-caller test asserts one command connection plus exactly one subscriber. |
 | QP-4 | Medium | **Fixed** | `backend/src/lib/integration-credentials.ts`, `modules/settings/integration-credentials.test.ts` | `providerDef.fields[field]` accepted `constructor`/`toString` from Zod's record, sealing an undeclared `integration:jira:constructor` row. The lookup now requires an own property; the test rejects both names. |
 | QP-5 | Medium | **Fixed** | `backend/src/modules/settings/routes.ts`, `modules/settings/integration-credentials.test.ts` | Rotation answered `200 ok:true` even when `counts.failed > 0`. Failed or conflicting rows now answer `409 VAULT_ROTATION_INCOMPLETE` and are audited as `vault.rotation_incomplete`; the success test asserts a scanned row, no failures/conflicts, and the count identity. |
@@ -283,9 +283,18 @@ residual, not silently changed.
 | QP-12 | Low | **Fixed** | `backend/src/lib/integration-credentials.ts`, settings route | A mid-body failure committed earlier fields but answered a bare 503. The error now carries the committed `changed` list, the response includes it, and internal error text (`detail`) is no longer returned to the client. |
 | QP-13 | Medium | **Documented residual** | `docs/security.md`, `backend/src/lib/integration-credentials.ts` | Invalidation is immediate in the writing process and for the shared Redis key, but another backend process can serve its own plaintext memory entry for up to the five-minute TTL. Immediate cross-instance revocation needs pub/sub or versioned cache keys; the docs now state this instead of implying instant global effect. |
 
+A second focused pass over the follow-up found the response half of the same
+access-log leak: pino-http also serializes `res.headers`, so login's
+`Set-Cookie: vmr_token=…` wrote the session JWT in clear while the request
+headers were already redacted. `res.headers["set-cookie"]` and
+`req.headers["proxy-authorization"]` were added to the same list, and the test
+now sets a response cookie and asserts its token never appears. The four
+operational docs were also updated for the rotation `409`/`vault.rotation_incomplete`
+behavior.
+
 ### Final automated verification (follow-up)
 
-- **Backend:** `npx vitest run --fileParallelism false` -> **392 files, 3,461 passed, 5 skipped, 0 failed** (897 s); provisioned `test-final2-20261126.db`; `agent/dist` unchanged by the suite.
+- **Backend:** `npx vitest run --fileParallelism false` -> **392 files, 3,461 passed, 5 skipped, 0 failed** (1,197 s); provisioned `test-final3-20261126.db`; `agent/dist` unchanged by the suite.
 - **Backend typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
 - **Documentation contract:** **24/24**, including the new public-read direction check.
 - **Revert-proof:** restoring `redis-shared.ts`, `integration-credentials.ts`, `settings/routes.ts`, and `vault.ts` to the previous commit produced 5 failures (subscriber dedup, URL-keyed negative cache, status-read RBAC, no-op clear audit, rotation 409); the prototype field was accepted with `200` on the old file; removing `redact` emitted the raw bearer token and cookie.
@@ -298,4 +307,5 @@ residual, not silently changed.
 - An Operator login received **403 `FORBIDDEN`** on `GET /settings/integrations`, confirming the SuperAdmin read gate live.
 - Browser regression: Findings, Remediations, Devices, Audit and the Account Security modal rendered with **no page or console errors**; audit `valid:true`; 5,654 findings and 2 devices. Both lab hosts correctly read **Offline** with their last heartbeat at 19:10, before the stack was stopped for the test gate - a fleet-state fact, not a UI regression. Evidence: `.openchamber/screenshots/final-closure-findings-1795724110204.png`, `...-devices-1795724113518.png`, `...-audit-1795724115146.png`.
 - The access log now shows `"authorization":"[redacted]"` and `"cookie":"[redacted]"` on the same requests that previously carried the bearer token and session cookie (visible in the full-suite output).
+- Direct live log proof for the response path: a real backend was started with stdout captured; `POST /auth/login` returned `200` with `Set-Cookie: vmr_token=…`; the captured pino output contained `"set-cookie":"[redacted]"` and `"authorization":"[redacted]"`, and neither the JWT nor the substring `vmr_token=` appeared anywhere in the log.
 - No agent binaries were rebuilt or published. The published Linux artifact remains SHA-256 `16F0E2988EC33B6B7E4322424859690FCD944F728DAAFB4134FEFBC3F91A1594`.
