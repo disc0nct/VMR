@@ -1116,6 +1116,14 @@ describe('the classified mutation surface has no unwritten route', () => {
     ['POST /api/v1/posture/remediations/:id/reject', 'posture/routes.ts: withDurableWrite on the refusal arm'],
     ['POST /api/v1/posture/devices/:id/audit-request', 'posture/routes.ts: withDurableWrite on the request arm'],
     ['POST /api/v1/audit', 'the manual append door itself: appendAudit is fail-closed, so a failed append throws rather than landing in the memory chain'],
+    // F-07: the link/event row and its audit entry share one transaction. The
+    // provider call necessarily precedes the row (a key the provider did not
+    // issue is never stored), so an external ticket can exist unlinked if the
+    // persist fails; the API returns 503 and serves no link.
+    ['POST /api/v1/integrations/ticketing/:provider/tickets', 'integration/routes.ts: withDurableWrite inserts the TicketLink and `ticket.linked` in ONE transaction after a provider-issued key exists'],
+    ['POST /api/v1/integrations/ticketing/tickets/:id/comment', 'integration/routes.ts: withDurableWrite appends the outbound event and `ticket.commented` together after a provider 2xx'],
+    ['POST /api/v1/integrations/ticketing/tickets/:id/close', 'integration/routes.ts: withDurableWrite updates the link state, appends the event and `ticket.closed` in ONE transaction after a provider 2xx'],
+    ['POST /api/v1/integrations/ticketing/webhook/:provider', 'integration/routes.ts: the idempotent inbound event and `ticket.synced_inbound` commit in ONE withDurableWrite transaction; the HMAC over the exact raw body is the pre-auth credential'],
   ]);
 
   /**

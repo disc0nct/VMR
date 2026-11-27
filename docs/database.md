@@ -102,6 +102,12 @@ writer via `lib/finding-index.ts`).
   chainVersion/hashAlgorithm, createdAt, keyId/keyFingerprint, statementJson
   (exact canonical signed bytes), signature, persistedAt. See
   [`decisions/2026-11-25-audit-checkpoints.md`](decisions/2026-11-25-audit-checkpoints.md).
+- `TicketLink` - one row per (findingId, provider): tenantId, externalKey,
+  externalUrl, externalId, state (open/in_progress/resolved/closed),
+  lastSyncedAt, timestamps. Unique `(findingId, provider)`. See
+  [`decisions/2026-11-27-ticketing-links.md`](decisions/2026-11-27-ticketing-links.md).
+- `TicketLinkEvent` - linkId, direction (inbound/outbound), kind, deliveryId
+  (unique, so a replayed provider delivery is a no-op), body, createdAt.
 - `OperationRun` — the resumable-operation record: id (caller-derived,
   `<kind>:<targetId>:<contentHash>`), kind, state (running/succeeded/failed/abandoned),
   attempt, step, errorCode/errorText, owner, leaseExpiresAt, contentHash.

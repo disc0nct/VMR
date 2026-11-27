@@ -185,7 +185,8 @@ App-level routes: `GET /api/v1/health` (no auth).
 | GET | `/` | read | Integration summary. |
 | GET | `/webhooks` | read | Webhook list. |
 | GET | `/siem/test` | read | SIEM connection test. |
-| GET | `/ticketing/test` | read | Ticketing connection test. |
+| GET | `/ticketing/test` | read | Ticketing connection test, including the newest linked ticket for the caller's tenant. |
+| GET | `/ticketing/tickets` | read | Per-finding ticket links (tenant-scoped; `findingId` filter). |
 | GET | `/dispatches` | read | Dispatch history. |
 | GET | `/logs` | read | Integration logs. |
 | GET | `/providers` | read | Available providers. |
@@ -193,7 +194,11 @@ App-level routes: `GET /api/v1/health` (no auth).
 | GET | `/n8n/workflow` | read | n8n workflow definition. |
 | POST | `/webhooks` | user, write | Create a webhook. |
 | POST | `/webhooks/:id/test` | user, write | Test a webhook. |
-| POST | `/ticketing/jira` | user, write | Ticket a finding in Jira. |
+| POST | `/ticketing/jira` | user, write | Ticket a finding in Jira (ad-hoc, no link). |
+| POST | `/ticketing/:provider/tickets` | user, write | Create and link one ticket per (finding, provider); retries dedupe. |
+| POST | `/ticketing/tickets/:id/comment` | user, write | Push a bounded text comment to the linked ticket. |
+| POST | `/ticketing/tickets/:id/close` | user, write | Close the ticket (Jira needs `JIRA_CLOSE_TRANSITION_ID`; ServiceNow uses `SNOW_CLOSE_STATE`, default 7). |
+| POST | `/ticketing/webhook/:provider` | HMAC (pre-auth) | Signed inbound delivery; updates the LINK, never the finding lifecycle. |
 | POST | `/awx/dispatch` | user, write | AWX dispatch. |
 | POST | `/:provider/dispatch` | user, write | Dispatch to a specific provider. |
 | POST | `/n8n/test` | user, write | Test the n8n integration. |

@@ -50,6 +50,7 @@ export const INTEGRATION_PROVIDERS: Record<IntegrationProvider, IntegrationProvi
       email: { label: 'Account email', secret: false, env: ['JIRA_EMAIL'] },
       apiToken: { label: 'API token', secret: true, env: ['JIRA_API_TOKEN'] },
       project: { label: 'Project key', secret: false, env: ['JIRA_PROJECT'] },
+      closeTransitionId: { label: 'Close transition id', secret: false, env: ['JIRA_CLOSE_TRANSITION_ID'] },
     },
   },
   servicenow: {
@@ -59,6 +60,7 @@ export const INTEGRATION_PROVIDERS: Record<IntegrationProvider, IntegrationProvi
       user: { label: 'Username', secret: false, env: ['SNOW_USER', 'SERVICENOW_USER'] },
       pass: { label: 'Password', secret: true, env: ['SNOW_PASS', 'SERVICENOW_PASS'] },
       token: { label: 'Bearer token', secret: true, env: ['SNOW_TOKEN', 'SERVICENOW_TOKEN'] },
+      closeState: { label: 'Closed state', secret: false, env: ['SNOW_CLOSE_STATE'] },
     },
   },
   awx: {

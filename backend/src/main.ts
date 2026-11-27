@@ -164,6 +164,7 @@ app.use((req: any, res, next) => {
 // body-parser sets req._body once parsed, so the global parser below skips
 // requests the inventory parser already handled.
 const INVENTORY_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/(inventory|posture)$/;
+const TICKET_WEBHOOK_POST_RE = /^\/api\/v1\/integrations\/ticketing\/webhook\/(?:jira|servicenow)$/;
 app.use((req: any, res, next) => {
   if (req.method === 'POST' && INVENTORY_POST_RE.test((req.originalUrl || req.url).split('?')[0])) {
     // Per-route upload-bytes metric (log only): content-length when present.
@@ -172,6 +173,12 @@ app.use((req: any, res, next) => {
       if (Number.isFinite(len) && len > 0) logger.info({ route: 'inventory-post', bytes: len, url: (req.originalUrl || req.url).split('?')[0] }, '[upload-bytes]');
     } catch {}
     return express.json({ limit: '25mb' })(req, res, next);
+  }
+  // F-07: the inbound ticketing signature covers the EXACT bytes the provider
+  // sent. Parsing to an object first and re-serializing would make a valid
+  // signature fail on key order/whitespace, so this route keeps the raw Buffer.
+  if (req.method === 'POST' && TICKET_WEBHOOK_POST_RE.test((req.originalUrl || req.url).split('?')[0])) {
+    return express.raw({ type: '*/*', limit: '256kb' })(req, res, next);
   }
   next();
 });
@@ -223,6 +230,9 @@ const PRE_AUTH_ROUTES: Record<string, true> = {
   'POST /api/v1/enroll': true,
   'POST /api/v1/enroll/enroll': true,
   'POST /api/v1/enroll/enroll/validate': true,
+  // F-07 inbound ticketing: the HMAC over the exact raw body is the credential.
+  'POST /api/v1/integrations/ticketing/webhook/jira': true,
+  'POST /api/v1/integrations/ticketing/webhook/servicenow': true,
 };
 const PUBLIC_READ = process.env.VMR_PUBLIC_READ === 'true'; // opt-in: GETs require auth unless explicitly enabled
 const WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator']; // Auditor/Viewer = read-only (least privilege)

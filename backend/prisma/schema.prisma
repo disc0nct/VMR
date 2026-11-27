@@ -209,10 +209,15 @@ model PostureAudit {
   failedCount Int              @default(0)
   warnedCount Int              @default(0)
   osName      String?
+  // The agent's audit instant. `createdAt` is the ingestion time; a queued
+  // report can be delivered hours later, and "latest" must follow the audit,
+  // not the delivery.
+  auditedAt   DateTime?
   createdAt   DateTime         @default(now())
   findings    PostureFinding[]
 
   @@index([deviceId, createdAt])
+  @@index([deviceId, auditedAt])
 }
 
 // PostureFinding: one failing/warning check from a posture audit. Rows belong
@@ -568,6 +573,44 @@ model AuditCheckpoint {
 
   @@index([createdAt])
   @@index([windowEnd])
+}
+
+// F-07: one external ticket per (finding, provider). The link is the durable
+// correlation key for inbound sync; externalKey/externalId are what the
+// provider issued, never a minted value.
+model TicketLink {
+  id           String    @id @default(cuid())
+  tenantId     String
+  findingId    String
+  provider     String
+  externalKey  String
+  externalUrl  String?
+  externalId   String?
+  state        String    @default("open")
+  lastSyncedAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  events       TicketLinkEvent[]
+
+  @@unique([findingId, provider])
+  @@index([tenantId, state])
+  @@index([provider, externalKey])
+}
+
+// F-07: inbound deliveries and outbound actions. `deliveryId` is unique so a
+// replayed provider delivery is answered idempotently instead of mutating the
+// link twice.
+model TicketLinkEvent {
+  id         String     @id @default(cuid())
+  linkId     String
+  direction  String
+  kind       String
+  deliveryId String?    @unique
+  body       String?
+  createdAt  DateTime   @default(now())
+  link       TicketLink @relation(fields: [linkId], references: [id], onDelete: Cascade)
+
+  @@index([linkId, createdAt])
 }
 
 model ComplianceReport {

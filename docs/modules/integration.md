@@ -12,6 +12,11 @@
 | POST | /webhooks | Register webhook (SuperAdmin for `global:true`; else tenant-stamped) | any authenticated role |
 | POST | /webhooks/:id/test | Test delivery (dispatch + receipt classification; CEF support) | any authenticated role |
 | POST | /ticketing/jira | Create a Jira ticket from findingId/cve | any authenticated role |
+| POST | /ticketing/:provider/tickets | Create and link ONE ticket per (finding, provider); retries dedupe | any write role |
+| POST | /ticketing/tickets/:id/comment | Push a bounded text comment to the linked ticket | any write role |
+| POST | /ticketing/tickets/:id/close | Close the linked ticket (Jira transition id / ServiceNow state) | any write role |
+| POST | /ticketing/webhook/:provider | Signed inbound delivery; updates the LINK, never the finding lifecycle | HMAC over the raw body (pre-auth) |
+| GET | /ticketing/tickets | Per-finding ticket links for the caller's tenant (`findingId` filter) | any authenticated role |
 | GET | /siem/test | Wazuh/SIEM connection check | any authenticated role |
 | GET | /ticketing/test | Ticketing endpoint check (Jira/GLPI) | any authenticated role |
 | GET | /dispatches | Last dispatches (tenant-scoped) | any authenticated role |
@@ -29,6 +34,7 @@
 - **Provider dispatch:** `provider-receipt.ts` classifies every adapter result (delivered/not-delivered/stub) through one vocabulary; adapters in `modules/integration/adapters/*` (wazuh, glpi, grafana, ocs, greenbone, tactical).
 - **AWX launch:** `awx.ts` adapter + `awx-receipt.ts` classify (accepted/refused/simulated).
 - **Credential source (F-14):** `lib/integration-credentials.ts` is the one provider/field registry. Adapters read the encrypted `SecretVault` row first (`integration:<provider>:<field>`) and fall back to the documented environment variable only when no row exists. `GET/PUT /api/v1/settings/integrations[/:provider]` exposes status and audited writes to SuperAdmin without returning secret plaintext; `POST /api/v1/settings/vault/rotate` is the authenticated key-ring rewrap entry point.
+- **Ticket links and two-way sync (F-07):** a `TicketLink` is created only from a provider-issued key, one per `(findingId, provider)`. A retry returns the existing link; a different key is `LINK_CONFLICT`. Outbound comment/close go through the same pinned-public dialer as creation. Inbound deliveries are authenticated with `TICKETING_WEBHOOK_SECRET` over the exact raw body (the route's pre-parser keeps the Buffer), are idempotent by `deliveryId`, and update the link's state only — an external close never marks a finding fixed. See [`decisions/2026-11-27-ticketing-links.md`](../decisions/2026-11-27-ticketing-links.md).
 
 ## Production notes
 
@@ -36,6 +42,7 @@
 - The environment fallback remains for deployment-managed credentials and existing installations. Clearing a vault value with `""` restores that fallback.
 - Production preflight still requires `WEBHOOK_SECRET` in the environment when `N8N_WEBHOOK_URL` is set, even if the signing secret is also stored in the vault: the preflight runs before the database is available. Keep the environment value in production; the vault copy is read first at dispatch time but does not replace the boot check.
 - A configured database/vault read failure is fail-closed; adapters do not silently substitute a stale environment credential when a durable row exists.
+- Two-way ticketing needs `TICKETING_WEBHOOK_SECRET` (inbound HMAC) plus the provider credentials. Jira closes through `JIRA_CLOSE_TRANSITION_ID`; ServiceNow closes with `SNOW_CLOSE_STATE` (default `7`). Both are editable through `GET/PUT /settings/integrations`, and neither is a secret value on the status read.
 
 ## Related files
 

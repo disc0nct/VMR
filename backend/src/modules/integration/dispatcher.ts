@@ -413,6 +413,8 @@ export interface TicketCreationFact {
   key: string | null;
   /** A URL built from the upstream key. `null` when no key exists. */
   url: string | null;
+  /** The provider's own identifier when it issued one (Jira id, ServiceNow sys_id). */
+  externalId?: string | null;
   /**
    * The fact bag `provider-receipt.classifyProviderDelivery` judges. It is
    * produced by this function, not by the caller, so a caller that forgets to
@@ -497,6 +499,7 @@ export async function createJiraTicket(finding: any): Promise<TicketCreationFact
         real: true,
         key,
         url,
+        externalId: j?.id == null ? null : String(j.id),
         fact: { delivered: true, status: resp.status, ...(bodyOk === undefined ? {} : { bodyOk }), id: key, provider },
       };
     }
@@ -601,6 +604,7 @@ export async function createServiceNowTicket(payload: any): Promise<TicketCreati
         real: true,
         key: number,
         url,
+        externalId: typeof j?.result?.sys_id === 'string' ? j.result.sys_id : null,
         fact: { delivered: true, status: res.status, ...(bodyOk === undefined ? {} : { bodyOk }), id: number, provider },
       };
     }
