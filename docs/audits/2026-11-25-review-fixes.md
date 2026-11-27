@@ -321,3 +321,15 @@ behavior.
 - **Live checkpoints:** 88 signed checkpoints sealed 136,923 events with 5 in the unsealed tail; `GET /audit/checkpoints/verify` -> `checkpointValid:true`, `sealedPrefixContentVerified:false`, `SEALED_PREFIX_CONTENT_NOT_VERIFIED`, 0 failures. `GET /audit/verify` -> `chainValid:true`, `verifiedEvents:136930`, `withinBudget:true`. Console `/audit` rendered 136,943 events with a window `CHAIN VALID`, and **Verify full chain** reported 136,944 events with no UI errors.
 - **Defect caught live and fixed before commit:** the first seal reset event ordinals after an empty 24-hour window (`afterSeq` came from `lastSeq`, which is null for empty checkpoints), so checkpoint 31 disagreed with the verifier. `planCheckpointWindows` now derives the ordinal from the cumulative `totalEvents`; a planner regression test pins it, and the live re-seal passes. The 86 checkpoints written by the pre-fix build in the dev database were deleted and re-sealed (derived state only; the audit chain itself was never touched).
 - **Commit:** `6810a78` (local only, not pushed).
+
+### Final automated and live verification (F-07, 2026-11-27)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f07-final-20261127.db`) -> **399 files, 3,480 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite; provisioned database unwritten by the suite.
+- **Backend typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Frontend:** `tsc --noEmit` clean; `eslint . --quiet` clean; `vitest run` **81 files / 1,147 passed**; `next build` OK.
+- **Documentation contract:** **24/24**.
+- **Live SQLite:** migration `20261127002000_ticket_links` applied. The launcher's migration/seed/chain preflight passed (chain intact).
+- **Live tickets:** an unconfigured Jira create answered **200 `INTEGRATION_NOT_CONFIGURED`, `delivered:false`**, and a follow-up list showed **0 links** (no fabricated ticket). A real finding was then linked to a synthetic provider key: `GET /integrations/ticketing/tickets` returned it and `GET /integrations/ticketing/test` reported it as `lastTicket`. A signed inbound delivery closed it; a replay returned `duplicate:true`; a wrong signature answered **401**. The synthetic link was deleted afterwards (**0 links, 0 events**).
+- **Outbound boundaries:** comment and close are proven in `ticketing-routes.test.ts` against the pinned public transport, including the Jira close refusal (`409 CLOSE_TRANSITION_NOT_CONFIGURED`) before any provider call when `JIRA_CLOSE_TRANSITION_ID` is absent.
+- **Console:** `/integrations` rendered with no page or console errors.
+- **Commit:** `d9267a8` (local only, not pushed). A concurrent posture-truth change from another session is present in the working tree and was deliberately not staged or modified.
