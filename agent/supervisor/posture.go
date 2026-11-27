@@ -269,49 +269,127 @@ func windowsBuildNumber() int {
 	return n
 }
 
+// cleanReportField trims a Lynis pipe field and treats its documented empty
+// spellings ("-", "N/A") as absent.
+func cleanReportField(value string) string {
+	s := strings.TrimSpace(value)
+	if s == "-" || strings.EqualFold(s, "n/a") {
+		return ""
+	}
+	return s
+}
+
+// appendUniqueText adds a non-empty value once, preserving order. A rerun that
+// appends the same dat line must not duplicate the text.
+func appendUniqueText(list []string, value string) []string {
+	if value == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == value {
+			return list
+		}
+	}
+	return append(list, value)
+}
+
+// joinBoundedText joins with "; " and stays under the backend's 2000-char
+// column cap, marking the truncation instead of silently cutting mid-word.
+func joinBoundedText(values []string) string {
+	const limit = 1900
+	var b strings.Builder
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		separator := ""
+		if b.Len() > 0 {
+			separator = "; "
+		}
+		if b.Len()+len(separator)+len(value) > limit {
+			b.WriteString(separator)
+			b.WriteString("[truncated]")
+			break
+		}
+		b.WriteString(separator)
+		b.WriteString(value)
+	}
+	return b.String()
+}
+
+// capReportText bounds a field the backend validates (title 512).
+func capReportText(value string, max int) string {
+	if len(value) <= max {
+		return value
+	}
+	const marker = " [truncated]"
+	if max <= len(marker) {
+		return value[:max]
+	}
+	return value[:max-len(marker)] + marker
+}
+
+// lynisTestGroup accumulates every row that names the same Lynis test id. A
+// test can emit one row per option (SSH-7408 does), so the group keeps the
+// details instead of dropping every row after the first.
+type lynisTestGroup struct {
+	finding    postureFinding
+	details    []string
+	advices    []string
+	solutions  []string
+	hasWarning bool
+}
+
 // parseLynisReport parses a lynis-report.dat (ground-truth format, live
 // Lubuntu 3.1.7): key=value header lines plus warning[]=/suggestion[]= pipe
-// rows "TESTID|description|solution|-|". Rejects out-of-range
-// hardening_index values via the shared validator (never grade/push them).
+// rows "TESTID|description|details|solution|".
+//
+// One finding per test ID. Rows sharing an ID are MERGED (a warning wins over a
+// suggestion; every distinct detail is carried), because Lynis legitimately
+// emits one row per option and the old first-row-wins dedupe lost them.
+// A report without hardening_index is refused: an incomplete report is not a
+// host that scored zero.
 func parseLynisReport(dat string) (report postureReport, findings []postureFinding, rerr error) {
 	report.Tool = "lynis"
-	seen := map[string]bool{}
+	sawHardeningIndex := false
+	groups := map[string]*lynisTestGroup{}
 	for _, raw := range strings.Split(dat, "\n") {
 		line := strings.TrimRight(raw, "\r")
 		switch {
-		case strings.HasPrefix(line, "warning[]="):
-			parts := strings.Split(strings.TrimPrefix(line, "warning[]="), "|")
-			id := strings.TrimSpace(parts[0])
-			title := ""
-			if len(parts) > 1 {
-				title = strings.TrimSpace(parts[1])
+		case strings.HasPrefix(line, "warning[]="), strings.HasPrefix(line, "suggestion[]="):
+			isWarning := strings.HasPrefix(line, "warning[]=")
+			prefix := "suggestion[]="
+			if isWarning {
+				prefix = "warning[]="
 			}
-			if id == "" || seen["w:"+id] {
+			parts := strings.Split(strings.TrimPrefix(line, prefix), "|")
+			field := func(i int) string {
+				if i >= len(parts) {
+					return ""
+				}
+				return cleanReportField(parts[i])
+			}
+			id := strings.ToUpper(field(0))
+			if id == "" {
 				continue
 			}
-			seen["w:"+id] = true
-			findings = append(findings, postureFinding{
-				CheckID: id, Title: title, Severity: "high", Status: "fail",
-			})
-		case strings.HasPrefix(line, "suggestion[]="):
-			parts := strings.Split(strings.TrimPrefix(line, "suggestion[]="), "|")
-			id := strings.TrimSpace(parts[0])
-			title := ""
-			if len(parts) > 1 {
-				title = strings.TrimSpace(parts[1])
+			group := groups[id]
+			if group == nil {
+				group = &lynisTestGroup{finding: postureFinding{CheckID: id}}
+				groups[id] = group
 			}
-			suggestion := ""
-			if len(parts) > 2 {
-				suggestion = strings.TrimSpace(parts[2])
+			if group.finding.Title == "" {
+				group.finding.Title = field(1)
 			}
-			if id == "" || seen["s:"+id] {
-				continue
+			group.details = appendUniqueText(group.details, field(2))
+			if solution := field(3); solution != "" {
+				group.solutions = appendUniqueText(group.solutions, solution)
 			}
-			seen["s:"+id] = true
-			findings = append(findings, postureFinding{
-				CheckID: id, Title: title, Severity: "medium", Status: "warn",
-				Suggestion: suggestion,
-			})
+			if isWarning {
+				group.hasWarning = true
+			} else {
+				group.advices = appendUniqueText(group.advices, field(2))
+			}
 		default:
 			if idx := strings.Index(line, "="); idx > 0 {
 				key := strings.TrimSpace(line[:idx])
@@ -320,9 +398,12 @@ func parseLynisReport(dat string) (report postureReport, findings []postureFindi
 				case "lynis_version":
 					report.ToolVersion = val
 				case "hardening_index":
-					if n, err := strconv.Atoi(val); err == nil {
-						report.Score = n
+					sawHardeningIndex = true
+					n, err := strconv.Atoi(val)
+					if err != nil {
+						return postureReport{Tool: "lynis"}, nil, fmt.Errorf("lynis hardening_index is not an integer: %q", val)
 					}
+					report.Score = n
 				case "hostname":
 					report.Hostname = val
 				case "os_fullname":
@@ -331,8 +412,29 @@ func parseLynisReport(dat string) (report postureReport, findings []postureFindi
 			}
 		}
 	}
+	if !sawHardeningIndex {
+		return postureReport{Tool: "lynis"}, nil, fmt.Errorf("lynis report has no hardening_index - refusing to grade an incomplete report")
+	}
 	if err := validatePostureScore("lynis", report.Score); err != nil {
 		return postureReport{Tool: "lynis"}, nil, err
+	}
+	for _, group := range groups {
+		if group.hasWarning {
+			group.finding.Status = "fail"
+			group.finding.Severity = "high"
+		} else {
+			group.finding.Status = "warn"
+			group.finding.Severity = "medium"
+		}
+		group.finding.Title = capReportText(group.finding.Title, 500)
+		group.finding.Detail = joinBoundedText(group.details)
+		advice := append([]string{}, group.advices...)
+		advice = append(advice, group.solutions...)
+		if len(advice) == 0 {
+			advice = group.details
+		}
+		group.finding.Suggestion = joinBoundedText(advice)
+		findings = append(findings, group.finding)
 	}
 	report.Grade = postureGrade(report.Score)
 	report.Failed = countFindings(findings, "fail")
@@ -340,6 +442,7 @@ func parseLynisReport(dat string) (report postureReport, findings []postureFindi
 	sort.Slice(findings, func(i, j int) bool { return findings[i].CheckID < findings[j].CheckID })
 	return report, findings, nil
 }
+
 
 // parseLynisScreenTotal extracts "Tests performed: N" from the audit screen
 // output tail (the .dat report does not carry the passed-test count).
@@ -374,6 +477,52 @@ func firstString(m map[string]any, keys ...string) string {
 	return ""
 }
 
+// apotropeRow accumulates every row naming the same check id. The tool is
+// young, so unknown/duplicate statuses are common; a check is passed only when
+// every row for it says so, and an explicit severity is preserved.
+type apotropeRow struct {
+	finding     postureFinding
+	rank        int
+	rankSet     bool
+	hasFail     bool
+	hasWarn     bool
+	hasPass     bool
+	details     []string
+	suggestions []string
+}
+
+// apotropeSeverity maps the tool's severity spellings onto the backend's four
+// values. The rank is -1 when the row carried no usable severity.
+func apotropeSeverity(value string) (string, int) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "critical":
+		return "high", 3
+	case "high":
+		return "high", 3
+	case "medium", "moderate":
+		return "medium", 2
+	case "low":
+		return "low", 1
+	case "info", "informational":
+		return "info", 0
+	default:
+		return "", -1
+	}
+}
+
+func severityForRank(rank int) string {
+	switch {
+	case rank >= 3:
+		return "high"
+	case rank == 2:
+		return "medium"
+	case rank == 1:
+		return "low"
+	default:
+		return "info"
+	}
+}
+
 func parseApotropeJSON(data string) (postureReport, []postureFinding, error) {
 	report := postureReport{Tool: "apotrope"}
 	var parsed apotropeJSON
@@ -382,9 +531,11 @@ func parseApotropeJSON(data string) (postureReport, []postureFinding, error) {
 		// an empty ungraded report flow toward grade/push silently.
 		return postureReport{Tool: "apotrope"}, nil, fmt.Errorf("apotrope JSON parse failed: %w", err)
 	}
-	if parsed.Score != nil {
-		report.Score = *parsed.Score
+	// A missing score is an incomplete report, not a host scoring zero.
+	if parsed.Score == nil {
+		return postureReport{Tool: "apotrope"}, nil, fmt.Errorf("apotrope report has no score - refusing to grade an incomplete report")
 	}
+	report.Score = *parsed.Score
 	// Score scale is UNVERIFIED: no real Apotrope sample exists on the fleet
 	// (its floor is Windows 10 21H2+; no such box here), so the 0-100 range
 	// must be re-locked against a real sample when one is available. Until
@@ -402,53 +553,96 @@ func parseApotropeJSON(data string) (postureReport, []postureFinding, error) {
 	if len(rows) == 0 {
 		rows = parsed.Checks
 	}
-	var findings []postureFinding
-	seen := map[string]bool{}
+	groups := map[string]*apotropeRow{}
 	for _, r := range rows {
-		id := firstString(r, "checkId", "check_id", "id", "testId")
+		id := strings.ToUpper(firstString(r, "checkId", "check_id", "id", "testId"))
 		title := firstString(r, "title", "name", "message", "description")
-		status := strings.ToLower(firstString(r, "status", "result", "state"))
-		if status == "" {
-			status = "warn"
+		if id == "" {
+			id = strings.ToUpper(title)
 		}
 		if id == "" {
-			id = title
-		}
-		if id == "" || seen[id+":"+status] {
 			continue
 		}
-		seen[id+":"+status] = true
-		f := postureFinding{
-			CheckID: id,
-			Title:   title,
-			Status:  status,
-			CISID:   firstString(r, "cisId", "cis_id", "cis", "cisRecommendation"),
-			Detail:  firstString(r, "detail", "description", "message", "explanation"),
-			Suggestion: firstString(r, "suggestion", "fix", "remediation", "recommendation"),
-		}
-		// Only failing/warning checks are findings; passes are counts.
-		switch status {
+		statusRaw := strings.ToLower(firstString(r, "status", "result", "state"))
+		status := ""
+		switch statusRaw {
+		case "":
+			// Pre-existing behavior: a row with no status is a warning, not a
+			// pass. An empty status must never inflate the pass count.
+			status = "warn"
 		case "fail", "failed", "critical":
-			f.Severity = "high"
-			f.Status = "fail"
-			findings = append(findings, f)
+			status = "fail"
 		case "warn", "warning":
-			f.Severity = "medium"
-			f.Status = "warn"
-			findings = append(findings, f)
+			status = "warn"
 		case "pass", "passed", "ok", "info":
-			// counted, not a finding
+			status = "pass"
+		default:
+			// skipped/error/unknown: not a pass and not a finding.
+			continue
+		}
+		g := groups[id]
+		if g == nil {
+			g = &apotropeRow{finding: postureFinding{CheckID: id}}
+			groups[id] = g
+		}
+		if g.finding.Title == "" {
+			g.finding.Title = title
+		}
+		if g.finding.CISID == "" {
+			g.finding.CISID = firstString(r, "cisId", "cis_id", "cis", "cisRecommendation")
+		}
+		g.details = appendUniqueText(g.details, firstString(r, "detail", "description", "message", "explanation"))
+		g.suggestions = appendUniqueText(g.suggestions, firstString(r, "suggestion", "fix", "remediation", "recommendation"))
+		switch status {
+		case "fail":
+			g.hasFail = true
+		case "warn":
+			g.hasWarn = true
+		case "pass":
+			g.hasPass = true
+		}
+		if status != "pass" {
+			_, rank := apotropeSeverity(firstString(r, "severity", "level"))
+			if rank >= 0 && (!g.rankSet || rank > g.rank) {
+				g.rank = rank
+				g.rankSet = true
+			}
 		}
 	}
+	passed := 0
+	var findings []postureFinding
+	for _, g := range groups {
+		if g.hasFail || g.hasWarn {
+			if g.hasFail {
+				g.finding.Status = "fail"
+			} else {
+				g.finding.Status = "warn"
+			}
+			rank := g.rank
+			if !g.rankSet {
+				if g.hasFail {
+					rank = 3
+				} else {
+					rank = 2
+				}
+			}
+			g.finding.Severity = severityForRank(rank)
+			g.finding.Title = capReportText(g.finding.Title, 500)
+			g.finding.Detail = joinBoundedText(g.details)
+			g.finding.Suggestion = joinBoundedText(g.suggestions)
+			findings = append(findings, g.finding)
+		} else if g.hasPass {
+			// Only a check whose every row says "pass" counts as passed.
+			passed++
+		}
+	}
+	report.Passed = passed
 	report.Failed = countFindings(findings, "fail")
 	report.Warned = countFindings(findings, "warn")
-	report.Passed = len(rows) - len(findings)
-	if report.Passed < 0 {
-		report.Passed = 0
-	}
 	sort.Slice(findings, func(i, j int) bool { return findings[i].CheckID < findings[j].CheckID })
 	return report, findings, nil
 }
+
 
 func countFindings(findings []postureFinding, status string) int {
 	n := 0

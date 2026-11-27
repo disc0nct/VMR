@@ -8,6 +8,7 @@ import { issueCommandEnvelope, acceptCommandResult } from '../../lib/command-sto
 import { deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { serverKeyId } from '../../lib/pki.js';
 import { POSTURE_CATALOG, postureCatalogFor } from '../../lib/posture-catalog.js';
+import { effectivePostureTime } from '../../lib/posture-report.js';
 import { hashPayloadShort } from '../../lib/hash.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { nextKeysetPage, newKeysetTraversal, type KeysetPage, type KeysetSpec } from '../../worker/keyset-cursor.js';
@@ -214,12 +215,23 @@ postureRouter.post('/devices/:id/audit-request', asyncHandler(async (req, res) =
       where: { deviceId: req.params.id, status: { in: ['requested', 'running'] } },
     });
     if (live) return { request: live, duplicate: true };
-    const request = await tx.postureAuditRequest.create({
-      data: { deviceId: req.params.id, requestedBy: actor },
-    });
+    // The database also refuses a second live row (partial unique index). If a
+    // concurrent request won that race, return ITS row instead of a 500.
+    let request: any;
+    try {
+      request = await tx.postureAuditRequest.create({
+        data: { deviceId: req.params.id, requestedBy: actor },
+      });
+    } catch (error: any) {
+      if (String(error?.code || '') !== 'P2002') throw error;
+      const raced = await tx.postureAuditRequest.findFirst({
+        where: { deviceId: req.params.id, status: { in: ['requested', 'running'] } },
+      });
+      if (!raced) throw error;
+      return { request: raced, duplicate: true };
+    }
     return { request, duplicate: false };
-  }, (_tx: any, value: any) => {
-    if (!value || value.duplicate) return null;
+  }, (_tx: any, value: any) => {    if (!value || value.duplicate) return null;
     return { action: 'posture.audit_requested', targetType: 'device', targetId: req.params.id, afterJson: { requestId: value.request.id, requestedBy: actor } };
   }, async () => {
     // Demo mode ONLY (no DATABASE_URL).
@@ -232,13 +244,16 @@ postureRouter.post('/devices/:id/audit-request', asyncHandler(async (req, res) =
   return res.json({ ok: true, ...result });
 }));
 
-// Called by the posture ingestion route: a fresh report proves any running
-// request for this device completed.
+// Called by the posture ingestion route: a fresh report proves any live
+// request for this device was satisfied. `requested` counts too: a scheduled
+// or boot audit that landed before the command was collected has already
+// produced the audit the operator asked for, so re-delivering it would run the
+// same auditor twice for nothing.
 export async function completeRunningRequests(deviceId: string, auditId: string) {
   if (!(await isDbAvailable())) return;
   try {
     await prisma.postureAuditRequest.updateMany({
-      where: { deviceId, status: 'running' },
+      where: { deviceId, status: { in: ['running', 'requested'] } },
       data: { status: 'completed', auditId },
     });
   } catch {}
@@ -583,14 +598,19 @@ postureRouter.get('/findings', asyncHandler(async (req, res) => {
     if (auditedIds.length) {
       const idScan: any[] = await prisma.postureAudit.findMany({
         where: { deviceId: { in: auditedIds } },
-        select: { id: true, deviceId: true },
+        select: { id: true, deviceId: true, auditedAt: true, createdAt: true },
         orderBy: { createdAt: 'desc' },
       });
-      const seen = new Set<string>();
+      // Latest by the AUDIT instant. A delayed queued report has a later
+      // createdAt but an older auditedAt; it must not displace a fresher audit.
+      const best = new Map<string, { id: string; t: number }>();
       for (const row of idScan) {
         const did = String(row.deviceId);
-        if (!seen.has(did)) { seen.add(did); latestIds.push(String(row.id)); }
+        const t = effectivePostureTime(row);
+        const current = best.get(did);
+        if (!current || t > current.t) best.set(did, { id: String(row.id), t });
       }
+      latestIds = [...best.values()].sort((a, b) => b.t - a.t).map((v) => v.id);
       capped = latestIds.slice(0, 5000);
       if (capped.length) {
         audits = await prisma.postureAudit.findMany({
@@ -637,7 +657,8 @@ postureRouter.get('/findings', asyncHandler(async (req, res) => {
       failedCount: a.failedCount,
       warnedCount: a.warnedCount,
       passedCount: a.passedCount,
-      lastAuditAt: a.createdAt,
+      lastAuditAt: a.auditedAt ?? a.createdAt,
+      auditedAt: a.auditedAt ?? null,
     }));
     // Skipped hosts (field-test round 3): devices with NO audit ever but a
     // completed request carrying an honest skip reason (out-of-scope OS build,
@@ -677,7 +698,7 @@ postureRouter.get('/findings', asyncHandler(async (req, res) => {
           status: f.status,
           cisId: f.cisId,
           suggestion: f.suggestion,
-          auditedAt: a.createdAt,
+          auditedAt: a.auditedAt ?? a.createdAt,
           remediation: rem ? { id: rem.id, status: rem.status, action: rem.action, verifiedAuditId: rem.verifiedAuditId, updatedAt: rem.updatedAt, evidence: evidenceExcerpt(rem) } : null,
           catalogued: !!postureCatalogFor(f.checkId),
         });
@@ -701,12 +722,14 @@ postureRouter.get('/devices/:id/history', asyncHandler(async (req, res) => {
   try { allowed = await deviceInTenant(req.params.id, req); } catch { return res.status(500).json({ error: 'Tenant check failed' }); }
   if (!allowed) return res.status(404).json({ error: 'Not found' });
   const result = await withDb(async () => {
-    return prisma.postureAudit.findMany({
+    const rows = await prisma.postureAudit.findMany({
       where: { deviceId: req.params.id },
       orderBy: { createdAt: 'desc' },
       take: 100,
-      select: { id: true, tool: true, toolVersion: true, score: true, grade: true, passedCount: true, failedCount: true, warnedCount: true, createdAt: true },
+      select: { id: true, tool: true, toolVersion: true, score: true, grade: true, passedCount: true, failedCount: true, warnedCount: true, auditedAt: true, createdAt: true },
     });
+    // The history is ordered by the audit instant, not the delivery instant.
+    return rows.sort((a: any, b: any) => effectivePostureTime(b) - effectivePostureTime(a));
   }, async () => []);
   return res.json({ audits: result || [] });
 }));
@@ -1027,22 +1050,45 @@ export async function verifyPostureRemediations(
   deviceId: string,
   auditId: string,
   flaggedCheckIds: Set<string>,
-  evidence?: { tool?: string; failed?: number; warned?: number; findingCount?: number },
+  evidence?: { tool?: string; failed?: number; warned?: number; findingCount?: number; passed?: number; auditedAt?: string | null },
 ) {
   if (!(await isDbAvailable())) return;
   try {
+    let auditTimeMs: number | null = null;
     if (evidence) {
       const failed = Number(evidence.failed ?? 0);
       const warned = Number(evidence.warned ?? 0);
       const count = Number(evidence.findingCount ?? 0);
+      const passed = Number(evidence.passed ?? 0);
       if (Number.isFinite(failed) && Number.isFinite(warned) && Number.isFinite(count) && count < failed + warned) {
         await appendAuditSafe({ action: 'posture.verify_deferred_incomplete', targetType: 'device', targetId: deviceId, afterJson: { auditId, findingCount: count, failed, warned } });
         return;
+      }
+      // A report that measured nothing (no passes, fails or warnings) is not
+      // evidence that a check was fixed; it is evidence the auditor did not
+      // measure. Defer rather than mass-verify by omission.
+      const measured = (Number.isFinite(failed) ? failed : 0)
+        + (Number.isFinite(warned) ? warned : 0)
+        + (Number.isFinite(passed) ? passed : 0);
+      if (measured <= 0) {
+        await appendAuditSafe({ action: 'posture.verify_deferred_empty_report', targetType: 'device', targetId: deviceId, afterJson: { auditId, passed, failed, warned, findingCount: count } });
+        return;
+      }
+      if (evidence.auditedAt) {
+        const parsed = Date.parse(String(evidence.auditedAt));
+        if (Number.isFinite(parsed)) auditTimeMs = parsed;
       }
     }
     const pending = await prisma.postureRemediation.findMany({ where: { deviceId, status: 'verify_pending' } });
     for (const rem of pending) {
       if (!flaggedCheckIds.has(rem.checkId)) {
+        // An audit that ran BEFORE the remediation's last transition cannot
+        // prove the change took effect, however late it is delivered. Defer;
+        // the next audit (with a newer auditedAt) decides.
+        if (auditTimeMs != null && rem.updatedAt instanceof Date && rem.updatedAt.getTime() > auditTimeMs) {
+          await appendAuditSafe({ action: 'posture.verify_deferred_pre_audit', targetType: 'device', targetId: deviceId, afterJson: { remediationId: rem.id, checkId: rem.checkId, auditId, auditedAt: new Date(auditTimeMs).toISOString(), remediationUpdatedAt: rem.updatedAt.toISOString() } });
+          continue;
+        }
         // Propose-time auditor family (null for legacy rows predating the
         // auditTool stamp). Hoisted so the verified audit below can mark the
         // legacy population measurably.

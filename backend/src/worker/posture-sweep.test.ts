@@ -47,4 +47,36 @@ describe('posture-sweep retention', () => {
       await prisma.device.deleteMany({ where: { id: { in: [d1.id, d2.id] } } }).catch(() => {});
     }
   }, 60000);
+
+  it('keeps an old audit referenced by a completed audit request', async () => {
+    await requireDb('worker/posture-sweep.test.ts');
+    let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
+    const tag = uid();
+    const dev: any = await prisma.device.create({ data: { id: 'dev_psw_req_' + tag, tenantId: tenant.id, hostname: 'psw-req-' + tag, os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'default' } as any });
+    let req: any = null;
+    try {
+      const old = await mkAudit(dev.id, 100);
+      await mkAudit(dev.id, 0); // latest, kept by the max rule
+      req = await prisma.postureAuditRequest.create({
+        data: { deviceId: dev.id, requestedBy: 'test', status: 'completed', auditId: old.id } as any,
+      });
+
+      await sweepPostureRetention();
+      expect(await prisma.postureAudit.findUnique({ where: { id: old.id } }), 'request-referenced audit was deleted').toBeTruthy();
+
+      // POSITIVE CONTROL: once the reference is gone, the same audit is stale
+      // and non-latest, so the next pass must delete it.
+      await prisma.postureAuditRequest.delete({ where: { id: req.id } });
+      req = null;
+      await sweepPostureRetention();
+      expect(await prisma.postureAudit.findUnique({ where: { id: old.id } })).toBeNull();
+    } finally {
+      if (req) await prisma.postureAuditRequest.deleteMany({ where: { id: req.id } }).catch(() => {});
+      await prisma.postureAuditRequest.deleteMany({ where: { deviceId: dev.id } }).catch(() => {});
+      await prisma.postureFinding.deleteMany({ where: { deviceId: dev.id } }).catch(() => {});
+      await prisma.postureAudit.deleteMany({ where: { deviceId: dev.id } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: dev.id } }).catch(() => {});
+    }
+  }, 60000);
 });

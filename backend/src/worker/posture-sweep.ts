@@ -97,6 +97,30 @@ export async function sweepPostureRetention(now: number = Date.now()): Promise<R
       console.warn('[posture-sweep] retention ABORTED — referenced-audit set is unknown, so nothing can be proven safe to delete');
       return out;
     }
+    // A completed audit request also names its audit. Those rows are evidence
+    // that the request was satisfied; deleting the audit behind the request
+    // leaves a dangling `auditId` and loses the only proof it ran.
+    try {
+      let lastRequestId = '';
+      for (;;) {
+        const refs: any[] = await prisma.postureAuditRequest.findMany({
+          where: { auditId: { not: null }, ...(lastRequestId ? { id: { gt: lastRequestId } } : {}) },
+          orderBy: { id: 'asc' },
+          take: 1000,
+          select: { id: true, auditId: true },
+        });
+        if (!refs.length) break;
+        for (const r of refs) {
+          if (r?.auditId != null) referenced.add(String(r.auditId));
+          lastRequestId = String(r?.id || lastRequestId);
+        }
+        if (refs.length < 1000) break;
+      }
+    } catch (e) {
+      fail(out, 'retention.request-references', e);
+      console.warn('[posture-sweep] retention ABORTED — request-referenced audits are unknown, so no row can be proven safe to delete');
+      return out;
+    }
     const maxByDevice = new Map<string, number>();
     try {
       const groups: any[] = await (prisma.postureAudit.groupBy as any)({ by: ['deviceId'], _max: { createdAt: true } });

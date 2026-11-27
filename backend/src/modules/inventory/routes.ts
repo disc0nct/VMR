@@ -11,6 +11,7 @@ import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, hasConfiguredDataba
 import { runRecorded, runInTransaction, type RunContext } from '../../lib/operation-run.js';
 import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions, dialectForVendor } from '../../lib/version.js';
 import { epssToExploitScore } from '../intel/epss.js';
+import { derivePostureCounts, effectivePostureTime, normalizePostureFindings } from '../../lib/posture-report.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
 // scoring falls back to the KEV/hasExploit defaults (no regression).
 const epssMaturity = (v: any): number | undefined =>
@@ -2419,6 +2420,13 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
     return res.status(409).json({ error: 'Posture auditing is disabled on the platform (posture_auto_audit=false) - report dropped', code: 'POSTURE_DISABLED' });
   }
   const data = parsed.data;
+  // The agent's counts are CLAIMS. The one canonical finding set is the merged
+  // per-check set, and every stored/used count is derived from it. `auditedAt`
+  // is the audit instant (createdAt is only the delivery time).
+  const normalizedFindings = normalizePostureFindings(data.findings);
+  const postureCounts = derivePostureCounts(normalizedFindings);
+  const auditedAt = data.auditedAt ? new Date(data.auditedAt) : null;
+  const effectiveAt = auditedAt ?? new Date();
   // Stale-report gate: an auditedAt older than 48h is dropped with NO writes.
   // Fresh/parseable continues; absent continues (older agents omit the field —
   // the push itself is liveness). Unparseable-when-present and future-dated
@@ -2507,18 +2515,19 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
             score: data.score,
             grade,
             passedCount: data.passed,
-            failedCount: data.failed,
-            warnedCount: data.warned,
+            failedCount: postureCounts.failed,
+            warnedCount: postureCounts.warned,
             osName: data.osName ?? null,
+            auditedAt,
           },
         });
-        if (data.findings.length) {
+        if (normalizedFindings.length) {
           await ctx.tx.postureFinding.createMany({
-            data: data.findings.map((f) => ({
+            data: normalizedFindings.map((f) => ({
               auditId: audit.id,
               deviceId: req.params.id,
               tool: data.tool,
-              checkId: String(f.checkId || '').trim().toUpperCase(),
+              checkId: f.checkId,
               title: f.title,
               severity: f.severity,
               status: f.status,
@@ -2529,22 +2538,36 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
           });
         }
         // Denormalized snapshot for devices list/detail views. Inside the
-        // transaction on purpose: a snapshot that disagrees with the audit it
-        // summarises is the same defect one level down.
-        await ctx.tx.device.update({
-          where: { id: req.params.id },
-          data: { postureScore: data.score, postureGrade: grade, postureAt: new Date() },
+        // transaction on purpose, and MONOTONIC on the audit instant via a
+        // CONDITIONAL update: a concurrent report with an older audit instant
+        // must not overwrite a fresher snapshot on PostgreSQL READ COMMITTED.
+        await ctx.tx.device.updateMany({
+          where: {
+            id: req.params.id,
+            OR: [{ postureAt: null }, { postureAt: { lte: effectiveAt } }],
+          },
+          data: { postureScore: data.score, postureGrade: grade, postureAt: effectiveAt },
         });
-        await ctx.checkpoint('posture-report-written', { auditId: audit.id, findings: data.findings.length });
+        await ctx.checkpoint('posture-report-written', { auditId: audit.id, findings: normalizedFindings.length });
         const { appendAuditDurable } = await import('../audit/routes.js');
         await appendAuditDurable(ctx.tx, {
           action: 'posture.audit_ingested',
           targetType: 'device',
           targetId: req.params.id,
           tenantId: dev.tenantId ?? null,
-          afterJson: { tool: data.tool, version: data.toolVersion, score: data.score, grade, findings: data.findings.length, auditId: audit.id },
+          afterJson: {
+            tool: data.tool,
+            version: data.toolVersion,
+            score: data.score,
+            grade,
+            findings: normalizedFindings.length,
+            auditId: audit.id,
+            auditedAt: auditedAt?.toISOString() ?? null,
+            reported: { failed: data.failed, warned: data.warned },
+            derived: postureCounts,
+          },
         });
-        return { stored: data.findings.length, auditId: audit.id as string };
+        return { stored: normalizedFindings.length, auditId: audit.id as string };
       },
       { timeoutMs: 30000, op: 'posture-ingest' },
       );
@@ -2569,8 +2592,15 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
       await pm.verifyPostureRemediations(
         req.params.id,
         auditId,
-        new Set(data.findings.map((f: any) => String(f.checkId || '').toUpperCase())),
-        { tool: data.tool, failed: data.failed, warned: data.warned, findingCount: data.findings.length },
+        new Set(normalizedFindings.map((f) => f.checkId)),
+        {
+          tool: data.tool,
+          failed: postureCounts.failed,
+          warned: postureCounts.warned,
+          findingCount: normalizedFindings.length,
+          passed: data.passed,
+          auditedAt: auditedAt?.toISOString() ?? null,
+        },
       );
     } catch (hookErr) {
       warn('posture ingest workflow hooks', hookErr, 200);
@@ -2582,7 +2612,7 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
   // Demo mode ONLY (no DATABASE_URL) — there is no transaction to share a fate
   // with, and `runInTransaction` deliberately refuses rather than pretending.
   const result = await withDbWrite<{ stored: number; auditId: string | null } | null>(async () => {
-    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true } });
+    const dev = await prisma.device.findUnique({ where: { id: req.params.id }, select: { id: true, postureAt: true } });
     if (!dev) return null;
     const audit = await prisma.postureAudit.create({
       data: {
@@ -2592,18 +2622,19 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
         score: data.score,
         grade,
         passedCount: data.passed,
-        failedCount: data.failed,
-        warnedCount: data.warned,
+        failedCount: postureCounts.failed,
+        warnedCount: postureCounts.warned,
         osName: data.osName ?? null,
+        auditedAt,
       },
     });
-    if (data.findings.length) {
+    if (normalizedFindings.length) {
       await prisma.postureFinding.createMany({
-        data: data.findings.map((f) => ({
+        data: normalizedFindings.map((f) => ({
           auditId: audit.id,
           deviceId: req.params.id,
           tool: data.tool,
-          checkId: String(f.checkId || '').trim().toUpperCase(),
+          checkId: f.checkId,
           title: f.title,
           severity: f.severity,
           status: f.status,
@@ -2613,11 +2644,14 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
         })),
       });
     }
-    // Denormalized snapshot for devices list/detail views.
-    await prisma.device.update({
-      where: { id: req.params.id },
-      data: { postureScore: data.score, postureGrade: grade, postureAt: new Date() },
-    });
+    // Denormalized snapshot for devices list/detail views, monotonic on the
+    // audit instant (a delayed older report must not regress the host).
+    if (!dev.postureAt || effectiveAt.getTime() >= dev.postureAt.getTime()) {
+      await prisma.device.update({
+        where: { id: req.params.id },
+        data: { postureScore: data.score, postureGrade: grade, postureAt: effectiveAt },
+      });
+    }
     // Posture workflow hooks: a fresh report (a) completes any running
     // on-demand audit request for this device, (b) re-evaluates verify_pending
     // posture remediations - a checkId absent from the new findings is
@@ -2628,24 +2662,48 @@ inventoryRouter.post('/:id/posture', asyncHandler(async (req, res) => {
       await pm.verifyPostureRemediations(
         req.params.id,
         audit.id,
-        new Set(data.findings.map((f: any) => String(f.checkId || '').toUpperCase())),
-        { tool: data.tool, failed: data.failed, warned: data.warned, findingCount: data.findings.length },
+        new Set(normalizedFindings.map((f) => f.checkId)),
+        {
+          tool: data.tool,
+          failed: postureCounts.failed,
+          warned: postureCounts.warned,
+          findingCount: normalizedFindings.length,
+          passed: data.passed,
+          auditedAt: auditedAt?.toISOString() ?? null,
+        },
       );
     } catch {}
     try {
       const { appendAudit } = await import('../audit/routes.js');
-      await appendAudit({ action: 'posture.audit_ingested', targetType: 'device', targetId: req.params.id, afterJson: { tool: data.tool, version: data.toolVersion, score: data.score, grade, findings: data.findings.length } });
+      await appendAudit({
+        action: 'posture.audit_ingested',
+        targetType: 'device',
+        targetId: req.params.id,
+        afterJson: {
+          tool: data.tool,
+          version: data.toolVersion,
+          score: data.score,
+          grade,
+          findings: normalizedFindings.length,
+          auditedAt: auditedAt?.toISOString() ?? null,
+          reported: { failed: data.failed, warned: data.warned },
+          derived: postureCounts,
+        },
+      });
     } catch {}
-    return { stored: data.findings.length, auditId: audit.id };
+    return { stored: normalizedFindings.length, auditId: audit.id };
   }, async () => {
     // Demo mode ONLY (no DATABASE_URL).
     await ensureFallbackSeeded();
     const d = devices.find((x: any) => x.id === req.params.id);
     if (!d) return null;
-    d.postureScore = data.score;
-    d.postureGrade = grade;
-    d.postureAt = new Date().toISOString();
-    return { stored: data.findings.length, auditId: null as string | null };
+    const current = d.postureAt ? Date.parse(d.postureAt) : NaN;
+    if (!Number.isFinite(current) || effectiveAt.getTime() >= current) {
+      d.postureScore = data.score;
+      d.postureGrade = grade;
+      d.postureAt = effectiveAt.toISOString();
+    }
+    return { stored: normalizedFindings.length, auditId: null as string | null };
   });
   if (result === null) return res.status(404).json({ error: 'Device not found' });
   return res.json({ ok: true, ...result });
@@ -2676,15 +2734,33 @@ inventoryRouter.get('/:id/posture', asyncHandler(async (req, res) => {
       if (d && typeof d.postureTool === 'string' && d.postureTool) pTool = d.postureTool;
       if (d && typeof d.postureToolVersion === 'string' && d.postureToolVersion) pToolVer = d.postureToolVersion;
     } catch {}
-    const audits = await prisma.postureAudit.findMany({
-      where: { deviceId: req.params.id },
-      orderBy: { createdAt: 'desc' },
-      take: 1,
-      include: { findings: { orderBy: [{ status: 'asc' }, { checkId: 'asc' }] } },
-    });
-    if (audits[0]) {
-      const a: any = audits[0];
-      return { ...a, postureTool: pTool ?? a.tool ?? null, postureToolVersion: pToolVer ?? a.toolVersion ?? null };
+    // Latest by the AUDIT instant, not the delivery instant. A queued report
+    // can be ingested after a fresher one; legacy rows have no auditedAt and
+    // fall back to createdAt. Two indexed lookups avoid a cross-dialect NULL
+    // ordering (PostgreSQL and SQLite disagree about NULLS FIRST/LAST).
+    const [latestByAudit, latestLegacy] = await Promise.all([
+      prisma.postureAudit.findFirst({
+        where: { deviceId: req.params.id, auditedAt: { not: null } },
+        orderBy: [{ auditedAt: 'desc' }, { createdAt: 'desc' }],
+        select: { id: true, auditedAt: true, createdAt: true },
+      }),
+      prisma.postureAudit.findFirst({
+        where: { deviceId: req.params.id, auditedAt: null },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, auditedAt: true, createdAt: true },
+      }),
+    ]);
+    const newest = !latestByAudit
+      ? latestLegacy
+      : !latestLegacy
+        ? latestByAudit
+        : (effectivePostureTime(latestByAudit) >= effectivePostureTime(latestLegacy) ? latestByAudit : latestLegacy);
+    if (newest) {
+      const a: any = await prisma.postureAudit.findUnique({
+        where: { id: newest.id },
+        include: { findings: { orderBy: [{ status: 'asc' }, { checkId: 'asc' }] } },
+      });
+      if (a) return { ...a, postureTool: pTool ?? a.tool ?? null, postureToolVersion: pToolVer ?? a.toolVersion ?? null };
     }
     // No audit row: surface the honest SKIP reason from the latest completed
     // request (out-of-scope OS build etc.) so the UI never dead-ends on

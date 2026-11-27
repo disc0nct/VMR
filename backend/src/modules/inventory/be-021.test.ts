@@ -232,7 +232,7 @@ describe('BE-021: a posture report commits as one unit or not at all', () => {
 
   it('a snapshot-write failure rolls the audit and its findings back too', async () => {
     // The other direction through the same unit: the LAST write fails.
-    const restore = failOneStatementInside('device', 'update', () => new Error('be021-sentinel: device snapshot refused'));
+    const restore = failOneStatementInside('device', 'updateMany', () => new Error('be021-sentinel: device snapshot refused'));
     try {
       const r = await post(report());
       // EXACT, and measured rather than assumed. This was

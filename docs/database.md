@@ -87,6 +87,11 @@ writer via `lib/finding-index.ts`).
 ### Posture
 
 `PostureAudit`, `PostureFinding`, `PostureAuditRequest`, `PostureRemediation`.
+`PostureAudit.auditedAt` is the auditor's own instant (the delivery time is
+`createdAt`); latest-audit selection and the device snapshot use it. A partial
+unique index (`PostureAuditRequest_one_live_per_device`, in the migration SQL
+because Prisma cannot model partial indexes) allows one `requested|running`
+request per device.
 
 ### EOL
 

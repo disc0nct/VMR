@@ -275,16 +275,28 @@ describe("sweepPostureStuck keyset cursor (WK-015)", () => {
   it("expires every stale audit request through the same (updatedAt,id) order, ties included", async () => {
     await requireDb("posture-lifecycle: WK-015 audit-request walk");
     const t = await mkTenant("pos-req-" + uid());
-    const dev = await mkDevice(t.id);
     const STALE = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    // One LIVE request per device is now a database invariant (the partial
+    // unique index). The tie block is therefore one request on each of 401
+    // devices, all sharing the same updatedAt millisecond - the same keyset-in-
+    // tie case, without synthesizing an illegal state.
+    const devices: string[] = [];
     try {
-      // The second walk (`postureAuditRequest`) had the same `skip` defect and
-      // its own unconditional write, so it is regression-guarded separately: 401
-      // requests sharing one updatedAt millisecond must ALL expire.
-      const ids: string[] = [];
       for (let i = 0; i < 401; i++) {
-        const r: any = await prisma.postureAuditRequest.create({ data: { deviceId: dev.id, requestedBy: "test" } as any });
-        ids.push(r.id);
+        const d = await prisma.device.create({
+          data: {
+            id: `dev_req_${i}_${uid()}`,
+            tenantId: t.id,
+            hostname: `req-host-${i}`,
+            os: "Linux",
+            osVersion: "22.04",
+            arch: "x64",
+            criticality: 2,
+            group: "posture-req",
+          } as any,
+        });
+        devices.push(d.id);
+        const r: any = await prisma.postureAuditRequest.create({ data: { deviceId: d.id, requestedBy: "test" } as any });
         await prisma.postureAuditRequest.update({ where: { id: r.id }, data: { updatedAt: STALE } });
       }
       const out = await sweepPostureStuck();
@@ -292,13 +304,15 @@ describe("sweepPostureStuck keyset cursor (WK-015)", () => {
       expect(out.repeats).toBe(0);
       expect(out.deferred).toBe(0);
       expect(out.skipped).toBe(0);
-      const left: any[] = await prisma.postureAuditRequest.findMany({ where: { deviceId: dev.id, status: "requested" }, select: { id: true } });
+      const left: any[] = await prisma.postureAuditRequest.findMany({ where: { deviceId: { in: devices }, status: "requested" }, select: { id: true } });
       expect(left).toEqual([]);
-      const expired: any[] = await prisma.postureAuditRequest.findMany({ where: { deviceId: dev.id, status: "failed" }, select: { id: true, reason: true } });
+      const expired: any[] = await prisma.postureAuditRequest.findMany({ where: { deviceId: { in: devices }, status: "failed" }, select: { id: true, reason: true } });
       expect(expired).toHaveLength(401);
       expect(expired.every((r: any) => r.reason === "expired-never-collected")).toBe(true);
     } finally {
-      await cleanup(dev.id, [t.id]);
+      await prisma.postureAuditRequest.deleteMany({ where: { deviceId: { in: devices } } }).catch(() => {});
+      await prisma.device.deleteMany({ where: { id: { in: devices } } }).catch(() => {});
+      await prisma.tenant.deleteMany({ where: { id: t.id } }).catch(() => {});
     }
   }, 180000);
 });
@@ -448,6 +462,53 @@ describe("posture verification binding (anti-false-verify)", () => {
     try {
       const rem: any = await mkPending(dev.id, null);
       await verifyPostureRemediations(dev.id, 'audit-new-4', new Set(['OTHER-0001']), { tool: 'apotrope', failed: 1, warned: 0, findingCount: 1 });
+      expect(await statusOf(rem.id)).toBe('verified');
+    } finally {
+      await cleanup(dev.id, [t.id]);
+    }
+  });
+
+  it("a report audited before the remediation's last transition verifies nothing", async () => {
+    await requireDb('posture/posture-lifecycle.test.ts');
+    const t = await mkTenant('pos-vb-' + uid());
+    const dev = await mkDevice(t.id);
+    try {
+      const rem: any = await mkPending(dev.id, 'lynis');
+      await verifyPostureRemediations(dev.id, 'audit-old', new Set(['OTHER-0001']), {
+        tool: 'lynis', failed: 1, warned: 0, findingCount: 1, passed: 10,
+        auditedAt: new Date(Date.now() - 3600_000).toISOString(),
+      });
+      expect(await statusOf(rem.id)).toBe('verify_pending');
+    } finally {
+      await cleanup(dev.id, [t.id]);
+    }
+  });
+
+  it("a report that measured nothing verifies nothing", async () => {
+    await requireDb('posture/posture-lifecycle.test.ts');
+    const t = await mkTenant('pos-vb-' + uid());
+    const dev = await mkDevice(t.id);
+    try {
+      const rem: any = await mkPending(dev.id, 'lynis');
+      await verifyPostureRemediations(dev.id, 'audit-empty', new Set([]), {
+        tool: 'lynis', failed: 0, warned: 0, findingCount: 0, passed: 0,
+      });
+      expect(await statusOf(rem.id)).toBe('verify_pending');
+    } finally {
+      await cleanup(dev.id, [t.id]);
+    }
+  });
+
+  it("POSITIVE CONTROL: a newer, non-empty report verifies the absent check", async () => {
+    await requireDb('posture/posture-lifecycle.test.ts');
+    const t = await mkTenant('pos-vb-' + uid());
+    const dev = await mkDevice(t.id);
+    try {
+      const rem: any = await mkPending(dev.id, 'lynis');
+      await verifyPostureRemediations(dev.id, 'audit-newer', new Set(['OTHER-0001']), {
+        tool: 'lynis', failed: 1, warned: 0, findingCount: 1, passed: 10,
+        auditedAt: new Date(Date.now() + 60_000).toISOString(),
+      });
       expect(await statusOf(rem.id)).toBe('verified');
     } finally {
       await cleanup(dev.id, [t.id]);
