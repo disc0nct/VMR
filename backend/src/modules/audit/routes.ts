@@ -17,6 +17,14 @@ import {
   sortedChain, verifyChainReport, verifyChainDetailed, verifyChain, verifyChainWindow,
 } from '../../lib/audit-chain.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
+import { verifyAuditCheckpoints } from '../../lib/audit-checkpoint-verify.js';
+import { auditCheckpointReader, listAuditCheckpoints } from '../../lib/audit-checkpoint-store.js';
+import {
+  auditCheckpointTrustDir,
+  loadAuditCheckpointKeyring,
+  verifyAuditCheckpointBytes,
+} from '../../lib/pki.js';
+import { runAuditCheckpointPass } from '../../worker/audit-checkpoint.js';
 export {
   AUDIT_CHAIN_VERSION, CHAIN_VERIFY_BUDGET_MS,
   CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT,
@@ -714,6 +722,69 @@ auditRouter.get('/verify', asyncHandler(async (req, res) => {
     };
   });
   res.json(data);
+}));
+
+/* ------------------------------------------------------------------ *
+ * F-10: signed audit checkpoints
+ *
+ * These routes expose the scale-preserving prefix attestation. The sealed
+ * prefix count/continuity check is supplemental: /audit/verify remains the
+ * authoritative full-chain content verdict. Tail event BODIES are counted here,
+ * never returned, because this is a read-role route and the tail spans tenants.
+ * ------------------------------------------------------------------ */
+function checkpointKeyringConfigured(): boolean {
+  try {
+    loadAuditCheckpointKeyring(auditCheckpointTrustDir());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+auditRouter.get('/checkpoints', asyncHandler(async (_req, res) => {
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Audit checkpoints require DB', code: 'DB_UNAVAILABLE' });
+  const checkpoints = await listAuditCheckpoints();
+  res.json({
+    checkpoints,
+    keyringConfigured: checkpointKeyringConfigured(),
+    verificationScope: 'CHECKPOINT_CONTINUITY_AND_UNSEALED_TAIL_CONTENT',
+    sealedPrefixContentVerified: false,
+    limitations: [{
+      code: 'SEALED_PREFIX_CONTENT_NOT_VERIFIED',
+      message: 'Sealed event bodies are not read or re-hashed; checkpointValid does not verify sealed-prefix content.',
+    }],
+  });
+}));
+
+auditRouter.get('/checkpoints/verify', asyncHandler(async (_req, res) => {
+  if (!(await isDbAvailable())) return res.status(503).json({ error: 'Audit checkpoints require DB', code: 'DB_UNAVAILABLE' });
+  const verification = await verifyAuditCheckpoints(
+    auditCheckpointReader(),
+    (input) => verifyAuditCheckpointBytes(input.bytes, input.signature, input.keyId, input.keyFingerprint),
+  );
+  const { tailEvents, ...safe } = verification;
+  res.json({
+    ...safe,
+    tailEvents: tailEvents.length,
+    keyringConfigured: checkpointKeyringConfigured(),
+  });
+}));
+
+auditRouter.post('/checkpoints/run', requireRole('SuperAdmin'), asyncHandler(async (req, res) => {
+  // A manual run may explicitly close the grace window (0) for an operator who
+  // wants the current prefix sealed now. It is bounded here; the scheduled
+  // worker keeps the default one-hour grace.
+  const rawGrace = req.query?.graceMs ?? req.body?.graceMs;
+  const graceMs = rawGrace === undefined ? undefined : Number(rawGrace);
+  if (graceMs !== undefined && (!Number.isSafeInteger(graceMs) || graceMs < 0)) {
+    return res.status(400).json({ error: 'graceMs must be a non-negative safe integer', code: 'VALIDATION' });
+  }
+  const outcome = await runAuditCheckpointPass(new Date(), { graceMs });
+  if (!outcome.ran) {
+    const status = outcome.declined === 'database-unavailable' ? 503 : 409;
+    return res.status(status).json({ ok: false, ...outcome });
+  }
+  res.json({ ok: true, ...outcome });
 }));
 
 /* ------------------------------------------------------------------ *

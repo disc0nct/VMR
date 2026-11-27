@@ -1149,6 +1149,12 @@ describe('the classified mutation surface has no unwritten route', () => {
     // Stages engine BYTES into the filesystem mirror. Same shape as
     // /settings/packages/stage above, one release newer.
     ['POST /api/v1/settings/trivy/install', 'the mutation is FILESYSTEM state — the engine binary and trivy-meta.json — published by a DETACHED job this request answers 202 for, so no database transaction can share its fate. The route refuses BEFORE touching anything (unknown tool, unparseable version, a version that is not newer, an install already in flight), the publish is a single atomic rename, and an agent therefore never reads a half-staged engine. trivy_meta is a file, not a row'],
+    // F-10: checkpointing is an idempotent maintenance pass over audit-derived
+    // state. Each signed row is inserted with a unique seq (an identical retry
+    // returns the existing row), and a failed insert leaves no checkpoint for
+    // the worker to retry. It does not mutate business state; its audit trail is
+    // the chain it attests.
+    ['POST /api/v1/audit/checkpoints/run', 'an idempotent maintenance pass over audit-derived state: each signed checkpoint is inserted with a unique seq (an identical retry returns the existing row), a failed insert leaves no checkpoint for the worker to retry, and no business row is mutated'],
     // Rotation is an idempotent maintenance pass over ciphertext, not a
     // business-state mutation. Every row is compare-and-set on its exact old
     // ciphertext, and a failed/conflicting row is reported in `counts` (the route

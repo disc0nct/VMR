@@ -62,7 +62,7 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 |---|---|
 | `modules/` | 15 domain routers: `auth`, `inventory`, `vuln`, `lifecycle`, `remediation`, `policy`, `scan`, `report`, `audit`, `integration`, `intel`, `agent`, `posture`, `users`, `settings` |
 | `lib/` | Every cross-cutting derivation and contract — see below |
-| `worker/` | Background workers: 12 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
+| `worker/` | Background workers: 13 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
 | `middleware/` | `auth.ts` (JWT + RBAC), `async-handler.ts`, `rateLimit.ts`, `errorHandler.ts` |
 | `security/` | Adversarial regression suites (paranoia tests), not runtime code |
 
@@ -151,7 +151,7 @@ Two conventions matter more than the list. **Denormalized index columns** (`Find
 
 ## Background workers
 
-Imported for side effects by `main.ts:46-57`; each is registered with `worker-registry.ts`, which stops them before Prisma disconnects on shutdown and bounds the drain. `worker/trivy-release.ts` is started explicitly (`main.ts:59`) rather than self-scheduled, because it exists to watch for a release artifact; it still polls the release feed on a 12 h interval. `worker/lifecycle-feed.ts` is the 14th worker: it self-registers from `modules/lifecycle/routes.ts:20` on a 7 d interval.
+Imported for side effects by `main.ts:47-59`; each is registered with `worker-registry.ts`, which stops them before Prisma disconnects on shutdown and bounds the drain. `worker/trivy-release.ts` is started explicitly (`main.ts:60`) rather than self-scheduled, because it exists to watch for a release artifact; it still polls the release feed on a 12 h interval. `worker/lifecycle-feed.ts` is the 15th worker: it self-registers from `modules/lifecycle/routes.ts:20` on a 7 d interval.
 
 | Worker | Cadence | Job |
 |---|---|---|
@@ -163,6 +163,7 @@ Imported for side effects by `main.ts:46-57`; each is registered with `worker-re
 | `scan-scheduler` | 5 min | Compute each device's next cron occurrence from `scan_freq` |
 | `scan-watchdog` | 5 min | Budget overruns and offline alerts (30 min / 10 min / 6 h cooldown) |
 | `abandoned-runs-sweep` | 5 min (`ABANDONED_RUN_SWEEP_INTERVAL_MS`) | Close `OperationRun` rows whose owner died |
+| `audit-checkpoint` | 15 min (`AUDIT_CHECKPOINT_INTERVAL_MS`; `off` disables) | Sign contiguous UTC windows of the global audit chain into `AuditCheckpoint`; declines when the keyring is not provisioned |
 | `epss-refresh` | configurable | Pull EPSS scores |
 | `msrc-refresh` | 10 min | Pull Microsoft security updates + KB oracle |
 | `posture-sweep` | 24 h | Retain the latest posture audit per device |

@@ -826,6 +826,11 @@ function parseAuditCheckpointKeyring(raw: string): AuditCheckpointKeyringV1 {
   return { version: 1, activeKeyId: active[0].keyId, keys };
 }
 
+/** The configured trust directory that holds the checkpoint keyring. */
+export function auditCheckpointTrustDir(): string {
+  return trustDir();
+}
+
 /** Strictly load the dedicated keyring. It never creates or repairs a file. */
 export function loadAuditCheckpointKeyring(dir: string): AuditCheckpointKeyringV1 {
   if (typeof dir !== 'string' || !dir.trim()) throw new TrustMaterialError('TRUST_MATERIAL_MISSING', 'trust directory is required');
@@ -873,6 +878,11 @@ function activeAuditCheckpointKey(dir?: string): AuditCheckpointKeyRecord {
   const key = keyring.keys.find((candidate) => candidate.keyId === keyring.activeKeyId);
   if (!key || key.status !== 'active' || !key.privateKeyB64) throw new TrustMaterialError('TRUST_MATERIAL_MALFORMED', 'audit checkpoint active signing key is missing');
   return key;
+}
+
+/** Public accessor for the active checkpoint signing record (no key material leaves pki). */
+export function activeAuditCheckpointKeyRecord(dir?: string): AuditCheckpointKeyRecord {
+  return activeAuditCheckpointKey(dir);
 }
 
 /** Sign exact checkpoint bytes with the active key; command-key semantics are untouched. */

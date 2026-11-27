@@ -244,6 +244,23 @@ describe('audit checkpoint window planner', () => {
     expect(windows[2].windowEnd).toBe(day(4));
   });
 
+  it('keeps the ordinal after an empty window, using the cumulative total', () => {
+    // A window with no events carries lastSeq = null but still seals everything
+    // counted by totalEvents. Deriving the next ordinal from lastSeq would reset
+    // it to 1 and disagree with the verifier, which carries the covered sequence.
+    const previous = statement({
+      windowStart: day(0),
+      windowEnd: day(1),
+      createdAt: '2026-11-23T00:00:01.000Z',
+      firstSeq: null,
+      lastSeq: null,
+      eventCount: 0,
+      totalEvents: 9,
+    });
+    const [window] = planCheckpointWindows({ previous, now: day(2), graceMs: 0 });
+    expect(window).toMatchObject({ seq: 2, afterSeq: 9, totalEvents: 9, prevHead: previous.head });
+  });
+
   it('refuses a negative grace and a window cap above 24h', () => {
     expect(() => planCheckpointWindows({ start: day(0), now: day(1), graceMs: -1 })).toThrow();
     expect(() => planCheckpointWindows({ start: day(0), now: day(1), maxWindowMs: AUDIT_CHECKPOINT_WINDOW_MS + 1 })).toThrow();

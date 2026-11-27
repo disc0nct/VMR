@@ -94,9 +94,14 @@ writer via `lib/finding-index.ts`).
 
 ### Audit + durability
 
-- `AuditEvent` — tenantId, actorId (FK to User), action, targetType, targetId,
+- `AuditEvent` - tenantId, actorId (FK to User), action, targetType, targetId,
   beforeJson, afterJson, hashChain (unique; 'temp' pre-migration), prevHash,
   createdAt (strictly increasing). See [`flows/audit-chain.md`](flows/audit-chain.md).
+- `AuditCheckpoint` - seq (unique), windowStart/windowEnd, prevHead/head,
+  firstSeq/lastSeq/firstEventId/lastEventId, eventCount/totalEvents,
+  chainVersion/hashAlgorithm, createdAt, keyId/keyFingerprint, statementJson
+  (exact canonical signed bytes), signature, persistedAt. See
+  [`decisions/2026-11-25-audit-checkpoints.md`](decisions/2026-11-25-audit-checkpoints.md).
 - `OperationRun` — the resumable-operation record: id (caller-derived,
   `<kind>:<targetId>:<contentHash>`), kind, state (running/succeeded/failed/abandoned),
   attempt, step, errorCode/errorText, owner, leaseExpiresAt, contentHash.

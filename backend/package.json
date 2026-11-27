@@ -23,6 +23,7 @@
     "prisma:migrate:deploy:sqlite": "prisma migrate deploy --schema=prisma/schema.sqlite.prisma",
     "prisma:migrate:safe": "tsx scripts/repair-finding-duplicates.ts --db \"$DATABASE_URL\" --migrate",
     "prisma:gate": "tsx scripts/provider-gate.ts",
+    "checkpoint-keyring": "tsx scripts/create-audit-checkpoint-keyring.ts",
     "prisma:gate:sqlite-only": "tsx scripts/provider-gate.ts --sqlite-url \"$DATABASE_URL\"",
     "prisma:sweep-orphans": "tsx scripts/prisma-engine-orphans.ts",
     "repair:findings": "tsx scripts/repair-finding-duplicates.ts --db \"$DATABASE_URL\"",

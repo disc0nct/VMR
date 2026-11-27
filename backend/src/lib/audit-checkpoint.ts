@@ -280,7 +280,12 @@ export function planCheckpointWindows(input: {
     if (!isPositiveSeq(input.previous.seq)) throw new AuditCheckpointError('CHECKPOINT_WINDOW_INVALID', 'previous.seq is invalid');
     if (!isSafeCount(input.previous.totalEvents)) throw new AuditCheckpointError('CHECKPOINT_WINDOW_INVALID', 'previous.totalEvents is invalid');
     seq = input.previous.seq + 1;
-    afterSeq = input.previous.lastSeq ?? null;
+    // An empty window carries lastSeq = null but still covers every event in
+    // `totalEvents`. Deriving the ordinal from lastSeq resets it to 1 after an
+    // empty window, so the next checkpoint's firstSeq disagrees with the
+    // verifier's carried covered sequence. totalEvents IS the cumulative
+    // 1-based ordinal of the last sealed event.
+    afterSeq = input.previous.totalEvents > 0 ? input.previous.totalEvents : null;
     prevHead = input.previous.head;
     totalEvents = input.previous.totalEvents;
   } else {

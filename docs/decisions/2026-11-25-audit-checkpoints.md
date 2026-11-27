@@ -1,16 +1,24 @@
 # Signed checkpoints attest prefix continuity; only the tail content is re-hashed
 
 Date: 2026-11-25
-Status: Accepted — supplemental core only; F-10 not fixed
-Remaining for F-10: service/schema integration and a sealed-prefix content-integrity design
+Status: Accepted — supplemental service integrated; sealed-prefix content remains limited
+Remaining for F-10: a sealed-prefix content-integrity design (for example Merkle inclusion proofs); schema/service/worker/routes are integrated
 Finding: F-10 — `backend/src/modules/audit/routes.ts`,
 `backend/src/lib/audit-chain.ts`
 Decision shape: see `docs/decisions/README.md`
 Implemented by: `backend/src/lib/audit-checkpoint.ts`,
-`backend/src/lib/audit-checkpoint-verify.ts`, the dedicated keyring helpers in
+`backend/src/lib/audit-checkpoint-verify.ts`,
+`backend/src/lib/audit-checkpoint-store.ts`,
+`backend/src/worker/audit-checkpoint.ts`,
+`backend/src/modules/audit/routes.ts`,
+`backend/prisma/migrations/20261127001000_audit_checkpoints/migration.sql`,
+`backend/scripts/create-audit-checkpoint-keyring.ts`, and the dedicated keyring helpers in
 `backend/src/lib/pki.ts`
 Pinned by: `backend/src/lib/audit-checkpoint.test.ts`,
-`backend/src/lib/audit-checkpoint-verify.test.ts`
+`backend/src/lib/audit-checkpoint-verify.test.ts`,
+`backend/src/lib/audit-checkpoint-store.test.ts`,
+`backend/src/worker/audit-checkpoint.test.ts`,
+`backend/src/modules/audit/checkpoints.test.ts`
 
 ```json
 {
@@ -59,7 +67,17 @@ Pinned by: `backend/src/lib/audit-checkpoint.test.ts`,
     "noCheckpoints": "whole chain is tail, attestedEvents is 0, newest is null"
   },
   "retention": "checkpoints are append-only and retained at least as long as the audit prefix they attest",
-  "postgres": "later integration must add a twin migration under prisma/postgres-migrations and pass the parity gate"
+  "postgres": "twin migration 20261127001000_audit_checkpoints is present and provisioned by the same gate",
+  "service": {
+    "model": "AuditCheckpoint",
+    "worker": "worker/audit-checkpoint.ts (15 min, first 60 s, bounded 24 windows/pass)",
+    "routes": ["GET /api/v1/audit/checkpoints", "GET /api/v1/audit/checkpoints/verify", "POST /api/v1/audit/checkpoints/run"],
+    "keyringProvisioning": "backend/scripts/create-audit-checkpoint-keyring.ts; refuses to overwrite an existing ring",
+    "missingKeyring": "worker declines; service never creates a replacement key",
+    "keyringMismatch": "if the newest checkpoint's keyId is absent from the ring, the worker declines instead of extending an unverifiable history",
+    "manualRunGraceMs": "SuperAdmin may supply graceMs; scheduled runs use the default one-hour grace",
+    "sealedPrefixLimitation": "unchanged; /audit/verify remains the authoritative full-chain content verdict"
+  }
 }
 ```
 
@@ -95,11 +113,11 @@ material; private material is required only for the active key.
 **The keyring is never silently regenerated.** `ensureAuditCheckpointKeyring`
 can create a first keyring only in Vitest with an explicit matching `VMR_CA_DIR`.
 Production/service code uses `loadAuditCheckpointKeyring` and fails closed when
-the file is absent or malformed. The later service integration must additionally
-refuse to enable checkpointing when checkpoint rows could exist but the keyring
-is missing, and backup/restore must preserve the keyring with the database.
-There is no checkpoint model in this slice, so that database-aware refusal
-belongs to the service integration rather than this helper.
+the file is absent or malformed. The integrated worker declines
+(`keyring-unavailable`) instead of signing when the ring is absent, and declines
+(`keyring-mismatch`) when the newest checkpoint's key is no longer in the ring —
+so a lost or replaced ring cannot be used to extend rows it cannot verify.
+Backup/restore must preserve the keyring with the database.
 
 **Verification is prefix-plus-tail, not a disguised full-chain scan.** A
 `CheckpointReader` returns indexed segment boundaries, the stored segment head,

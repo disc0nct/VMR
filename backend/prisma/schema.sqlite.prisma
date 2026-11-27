@@ -648,8 +648,39 @@ model AuditEvent {
   @@index([tenantId, createdAt])
   @@index([action])
   // W5: chain-head read (appendAudit: ORDER BY createdAt DESC, id DESC, no
-  // WHERE) runs on every audit write — without this it sorts the whole table.
+  // WHERE) runs on every audit write - without this it sorts the whole table.
   @@index([createdAt, id])
+}
+
+// F-10: a signed statement over a contiguous prefix of the global audit chain.
+// The canonical statement bytes and signature are stored verbatim; the
+// statement fields are duplicated as columns so the reader can index and page
+// without parsing every string.
+model AuditCheckpoint {
+  id               String   @id @default(cuid())
+  version          Int      @default(1)
+  seq              Int      @unique
+  windowStart      String
+  windowEnd        String
+  prevHead         String
+  head             String
+  firstSeq         Int?
+  lastSeq          Int?
+  firstEventId     String?
+  lastEventId      String?
+  eventCount       Int
+  totalEvents      Int
+  chainVersion     String
+  hashAlgorithm    String
+  createdAt        String
+  keyId            String
+  keyFingerprint   String
+  statementJson    String
+  signature        String
+  persistedAt      DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([windowEnd])
 }
 
 model ComplianceReport {

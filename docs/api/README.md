@@ -172,7 +172,10 @@ App-level routes: `GET /api/v1/health` (no auth).
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | GET | `/` | read | Audit events. |
-| GET | `/verify` | user, read (Auditor) | Verify the hash chain. |
+| GET | `/verify` | user, read (Auditor) | Full-chain hash verification. |
+| GET | `/checkpoints` | read | Signed checkpoint metadata, keyring status, and the explicit sealed-prefix limitation. |
+| GET | `/checkpoints/verify` | read | Checkpoint continuity + unsealed tail verification; tail bodies are counted, never returned. |
+| POST | `/checkpoints/run` | user, write (SuperAdmin) | Run a bounded checkpoint pass; optional `graceMs` (default 1h). |
 | POST | `/` | user, write (SuperAdmin) | Append an audit event (SuperAdmin). |
 
 ### Integrations (`/api/v1/integrations`)
@@ -291,7 +294,7 @@ App-level routes: `GET /api/v1/health` (no auth).
 | Policies (`/api/v1/policies`) | 6 |
 | Scans (`/api/v1/scans`) | 3 |
 | Reports (`/api/v1/reports`) | 9 |
-| Audit (`/api/v1/audit`) | 3 |
+| Audit (`/api/v1/audit`) | 6 |
 | Integrations (`/api/v1/integrations`) | 15 |
 | Intel (`/api/v1/intel`) | 4 |
 | Agent (`/api/v1/agent`) | 24 |
