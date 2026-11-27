@@ -309,3 +309,15 @@ behavior.
 - The access log now shows `"authorization":"[redacted]"` and `"cookie":"[redacted]"` on the same requests that previously carried the bearer token and session cookie (visible in the full-suite output).
 - Direct live log proof for the response path: a real backend was started with stdout captured; `POST /auth/login` returned `200` with `Set-Cookie: vmr_token=…`; the captured pino output contained `"set-cookie":"[redacted]"` and `"authorization":"[redacted]"`, and neither the JWT nor the substring `vmr_token=` appeared anywhere in the log.
 - No agent binaries were rebuilt or published. The published Linux artifact remains SHA-256 `16F0E2988EC33B6B7E4322424859690FCD944F728DAAFB4134FEFBC3F91A1594`.
+
+### Final automated and live verification (F-10, 2026-11-27)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f10-final5-20261127.db`) -> **397 files, 3,472 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite; provisioned database unwritten by the suite.
+- **Backend typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Frontend:** `tsc --noEmit` clean; `eslint .` **0 errors** (1,487 warnings, the by-design `any` policy); `vitest run` **81 files / 1,147 passed**; `next build` OK.
+- **Go:** `go vet ./...` clean; `go test ./... -count=1` **ok** (140 s); four agent flavors built and staged by the launcher.
+- **Documentation contract:** **24/24**.
+- **Live SQLite:** migration `20261127001000_audit_checkpoints` applied, **30/30** migrations; one-time keyring provisioned (`acp-6f703254fba9`); startup chain check **136,855 rows, 0 mismatches, 0 link breaks**.
+- **Live checkpoints:** 88 signed checkpoints sealed 136,923 events with 5 in the unsealed tail; `GET /audit/checkpoints/verify` -> `checkpointValid:true`, `sealedPrefixContentVerified:false`, `SEALED_PREFIX_CONTENT_NOT_VERIFIED`, 0 failures. `GET /audit/verify` -> `chainValid:true`, `verifiedEvents:136930`, `withinBudget:true`. Console `/audit` rendered 136,943 events with a window `CHAIN VALID`, and **Verify full chain** reported 136,944 events with no UI errors.
+- **Defect caught live and fixed before commit:** the first seal reset event ordinals after an empty 24-hour window (`afterSeq` came from `lastSeq`, which is null for empty checkpoints), so checkpoint 31 disagreed with the verifier. `planCheckpointWindows` now derives the ordinal from the cumulative `totalEvents`; a planner regression test pins it, and the live re-seal passes. The 86 checkpoints written by the pre-fix build in the dev database were deleted and re-sealed (derived state only; the audit chain itself was never touched).
+- **Commit:** `6810a78` (local only, not pushed).
