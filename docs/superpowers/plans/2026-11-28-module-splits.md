@@ -40,15 +40,17 @@ each diff reviewable and lets the existing tests arbitrate.
   `src/modules/integration` suite (149 tests) are green; the full backend suite
   follows before the commit.
 
-## Stage 2 — report summary computation (next)
+## Stage 2 — report summary computation (shipped)
 
-- Seam: `computeSummaryData` plus its private helpers in
-  `report/routes.ts`. Move them to `report/summary.ts` and have both the route
-  and the scheduler import the module. The period contract, tenant predicate
-  and `withDb` boundary move **unchanged**; the route keeps only request
-  parsing and the response shape.
-- Gate: `report.test.ts`, `period-contract.test.ts`, `totals-clarity.test.ts`,
-  `report-schedule.test.ts`, the summary endpoint live probe.
+- Extracted `computeMttrHours`, `computeBurndown`, `computeDistribution`,
+  `bucketOsForMatrix`, `computeOsSeverityMatrix`, the report cap constants and
+  `computeSummaryData` into `backend/src/modules/report/summary.ts`.
+- `report/routes.ts`: **1,745 → ~1,165 lines**; the new module is ~589. The
+  route keeps request parsing/response shaping, and the report scheduler now
+  imports `summary.js` directly instead of routing through the HTTP module.
+- The tenant predicate, cap, period contract and every metric are unchanged;
+  `matrix.test.ts` imports the helpers from their new home.
+- Gate: `src/modules/report` + `be061` (148 tests) and the full backend suite.
 
 ## Stage 3 — remediation dispatch orchestration
 

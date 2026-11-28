@@ -66,8 +66,8 @@ export async function runReportSchedulerPass(now: Date = new Date()): Promise<Re
         const parsed = parseReportPeriod(schedule.period);
         if (!parsed.ok) throw new Error(`invalid stored period: ${parsed.error}`);
         const window = periodWindow(parsed.period);
-        const reportRoutes: any = await import('../modules/report/routes.js');
-        const { metrics } = await reportRoutes.computeSummaryData(window, undefined, {
+        const reportSummary: any = await import('../modules/report/summary.js');
+        const { metrics } = await reportSummary.computeSummaryData(window, undefined, {
           kind: 'tenant',
           tenantId: schedule.tenantId,
           reason: 'scheduled report',

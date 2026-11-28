@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { app } from '../../main.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { findings as memFindings } from '../vuln/routes.js';
-import { computeOsSeverityMatrix, bucketOsForMatrix } from './routes.js';
+import { computeOsSeverityMatrix, bucketOsForMatrix } from './summary.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
