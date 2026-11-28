@@ -277,6 +277,12 @@ function assertReachedAuditWrite(trips: Array<{ model: string; op: string }>, la
   const inventory: any = await import('../modules/inventory/routes.js');
   const posture: any = await import('../modules/posture/routes.js');
   const remediation: any = await import('../modules/remediation/routes.js');
+  // F-18: these stores moved into extracted modules and are re-exported from
+  // the routers. If a re-export (or the memory-ledger accessor) went missing,
+  // both this snapshot and its comparison would read 0 and the test would pass
+  // with the ledger disconnected — so prove reachability before counting.
+  expect(Array.isArray(inventory.devices), 'fallback device store not re-exported from inventory/routes.ts').toBe(true);
+  expect(Array.isArray((remediation.remediationRouter as any)?.memoryTasks), 'memory ledger accessor missing on remediationRouter').toBe(true);
   return {
     policies: (policy.policies || []).length,
     findings: (vuln.findings || []).length,

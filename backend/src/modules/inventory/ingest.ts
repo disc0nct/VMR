@@ -8,7 +8,6 @@ import { findingIndexFields } from '../../lib/finding-index.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
 import { runRecorded, type RunContext } from '../../lib/operation-run.js';
-import { policiesScoped } from '../../lib/policy.js';
 import { isDbAvailable, prisma } from '../../lib/prisma.js';
 import { buildAliasIndex, candidateVulns, compareVersions, dialectForVendor, matchesVuln } from '../../lib/version.js';
 import { storeEvidence } from '../report/evidence.js';

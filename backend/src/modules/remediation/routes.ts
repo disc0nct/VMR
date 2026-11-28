@@ -2,7 +2,6 @@ import { Router } from 'express';
 import { z } from 'zod';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { findWindowForDevice } from '../policy/window.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import {
   attestationFor,
@@ -19,7 +18,6 @@ import { signCommand, isRevoked } from '../../lib/pki.js';
 // are replaced by ONE derivation, `redactPersistedStream`, because a second copy
 // of a redaction rule is a copy that will drift - and this repository has been
 // bitten five times by a restated expression.
-import { type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { acceptCommandResult, findDeviceResultKey } from '../../lib/command-store.js';
 import { verifyResultProof, computePkgPreflightHash } from '../../lib/result-proof.js';
 import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
@@ -29,8 +27,7 @@ import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/vers
 import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion, dialectForAbsenceEvidence, candidateVerdict, candidateTargetVersionFor, hasAuthenticatedCandidateFact, recordTerminalVerificationFailure, recordTerminalVerificationFailureInTx, type CandidateVerdict } from '../../lib/auto-verify.js';
 import { deriveFindingPackage, deriveSoftwareName } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
-import { diagnoseTaskFailure } from '../../lib/failure-diagnosis.js';
-import { policyScoped, policiesScoped, policiesForTenantStrict } from '../../lib/policy.js';
+import { policyScoped, policiesScoped } from '../../lib/policy.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
 import {
   createTaskGuarded,
@@ -40,8 +37,6 @@ import {
   DUPLICATE_OPEN_TASK_CODE,
   type DuplicateRefusal,
 } from '../../lib/remediation-dedupe.js';
-import { runPrecheck } from './precheck.js';
-import { approvedPlaybookHint } from './awx-receipt.js';
 import { buildRollbackParams } from './validation.js';
 import { evaluateApproval } from './approval.js';
 import { resolveServerUrl, resolveBootstrapOrigin, configuredPublicUrl } from '../../lib/net.js';
@@ -121,6 +116,7 @@ export {
   isPermanentEnvelopeFailure,
   PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB,
 } from './task-support.js';
+export type { LinkedFindingTarget } from './task-support.js';
 export { taskTenantAllowed, assertTaskInTenant, assertTaskTenantForUser } from './task-store.js';
 
 export const remediationRouter = Router();

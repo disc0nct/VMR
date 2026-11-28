@@ -8,17 +8,15 @@ import { computeRiskScore, computeSlaDue } from '../../lib/risk.js';
 import { deriveHostId } from '../../lib/host-id.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
-import { runRecorded, runInTransaction, type RunContext } from '../../lib/operation-run.js';
-import { matchesVuln, buildAliasIndex, candidateVulns, compareVersions, dialectForVendor } from '../../lib/version.js';
+import { runRecorded, runInTransaction } from '../../lib/operation-run.js';
+import { compareVersions, dialectForVendor } from '../../lib/version.js';
 import { epssToExploitScore } from '../intel/epss.js';
 import { derivePostureCounts, effectivePostureTime, normalizePostureFindings } from '../../lib/posture-report.js';
 // EPSS -> exploitMaturity (0-10 scale): null/unknown stays undefined so
 // scoring falls back to the KEV/hasExploit defaults (no regression).
 const epssMaturity = (v: any): number | undefined =>
   (v && typeof v.epss === 'number' ? epssToExploitScore(v.epss) : undefined);
-import { storeEvidence } from '../report/evidence.js';
-import { FINDING_AUTOMATION_MUTABLE } from '../../lib/statuses.js';
-import { signCommand, serverPublicKeyB64, serverKeyId, revokeDeviceCert } from '../../lib/pki.js';
+import { serverPublicKeyB64, serverKeyId, revokeDeviceCert } from '../../lib/pki.js';
 import { signCommandEnvelope, deriveCommandArtifacts, type CommandEnvelopeV1 } from '../../lib/command-envelope.js';
 import { issueCommandEnvelope } from '../../lib/command-store.js';
 import { warn, VmrError } from '../../lib/errors.js';
@@ -46,7 +44,7 @@ function lanServerUrls(): string[] {
 }
 import { waitForCommands, pushCommands } from '../../lib/realtime.js';
 // Real-time liveness registry (instant online/offline) — see lib/liveness.ts.
-import { markAlive, markOfflineNow, isLive, startLivenessSweeper, OFFLINE_AFTER_MS } from '../../lib/liveness.js';
+import { markAlive, markOfflineNow, isLive, startLivenessSweeper } from '../../lib/liveness.js';
 
 // Liveness sweeper: flips Agent.status active<->offline every 15s based on
 // the real-time registry (and starts once at import — routes load in prod
@@ -54,16 +52,13 @@ import { markAlive, markOfflineNow, isLive, startLivenessSweeper, OFFLINE_AFTER_
 if (process.env.NODE_ENV !== 'test') startLivenessSweeper();
 // Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
-import { deriveFindingPackage, firstFixed as firstFixedLib } from '../../lib/finding-package.js';
 // AG-025: the self-update flavor router is the ONE canonical derivation in
 // lib/agent-binary.ts, and the bootstrap-artifact directory is the ONE resolver
 // in lib/agent-mirror.ts. This module used to carry its own copy of both (see
 // agentBinaryFile / distBinarySha below).
 import { agentBinaryFile as canonicalAgentBinaryFile } from '../../lib/agent-binary.js';
 import { agentBinaryDir } from '../../lib/agent-mirror.js';
-import { findingIndexFields, taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
-import { policyScoped, policiesScoped } from '../../lib/policy.js';
-import { findingRiskFor } from '../../lib/finding-risk.js';
+import { taskIndexFields } from '../../lib/finding-index.js';
 import { postureGradeFor } from '../../lib/posture-grade.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import {
@@ -101,7 +96,10 @@ export {
   resetAutoRemediateClaimStats,
   setAutoRemediateBarrierForTests,
   isAgentOnline,
+  firstFixed,
 } from './auto-remediate.js';
+export type { AutoRemediateContext } from './auto-remediate.js';
+export type { HotfixCoverage } from './ingest.js';
 export { devices, softwareDb, ensureFallbackSeeded } from './fallback-store.js';
 
 

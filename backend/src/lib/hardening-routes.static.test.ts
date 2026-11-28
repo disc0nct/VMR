@@ -301,41 +301,30 @@ describe('fix24 allowActions suppression audit', () => {
 });
 
 // ---------------------------------------------------------------------------
-// DISPOSITION: HALF TWIN. The db arm is properly covered; the fallback arm this
-// test's NAME claims is covered by nothing.
+// DISPOSITION: HALF TWIN. The db arm is covered by
+// `src/modules/remediation/batch1-hardening.test.ts` :: "second package task on
+// a busy device gets 409 PACKAGE_OP_BUSY; ignoreMutex overrides" and by
+// `bulk-dispatch.test.ts` :: "second same-host dispatch reports busy (pkg
+// mutex), row stays scheduled".
 //
-//   `/memoryTasks.*PACKAGE_OP_BUSY|PACKAGE_OP_BUSY.*memoryTasks/s` — note the `s`
-//   flag. It is satisfied by the two tokens appearing ANYWHERE in a ~4,000-line
-//   file, in either order. `memoryTasks` occurs 24 times in that file, so the
-//   fallback arm at :2293-2298 can be deleted outright and the regex still
-//   matches (`PACKAGE_OP_BUSY` at :2291 pairs with any of the other 23).
+// F-18 stage 5 moved the fallback arm out of `routes.ts` into `dispatch.ts`,
+// where it reads the shared `taskMemory.tasks` ledger. The assertion below is
+// deliberately anchored to the ARM's own shape: the previous file-wide
+// co-occurrence (`memoryTasks.*PACKAGE_OP_BUSY`, `s` flag) stayed green after
+// the move because both tokens still appeared somewhere in `routes.ts`, and
+// would stay green if the arm were deleted. This one fails when the `else`
+// branch and its 409 are removed.
 //
-//   TWIN, db arm: `src/modules/remediation/batch1-hardening.test.ts` :: "second
-//   package task on a busy device gets 409 PACKAGE_OP_BUSY; ignoreMutex
-//   overrides" — status 409, `body.code`, `body.busyTaskId`, and the
-//   `ignoreMutex:true` override. Also
-//   `src/modules/remediation/bulk-dispatch.test.ts` :: "second same-host dispatch
-//   reports busy (pkg mutex), row stays scheduled" — the same 409 through the
-//   bulk door, plus the loser row left `scheduled`. Both drive `where === 'db'`.
-//
-//   NO TWIN, fallback arm. `memoryTasks` appears in four test files and all four
-//   only READ or MUTATE the array for setup/cleanup —
-//   `src/modules/settings/reset.test.ts:205,246`,
-//   `src/lib/write-durability.test.ts:281`,
-//   `src/modules/remediation/error-shape.test.ts:29-30`. None schedules a task
-//   through the `else` arm at :2293, so the memory-mode mutex is unexercised.
-//
-//   POSSIBLE? Yes — it needs the memory arm reachable, i.e. a run with no
-//   `DATABASE_URL` (explicit demo mode) or a task row seeded straight into
-//   `remediationRouter.memoryTasks`, then two dispatches of different
-//   `PKG_MUTEX_ACTIONS` for one device and the second asserted 409. Feasible;
-//   simply nobody has stood it up, which is why a test titled "in db + fallback
-//   modes" is, today, a claim about one of them.
+// The behavioural twin is still missing: a no-`DATABASE_URL` (or seeded
+// memory-ledger) pair of dispatches for one device, the second asserted 409
+// `PACKAGE_OP_BUSY`. That needs the memory arm reachable through a synthetic
+// req/res, which the current suite does not stand up.
 // ---------------------------------------------------------------------------
 describe('fix33 mutex both modes', () => {
   it('pkg mutex applies in db + fallback modes', () => {
-    const t = src('../modules/remediation/routes.ts');
-    expect(t).toMatch(/memoryTasks.*PACKAGE_OP_BUSY|PACKAGE_OP_BUSY.*memoryTasks/s);
+    const t = src('../modules/remediation/dispatch.ts');
+    expect(t).toMatch(/const mem: any\[\] = taskMemory\.tasks;\s*const busy = mem\.find\(/);
+    expect(t).toMatch(/code: 'PACKAGE_OP_BUSY', busyTaskId: busy\.id/);
   });
 });
 
