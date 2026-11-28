@@ -99,11 +99,25 @@ each diff reviewable and lets the existing tests arbitrate.
   `lib/write-durability` (465 tests), the two location-sensitive suites
   (45 tests), and the full backend suite.
 
-## Stage 6 — inventory ingestion pipeline (next)
+## Stage 6 — inventory ingestion pipeline (shipped)
 
-- Seam: the ingest pipeline (`ingestPipeline` and its queue hand-off). This is
-  the highest-risk split (25 MB body path, file lease, correlation); do it only
-  with the queue contract pinned first.
+- Extracted `processInventoryJob`, `ingestPipeline`, the reopen/resolve helpers
+  (`reopenFindingDurable`, `resolveFindingChunkDurable`,
+  `reopenCorrelationFinding`), `inventoryIngestRunId`, the ecosystem-name and
+  ports/services snapshot helpers, the hotfix-coverage heuristic,
+  `appendAuditSafe` and `auditDevice` into `inventory/ingest.ts`.
+- Moved `maybeAutoRemediate`, its claim accounting/test seam and the
+  `isAgentOnline` helpers into `inventory/auto-remediate.ts`, and the demo
+  fallback stores (`devices`, `softwareDb`, `ensureFallbackSeeded`) into
+  `inventory/fallback-store.ts`, so the pipeline and the routes share one
+  instance of each.
+- `inventory/routes.ts`: **4,017 → 2,226 lines**; the new modules total
+  ~1,830. The 25 MB body path, run lease, correlation order, auto-remediation
+  hand-off, tenant predicates and transaction boundaries are unchanged;
+  `routes.ts` re-exports the same surface.
+- Gate: `src/modules/inventory` + `worker/auto-dispatch` + policy/write-durability
+  (189 tests), the location-sensitive static suites (7), and the full backend
+  suite.
 
 ## Exit criteria for F-18
 

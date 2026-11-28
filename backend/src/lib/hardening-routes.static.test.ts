@@ -214,7 +214,8 @@ describe('fix18 bulk-create allow check', () => {
 // ---------------------------------------------------------------------------
 describe('fix19 resolvers paginated', () => {
   it('inventory resolvers page (no take:6000)', () => {
-    const t = src('../modules/inventory/routes.ts');
+    // F-18 stage 6: the resolver pages live in the extracted ingest pipeline.
+    const t = src('../modules/inventory/ingest.ts');
     expect(t).not.toMatch(/take:\s*6000/);
     expect(t).toMatch(/take:\s*1000/);
   });
@@ -294,7 +295,8 @@ describe('fix20/21 preview canonical', () => {
 // ---------------------------------------------------------------------------
 describe('fix24 allowActions suppression audit', () => {
   it('inventory allow-mismatch emits suppression audit', () => {
-    expect(src('../modules/inventory/routes.ts')).toMatch(/window:\s*'allow-actions'/);
+    // F-18 stage 6: the auto-remediation trigger lives in auto-remediate.ts.
+    expect(src('../modules/inventory/auto-remediate.ts')).toMatch(/window:\s*'allow-actions'/);
   });
 });
 
