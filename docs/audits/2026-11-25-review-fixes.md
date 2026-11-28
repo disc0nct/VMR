@@ -373,3 +373,13 @@ behavior.
 - **Shape:** `remediation/routes.ts` **5,983 -> 5,872 lines**; `remediation/command.ts` is 120. `routes.ts` re-exports the same public surface, so `worker/task-timeouts.ts` and the tests are unchanged.
 - **Flake note:** the first full gate run hit the two known ingest timing tests (`ingest-concurrency`, `ingest-queue`) under load; both passed on the immediate rerun, and they are unrelated to this extraction.
 - **Commit:** `c1e2ec8` (local only, not pushed).
+
+### Final automated verification (F-18 stage 4, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-s4-final2-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/remediation` + `worker/auto-dispatch` -> **427/427**.
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `remediation/routes.ts` **5,872 -> 5,780 lines**; `remediation/candidate.ts` is 116. The six-hour TTL, authenticated-fact check, inventory-refresh retirement and verdict arithmetic are unchanged; `routes.ts` re-exports the same surface.
+- **Flake note:** one run hit the two known ingest timing tests, and another hit an `EBUSY` on the P0 foundation temp database; the P0 suite passed alone after clearing the locked temp dirs and the immediate full rerun was green. Both are environmental and unrelated to this extraction.
+- **Commit:** `f648f33` (local only, not pushed).
