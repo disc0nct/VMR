@@ -64,15 +64,26 @@ each diff reviewable and lets the existing tests arbitrate.
 - Gate: `src/modules/remediation` plus the dispatch/timeouts/retry-resign worker
   suites (434 tests) and the full backend suite.
 
-## Stage 4 — remediation dispatch orchestration (next)
+## Stage 4 — candidate-availability dispatch gate (shipped)
 
-- Seam: `dispatchTaskCore` and its gate stack. This remains entangled with
-  `loadTask`, `audit`, `issueTaskCommand`, `checkCandidateAvailable` and the
+- Extracted `CandidateDispatchGate` and `checkCandidateAvailable` into
+  `backend/src/modules/remediation/candidate.ts`, re-exported from `routes.ts`
+  so `candidate-gate.test.ts` and the dispatch paths keep their imports.
+- `remediation/routes.ts`: **5,872 → ~5,780 lines**; `candidate.ts` is ~116.
+  The six-hour TTL, authenticated-fact check, inventory-refresh retirement and
+  verdict arithmetic are unchanged.
+- Gate: `src/modules/remediation` + `worker/auto-dispatch` (427 tests) and the
+  full backend suite.
+
+## Stage 5 — remediation dispatch orchestration (next)
+
+- Seam: `dispatchTaskCore` and its gate stack. It remains entangled with
+  `loadTask`, `audit`, `issueTaskCommand`, `previewDispatchGates` and the
   maintenance-window/blackout helpers; it needs its own dependency inventory
   before a no-behaviour-change move.
 - Gate: `remediation` suites, `write-durability`, the dispatch/live probe.
 
-## Stage 5 — inventory ingestion pipeline
+## Stage 6 — inventory ingestion pipeline
 
 - Seam: the ingest pipeline (`ingestPipeline` and its queue hand-off). This is
   the highest-risk split (25 MB body path, file lease, correlation); do it only
