@@ -52,13 +52,27 @@ each diff reviewable and lets the existing tests arbitrate.
   `matrix.test.ts` imports the helpers from their new home.
 - Gate: `src/modules/report` + `be061` (148 tests) and the full backend suite.
 
-## Stage 3 — remediation dispatch orchestration
+## Stage 3 — remediation command cluster (shipped)
 
-- Seam: `dispatchTaskCore` and its gating helpers. Move orchestration into
-  `remediation/dispatch.ts`, leaving the routes as validation + response.
+- Extracted `hashPayload`, `redactPersistedStream`, `diagnosticRedactionNotice`,
+  `TaskCommandInput`, `issueTaskCommand`, `commandWireItem` and
+  `stampTaskSignature` into `backend/src/modules/remediation/command.ts`.
+  `routes.ts` re-exports the same public surface, so `worker/task-timeouts.ts`
+  and the tests keep their imports unchanged.
+- `remediation/routes.ts`: **5,983 → ~5,872 lines**; `command.ts` is ~120.
+  Signature, payload-hash and redaction behaviour are unchanged.
+- Gate: `src/modules/remediation` plus the dispatch/timeouts/retry-resign worker
+  suites (434 tests) and the full backend suite.
+
+## Stage 4 — remediation dispatch orchestration (next)
+
+- Seam: `dispatchTaskCore` and its gate stack. This remains entangled with
+  `loadTask`, `audit`, `issueTaskCommand`, `checkCandidateAvailable` and the
+  maintenance-window/blackout helpers; it needs its own dependency inventory
+  before a no-behaviour-change move.
 - Gate: `remediation` suites, `write-durability`, the dispatch/live probe.
 
-## Stage 4 — inventory ingestion pipeline
+## Stage 5 — inventory ingestion pipeline
 
 - Seam: the ingest pipeline (`ingestPipeline` and its queue hand-off). This is
   the highest-risk split (25 MB body path, file lease, correlation); do it only
