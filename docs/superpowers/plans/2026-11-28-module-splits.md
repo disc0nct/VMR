@@ -1,7 +1,7 @@
 # F-18 module splits — staged extraction plan
 
 Date: 2026-11-28
-Status: Stage 1 shipped; stages 2–4 staged, each its own commit
+Status: Stages 1–5 shipped; stage 6 staged
 Finding: F-18 — oversized domain modules
 Rule: **no behaviour change in a split commit.** URLs, status codes, payload
 shapes and transaction boundaries stay identical; the existing suites are the
@@ -75,15 +75,31 @@ each diff reviewable and lets the existing tests arbitrate.
 - Gate: `src/modules/remediation` + `worker/auto-dispatch` (427 tests) and the
   full backend suite.
 
-## Stage 5 — remediation dispatch orchestration (next)
+## Stage 5 — dispatch orchestration and gate stack (shipped)
 
-- Seam: `dispatchTaskCore` and its gate stack. It remains entangled with
-  `loadTask`, `audit`, `issueTaskCommand`, `previewDispatchGates` and the
-  maintenance-window/blackout helpers; it needs its own dependency inventory
-  before a no-behaviour-change move.
-- Gate: `remediation` suites, `write-durability`, the dispatch/live probe.
+- Extracted the pre-dispatch gate stack (`checkKbInstallable`,
+  `checkPkgManagerCapable`, the manager-capability vocabulary and
+  `observedPreExecutionState`) into `remediation/package-gates.ts`; the task
+  read/write boundary and its effects (`loadTask`, `updateTask`,
+  `taskTenantAllowed`, the audit/dispatch hooks) into `remediation/task-store.ts`;
+  leaf helpers (`serializeTask`, `validateBody`, `promoteLinkedFinding`,
+  `getPlaybookForTask`, `isPermanentEnvelopeFailure`, ...) into
+  `remediation/task-support.ts`; the offline-bundle URL contract into
+  `remediation/offline-contract.ts`; and `dispatchTaskCore` itself into
+  `remediation/dispatch.ts`.
+- The in-memory task ledger moved to `remediation/task-memory.ts`, with the
+  router property kept as an accessor over the same array, so existing readers
+  and the tests that replace it keep seeing one store.
+- `remediation/routes.ts`: **5,783 → 4,341 lines**; the new modules total
+  ~1,700. The gate order, status codes, payloads, signatures, memory fallback
+  and transaction boundaries are unchanged; `routes.ts` re-exports the same
+  surface. Two source-text gates moved with the code they assert on
+  (`hardening-campaign.test.ts` now reads `dispatch.ts`).
+- Gate: `src/modules/remediation` + `worker/auto-dispatch` +
+  `lib/write-durability` (465 tests), the two location-sensitive suites
+  (45 tests), and the full backend suite.
 
-## Stage 6 — inventory ingestion pipeline
+## Stage 6 — inventory ingestion pipeline (next)
 
 - Seam: the ingest pipeline (`ingestPipeline` and its queue hand-off). This is
   the highest-risk split (25 MB body path, file lease, correlation); do it only

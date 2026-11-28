@@ -280,7 +280,9 @@ describe('fix11 fallback-truncated', () => {
 // verified, never a 409 park (the park broke the T04/T05/T06/T10 e2e gate).
 describe('fix25 precheck unverified flagged', () => {
   it('unverified disk proceeds flagged unverified-default (no silent default, no park)', async () => {
-    const t = fs.readFileSync(path.resolve(__dirname, '../modules/remediation/routes.ts'), 'utf8');
+    // F-18 stage 5: the precheck lives in remediation/dispatch.ts now; the
+    // assertion follows the code rather than the old router module.
+    const t = fs.readFileSync(path.resolve(__dirname, '../modules/remediation/dispatch.ts'), 'utf8');
     expect(t).toMatch(/unverified-default/);
     expect(t).not.toMatch(/PRECHECK_UNVERIFIED/);
     await requireDb('lib/hardening-campaign.test.ts');
