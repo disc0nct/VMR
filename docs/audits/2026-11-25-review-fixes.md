@@ -345,3 +345,12 @@ behavior.
 - **Delivery boundaries:** the real socket exchange proves the SMTP handshake and the DATA acceptance; content, dot-stuffing, AUTH failure, invalid recipients and TLS derivation are pinned in `smtp.test.ts`. No external relay was contacted (no production credentials), which is stated rather than implied.
 - **Console:** `/reports` rendered its KPIs and period selector with no page errors after re-login.
 - **Commit:** `6ed68c1` (local only, not pushed).
+
+### Final automated and live verification (F-18 stage 1, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-final2-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/integration` **149/149** and `write-durability` + integration **187/187** (the guard discovers the extracted `ticketingRouter` by its explicit mount path).
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `integration/routes.ts` **1,180 -> 920 lines**; the extracted module is 282 lines. URLs (`/api/v1/integrations/ticketing/...`), the pre-auth webhook exact path in `main.ts`, and every transaction boundary are unchanged.
+- **Commit:** `64ad712` (local only, not pushed).
