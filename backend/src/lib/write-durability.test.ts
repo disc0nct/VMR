@@ -1122,10 +1122,10 @@ describe('the classified mutation surface has no unwritten route', () => {
     // provider call necessarily precedes the row (a key the provider did not
     // issue is never stored), so an external ticket can exist unlinked if the
     // persist fails; the API returns 503 and serves no link.
-    ['POST /api/v1/integrations/ticketing/:provider/tickets', 'integration/routes.ts: withDurableWrite inserts the TicketLink and `ticket.linked` in ONE transaction after a provider-issued key exists'],
-    ['POST /api/v1/integrations/ticketing/tickets/:id/comment', 'integration/routes.ts: withDurableWrite appends the outbound event and `ticket.commented` together after a provider 2xx'],
-    ['POST /api/v1/integrations/ticketing/tickets/:id/close', 'integration/routes.ts: withDurableWrite updates the link state, appends the event and `ticket.closed` in ONE transaction after a provider 2xx'],
-    ['POST /api/v1/integrations/ticketing/webhook/:provider', 'integration/routes.ts: the idempotent inbound event and `ticket.synced_inbound` commit in ONE withDurableWrite transaction; the HMAC over the exact raw body is the pre-auth credential'],
+    ['POST /api/v1/integrations/ticketing/:provider/tickets', 'integration/ticketing-routes.ts: withDurableWrite inserts the TicketLink and `ticket.linked` in ONE transaction after a provider-issued key exists'],
+    ['POST /api/v1/integrations/ticketing/tickets/:id/comment', 'integration/ticketing-routes.ts: withDurableWrite appends the outbound event and `ticket.commented` together after a provider 2xx'],
+    ['POST /api/v1/integrations/ticketing/tickets/:id/close', 'integration/ticketing-routes.ts: withDurableWrite updates the link state, appends the event and `ticket.closed` in ONE transaction after a provider 2xx'],
+    ['POST /api/v1/integrations/ticketing/webhook/:provider', 'integration/ticketing-routes.ts: the idempotent inbound event and `ticket.synced_inbound` commit in ONE withDurableWrite transaction; the HMAC over the exact raw body is the pre-auth credential'],
   ]);
 
   /**
@@ -1256,7 +1256,7 @@ describe('the classified mutation surface has no unwritten route', () => {
   }
 
   it('every mutation route on the classified routers is covered here', async () => {
-    const [policy, vuln, scan, posture, inventory, intel, settings, users, lifecycle, remediation, auth, agent, report, integration, audit] = await Promise.all([
+    const [policy, vuln, scan, posture, inventory, intel, settings, users, lifecycle, remediation, auth, agent, report, ticketing, integration, audit] = await Promise.all([
       import('../modules/policy/routes.js'),
       import('../modules/vuln/routes.js'),
       import('../modules/scan/routes.js'),
@@ -1270,6 +1270,7 @@ describe('the classified mutation surface has no unwritten route', () => {
       import('../modules/auth/routes.js'),
       import('../modules/agent/routes.js'),
       import('../modules/report/routes.js'),
+      import('../modules/integration/ticketing-routes.js'),
       import('../modules/integration/routes.js'),
       import('../modules/audit/routes.js'),
     ]);
@@ -1288,6 +1289,10 @@ describe('the classified mutation surface has no unwritten route', () => {
       ['enrollRouter', (auth as any).enrollRouter, ALSO_CLASSIFIED],
       ['agentRouter', (agent as any).agentRouter, ALSO_CLASSIFIED],
       ['reportRouter', (report as any).reportRouter, ALSO_CLASSIFIED],
+      // F-18 stage 1: the F-07 routes live in their own router, mounted under
+      // the integration router. The guard reads routers by their mount path, so
+      // an extracted router is listed here explicitly rather than disappearing.
+      ['ticketingRouter', (ticketing as any).ticketingRouter, { ...ALSO_CLASSIFIED, ticketingRouter: '/api/v1/integrations/ticketing' }],
       ['integrationRouter', (integration as any).integrationRouter, ALSO_CLASSIFIED],
       ['auditRouter', (audit as any).auditRouter, ALSO_CLASSIFIED],
     ];

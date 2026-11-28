@@ -1,0 +1,70 @@
+# F-18 module splits — staged extraction plan
+
+Date: 2026-11-28
+Status: Stage 1 shipped; stages 2–4 staged, each its own commit
+Finding: F-18 — oversized domain modules
+Rule: **no behaviour change in a split commit.** URLs, status codes, payload
+shapes and transaction boundaries stay identical; the existing suites are the
+gate before and after each stage, and no new endpoint is introduced.
+
+## Why staged
+
+The largest modules are large because they carry several tightly coupled
+concerns (routing, SQL, transactions, receipts). Extracting everything at once
+would make a review diff that is impossible to attribute: a changed status
+could be a refactor bug or a deliberate fix. One cohesive seam per commit keeps
+each diff reviewable and lets the existing tests arbitrate.
+
+## Measured starting point (2026-11-28)
+
+| Module | Lines before |
+| --- | --- |
+| `backend/src/modules/remediation/routes.ts` | 5,983 |
+| `backend/src/modules/inventory/routes.ts` | 4,016 |
+| `backend/src/modules/report/routes.ts` | 1,745 |
+| `backend/src/modules/agent/routes.ts` | 1,410 |
+| `backend/src/modules/vuln/routes.ts` | 1,311 |
+| `backend/src/modules/posture/routes.ts` | 1,273 |
+| `backend/src/modules/integration/routes.ts` | 1,180 |
+
+## Stage 1 — integration ticketing routes (shipped)
+
+- Extracted `/ticketing/test` and the whole F-07 surface (link create/list,
+  comment, close, signed webhook) into
+  `backend/src/modules/integration/ticketing-routes.ts`, mounted with
+  `integrationRouter.use('/ticketing', ticketingRouter)`.
+- `integration/routes.ts`: **1,180 → ~920 lines**; the new module is ~282.
+- URLs are unchanged (`/api/v1/integrations/ticketing/...`), and the pre-auth
+  webhook exact path in `main.ts` is untouched.
+- Gate: `npx tsc -p tsconfig.check.json --noEmit` and the whole
+  `src/modules/integration` suite (149 tests) are green; the full backend suite
+  follows before the commit.
+
+## Stage 2 — report summary computation (next)
+
+- Seam: `computeSummaryData` plus its private helpers in
+  `report/routes.ts`. Move them to `report/summary.ts` and have both the route
+  and the scheduler import the module. The period contract, tenant predicate
+  and `withDb` boundary move **unchanged**; the route keeps only request
+  parsing and the response shape.
+- Gate: `report.test.ts`, `period-contract.test.ts`, `totals-clarity.test.ts`,
+  `report-schedule.test.ts`, the summary endpoint live probe.
+
+## Stage 3 — remediation dispatch orchestration
+
+- Seam: `dispatchTaskCore` and its gating helpers. Move orchestration into
+  `remediation/dispatch.ts`, leaving the routes as validation + response.
+- Gate: `remediation` suites, `write-durability`, the dispatch/live probe.
+
+## Stage 4 — inventory ingestion pipeline
+
+- Seam: the ingest pipeline (`ingestPipeline` and its queue hand-off). This is
+  the highest-risk split (25 MB body path, file lease, correlation); do it only
+  with the queue contract pinned first.
+
+## Exit criteria for F-18
+
+- No module `routes.ts` above 1,500 lines except where a documented reason
+  remains (e.g. a route file that is genuinely one table).
+- Every stage lands with the full backend gate green in the same commit.
+- No URL, status, payload or transaction change is bundled with a split.
