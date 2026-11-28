@@ -1,7 +1,7 @@
 # F-18 module splits — staged extraction plan
 
 Date: 2026-11-28
-Status: Stages 1–5 shipped; stage 6 staged
+Status: Stages 1–10 shipped; F-18 exit criteria met
 Finding: F-18 — oversized domain modules
 Rule: **no behaviour change in a split commit.** URLs, status codes, payload
 shapes and transaction boundaries stay identical; the existing suites are the
@@ -119,17 +119,55 @@ each diff reviewable and lets the existing tests arbitrate.
   (189 tests), the location-sensitive static suites (7), and the full backend
   suite.
 
-## Exit criteria and residual (revised 2026-11-28 after stage 6)
+## Stage 7 — inventory device lifecycle and command surface (shipped)
 
-- Every stage lands with the full backend gate green in the same commit. **Met.**
-- No URL, status, payload or transaction change is bundled with a split. **Met.**
-- The non-routing concerns of the largest modules are extracted; each new
-  module owns one subject, and `routes.ts` re-exports the public surface so
-  callers and tests keep one import path. **Met** (10 modules).
-- The original 1,500-line ceiling is **not** met:
-  `remediation/routes.ts` is 4,341 lines and `inventory/routes.ts` is 2,226.
-  What remains in both is predominantly route registration and handler
-  bodies. Extracting those into sub-routers changes mount order (a specific
-  route must stay ahead of `/:id`), so it is a separate, reviewable campaign
-  rather than a no-behaviour-change split. The residual is recorded here and
-  in the F-18 ledger row instead of being claimed as done.
+- Extracted device create/update/delete, the heartbeat, the self-update command
+  builders, `collectCommands`, `lanServerUrls` and `deleteFallbackDevice` into
+  `inventory/device-management.ts`, exported as a sub-router mounted after the
+  read/posture routes (same registration order).
+- `inventory/routes.ts`: **2,226 → 1,019 lines**; `device-management.ts` is
+  1,266. The durability guard lists the extracted router explicitly, because it
+  reads top-level routers only.
+- Gate: `src/modules/inventory` + `worker/auto-dispatch` (176 tests) and the
+  full backend suite.
+
+## Stage 8 — remediation agent result/verify/offline tail (shipped)
+
+- Extracted the result/rollback/retry/verify/fallback-resolve routes and the
+  offline-bundle helpers into `remediation/agent-routes.ts`, with
+  `nextVersionStamp`/`bulkRoleOrder` into `remediation/task-helpers.ts`.
+- `remediation/routes.ts`: **4,341 → 1,939 lines**.
+- Gate: `src/modules/remediation` + workers + the offline bundles (454 tests).
+
+## Stage 9 — remediation task lifecycle (shipped)
+
+- Extracted create/approve/reject/cancel/delete/bulk/schedule and the request
+  contracts (`createSchema`, the KB/script/package grammar) into
+  `remediation/task-routes.ts` and `task-helpers.ts`.
+- `remediation/routes.ts`: **1,939 → 748 lines**; task-routes 997,
+  task-helpers 259.
+- Gate: the combined remediation/inventory/worker/policy/durability surface
+  (652 tests) and the two source-location guards, which now read every
+  extracted module.
+
+## Stage 10 — split the agent router by subject (shipped)
+
+- `agent-routes.ts` became a 16-line aggregator over
+  `agent-result-routes.ts` (1,169), `agent-verify-routes.ts` (485) and
+  `agent-offline-routes.ts` (763), mounted in the original order.
+- The offline module owns `offlinePkgRouter`, `mirroredBundleOnDisk` and the
+  reservation helpers; `routes.ts` re-exports them unchanged.
+- Gate: the full backend suite.
+
+## Exit criteria (met 2026-11-29)
+
+- Every stage landed with the full backend gate green in the same commit. **Met.**
+- No URL, status, payload, route order or transaction change is bundled with a
+  split. **Met.**
+- The original 1,500-line ceiling is now **met for every route module**:
+  `remediation/routes.ts` 748, `task-routes.ts` 997, `agent-result-routes.ts`
+  1,169, `agent-verify-routes.ts` 485, `agent-offline-routes.ts` 763,
+  `inventory/routes.ts` 1,019, `inventory/device-management.ts` 1,266.
+- Each new module owns one subject, and the router surfaces re-export the
+  public names so callers and tests keep one import path.
+

@@ -215,7 +215,16 @@ describe("tenant isolation (H1/S1)", () => {
   }, 60000);
 
   it("every loadTask site in remediation routes enforces the tenant guard", async () => {
-    const src = fs.readFileSync(path.resolve(__dirname, "../src/modules/remediation/routes.ts"), "utf8");
+    // F-18 stages 8-9: the lifecycle and agent routes live in their own
+    // routers now; the guard is a property of the whole remediation surface,
+    // so read all three modules rather than only the parent.
+    const src = [
+      "../src/modules/remediation/routes.ts",
+      "../src/modules/remediation/task-routes.ts",
+      "../src/modules/remediation/agent-result-routes.ts",
+      "../src/modules/remediation/agent-verify-routes.ts",
+      "../src/modules/remediation/agent-offline-routes.ts",
+    ].map((p) => fs.readFileSync(path.resolve(__dirname, p), "utf8")).join("\n");
     // Route-level assertTaskInTenant (GET /:id, schedule, result, rollback,
     // retry, verify) + core-level assertTaskTenantForUser (approve, reject,
     // delete — shared by single + bulk paths).

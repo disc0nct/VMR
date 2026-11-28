@@ -1286,11 +1286,24 @@ describe('the classified mutation surface has no unwritten route', () => {
       ['scanRouter', (scan as any).scanRouter, MOUNTS],
       ['postureRouter', (posture as any).postureRouter, MOUNTS],
       ['inventoryRouter', (inventory as any).inventoryRouter, MOUNTS],
+      // F-18 stage 7: device lifecycle/heartbeat/self-update live in their own
+      // router, mounted under the inventory router. The guard reads top-level
+      // routers only, so the extracted router is listed explicitly with the
+      // same effective mount path.
+      ['deviceManagementRouter', (inventory as any).deviceManagementRouter, { ...MOUNTS, deviceManagementRouter: '/api/v1/devices' }],
       ['intelRouter', (intel as any).intelRouter, MOUNTS],
       ['settingsRouter', (settings as any).settingsRouter, MOUNTS],
       ['usersRouter', (users as any).usersRouter, MOUNTS],
       ['lifecycleRouter', (lifecycle as any).lifecycleRouter, MOUNTS],
       ['remediationRouter', (remediation as any).remediationRouter, ALSO_CLASSIFIED],
+      // F-18 stages 8-9: the task lifecycle and agent routes live in their own
+      // routers, mounted under the remediation root. They are listed explicitly
+      // because the guard reads top-level routers only.
+      ['taskRouter', (remediation as any).taskRouter, { ...ALSO_CLASSIFIED, taskRouter: '/api/v1/remediations' }],
+      ['resultRouter', (remediation as any).resultRouter, { ...ALSO_CLASSIFIED, resultRouter: '/api/v1/remediations' }],
+      ['verifyRouter', (remediation as any).verifyRouter, { ...ALSO_CLASSIFIED, verifyRouter: '/api/v1/remediations' }],
+      ['offlineRouter', (remediation as any).offlineRouter, { ...ALSO_CLASSIFIED, offlineRouter: '/api/v1/remediations' }],
+      ['agentRouter', (remediation as any).agentRouter, { ...ALSO_CLASSIFIED, agentRouter: '/api/v1/remediations' }],
       ['authRouter', (auth as any).authRouter, ALSO_CLASSIFIED],
       ['enrollRouter', (auth as any).enrollRouter, ALSO_CLASSIFIED],
       ['agentRouter', (agent as any).agentRouter, ALSO_CLASSIFIED],
