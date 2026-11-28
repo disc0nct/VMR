@@ -354,3 +354,12 @@ behavior.
 - **Documentation contract:** **24/24**.
 - **Shape:** `integration/routes.ts` **1,180 -> 920 lines**; the extracted module is 282 lines. URLs (`/api/v1/integrations/ticketing/...`), the pre-auth webhook exact path in `main.ts`, and every transaction boundary are unchanged.
 - **Commit:** `64ad712` (local only, not pushed).
+
+### Final automated and live verification (F-18 stage 2, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-s2-final-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/report` + `src/lib/be061.test.ts` -> **148/148** (summary, cap, period contract, matrix, totals, validation units, scheduler).
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `report/routes.ts` **1,745 -> 1,165 lines**; `report/summary.ts` is 589. The scheduler imports `summary.js` directly; `matrix.test.ts` points at the new module. Tenant predicate, report caps, period contract and metrics are unchanged.
+- **Commit:** `adc9764` (local only, not pushed).
