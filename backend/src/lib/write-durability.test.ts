@@ -1115,6 +1115,8 @@ describe('the classified mutation surface has no unwritten route', () => {
     ['POST /api/v1/posture/remediations/:id/approve', 'posture/routes.ts: withDurableWrite on the two-person approval arm'],
     ['POST /api/v1/posture/remediations/:id/reject', 'posture/routes.ts: withDurableWrite on the refusal arm'],
     ['POST /api/v1/posture/devices/:id/audit-request', 'posture/routes.ts: withDurableWrite on the request arm'],
+    ['PUT /api/v1/reports/schedule', 'reports/routes.ts: withDurableWrite upserts the ReportSchedule and appends `report.schedule_updated` in ONE transaction'],
+    ['POST /api/v1/reports/schedule/run', 'reports/routes.ts: withDurableWrite records lastRunAt/status and appends `report.scheduled_sent|failed` in ONE transaction after the SMTP attempt; the email itself cannot roll back, so the response reports `recorded` separately'],
     ['POST /api/v1/audit', 'the manual append door itself: appendAudit is fail-closed, so a failed append throws rather than landing in the memory chain'],
     // F-07: the link/event row and its audit entry share one transaction. The
     // provider call necessarily precedes the row (a key the provider did not
@@ -1163,6 +1165,7 @@ describe('the classified mutation surface has no unwritten route', () => {
     // the worker to retry. It does not mutate business state; its audit trail is
     // the chain it attests.
     ['POST /api/v1/audit/checkpoints/run', 'an idempotent maintenance pass over audit-derived state: each signed checkpoint is inserted with a unique seq (an identical retry returns the existing row), a failed insert leaves no checkpoint for the worker to retry, and no business row is mutated'],
+    ['POST /api/v1/reports/schedule/test', 'it sends one SMTP test message and changes no row; the audit append is fail-closed but cannot un-send a delivered message, so the durable effect is the external email, not a database write'],
     // Rotation is an idempotent maintenance pass over ciphertext, not a
     // business-state mutation. Every row is compare-and-set on its exact old
     // ciphertext, and a failed/conflicting row is reported in `counts` (the route

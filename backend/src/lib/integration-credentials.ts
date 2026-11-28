@@ -28,6 +28,7 @@ export type IntegrationProvider =
   | 'ocs'
   | 'glpi'
   | 'grafana'
+  | 'smtp'
   | 'webhook';
 
 export interface IntegrationFieldDefinition {
@@ -108,6 +109,17 @@ export const INTEGRATION_PROVIDERS: Record<IntegrationProvider, IntegrationProvi
     fields: {
       url: { label: 'Base URL', secret: false, env: ['GRAFANA_URL'] },
       apiKey: { label: 'API key', secret: true, env: ['GRAFANA_API_KEY', 'GRAFANA_TOKEN', 'GF_SECURITY_ADMIN_APIKEY'] },
+    },
+  },
+  smtp: {
+    label: 'SMTP relay',
+    fields: {
+      host: { label: 'Host', secret: false, env: ['SMTP_HOST', 'VMR_SMTP_HOST'] },
+      port: { label: 'Port', secret: false, env: ['SMTP_PORT', 'VMR_SMTP_PORT'] },
+      secure: { label: 'Implicit TLS (true/false)', secret: false, env: ['SMTP_SECURE', 'VMR_SMTP_SECURE'] },
+      user: { label: 'Username', secret: false, env: ['SMTP_USER', 'VMR_SMTP_USER'] },
+      pass: { label: 'Password', secret: true, env: ['SMTP_PASS', 'VMR_SMTP_PASS'] },
+      from: { label: 'From address', secret: false, env: ['SMTP_FROM', 'VMR_SMTP_FROM'] },
     },
   },
   webhook: {

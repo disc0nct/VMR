@@ -613,6 +613,25 @@ model TicketLinkEvent {
   @@index([linkId, createdAt])
 }
 
+// F-16: one scheduled report configuration per tenant. The cadence, hour and
+// recipients are operator input; lastRunAt is the anchor that decides the next
+// due instant, so a worker restart cannot send twice or skip a window.
+model ReportSchedule {
+  id         String    @id @default(cuid())
+  tenantId   String    @unique
+  enabled    Boolean   @default(false)
+  cadence    String    @default("weekly")
+  hourUtc    Int       @default(7)
+  weekday    Int       @default(1)
+  period     String    @default("30d")
+  recipients String
+  lastRunAt  DateTime?
+  lastStatus String?
+  lastError  String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+}
+
 model ComplianceReport {
   id            String   @id @default(cuid())
   tenantId      String

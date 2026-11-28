@@ -5,7 +5,7 @@ import { overdueWhere, findingOverdue, effectiveDue } from '../../lib/finding-du
 import { deviceInTenant, resolveTenantScope, unresolvedScopeResponse, type TenantScope } from '../../lib/tenant.js';
 import { requireRole } from '../../middleware/auth.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import { hasConfiguredDatabase } from '../../lib/db.js';
+import { hasConfiguredDatabase, withDurableWrite } from '../../lib/db.js';
 import { VmrError } from '../../lib/errors.js';
 import { getEvidenceDiff, getEvidenceBundle, storeEvidence, safeEvidenceSegment } from './evidence.js';
 import { generateCompliancePdfStub } from './pdf.js';
@@ -18,6 +18,15 @@ import {
   type PeriodWindow,
   type ReportPeriod,
 } from './period-contract.js';
+import { readIntegrationConfig } from '../../lib/integration-credentials.js';
+import { isEmailAddress, sendSmtpMail, smtpConfigFrom } from '../../lib/smtp.js';
+import {
+  isReportCadence,
+  nextRunForSchedule,
+  parseRecipients,
+  renderScheduledReport,
+  REPORT_SCHEDULE_DEFAULTS,
+} from './schedule.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 export const reportRouter = Router();
 
@@ -282,7 +291,7 @@ const REPORT_CAP_MAX = 5000;
  * different label. Callers resolve the window once (`resolveReportPeriod`) and
  * hand the same object to the metrics, the response and any persisted row.
  */
-async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope: TenantScope) {
+export async function computeSummaryData(window: PeriodWindow, limitRaw: unknown, scope: TenantScope) {
   const tenantId = scope.kind === 'tenant' ? scope.tenantId : null;
   const scopedOut = scope.kind === 'unresolved';
   // ONE tenant predicate for every read below (it was spelled out four times,
@@ -912,6 +921,242 @@ reportRouter.get('/summary', asyncHandler(async (req, res) => {
       window,
     });
   }
+}));
+
+/* ------------------------------------------------------------------ *
+ * F-16: scheduled report email.
+ *
+ * A schedule is per tenant (a platform-wide schedule would email one tenant's
+ * numbers under another tenant's name). SMTP credentials live in the encrypted
+ * integration registry (`smtp`); without them the API answers 409 and the
+ * worker declines, so nothing is ever recorded as "sent" over a stub.
+ * ------------------------------------------------------------------ */
+async function scheduleTenantId(req: any, res: any): Promise<string | null> {
+  const scope = await resolveTenantScope(req);
+  if (scope.kind === 'unresolved') {
+    unresolvedScopeResponse(scope, res);
+    return null;
+  }
+  if (scope.kind !== 'tenant') {
+    res.status(400).json({
+      error: 'A report schedule belongs to one tenant; a platform-wide schedule is not supported',
+      code: 'TENANT_REQUIRED',
+    });
+    return null;
+  }
+  return scope.tenantId;
+}
+
+async function reportSmtp() {
+  try {
+    return smtpConfigFrom(await readIntegrationConfig('smtp'));
+  } catch {
+    return null;
+  }
+}
+
+function scheduleView(row: any, smtpConfigured: boolean) {
+  const base = row
+    ? {
+      enabled: !!row.enabled,
+      cadence: row.cadence,
+      hourUtc: row.hourUtc,
+      weekday: row.weekday,
+      period: row.period,
+      recipients: parseRecipients(row.recipients),
+      lastRunAt: row.lastRunAt,
+      lastStatus: row.lastStatus,
+      lastError: row.lastError,
+      updatedAt: row.updatedAt,
+    }
+    : { ...REPORT_SCHEDULE_DEFAULTS, lastRunAt: null, lastStatus: null, lastError: null, updatedAt: null };
+  const nextRunAt = row && row.enabled
+    ? nextRunForSchedule({ cadence: row.cadence, hourUtc: row.hourUtc, weekday: row.weekday, lastRunAt: row.lastRunAt, createdAt: row.createdAt }).toISOString()
+    : null;
+  return { ...base, nextRunAt, smtpConfigured, timezone: 'UTC' };
+}
+
+reportRouter.get('/schedule', asyncHandler(async (req, res) => {
+  const tenantId = await scheduleTenantId(req, res);
+  if (!tenantId) return;
+  if (!hasConfiguredDatabase()) return res.status(503).json({ error: 'A report schedule requires DB', code: 'DB_UNAVAILABLE' });
+  const [row, smtp] = await Promise.all([
+    prisma.reportSchedule.findUnique({ where: { tenantId } }).catch(() => null),
+    reportSmtp(),
+  ]);
+  return res.json(scheduleView(row, !!smtp));
+}));
+
+reportRouter.put('/schedule', requireRole('SuperAdmin', 'TenantAdmin'), asyncHandler(async (req, res) => {
+  const tenantId = await scheduleTenantId(req, res);
+  if (!tenantId) return;
+  if (!hasConfiguredDatabase()) return res.status(503).json({ error: 'A report schedule requires DB', code: 'DB_UNAVAILABLE' });
+
+  const current = await prisma.reportSchedule.findUnique({ where: { tenantId } }).catch(() => null);
+  const body = req.body ?? {};
+  const merged = {
+    enabled: body.enabled === undefined ? !!current?.enabled : body.enabled,
+    cadence: body.cadence === undefined ? (current?.cadence ?? REPORT_SCHEDULE_DEFAULTS.cadence) : body.cadence,
+    hourUtc: body.hourUtc === undefined ? (current?.hourUtc ?? REPORT_SCHEDULE_DEFAULTS.hourUtc) : body.hourUtc,
+    weekday: body.weekday === undefined ? (current?.weekday ?? REPORT_SCHEDULE_DEFAULTS.weekday) : body.weekday,
+    period: body.period === undefined ? (current?.period ?? REPORT_SCHEDULE_DEFAULTS.period) : body.period,
+    recipients: parseRecipients(body.recipients === undefined ? (current?.recipients ?? '') : body.recipients),
+  };
+
+  if (typeof merged.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be a boolean', code: 'VALIDATION' });
+  if (!isReportCadence(merged.cadence)) {
+    return res.status(400).json({ error: 'cadence must be daily or weekly', code: 'VALIDATION' });
+  }
+  const hour = Number(merged.hourUtc);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+    return res.status(400).json({ error: 'hourUtc must be an integer 0-23', code: 'VALIDATION' });
+  }
+  const weekday = Number(merged.weekday);
+  if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) {
+    return res.status(400).json({ error: 'weekday must be an integer 0-6 (0 = Sunday)', code: 'VALIDATION' });
+  }
+  const parsedPeriod = parseReportPeriod(merged.period);
+  if (!parsedPeriod.ok) return invalidPeriodResponse(parsedPeriod, res);
+  const invalid = merged.recipients.filter((address) => !isEmailAddress(address));
+  if (invalid.length) {
+    return res.status(400).json({ error: `invalid recipient address: ${invalid[0]}`, code: 'VALIDATION' });
+  }
+  if (merged.enabled && !merged.recipients.length) {
+    return res.status(400).json({ error: 'an enabled schedule requires at least one recipient', code: 'VALIDATION' });
+  }
+
+  const now = new Date();
+  const enabling = merged.enabled && !current?.enabled;
+  const row = await withDurableWrite<any>(
+    (tx) => tx.reportSchedule.upsert({
+      where: { tenantId },
+      create: {
+        tenantId,
+        enabled: merged.enabled,
+        cadence: merged.cadence,
+        hourUtc: hour,
+        weekday,
+        period: parsedPeriod.period,
+        recipients: merged.recipients.join(','),
+        lastRunAt: enabling ? now : null,
+      },
+      update: {
+        enabled: merged.enabled,
+        cadence: merged.cadence,
+        hourUtc: hour,
+        weekday,
+        period: parsedPeriod.period,
+        recipients: merged.recipients.join(','),
+        ...(enabling ? { lastRunAt: now } : {}),
+      },
+    }),
+    (_tx, value) => ({
+      action: 'report.schedule_updated',
+      targetType: 'report_schedule',
+      targetId: value.id,
+      tenantId,
+      actorId: (req as any).user?.sub || null,
+      afterJson: {
+        enabled: merged.enabled,
+        cadence: merged.cadence,
+        hourUtc: hour,
+        weekday,
+        period: parsedPeriod.period,
+        recipients: merged.recipients.length,
+      },
+    }),
+    () => { throw new VmrError('DB_UNAVAILABLE', 'A report schedule requires a configured database'); },
+  );
+  const smtp = await reportSmtp();
+  return res.json(scheduleView(row, !!smtp));
+}));
+
+reportRouter.post('/schedule/test', requireRole('SuperAdmin', 'TenantAdmin'), asyncHandler(async (req, res) => {
+  const tenantId = await scheduleTenantId(req, res);
+  if (!tenantId) return;
+  const smtp = await reportSmtp();
+  if (!smtp) return res.status(409).json({ error: 'SMTP is not configured', code: 'SMTP_NOT_CONFIGURED' });
+  const row = await prisma.reportSchedule.findUnique({ where: { tenantId } }).catch(() => null);
+  const requested = req.body?.to === undefined ? row?.recipients : req.body.to;
+  const recipients = parseRecipients(requested ?? '');
+  const invalid = recipients.filter((address) => !isEmailAddress(address));
+  if (!recipients.length) return res.status(400).json({ error: 'at least one recipient is required', code: 'VALIDATION' });
+  if (invalid.length) return res.status(400).json({ error: `invalid recipient address: ${invalid[0]}`, code: 'VALIDATION' });
+
+  const delivery = await sendSmtpMail(smtp, {
+    to: recipients,
+    subject: '[VMR] SMTP test',
+    text: `This is a VMR SMTP test for tenant ${tenantId} at ${new Date().toISOString()}.\nNo report data is attached.`,
+    html: `<p>This is a VMR SMTP test for tenant <strong>${tenantId}</strong> at ${new Date().toISOString()}.</p><p>No report data is attached.</p>`,
+  });
+  try {
+    const { appendAudit } = await import('../audit/routes.js');
+    await appendAudit({
+      action: 'report.schedule_test',
+      targetType: 'report_schedule',
+      targetId: tenantId,
+      tenantId,
+      actorId: (req as any).user?.sub || null,
+      afterJson: { delivered: delivery.ok, code: delivery.code, recipients: recipients.length },
+    });
+  } catch { /* delivery already happened; an audit failure must not rewrite it */ }
+  if (!delivery.ok) return res.status(502).json({ ok: false, delivered: false, code: delivery.code, detail: delivery.detail });
+  return res.json({ ok: true, delivered: true, recipients: recipients.length });
+}));
+
+reportRouter.post('/schedule/run', requireRole('SuperAdmin', 'TenantAdmin'), asyncHandler(async (req, res) => {
+  const tenantId = await scheduleTenantId(req, res);
+  if (!tenantId) return;
+  const smtp = await reportSmtp();
+  if (!smtp) return res.status(409).json({ error: 'SMTP is not configured', code: 'SMTP_NOT_CONFIGURED' });
+  const row = await prisma.reportSchedule.findUnique({ where: { tenantId } }).catch(() => null);
+  if (!row) return res.status(404).json({ error: 'No report schedule is configured', code: 'NOT_FOUND' });
+  const recipients = parseRecipients(row.recipients);
+  if (!recipients.length) return res.status(400).json({ error: 'the schedule has no recipients', code: 'VALIDATION' });
+  const parsedPeriod = parseReportPeriod(row.period);
+  if (!parsedPeriod.ok) return res.status(400).json({ error: `stored period is invalid: ${parsedPeriod.error}`, code: 'VALIDATION' });
+  const window = periodWindow(parsedPeriod.period);
+
+  let rendered: { subject: string; text: string; html: string };
+  try {
+    const { metrics } = await computeSummaryData(window, undefined, { kind: 'tenant', tenantId, reason: 'manual report run' });
+    const tenant = await prisma.tenant.findUnique({ where: { id: tenantId }, select: { name: true } });
+    rendered = renderScheduledReport({
+      tenantName: tenant?.name || tenantId,
+      window,
+      generatedAt: new Date().toISOString(),
+      metrics,
+    });
+  } catch {
+    return res.status(503).json({ error: 'The report summary could not be computed', code: 'REPORT_COMPUTATION_UNAVAILABLE', period: parsedPeriod.period, window });
+  }
+
+  const now = new Date();
+  const delivery = await sendSmtpMail(smtp, { to: recipients, subject: rendered.subject, text: rendered.text, html: rendered.html });
+  const status = delivery.ok ? 'delivered' : 'failed';
+  let recorded = true;
+  try {
+    await withDurableWrite<any>(
+      (tx) => tx.reportSchedule.update({
+        where: { id: row.id },
+        data: { lastRunAt: now, lastStatus: status, lastError: delivery.ok ? null : `${delivery.code}${delivery.detail ? `: ${delivery.detail}` : ''}` },
+      }),
+      () => ({
+        action: delivery.ok ? 'report.scheduled_sent' : 'report.scheduled_failed',
+        targetType: 'report_schedule',
+        targetId: row.id,
+        tenantId,
+        actorId: (req as any).user?.sub || null,
+        afterJson: { period: parsedPeriod.period, status, error: delivery.detail ?? null, manual: true, recipients: recipients.length },
+      }),
+      () => { throw new VmrError('DB_UNAVAILABLE', 'The manual report run could not be recorded'); },
+    );
+  } catch {
+    recorded = false;
+  }
+
+  if (!delivery.ok) return res.status(502).json({ ok: false, delivered: false, recorded, code: delivery.code, detail: delivery.detail, period: parsedPeriod.period, window });
+  return res.json({ ok: true, delivered: true, recorded, period: parsedPeriod.period, window, recipients: recipients.length });
 }));
 
 reportRouter.get('/compliance', asyncHandler(async (req, res) => {
