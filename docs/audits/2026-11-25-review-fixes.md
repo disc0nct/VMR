@@ -333,3 +333,15 @@ behavior.
 - **Outbound boundaries:** comment and close are proven in `ticketing-routes.test.ts` against the pinned public transport, including the Jira close refusal (`409 CLOSE_TRANSITION_NOT_CONFIGURED`) before any provider call when `JIRA_CLOSE_TRANSITION_ID` is absent.
 - **Console:** `/integrations` rendered with no page or console errors.
 - **Commit:** `d9267a8` (local only, not pushed). A concurrent posture-truth change from another session is present in the working tree and was deliberately not staged or modified.
+
+### Final automated and live verification (F-16, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f16-final-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite; provisioned database unwritten by the suite.
+- **Backend typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Frontend:** `tsc --noEmit` clean; `eslint . --quiet` clean; `vitest run` **81 files / 1,147 passed**; `next build` OK.
+- **Documentation contract:** **24/24**.
+- **Live SQLite:** migration `20261128001000_report_schedules` applied (launcher migration/seed/chain preflight passed).
+- **Live report delivery:** with the `smtp` integration pointed at a loopback SMTP sink, `GET /reports/schedule` reported `smtpConfigured:true`; `PUT` created an enabled daily schedule (07:00 UTC, period `7d`, two recipients) with `nextRunAt=2026-11-29T07:00:00.000Z`; `POST /schedule/test` returned `delivered:true`; `POST /schedule/run` returned `delivered:true, recorded:true` for the 7d window, and the row showed `lastStatus=delivered` with a fresh `lastRunAt`. The test schedule was deleted afterwards (**0 rows**).
+- **Delivery boundaries:** the real socket exchange proves the SMTP handshake and the DATA acceptance; content, dot-stuffing, AUTH failure, invalid recipients and TLS derivation are pinned in `smtp.test.ts`. No external relay was contacted (no production credentials), which is stated rather than implied.
+- **Console:** `/reports` rendered its KPIs and period selector with no page errors after re-login.
+- **Commit:** `6ed68c1` (local only, not pushed).
