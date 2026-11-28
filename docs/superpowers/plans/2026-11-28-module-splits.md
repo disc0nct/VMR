@@ -119,9 +119,17 @@ each diff reviewable and lets the existing tests arbitrate.
   (189 tests), the location-sensitive static suites (7), and the full backend
   suite.
 
-## Exit criteria for F-18
+## Exit criteria and residual (revised 2026-11-28 after stage 6)
 
-- No module `routes.ts` above 1,500 lines except where a documented reason
-  remains (e.g. a route file that is genuinely one table).
-- Every stage lands with the full backend gate green in the same commit.
-- No URL, status, payload or transaction change is bundled with a split.
+- Every stage lands with the full backend gate green in the same commit. **Met.**
+- No URL, status, payload or transaction change is bundled with a split. **Met.**
+- The non-routing concerns of the largest modules are extracted; each new
+  module owns one subject, and `routes.ts` re-exports the public surface so
+  callers and tests keep one import path. **Met** (10 modules).
+- The original 1,500-line ceiling is **not** met:
+  `remediation/routes.ts` is 4,341 lines and `inventory/routes.ts` is 2,226.
+  What remains in both is predominantly route registration and handler
+  bodies. Extracting those into sub-routers changes mount order (a specific
+  route must stay ahead of `/:id`), so it is a separate, reviewable campaign
+  rather than a no-behaviour-change split. The residual is recorded here and
+  in the F-18 ledger row instead of being claimed as done.
