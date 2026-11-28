@@ -67,7 +67,7 @@ One further performance defect was found while re-running the evidence suites: `
 | F-14 integration secrets | Envelope encryption + rotation | **Implemented** — crypto core plus adapter/settings migration and authenticated rotation route; KMS/HSM remains out of scope |
 | F-15 asset coverage | Out of scope | Closed as a product decision |
 | F-16 scheduled reports | Email delivery | **Implemented** (per-tenant SMTP schedule, encrypted credential, period-contract body; see `docs/decisions/2026-11-28-scheduled-report-delivery.md`) |
-| F-17 agent rollout | Roll to lab VMs now | **Deferred by user decision** — wait for a clean commit; artifact remains staged in TEMP and was not published |
+| F-17 agent rollout | Roll to lab VMs now | **Done (2026-11-28)** — both lab VMs re-enrolled on `0.2.0+642ebe0c9b38`; stale pinned origins (`10.0.0.67`, `10.109.169.94`) repointed to `http://192.168.1.130:3001`; the old device rows were already absent, so the orphaned identities were reset and re-enrolled; heartbeats are active |
 
 ## Verification
 
@@ -104,7 +104,7 @@ One further performance defect was found while re-running the evidence suites: `
 2. **Scheduled email reports** (F-16) - **done**: per-tenant UTC schedules, encrypted SMTP integration, text+HTML period-contract body, and a worker that records only a relay-accepted delivery. Attachments and OAuth relays are out of scope by decision.
 3. **Audit checkpoint service integration** (F-10) - **done**: schema/twin migration, store adapter, worker, routes, manual pass, and keyring provisioning are implemented and tested. Sealed-prefix content integrity (Merkle/proofs) remains, and `/audit/verify` stays authoritative for full content.
 4. **Credential writer/reader migration + trusted rotation entry point** (F-14) — **done**: adapters read vault-first with env fallback, `/settings/integrations` writes are audited, and `/settings/vault/rotate` is the authenticated rewrap route. Process-local locking and KMS remain documented limits.
-5. **Agent rollout** (F-17) — deferred by user decision until the working tree is committed; the tested Linux artifact remains staged in TEMP and has not been published.
+5. **Agent rollout** (F-17) - **done**: both lab VMs now run `0.2.0+642ebe0c9b38` from the rebuilt `agent/dist` artifact. Their configs were repointed from stale origins (`10.0.0.67`, `10.109.169.94`) to `http://192.168.1.130:3001`; because the platform no longer held their device rows, the orphaned identities were moved to `/var/lib/vmr/identity.pre-reroll-<stamp>/` and each host re-enrolled with a fresh single-use token. Live devices: `HOST-debian-VV92GYCH` and `HOST-ubuntu-server-XDQDMH35`, both `active`, `lastSeen` advancing. Observation: the lab CA predates the positive-serial fix, so enrollment logs `cannot derive CA pin ... negative serial number` and continues with CA-chain verification; re-keying the CA was deliberately not done (it would invalidate every enrolled device).
 6. **Module splits** (F-18) - **stage 1 done**: staged plan published at `docs/superpowers/plans/2026-11-28-module-splits.md`; integration ticketing routes extracted with no URL or behaviour change. Stages 2–4 remain.
 7. **Container/cloud sources** (F-15) — closed as out of scope by product decision.
 
