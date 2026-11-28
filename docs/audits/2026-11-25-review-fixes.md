@@ -363,3 +363,13 @@ behavior.
 - **Documentation contract:** **24/24**.
 - **Shape:** `report/routes.ts` **1,745 -> 1,165 lines**; `report/summary.ts` is 589. The scheduler imports `summary.js` directly; `matrix.test.ts` points at the new module. Tenant predicate, report caps, period contract and metrics are unchanged.
 - **Commit:** `adc9764` (local only, not pushed).
+
+### Final automated verification (F-18 stage 3, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-s3-final2-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/remediation` + `worker/auto-dispatch` + `worker/task-timeouts` + `worker/retry-resign-nonce` -> **434/434**.
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `remediation/routes.ts` **5,983 -> 5,872 lines**; `remediation/command.ts` is 120. `routes.ts` re-exports the same public surface, so `worker/task-timeouts.ts` and the tests are unchanged.
+- **Flake note:** the first full gate run hit the two known ingest timing tests (`ingest-concurrency`, `ingest-queue`) under load; both passed on the immediate rerun, and they are unrelated to this extraction.
+- **Commit:** `c1e2ec8` (local only, not pushed).
