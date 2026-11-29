@@ -34,6 +34,43 @@ import { promoteLinkedFinding, serializeTask, validateBody } from './task-suppor
 import { buildRollbackParams } from './validation.js';
 
 export const resultRouter = Router();
+
+/**
+ * AG-023: the rollout state AT THE MOMENT a self_update result is posted.
+ *
+ * A self_update result is a STAGING receipt and can never be a rollout receipt.
+ * `agent/supervisor/main.go` calls `reportCommandResult` BEFORE
+ * `performStagedSwap` and the result body carries no binary digest at all, so
+ * this route holds no evidence about which bytes the host is running. The only
+ * evidence that exists anywhere on the platform is the per-heartbeat
+ * `agentSha256`, and the ONE place that compares it is
+ * `maybeSelfUpdateCommand` (modules/inventory/device-management.ts).
+ *
+ * The state below is therefore derived by the SAME exported `selfUpdateState`
+ * the heartbeat and the device read use - one derivation, three surfaces, never
+ * a second answer - with two inputs taken from facts this route actually has:
+ *
+ *   pushedAtMs       the command id is `selfupdate-<deviceId>-<ms>`, and that ms
+ *                    is the instant the heartbeat ISSUED the push. It is a fact
+ *                    read off the request, not a guess.
+ *   lastHeartbeatMs  `nowMs`. The device is TALKING to us right now - this very
+ *                    POST is the liveness proof - and `maybeSelfUpdateCommand`
+ *                    gives the same reason for not trusting the stored
+ *                    `Agent.lastHeartbeat` (which the beat that issued the push
+ *                    wrote a fraction of a millisecond earlier, so every push
+ *                    would be born looking like a restart).
+ *
+ * `reportedSha256` is null and is NOT a gap in the wiring: the platform does
+ * not persist the agent's reported binary hash, so no surface other than the
+ * heartbeat can speak about the running binary. With no hash and no silence the
+ * honest answer is `unknown` - and that IS the answer that matters, because a
+ * host which has just reported "success" is precisely the host whose rollout is
+ * still unproven.
+ *
+ * Never throws and never claims: a result post must be acknowledged even when
+ * the derivation cannot run, and a failed derivation must not degrade into a
+ * terminal answer.
+ */
 async function selfUpdateRolloutAt(deviceId: string, pushedAtMs: number): Promise<{ state: string; observed: boolean; expectedSha256: string | null; binaryFile: string | null; note: string }> {
   const unclaimed = {
     state: 'unknown',
@@ -44,9 +81,10 @@ async function selfUpdateRolloutAt(deviceId: string, pushedAtMs: number): Promis
   };
   try {
     if (!(await isDbAvailable())) return unclaimed;
-    // Dynamic import, not a static one: modules/inventory/routes.ts imports
-    // THIS module, and `remediationRouter` already reaches inventory the same
-    // way a few hundred lines below.
+    // Dynamic import, not a static one: the self-update derivation is owned by
+    // the inventory device-management module. This path runs only on a result
+    // post, so it does not make the agent result router depend on that module
+    // at evaluation time.
     const inv: any = await import('../inventory/routes.js');
     if (typeof inv?.selfUpdateState !== 'function' || typeof inv?.selfUpdateExpectedSha !== 'function') return unclaimed;
     const device: any = await prisma.device.findUnique({ where: { id: deviceId } });
@@ -892,7 +930,6 @@ resultRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
       rollbackTask = serializeTask(created);
     } catch (e) {
       // fallback to memory if DB create fails
-      taskMemory.tasks = taskMemory.tasks;
       rollbackTask = {
         id: 't_' + Math.random().toString(36).slice(2, 8),
         tenantId: (task as any).tenantId || 't_default',
@@ -913,7 +950,6 @@ resultRouter.post('/:id/rollback', asyncHandler(async (req, res) => {
       capArray(taskMemory.tasks);
     }
   } else {
-    taskMemory.tasks = taskMemory.tasks;
     rollbackTask = {
       id: 't_' + Math.random().toString(36).slice(2, 8),
       tenantId: (task as any).tenantId || 't_default',
@@ -1145,7 +1181,6 @@ resultRouter.post('/:id/retry', asyncHandler(async (req, res) => {
     audit('remediation.retry', mapped.id, { retryOf: task.id, action: mapped.action, deviceId: mapped.deviceId });
     return res.status(201).json({ task: mapped, retryOf: task.id });
   }
-  taskMemory.tasks = taskMemory.tasks;
   const mem = {
     id: 't_' + Math.random().toString(36).slice(2, 8),
     tenantId: (task as any).tenantId || 't_default',

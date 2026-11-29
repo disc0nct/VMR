@@ -247,6 +247,11 @@ export async function suggestFindingIds(deviceId: string, pkg: string, limit = 5
   } catch { return []; }
 }
 
+/**
+ * The FE-002 refusal for the in-memory (DB-down) store. Same code and same
+ * shape as the DB-backed guard, so a caller cannot tell which door stopped
+ * it - the client contract is one contract.
+ */
 export function memoryDuplicateRefusal(findingId: string, openMem: any): DuplicateRefusal {
   const existingTask = { id: String(openMem.id), status: String(openMem.status), action: String(openMem.action || '') };
   return {

@@ -13,5 +13,5 @@ agentRouter.use('/', offlineRouter);
 
 export { resultRouter } from './agent-result-routes.js';
 export { verifyRouter } from './agent-verify-routes.js';
-export { offlineRouter, offlinePkgRouter, mirroredBundleOnDisk, reserveResolvedOfflineBundle } from './agent-offline-routes.js';
+export { offlineRouter, offlinePkgRouter, mirroredBundleOnDisk, reserveResolvedOfflineBundle, isLocateVersionFailure } from './agent-offline-routes.js';
 export type { OfflineBundleReservation } from './agent-offline-routes.js';

@@ -458,9 +458,9 @@ describe("mirror lock: frontend predicate stays in step with backend isLocateVer
    * The ONE assertion in this file that still reads a source file, kept
    * deliberately: the two predicates live in different processes and different
    * languages with NO shared module (the backend one is inside
-   * `remediation/routes.ts` and is not re-exported from a side-effect-free
-   * module), so the only way to detect a one-sided edit is to compare the two
-   * literals. Everything else about the mirror is asserted below as BEHAVIOUR
+   * `remediation/agent-offline-routes.ts`, a side-effect-free router module
+   * whose export the frontend still cannot import), so the only way to detect a
+   * one-sided edit is to compare the two literals. Everything else about the mirror is asserted below as BEHAVIOUR
    * (decisions on real payloads) and server-side by
    * backend/src/modules/remediation/offline-fallback.test.ts. A differential
    * test would have to import the whole backend app graph (express + Prisma +
@@ -468,7 +468,7 @@ describe("mirror lock: frontend predicate stays in step with backend isLocateVer
    * seam - it is a different process.
    */
   it("backend regex source equals the frontend LOCATE_FAILURE_SOURCE", () => {
-    const backend = readSrc("../backend/src/modules/remediation/routes.ts");
+    const backend = readSrc("../backend/src/modules/remediation/agent-offline-routes.ts");
     const m = /\/\((.+?)\)\/i\.test\(blob\)/.exec(backend);
     expect(m, "backend isLocateVersionFailure regex not found - re-sync the mirror").toBeTruthy();
     expect(m![1]).toBe(LOCATE_FAILURE_SOURCE);

@@ -1,4 +1,7 @@
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   enqueueIngestJob,
   startIngestWorker,
@@ -53,15 +56,30 @@ import {
  * replaced.
  */
 
+let queueDir = '';
+let prevQueueDir: string | undefined;
+
+beforeEach(() => {
+  // Isolate the tick from the operator/CI queue directory: this test asserts
+  // about the jobs IT enqueued, and a leftover pending job from an earlier run
+  // otherwise occupies one of the concurrency slots (measured: 199 stale files).
+  queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-ingest-conc-'));
+  prevQueueDir = process.env.VMR_INGEST_QUEUE_DIR;
+  process.env.VMR_INGEST_QUEUE_DIR = queueDir;
+});
+
 afterEach(() => {
   try { stopIngestWorker(); } catch { /* already stopped */ }
+  if (prevQueueDir === undefined) delete process.env.VMR_INGEST_QUEUE_DIR;
+  else process.env.VMR_INGEST_QUEUE_DIR = prevQueueDir;
+  try { fs.rmSync(queueDir, { recursive: true, force: true }); } catch { /* best effort */ }
 });
 
 describe('fix32 ingest concurrency — one tick dispatches its batch in PARALLEL', () => {
   it('has N independent jobs inside the processor simultaneously', async () => {
     const N = 3;
-    // uid()-style tag: these are real jobs in the real queue directory, and a
-    // suite must never collide with another lane's fixtures.
+    // uid()-style tag: these are real jobs in this test's isolated queue
+    // directory, and a suite must never collide with another lane's fixtures.
     const tag = `par${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
     let inFlight = 0;

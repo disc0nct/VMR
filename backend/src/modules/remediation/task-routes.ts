@@ -25,7 +25,7 @@ import { hashPayload, issueTaskCommand, stampTaskSignature } from './command.js'
 import { dispatchTaskCore } from './dispatch.js';
 import { offlineBundleParamsError } from './offline-contract.js';
 import { checkKbInstallable, checkPkgManagerCapable } from './package-gates.js';
-import { mirroredBundleOnDisk } from './agent-routes.js';
+import { mirroredBundleOnDisk } from './agent-offline-routes.js';
 import {
   assertTaskTenantForUser,
   audit,
@@ -279,7 +279,6 @@ taskRouter.post('/', asyncHandler(async (req, res) => {
   }, async () => {
     // Demo mode ONLY (no DATABASE_URL). With a configured primary, withDbWrite
     // never reaches this arm.
-    taskMemory.tasks
     // FE-002: the same refusal, against the in-memory store. A DB outage is
     // not a licence to queue a second patch attempt for a finding that
     // already has one open in this process. Recorded as a value, never a
@@ -678,7 +677,12 @@ export function wasNeverDispatched(task: any): boolean {
 }
 
 
-/** BE-015: conditional status transition; returns null when the row moved. */
+/**
+ * BE-015: conditional status transition; returns null when the row moved.
+ * The measured predicate rationale (why `updatedAt` is not a usable predicate,
+ * and why `nextVersionStamp` exists) is on `nextVersionStamp` in
+ * `task-helpers.ts`.
+ */
 async function casTaskStatus(
   id: string,
   expectedStatus: string,

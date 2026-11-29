@@ -1,109 +1,25 @@
 import { Router } from 'express';
-import { z } from 'zod';
-import crypto from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
-import {
-  attestationFor,
-} from '../../lib/remediation-contract.js';
-import { withDb, withDbWrite, withDurableWrite, isSqliteUrl, parseJsonField } from '../../lib/db.js';
-import { signCommand, isRevoked } from '../../lib/pki.js';
-// AG-024 (server half). `redactDiagnosticText` shipped in 83cdcd3, is bounded, is
-// allow-listed, and is pinned against the Go agent in BOTH directions by
-// `agent/supervisor/redaction_contract_test.go` - and had ZERO production callers,
-// so nothing an agent sent was scrubbed on the way IN. The agent redacts its own
-// capture, which is why no agent-side test could see this: the common path looked
-// clean and the gap was the shapes the shared vocabulary does not enumerate. The
-// four `String(stdout || '').slice(0, 2000)` sites below are the boundary. They
-// are replaced by ONE derivation, `redactPersistedStream`, because a second copy
-// of a redaction rule is a copy that will drift - and this repository has been
-// bitten five times by a restated expression.
-import { acceptCommandResult, findDeviceResultKey } from '../../lib/command-store.js';
-import { verifyResultProof, computePkgPreflightHash } from '../../lib/result-proof.js';
-import { mtlsEnforceDeniesDevice } from '../../lib/mtls.js';
-import type { FetchImpl } from '../../lib/offline-pkg-sources.js';
+import { withDb, withDurableWrite, isSqliteUrl, parseJsonField } from '../../lib/db.js';
 import { hashPayloadShort } from '../../lib/hash.js';
-import { isVersionLess, compareVersions, dialectForVendor } from '../../lib/version.js';
-import { pickSoftwareRow, evaluateAbsenceVerification, isLifecycleDetectorFinding, stdoutAssertsFixedVersion, dialectForAbsenceEvidence, candidateVerdict, candidateTargetVersionFor, hasAuthenticatedCandidateFact, recordTerminalVerificationFailure, recordTerminalVerificationFailureInTx, type CandidateVerdict } from '../../lib/auto-verify.js';
-import { deriveFindingPackage, deriveSoftwareName } from '../../lib/finding-package.js';
+import { compareVersions, dialectForVendor } from '../../lib/version.js';
+import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { taskIndexFields, isKernelPinnedPkg } from '../../lib/finding-index.js';
-import { policyScoped, policiesScoped } from '../../lib/policy.js';
 import { FINDING_OPERATOR_CLOSED, FINDING_VERIFIED } from '../../lib/statuses.js';
-import {
-  createTaskGuarded,
-  duplicateTaskRefusal,
-  isOpenTaskStatus,
-  OPEN_TASK_STATUSES,
-  DUPLICATE_OPEN_TASK_CODE,
-  type DuplicateRefusal,
-} from '../../lib/remediation-dedupe.js';
-import { buildRollbackParams } from './validation.js';
-import { evaluateApproval } from './approval.js';
-import { resolveServerUrl, resolveBootstrapOrigin, configuredPublicUrl } from '../../lib/net.js';
-import { checkIdempotency, storeIdempotency, getIdempotencyKeyFromReq } from '../../lib/idempotency.js';
-import { capArray } from '../../lib/cap.js';
+import { createTaskGuarded, duplicateTaskRefusal, OPEN_TASK_STATUSES } from '../../lib/remediation-dedupe.js';
+import { policyScoped } from '../../lib/policy.js';
+import { signCommand } from '../../lib/pki.js';
 import { VmrError, toErrorBody, warn } from '../../lib/errors.js';
-import { markAlive } from '../../lib/liveness.js';
-import { currentTenantId, resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
+import { resolveTenantScope, unresolvedScopeResponse } from '../../lib/tenant.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
-import {
-  hashPayload,
-  redactPersistedStream,
-  issueTaskCommand,
-  commandWireItem,
-  stampTaskSignature,
-} from './command.js';
+import { hashPayload, redactPersistedStream, issueTaskCommand, commandWireItem, stampTaskSignature } from './command.js';
 import { checkCandidateAvailable } from './candidate.js';
-import { dispatchTaskCore } from './dispatch.js';
-import {
-  checkKbInstallable,
-  checkPkgManagerCapable,
-  observedPreExecutionState,
-  MANAGER_CAPABILITY_VOCABULARY,
-  managerEcosystemForAction,
-  managerGateKeys,
-  managerGateExclusion,
-  managerGateVerdict,
-  sanitizeManagerFacts,
-  mergeManagerFacts,
-} from './package-gates.js';
-import type { ManagerCapability, ManagerEcosystem, ManagerGateResult, ManagerPlatform } from './package-gates.js';
-import {
-  validateBody,
-  serializeTask,
-  isPermanentEnvelopeFailure,
-  promoteLinkedFinding,
-  getPlaybookForTask,
-  PRECHECK_LEGACY_DEFAULT_FREE_DISK_MB,
-} from './task-support.js';
-import {
-  loadTask,
-  taskTenantAllowed,
-  assertTaskInTenant,
-  assertTaskTenantForUser,
-  updateTask,
-  audit,
-  dispatch,
-} from './task-store.js';
-import { offlineBundleParamsError, offlineBundleUrlShapeError, OFFLINE_BUNDLE_PATH_RE } from './offline-contract.js';
+import { loadTask, assertTaskInTenant, audit, dispatch } from './task-store.js';
+import { serializeTask } from './task-support.js';
 import { bindMemoryTasks } from './task-memory.js';
-import { bulkRoleOrder } from './task-helpers.js';
-import { agentRouter, mirroredBundleOnDisk } from './agent-routes.js';
-import {
-  normalizeActionParams,
-  SAFE_PKG_RE,
-  INVALID_PKG_RE,
-} from './task-helpers.js';
-import {
-  taskRouter,
-  previewDispatchGates,
-  approveTaskById,
-  assertFindingBoundToTask,
-  wasNeverDispatched,
-  rejectTaskById,
-  cancelTaskById,
-  deleteTaskById,
-} from './task-routes.js';
+import { bulkRoleOrder, normalizeActionParams, SAFE_PKG_RE, INVALID_PKG_RE } from './task-helpers.js';
+import { agentRouter } from './agent-routes.js';
+import { taskRouter, previewDispatchGates } from './task-routes.js';
 // The command cluster lives in ./command.ts (F-18 stage 3), the candidate
 // gate in ./candidate.ts (stage 4), and the dispatch gate stack, store,
 // offline contract and orchestration in stage-5 modules. These re-exports keep
@@ -135,9 +51,9 @@ export {
 } from './task-support.js';
 export type { LinkedFindingTarget } from './task-support.js';
 export { taskTenantAllowed, assertTaskInTenant, assertTaskTenantForUser } from './task-store.js';
-export { offlinePkgRouter, mirroredBundleOnDisk, reserveResolvedOfflineBundle } from './agent-routes.js';
+export { offlinePkgRouter, mirroredBundleOnDisk, reserveResolvedOfflineBundle, isLocateVersionFailure } from './agent-routes.js';
 export type { OfflineBundleReservation } from './agent-routes.js';
-export { nextVersionStamp, SAFE_PKG_RE, INVALID_PKG_RE, normalizeActionParams, suggestFindingIds, kbParamError, scriptParamError } from './task-helpers.js';
+export { nextVersionStamp, SAFE_PKG_RE, INVALID_PKG_RE, SAFE_KB_RE, KB_PARAM_ACTIONS, SCRIPT_PARAM_ACTIONS, MAX_SCRIPT_BYTES, normalizeActionParams, suggestFindingIds, kbParamError, scriptParamError } from './task-helpers.js';
 export type { TaskStatus } from './task-helpers.js';
 export { taskRouter, previewDispatchGates, approveTaskById, assertFindingBoundToTask, wasNeverDispatched, rejectTaskById, cancelTaskById, deleteTaskById } from './task-routes.js';
 export { agentRouter, resultRouter, verifyRouter, offlineRouter } from './agent-routes.js';

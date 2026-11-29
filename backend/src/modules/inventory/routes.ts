@@ -1,8 +1,5 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { deriveHostId } from '../../lib/host-id.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, withDbWrite, withDurableWrite, hasConfiguredDatabase } from '../../lib/db.js';
@@ -76,6 +73,7 @@ export {
   selfUpdateState,
   selfUpdateExpectedSha,
   selfUpdateStatusFor,
+  SELF_UPDATE_RESTART_SILENCE_MS,
 } from './device-management.js';
 export type { SelfUpdateState, SelfUpdateStatus } from './device-management.js';
 

@@ -51,7 +51,7 @@ const OFFLINE_PKG_SHA_RE = /^[0-9a-fA-F]{64}$/;
 const OFFLINE_PKG_WRITE_ROLES = ['SuperAdmin', 'TenantAdmin', 'Analyst', 'Operator'];
 const OFFLINE_PKG_EXT: Record<string, string> = { deb: 'deb', rpm: 'rpm', apk: 'apk', arch: 'pkg.tar.zst' };
 
-// backend/src/modules/remediation/routes.ts -> 3x up = backend/ -> data/offline-pkg.
+// backend/src/modules/remediation/agent-offline-routes.ts -> 3x up = backend/ -> data/offline-pkg.
 // BE-068: the SAME override worker/offline-bundle-gc.ts already reads
 // (`VMR_OFFLINE_PKG_DIR`), whose own comment at line 123 says its default
 // "mirrors remediation/routes.ts offlinePkgBaseDir". It mirrored the DEFAULT and

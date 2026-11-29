@@ -1303,7 +1303,10 @@ describe('the classified mutation surface has no unwritten route', () => {
       ['resultRouter', (remediation as any).resultRouter, { ...ALSO_CLASSIFIED, resultRouter: '/api/v1/remediations' }],
       ['verifyRouter', (remediation as any).verifyRouter, { ...ALSO_CLASSIFIED, verifyRouter: '/api/v1/remediations' }],
       ['offlineRouter', (remediation as any).offlineRouter, { ...ALSO_CLASSIFIED, offlineRouter: '/api/v1/remediations' }],
-      ['agentRouter', (remediation as any).agentRouter, { ...ALSO_CLASSIFIED, agentRouter: '/api/v1/remediations' }],
+      // The aggregator is enumerated too so a future direct mutation route on
+      // it cannot disappear from this classification; its three subject
+      // routers are listed above because this loop does not recurse into use().
+      ['agentAggregatorRouter', (remediation as any).agentRouter, { ...ALSO_CLASSIFIED, agentAggregatorRouter: '/api/v1/remediations' }],
       ['authRouter', (auth as any).authRouter, ALSO_CLASSIFIED],
       ['enrollRouter', (auth as any).enrollRouter, ALSO_CLASSIFIED],
       ['agentRouter', (agent as any).agentRouter, ALSO_CLASSIFIED],
@@ -1332,6 +1335,13 @@ describe('the classified mutation surface has no unwritten route', () => {
       }
     }
     // Non-vacuity: the enumeration must actually find the classified surface.
+    const remediationMounts = ((remediation.remediationRouter as any).stack || [])
+      .filter((layer: any) => layer.name === 'router')
+      .map((layer: any) => layer.handle);
+    expect(remediationMounts, 'task/agent routers are not mounted on the remediation root in order').toEqual([
+      (remediation as any).taskRouter,
+      (remediation as any).agentRouter,
+    ]);
     expect(discovered.length, 'no mutation routes were discovered — the guard would pass for free').toBeGreaterThan(10);
     expect(discovered).toContain('POST /api/v1/policies');
     expect(discovered).toContain('PUT /api/v1/settings');

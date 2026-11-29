@@ -144,8 +144,8 @@ each diff reviewable and lets the existing tests arbitrate.
 - Extracted create/approve/reject/cancel/delete/bulk/schedule and the request
   contracts (`createSchema`, the KB/script/package grammar) into
   `remediation/task-routes.ts` and `task-helpers.ts`.
-- `remediation/routes.ts`: **1,939 → 748 lines**; task-routes 997,
-  task-helpers 259.
+- `remediation/routes.ts`: **1,939 → 679 lines**; task-routes 993,
+  task-helpers 265.
 - Gate: the combined remediation/inventory/worker/policy/durability surface
   (652 tests) and the two source-location guards, which now read every
   extracted module.
@@ -153,8 +153,8 @@ each diff reviewable and lets the existing tests arbitrate.
 ## Stage 10 — split the agent router by subject (shipped)
 
 - `agent-routes.ts` became a 16-line aggregator over
-  `agent-result-routes.ts` (1,169), `agent-verify-routes.ts` (485) and
-  `agent-offline-routes.ts` (763), mounted in the original order.
+  `agent-result-routes.ts` (1,205), `agent-verify-routes.ts` (484) and
+  `agent-offline-routes.ts` (762), mounted in the original order.
 - The offline module owns `offlinePkgRouter`, `mirroredBundleOnDisk` and the
   reservation helpers; `routes.ts` re-exports them unchanged.
 - Gate: the full backend suite.
@@ -165,9 +165,9 @@ each diff reviewable and lets the existing tests arbitrate.
 - No URL, status, payload, route order or transaction change is bundled with a
   split. **Met.**
 - The original 1,500-line ceiling is now **met for every route module**:
-  `remediation/routes.ts` 748, `task-routes.ts` 997, `agent-result-routes.ts`
-  1,169, `agent-verify-routes.ts` 485, `agent-offline-routes.ts` 763,
-  `inventory/routes.ts` 1,019, `inventory/device-management.ts` 1,266.
+  `remediation/routes.ts` 679, `task-routes.ts` 993, `agent-result-routes.ts`
+  1,205, `agent-verify-routes.ts` 484, `agent-offline-routes.ts` 762,
+  `inventory/routes.ts` 1,017, `inventory/device-management.ts` 1,266.
 - Each new module owns one subject, and the router surfaces re-export the
   public names so callers and tests keep one import path.
 

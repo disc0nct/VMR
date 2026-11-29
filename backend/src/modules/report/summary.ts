@@ -279,7 +279,7 @@ export async function computeSummaryData(window: PeriodWindow, limitRaw: unknown
     } catch { devices = []; }
     try {
       const remMod: any = await import('../remediation/routes.js');
-      const memTasks: any[] = (remMod as any).memoryTasks || (remMod as any).tasks || [];
+      const memTasks: any[] = (remMod as any).remediationRouter?.memoryTasks || (remMod as any).tasks || [];
       tasks = memTasks;
     } catch { tasks = []; }
     try {

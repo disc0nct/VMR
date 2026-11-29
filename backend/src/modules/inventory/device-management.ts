@@ -855,7 +855,7 @@ deviceManagementRouter.post('/:id/heartbeat', asyncHandler(async (req, res) => {
     // heartbeat, which is the only path that can produce a real envelope.
     try {
       const remMod: any = await import('../remediation/routes.js');
-      const tasks: any[] = (remMod as any).memoryTasks || [];
+      const tasks: any[] = (remMod as any).remediationRouter?.memoryTasks || [];
       const pending = tasks.filter((t: any) => t.deviceId === req.params.id && t.status === 'dispatched').slice(0, 5);
       if (pending.length > 0) {
         warn('agent heartbeat DB-unavailable command withholding', new Error(`${pending.length} dispatched task(s) withheld until a signed envelope can be issued`), 200);

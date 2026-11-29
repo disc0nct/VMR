@@ -92,11 +92,11 @@ describe("F08 scaffolding — files must exist & use semantic compare", () => {
     const hasFn = typeof (mod as any).compareSoftware === "function" || typeof (mod as any).isVersionFixed === "function" || typeof (mod as any).validateRescan === "function" || typeof (mod as any).diffSoftware === "function";
     expect(hasFn).toBe(true);
   });
-  it("remediation routes verify uses isVersionLess (not string >=)", async () => {
+  it("remediation verify uses isVersionLess (not string >=)", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
-    // cwd-independent: resolve from this test file's location
-    const routesPath = path.join(import.meta.dirname, "routes.ts");
+    // F-18 stage 10: the verify route lives in agent-verify-routes.ts now.
+    const routesPath = path.join(import.meta.dirname, "agent-verify-routes.ts");
     const txt = fs.readFileSync(routesPath, "utf-8");
     expect(txt).toContain("isVersionLess");
     // should import from version.ts and use semantic compare
