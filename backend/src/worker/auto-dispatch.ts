@@ -611,6 +611,10 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
   const blocked = () => { out.blocked = (out.blocked || 0) + 1; };
   for (const f of rows) {
     out.evaluated++;
+    // Correlation-only matches require analyst confirmation. They stay in the
+    // traversal so the sweep's blocked count remains honest, but never reach
+    // the automatic task creator (the ingest path already audits the reason).
+    if (String((f as any).evidenceKind || '') === 'correlation') { blocked(); continue; }
     try {
       // R6-4: per-row gate by the DEVICE tenant's policy (override).
       const devTid = String((f as any)?.device?.tenantId || (f as any)?.tenantId || '');

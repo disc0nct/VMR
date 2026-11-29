@@ -32,7 +32,7 @@ async function dev(group = 'ft-bulk') {
 }
 async function find(d: any, cvePart: string, evidence: any, risk = 95) {
   const v: any = await prisma.vulnerability.create({ data: { cveId: `CVE-2099-${cvePart}${uid().toUpperCase()}`, cvss: 9.1, fixedVersion: '2.0' } as any });
-  const f: any = await prisma.finding.create({ data: { tenantId, deviceId: d.id, vulnerabilityId: v.id, status: 'open', riskScore: risk, evidenceJson: JSON.stringify(evidence) } as any });
+  const f: any = await prisma.finding.create({ data: { tenantId, deviceId: d.id, vulnerabilityId: v.id, status: 'open', riskScore: risk, evidenceKind: 'trivy', evidenceJson: JSON.stringify(evidence) } as any });
   return { v, f };
 }
 async function cleanup() {

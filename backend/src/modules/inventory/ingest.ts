@@ -666,7 +666,7 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
               // moved verbatim into maybeAutoRemediate above. DEFERRED so the
               // resolution passes below can close an already-fixed finding
               // before it is queued (see deferredAutoRemediate).
-              deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: createdFinding.id, cveId: v.cveId, pkgRaw: s.name, targetVersionRaw: v.fixedVersion, risk, vendorRaw: (s as any).vendor, policyCache: autoPolicyCache });
+              deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: createdFinding.id, cveId: v.cveId, pkgRaw: s.name, targetVersionRaw: v.fixedVersion, risk, vendorRaw: (s as any).vendor, source: 'correlation', policyCache: autoPolicyCache });
             }
           }
         }
@@ -898,7 +898,7 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
                 if (!cand.pkg) {
                   // Empty identity: let the trigger itself file the
                   // no-package-evidence suppression audit (operator visibility).
-                  deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: '', targetVersionRaw: cand.targetVersion, risk: cand.risk, policyCache: autoPolicyCache });
+                  deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: '', targetVersionRaw: cand.targetVersion, risk: cand.risk, source: 'trivy', policyCache: autoPolicyCache });
                   continue;
                 }
                 // E3 (round-5): trivy lockfile/ecosystem hits (node_modules,
@@ -915,7 +915,7 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
                   } catch {}
                   continue;
                 }
-                deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: cand.pkg, targetVersionRaw: cand.targetVersion, risk: cand.risk, vendorRaw: swRow.vendor, policyCache: autoPolicyCache });
+                deferredAutoRemediate.push({ device: updated, agentHeartbeat: dev?.agent?.lastHeartbeat ?? null, tenantId, createdFindingId: frow.id, cveId: cand.cveId, pkgRaw: cand.pkg, targetVersionRaw: cand.targetVersion, risk: cand.risk, vendorRaw: swRow.vendor, source: 'trivy', policyCache: autoPolicyCache });
               }
             }
           } catch (e) {

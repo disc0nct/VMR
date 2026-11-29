@@ -77,7 +77,7 @@ afterEach(async () => {
   }
 });
 
-async function evaluate(f: any) {
+async function evaluate(f: any, source?: 'correlation' | 'trivy') {
   await maybeAutoRemediate({
     device: f.device,
     agentHeartbeat: new Date(),
@@ -88,6 +88,7 @@ async function evaluate(f: any) {
     targetVersionRaw: '3.0.1',
     risk: 99,
     vendorRaw: 'debian',
+    source,
   });
 }
 
@@ -108,9 +109,27 @@ describe('auto-remediation open-status guard', () => {
 
   it('POSITIVE CONTROL: the same fixture with an open finding does create a task', async () => {
     const f = await fixture('open');
-    await evaluate(f);
+    await evaluate(f, 'trivy');
     const tasks = await prisma.remediationTask.findMany({ where: { deviceId: f.device.id } });
     expect(tasks.length, 'the trigger did not run at all - the negative cases above prove nothing').toBeGreaterThan(0);
     expect(String(tasks[0].action)).toBe('pkg_update');
+  }, 30_000);
+
+  it('suppresses a correlation-only weak match and audits why, even with matchedAlias set', async () => {
+    const f = await fixture('open');
+    await evaluate(f, 'correlation');
+    const tasks = await prisma.remediationTask.findMany({ where: { deviceId: f.device.id } });
+    expect(tasks, 'a weak/alias match was auto-remediated without analyst confirmation').toHaveLength(0);
+    const audits = await prisma.auditEvent.findMany({
+      where: { action: 'remediation.auto_suppressed_recent', targetId: f.device.id },
+      select: { afterJson: true },
+    });
+    const weak = audits.some((a: any) => {
+      try {
+        const j = typeof a.afterJson === 'string' ? JSON.parse(a.afterJson) : a.afterJson;
+        return j?.window === 'weak-match' && String(j?.cve || '') === f.cve;
+      } catch { return false; }
+    });
+    expect(weak, 'the weak-match suppression was not audited').toBe(true);
   }, 30_000);
 });

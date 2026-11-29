@@ -187,6 +187,7 @@ async function seedRows(fx: SweepFixture, count: number, risk: number, blocked: 
     const f: any = await prisma.finding.create({
       data: {
         tenantId: fx.tenantId, deviceId: fx.deviceId, vulnerabilityId: vuln.id, status: 'open', riskScore: risk,
+        evidenceKind: 'trivy',
         evidenceJson: JSON.stringify({ software: { name: blocked ? '' : 'ks-pkg-' + tag, version: '1.0' } }),
       } as any,
     });
@@ -307,4 +308,29 @@ describe('backlog sweep keyset cursor (WK-009)', () => {
       expect(third.passes).toBeGreaterThan(second.passes as number);
     } finally { await sweepFixtureCleanup(fx); }
   }, 120000);
+
+  it('does not auto-remediate a correlation-only backlog row', async () => {
+    await requireDb('auto-dispatch: weak-match backlog suppression');
+    const fx = await sweepFixture(1, 96);
+    try {
+      await prisma.finding.update({ where: { id: fx.findingIds[0] }, data: { evidenceKind: 'correlation' } as any });
+      const out = await sweepBacklogAutoRem();
+      expect(out.evaluated).toBe(1);
+      expect(out.blocked).toBe(1);
+      expect(out.queued).toBe(0);
+      expect(await sweptIds(fx.findingIds)).toHaveLength(0);
+    } finally { await sweepFixtureCleanup(fx); }
+  }, 60000);
+
+  it('POSITIVE CONTROL: a scanner-confirmed backlog row still auto-remediates', async () => {
+    await requireDb('auto-dispatch: trivy backlog positive control');
+    const fx = await sweepFixture(1, 96);
+    try {
+      await prisma.finding.update({ where: { id: fx.findingIds[0] }, data: { evidenceKind: 'trivy' } as any });
+      const out = await sweepBacklogAutoRem();
+      expect(out.evaluated).toBe(1);
+      expect(out.queued).toBe(1);
+      expect(await sweptIds(fx.findingIds)).toHaveLength(1);
+    } finally { await sweepFixtureCleanup(fx); }
+  }, 60000);
 });

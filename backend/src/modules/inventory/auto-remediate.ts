@@ -31,6 +31,10 @@ export interface AutoRemediateContext {
   /** Evidence software vendor ('pip'/'npm'/...) when known: routes the task to
    * the manager that can actually fix it (apt cannot upgrade a pip package). */
   vendorRaw?: unknown;
+  /** Origin of the finding. Correlation-only matches require analyst
+   * confirmation before remediation; scanner-confirmed trivy findings keep
+   * the automatic path. Omitted for legacy/direct callers. */
+  source?: 'correlation' | 'trivy';
   /** Sweep-scoped policy memo (tenantId -> policy row or null). One map per
    * sweep/ingest shares a SINGLE policy read across thousands of findings
    * instead of re-querying per finding. Lifetime is ONE operation by
@@ -212,6 +216,18 @@ export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<voi
       try {
         const { appendAudit } = await import('../audit/routes.js');
         await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: '', risk, window: 'no-package-evidence', reason: 'no package evidence — needs operator review' } });
+      } catch {}
+      return;
+    }
+    // Weak/alias matches are a detection hypothesis, not proof that this
+    // package fixes the CVE. The UI already labels them "confirm before
+    // remediating"; the automatic path must honour the same rule. Key on the
+    // finding's SOURCE, not evidence.matchedAlias (every correlation row sets
+    // that flag, so it cannot discriminate weak from strong evidence).
+    if (ctx.source === 'correlation') {
+      try {
+        const { appendAudit } = await import('../audit/routes.js');
+        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: autoPkg, risk, window: 'weak-match', reason: 'alias-correlation finding requires analyst confirmation before remediation' } });
       } catch {}
       return;
     }

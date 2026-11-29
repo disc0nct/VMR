@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import { prisma } from "../lib/prisma.js";
+import { findingIndexFields } from "../lib/finding-index.js";
 import { requireDb } from '../../tests/require-db.js';
 import { app } from "../main.js";
 import { prevCronOccurrence } from "./scan-scheduler.js";
@@ -51,11 +52,11 @@ async function device(tenantId: string, group = 'ft-qa') {
   await prisma.agent.create({ data: { deviceId: d.id, version: 'test', status: 'online', lastHeartbeat: new Date() } as any }).catch(() => {});
   return d;
 }
-async function openFinding(d: any, tag: string, evidence: any, risk = 90, aliases?: string) {
+async function openFinding(d: any, tag: string, evidence: any, risk = 90, aliases?: string, evidenceKind: 'correlation' | 'trivy' = 'correlation') {
   const cve = `CVE-2099-QA${tag}${uid().toUpperCase()}`;
   cveIds.push(cve);
   const v: any = await prisma.vulnerability.create({ data: { cveId: cve, cvss: 9.2, fixedVersion: '9.9', aliases } as any });
-  const f: any = await prisma.finding.create({ data: { tenantId: d.tenantId, deviceId: d.id, vulnerabilityId: v.id, status: 'open', riskScore: risk, evidenceJson: JSON.stringify(evidence) } as any });
+  const f: any = await prisma.finding.create({ data: { tenantId: d.tenantId, deviceId: d.id, vulnerabilityId: v.id, status: 'open', riskScore: risk, ...findingIndexFields(evidence), evidenceKind, evidenceJson: JSON.stringify(evidence) } as any });
   return { v, f, cve };
 }
 async function cleanup() {
@@ -129,8 +130,8 @@ describe('backlog sweep hardening (HIGH-2/3/4)', () => {
     const d = await device(tenantA);
     try {
       // 3 blocker rows (npm vendor not in allowActions) with inflated risk + 1 eligible low-risk row
-      for (let i = 0; i < 3; i++) await openFinding(d, 'BLK' + i, { software: { name: 'npm-blocker' + uid(), version: '1', vendor: 'npm' } }, 99);
-      const { f } = await openFinding(d, 'LOW', { software: { name: 'lowpkg' + uid(), version: '1.0' } }, 51);
+      for (let i = 0; i < 3; i++) await openFinding(d, 'BLK' + i, { software: { name: 'npm-blocker' + uid(), version: '1', vendor: 'npm' } }, 99, undefined, 'trivy');
+      const { f } = await openFinding(d, 'LOW', { software: { name: 'lowpkg' + uid(), version: '1.0' } }, 51, undefined, 'trivy');
       await armAuto();
       // rotate enough sweeps to pass the first window even if blockers always sort first
       for (let i = 0; i < 3 && !(await prisma.remediationTask.count({ where: { findingId: f.id } })); i++) await sweepBacklogAutoRem(Date.now() + 120000);
