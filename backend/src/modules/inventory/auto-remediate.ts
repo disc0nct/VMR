@@ -141,6 +141,7 @@ export function setAutoRemediateBarrierForTests(fn: (() => Promise<void> | void)
 export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<void> {
   const { device: updated, tenantId, cveId, risk } = ctx;
   const _cid = ctx.createdFindingId;
+  const autoPkg = String(ctx.pkgRaw ?? '').trim();
   try {
     const { isAutoRemediationEnabled } = await import('../settings/routes.js');
     const { getRemediationBreaker } = await import('../remediation/breaker-instance.js');
@@ -158,9 +159,19 @@ export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<voi
     // audit for a row that is simply done is noise.
     if (_cid) {
       const cur: any = await prisma.finding
-        .findUnique({ where: { id: String(_cid) }, select: { status: true } })
+        .findUnique({ where: { id: String(_cid) }, select: { status: true, evidenceKind: true } })
         .catch(() => null);
       if (cur && !FINDING_AUTOMATION_MUTABLE.includes(String(cur.status))) return;
+      // Persisted source is authoritative; the context source is a fast-path
+      // hint. A stale backlog page can therefore never authorize a row that has
+      // become correlation-only since it was read.
+      if (ctx.source === 'correlation' || cur?.evidenceKind === 'correlation') {
+        try {
+          const { appendAudit } = await import('../audit/routes.js');
+          await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: autoPkg, risk, window: 'weak-match', reason: 'alias-correlation finding requires analyst confirmation before remediation' } });
+        } catch {}
+        return;
+      }
     }
     // Circuit breaker: stop creating tasks when tasks are failing abnormally
     const breaker = getRemediationBreaker();
@@ -211,23 +222,10 @@ export async function maybeAutoRemediate(ctx: AutoRemediateContext): Promise<voi
     // (lockfile-only trivy rows, whitespace names) must never auto-create a
     // pkg_update - unverifiable nonsense tasks. Suppressed WITH an audit so
     // the operator sees why the finding stays manual.
-    const autoPkg = String(ctx.pkgRaw ?? '').trim();
     if (!autoPkg) {
       try {
         const { appendAudit } = await import('../audit/routes.js');
         await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: '', risk, window: 'no-package-evidence', reason: 'no package evidence — needs operator review' } });
-      } catch {}
-      return;
-    }
-    // Weak/alias matches are a detection hypothesis, not proof that this
-    // package fixes the CVE. The UI already labels them "confirm before
-    // remediating"; the automatic path must honour the same rule. Key on the
-    // finding's SOURCE, not evidence.matchedAlias (every correlation row sets
-    // that flag, so it cannot discriminate weak from strong evidence).
-    if (ctx.source === 'correlation') {
-      try {
-        const { appendAudit } = await import('../audit/routes.js');
-        await appendAudit({ action: 'remediation.auto_suppressed_recent', targetType: 'device', targetId: updated.id, afterJson: { cve: cveId, pkg: autoPkg, risk, window: 'weak-match', reason: 'alias-correlation finding requires analyst confirmation before remediation' } });
       } catch {}
       return;
     }

@@ -18,7 +18,8 @@ Pinned by: `backend/src/modules/inventory/auto-remediate-open-status.test.ts`,
   "sourceRule": {
     "correlation": "never auto-remediate; analyst confirmation required",
     "trivy": "retain the existing automatic path",
-    "omitted": "legacy direct callers retain their previous behavior"
+    "omitted": "persisted evidenceKind is authoritative; only unknown source retains legacy behavior",
+    "corroboration": "a mutable correlation row is CAS-promoted to trivy evidence and enters the automatic candidate list"
   },
   "audit": {
     "action": "remediation.auto_suppressed_recent",
@@ -50,9 +51,14 @@ Use the finding's **source**, not the ubiquitous evidence flag:
   sweep counts the row as blocked and does not call the task creator. An analyst
   may still create and approve a task manually.
 - `evidenceKind: 'trivy'` — scanner-confirmed findings keep the existing automatic
-  path and all of its policy, health, package, dedupe and approval gates.
-- Direct/legacy callers that omit `source` keep their previous behavior; every
-  production ingest and backlog caller now supplies the source explicitly.
+  path and all of its policy, health, package, dedupe and approval gates. When a
+  later trivy scan corroborates an open correlation row, the row is CAS-promoted
+  to trivy evidence (operator-closed rows are untouched) and enters the automatic
+  candidate list.
+- Direct/legacy callers may omit `source`; the persisted `evidenceKind` is then
+  authoritative, so a stale backlog page cannot authorize a row that has become
+  correlation-only since it was read. Every production caller now supplies the
+  source explicitly.
 
 This is a policy boundary, not a claim that correlation findings are false. It
 prevents the automatic path from acting on a detection hypothesis that requires
@@ -69,9 +75,12 @@ human confirmation.
 
 ## Verification
 
-- `auto-remediate-open-status.test.ts` proves a correlation-source context creates
-  no task and writes the weak-match audit, while the trivy-source positive control
-  still creates a task. The fixture carries `matchedAlias: true` in both cases.
+- `auto-remediate-open-status.test.ts` proves a persisted correlation-source
+  context creates no task and writes the weak-match audit, while the
+  trivy-source positive control still creates a task. The fixture carries
+  `matchedAlias: true` in both cases. Real `processInventoryJob` tests cover
+  correlation-only suppression, trivy-positive creation, and later scanner
+  corroboration/promotion.
 - `worker/auto-dispatch.test.ts` proves a correlation backlog row is blocked and a
   trivy backlog row is queued.
 - The full backend suite remains the release gate.
@@ -82,7 +91,8 @@ A proposed change is compatible only if every answer is yes:
 
 1. Does a correlation-source finding still create **no** automatic remediation
    task, both at ingest and in the backlog sweep?
-2. Does a trivy-source finding still pass through the existing automatic gates?
+2. Does a trivy-source finding still pass through the existing automatic gates,
+   and does later trivy corroboration CAS-promote a mutable correlation row?
 3. Is the suppression visible as `remediation.auto_suppressed_recent` with
    `window: "weak-match"` on the ingest path, and as a blocked row in the sweep?
 4. Can an analyst still create and approve a task manually for a correlation

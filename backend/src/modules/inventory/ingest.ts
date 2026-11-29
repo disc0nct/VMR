@@ -7,6 +7,7 @@ import { warn } from '../../lib/errors.js';
 import { findingIndexFields } from '../../lib/finding-index.js';
 import { deriveFindingPackage } from '../../lib/finding-package.js';
 import { findingRiskFor } from '../../lib/finding-risk.js';
+import { FINDING_AUTOMATION_MUTABLE } from '../../lib/statuses.js';
 import { runRecorded, type RunContext } from '../../lib/operation-run.js';
 import { isDbAvailable, prisma } from '../../lib/prisma.js';
 import { buildAliasIndex, candidateVulns, compareVersions, dialectForVendor, matchesVuln } from '../../lib/version.js';
@@ -785,7 +786,7 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
         // 3. Batch-create findings: get existing finding keys for this device, skip already-known
         const existingFindings = await prisma.finding.findMany({
           where: { deviceId: updated.id },
-          select: { id: true, vulnerabilityId: true, status: true, evidenceJson: true },
+          select: { id: true, vulnerabilityId: true, status: true, evidenceKind: true, evidenceJson: true },
         });
         const existingFindingSet = new Set(existingFindings.map((f: any) => f.vulnerabilityId));
         // Rediscovered CVEs on rows previously resolved (verified_fixed /
@@ -842,6 +843,31 @@ async function ingestPipeline(ctx: RunContext, deviceId: string, body: any): Pro
               // A failed audit rolled the reopen back, so a settled row must not
               // enter the auto-remediation candidate list.
               if (reopened) autoCandidates.push({ vulnerabilityId: vulnId, cveId, pkg: trivyRealPkg(tv), targetVersion: tv.fixed ? String(tv.fixed) : null, risk });
+            }
+            // Scanner corroboration upgrades an open correlation hypothesis to
+            // trivy evidence. CAS on the source + mutable status so an operator
+            // decision or a concurrent promotion is never overwritten.
+            if (prior && prior.evidenceKind === 'correlation' && FINDING_AUTOMATION_MUTABLE.includes(String(prior.status))) {
+              const cvss = typeof tv.cvss === 'number' ? tv.cvss : null;
+              const vulnRow = existingVulnMap.get(cveId);
+              const isKev = vulnRow?.kev === true || tv.kev === true;
+              const { riskScore: risk, slaDue } = findingRiskFor({ ...(vulnRow || {}), cvss, kev: isKev }, updated);
+              let priorIdentity = '';
+              try { priorIdentity = deriveFindingPackage(prior.evidenceJson); } catch { /* malformed prior evidence: no identity to carry */ }
+              const mergedPkg = trivyPkgFor(tv, priorIdentity);
+              const evidence: any = { scanner: 'trivy', pkg: mergedPkg, installed: tv.installed, fixed: tv.fixed, severity: tv.severity, target: tv.target, ...(((tv as any).alsoPkgs || []).length ? { alsoPkgs: (tv as any).alsoPkgs } : {}), corroboratedAt: new Date().toISOString() };
+              if (priorIdentity && mergedPkg && mergedPkg !== String(tv.pkg ?? '').trim()) evidence.priorPackage = priorIdentity;
+              const promoted = await prisma.finding.updateMany({
+                where: { id: prior.id, status: { in: [...FINDING_AUTOMATION_MUTABLE] }, evidenceKind: 'correlation' },
+                data: { riskScore: risk, slaDue, lastSeen: new Date(), evidenceJson: isSqlite ? JSON.stringify(evidence) : evidence, ...findingIndexFields(evidence) } as any,
+              });
+              if (promoted.count === 1) {
+                try {
+                  const { appendAudit } = await import('../audit/routes.js');
+                  await appendAudit({ action: 'finding.scanner_corroborated', targetType: 'finding', targetId: String(prior.id), afterJson: { cve: cveId, deviceId: updated.id, from: 'correlation', to: 'trivy', pkg: mergedPkg || null } });
+                } catch {}
+                autoCandidates.push({ vulnerabilityId: vulnId, cveId, pkg: trivyRealPkg(tv), targetVersion: tv.fixed ? String(tv.fixed) : null, risk });
+              }
             }
             continue;
           }

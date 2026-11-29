@@ -97,13 +97,16 @@ describe('backlog sweep hardening (HIGH-2/3/4)', () => {
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantA = t!.id;
     const d = await device(tenantA);
     try {
-      const { f, cve } = await openFinding(d, 'REJ', { software: { name: 'qapkg' + uid(), version: '1.0' } });
+      const { f, cve } = await openFinding(d, 'REJ', { software: { name: 'qapkg' + uid(), version: '1.0' } }, 90, undefined, 'trivy');
       // terminal REJECTED task older than 24h for this device+cve (finding still open)
       const old = new Date(Date.now() - 3 * 86400000);
       const tk: any = await prisma.remediationTask.create({ data: { tenantId: tenantA, deviceId: d.id, findingId: f.id, action: 'pkg_update', paramsJson: JSON.stringify({ pkg: 'x', cve }), payloadHash: 'p', signature: 's', status: 'rejected', dryRun: false, createdAt: old, updatedAt: old } as any });
       void tk;
       await armAuto();
-      await sweepBacklogAutoRem(Date.now() + 120000);
+      const out = await sweepBacklogAutoRem(Date.now() + 120000);
+      expect(out.evaluated).toBeGreaterThanOrEqual(1);
+      expect(out.processedIds).toContain(f.id);
+      expect(out.rejectedDurable).toBeGreaterThanOrEqual(1);
       const tasks: any = await prisma.remediationTask.count({ where: { deviceId: d.id, findingId: f.id } });
       expect(tasks).toBe(1); // only the old rejected one - no resurrection
     } finally { await cleanup(); }
@@ -115,12 +118,14 @@ describe('backlog sweep hardening (HIGH-2/3/4)', () => {
     const d = await device(tenantA);
     try {
       // exactly what the backfill/stamp produces: pkg === target (a lockfile)
-      const { f } = await openFinding(d, 'TGT', { scanner: 'trivy', pkg: 'poetry.lock', target: 'poetry.lock', installed: '1', fixed: '2' });
+      const { f } = await openFinding(d, 'TGT', { scanner: 'trivy', pkg: 'poetry.lock', target: 'poetry.lock', installed: '1', fixed: '2' }, 90, undefined, 'trivy');
       await armAuto();
       const out = await sweepBacklogAutoRem(Date.now() + 120000);
       const tasks: any = await prisma.remediationTask.count({ where: { deviceId: d.id, findingId: f.id } });
       expect(tasks).toBe(0);
-      expect(out.evaluated).toBeGreaterThanOrEqual(0);
+      expect(out.evaluated).toBeGreaterThanOrEqual(1);
+      expect(out.processedIds).toContain(f.id);
+      expect(out.blocked).toBeGreaterThanOrEqual(1);
     } finally { await cleanup(); }
   }, 25000);
 
@@ -192,11 +197,14 @@ describe('dispatch core reentrancy + bulk-create tenant + auto validation', () =
     const t = await prisma.tenant.findFirst({ where: { name: 'default' } }); tenantA = t!.id;
     const d = await device(tenantA);
     try {
-      const { f } = await openFinding(d, 'SHL', { software: { name: 'evil;rm -rf/(x)', version: '1.0' } });
+      const { f } = await openFinding(d, 'SHL', { software: { name: 'evil;rm -rf/(x)', version: '1.0' } }, 90, undefined, 'trivy');
       await armAuto();
-      await sweepBacklogAutoRem(Date.now() + 120000);
+      const out = await sweepBacklogAutoRem(Date.now() + 120000);
       const created: any = await prisma.remediationTask.count({ where: { findingId: f.id } });
       expect(created).toBe(0);
+      expect(out.evaluated).toBeGreaterThanOrEqual(1);
+      expect(out.processedIds).toContain(f.id);
+      expect(out.blocked).toBeGreaterThanOrEqual(1);
     } finally { await cleanup(); }
   }, 25000);
 

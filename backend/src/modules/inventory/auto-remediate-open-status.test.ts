@@ -19,14 +19,14 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { prisma } from '../../lib/prisma.js';
 import { requireDb } from '../../../tests/require-db.js';
-import { maybeAutoRemediate } from './routes.js';
+import { maybeAutoRemediate, processInventoryJob } from './routes.js';
 
 const uid = () => Math.random().toString(36).slice(2, 9);
 const PKG = 'openssl';
 
 const fixtures: any[] = [];
 
-async function fixture(status: string) {
+async function fixture(status: string, evidenceKind: 'correlation' | 'trivy' = 'trivy') {
   requireDb();
   let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
   if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
@@ -44,6 +44,7 @@ async function fixture(status: string) {
   const finding: any = await prisma.finding.create({
     data: {
       tenantId: tenant.id, deviceId: device.id, vulnerabilityId: vuln.id, status, riskScore: 99,
+      evidenceKind,
       evidenceJson: JSON.stringify({ software: { name: PKG, version: '3.0.0', vendor: 'debian' }, matchedAlias: true }),
     } as any,
   });
@@ -64,9 +65,60 @@ async function fixture(status: string) {
   return f;
 }
 
+async function integrationFixture() {
+  requireDb();
+  let tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+  if (!tenant) tenant = await prisma.tenant.create({ data: { name: 'default' } as any });
+  const device: any = await prisma.device.create({
+    data: {
+      id: 'dev_autosource_' + uid(), tenantId: tenant.id, hostname: 'autosource-' + uid(),
+      os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2, group: 'autosource',
+    } as any,
+  });
+  await prisma.agent.create({ data: { deviceId: device.id, version: 'test', status: 'online', lastHeartbeat: new Date() } as any }).catch(() => {});
+  const cve = 'CVE-2099-AUTOSRC' + uid().toUpperCase();
+  const vuln: any = await prisma.vulnerability.create({
+    data: { cveId: cve, cvss: 9.8, fixedVersion: '3.0.1', aliases: `trivy,${PKG}` } as any,
+  });
+  const policyName = 'autosource-' + uid();
+  await prisma.policy.create({
+    data: {
+      tenantId: tenant.id, type: 'auto_remediate', name: policyName, enabled: true,
+      configJson: JSON.stringify({ riskThreshold: 50, allowActions: ['pkg_update'], requireApproval: true }),
+    } as any,
+  });
+  await prisma.platformSetting.upsert({
+    where: { key: 'auto_remediation_enabled' },
+    create: { key: 'auto_remediation_enabled', value: 'true' },
+    update: { value: 'true' },
+  });
+  const f = { tenant: tenant.id, device, finding: null, cve, vuln, policyName };
+  fixtures.push(f);
+  return f;
+}
+
+function inventoryBody(device: any, collectors: any) {
+  return { hostname: device.hostname, os: 'Linux', osVersion: '22.04', arch: 'x64', collectors };
+}
+
+async function weakMatchAudit(deviceId: string, cve: string) {
+  const audits = await prisma.auditEvent.findMany({
+    where: { action: 'remediation.auto_suppressed_recent', targetId: deviceId },
+    select: { afterJson: true },
+  });
+  return audits.some((a: any) => {
+    try {
+      const j = typeof a.afterJson === 'string' ? JSON.parse(a.afterJson) : a.afterJson;
+      return j?.window === 'weak-match' && String(j?.cve || '') === cve;
+    } catch { return false; }
+  });
+}
+
 afterEach(async () => {
   for (const f of fixtures.splice(0)) {
+    await prisma.operationRun.deleteMany({ where: { targetId: f.device.id } }).catch(() => {});
     await prisma.remediationTask.deleteMany({ where: { deviceId: f.device.id } }).catch(() => {});
+    await prisma.software.deleteMany({ where: { deviceId: f.device.id } }).catch(() => {});
     await prisma.operationRun.deleteMany({ where: { id: { startsWith: `auto_remediate:${f.device.id}:` } } }).catch(() => {});
     await prisma.finding.deleteMany({ where: { deviceId: f.device.id } }).catch(() => {});
     await prisma.agent.deleteMany({ where: { deviceId: f.device.id } }).catch(() => {});
@@ -115,9 +167,9 @@ describe('auto-remediation open-status guard', () => {
     expect(String(tasks[0].action)).toBe('pkg_update');
   }, 30_000);
 
-  it('suppresses a correlation-only weak match and audits why, even with matchedAlias set', async () => {
-    const f = await fixture('open');
-    await evaluate(f, 'correlation');
+  it('suppresses a persisted correlation-only weak match and audits why, even with matchedAlias set', async () => {
+    const f = await fixture('open', 'correlation');
+    await evaluate(f);
     const tasks = await prisma.remediationTask.findMany({ where: { deviceId: f.device.id } });
     expect(tasks, 'a weak/alias match was auto-remediated without analyst confirmation').toHaveLength(0);
     const audits = await prisma.auditEvent.findMany({
@@ -132,4 +184,44 @@ describe('auto-remediation open-status guard', () => {
     });
     expect(weak, 'the weak-match suppression was not audited').toBe(true);
   }, 30_000);
+});
+
+describe('auto-remediation source wiring through the real ingest pipeline', () => {
+  it('suppresses a correlation-only inventory finding and audits the weak match', async () => {
+    const f = await integrationFixture();
+    await processInventoryJob(f.device.id, inventoryBody(f.device, {
+      software: [{ name: PKG, version: '3.0.0', vendor: 'debian' }],
+    }));
+    const finding = await prisma.finding.findFirst({ where: { deviceId: f.device.id } });
+    expect(finding?.evidenceKind).toBe('correlation');
+    expect(await prisma.remediationTask.count({ where: { deviceId: f.device.id } })).toBe(0);
+    expect(await weakMatchAudit(f.device.id, f.cve)).toBe(true);
+  }, 60_000);
+
+  it('POSITIVE CONTROL: a scanner-confirmed inventory finding still creates a task', async () => {
+    const f = await integrationFixture();
+    await processInventoryJob(f.device.id, inventoryBody(f.device, {
+      software: [{ name: PKG, version: '3.0.0', vendor: 'debian' }],
+      trivy: [{ cve: f.cve, pkg: PKG, installed: '3.0.0', fixed: '3.0.1', cvss: 9.8, severity: 'CRITICAL' }],
+    }));
+    const finding = await prisma.finding.findFirst({ where: { deviceId: f.device.id } });
+    expect(finding?.evidenceKind).toBe('trivy');
+    expect(await prisma.remediationTask.count({ where: { deviceId: f.device.id } })).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('promotes a correlation finding when a later trivy scan corroborates it, then auto-remediates', async () => {
+    const f = await integrationFixture();
+    await processInventoryJob(f.device.id, inventoryBody(f.device, {
+      software: [{ name: PKG, version: '3.0.0', vendor: 'debian' }],
+    }));
+    expect(await prisma.remediationTask.count({ where: { deviceId: f.device.id } })).toBe(0);
+    await processInventoryJob(f.device.id, inventoryBody(f.device, {
+      trivy: [{ cve: f.cve, pkg: PKG, installed: '3.0.0', fixed: '3.0.1', cvss: 9.8, severity: 'CRITICAL' }],
+    }));
+    const finding = await prisma.finding.findFirst({ where: { deviceId: f.device.id } });
+    expect(finding?.evidenceKind).toBe('trivy');
+    expect(await prisma.remediationTask.count({ where: { deviceId: f.device.id } })).toBeGreaterThan(0);
+    const audits = await prisma.auditEvent.findMany({ where: { action: 'finding.scanner_corroborated', targetId: finding!.id }, select: { afterJson: true } });
+    expect(audits.length).toBeGreaterThan(0);
+  }, 60_000);
 });
