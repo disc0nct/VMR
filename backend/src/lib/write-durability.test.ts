@@ -277,6 +277,12 @@ function assertReachedAuditWrite(trips: Array<{ model: string; op: string }>, la
   const inventory: any = await import('../modules/inventory/routes.js');
   const posture: any = await import('../modules/posture/routes.js');
   const remediation: any = await import('../modules/remediation/routes.js');
+  // F-18: these stores moved into extracted modules and are re-exported from
+  // the routers. If a re-export (or the memory-ledger accessor) went missing,
+  // both this snapshot and its comparison would read 0 and the test would pass
+  // with the ledger disconnected — so prove reachability before counting.
+  expect(Array.isArray(inventory.devices), 'fallback device store not re-exported from inventory/routes.ts').toBe(true);
+  expect(Array.isArray((remediation.remediationRouter as any)?.memoryTasks), 'memory ledger accessor missing on remediationRouter').toBe(true);
   return {
     policies: (policy.policies || []).length,
     findings: (vuln.findings || []).length,
@@ -1115,15 +1121,17 @@ describe('the classified mutation surface has no unwritten route', () => {
     ['POST /api/v1/posture/remediations/:id/approve', 'posture/routes.ts: withDurableWrite on the two-person approval arm'],
     ['POST /api/v1/posture/remediations/:id/reject', 'posture/routes.ts: withDurableWrite on the refusal arm'],
     ['POST /api/v1/posture/devices/:id/audit-request', 'posture/routes.ts: withDurableWrite on the request arm'],
+    ['PUT /api/v1/reports/schedule', 'reports/routes.ts: withDurableWrite upserts the ReportSchedule and appends `report.schedule_updated` in ONE transaction'],
+    ['POST /api/v1/reports/schedule/run', 'reports/routes.ts: withDurableWrite records lastRunAt/status and appends `report.scheduled_sent|failed` in ONE transaction after the SMTP attempt; the email itself cannot roll back, so the response reports `recorded` separately'],
     ['POST /api/v1/audit', 'the manual append door itself: appendAudit is fail-closed, so a failed append throws rather than landing in the memory chain'],
     // F-07: the link/event row and its audit entry share one transaction. The
     // provider call necessarily precedes the row (a key the provider did not
     // issue is never stored), so an external ticket can exist unlinked if the
     // persist fails; the API returns 503 and serves no link.
-    ['POST /api/v1/integrations/ticketing/:provider/tickets', 'integration/routes.ts: withDurableWrite inserts the TicketLink and `ticket.linked` in ONE transaction after a provider-issued key exists'],
-    ['POST /api/v1/integrations/ticketing/tickets/:id/comment', 'integration/routes.ts: withDurableWrite appends the outbound event and `ticket.commented` together after a provider 2xx'],
-    ['POST /api/v1/integrations/ticketing/tickets/:id/close', 'integration/routes.ts: withDurableWrite updates the link state, appends the event and `ticket.closed` in ONE transaction after a provider 2xx'],
-    ['POST /api/v1/integrations/ticketing/webhook/:provider', 'integration/routes.ts: the idempotent inbound event and `ticket.synced_inbound` commit in ONE withDurableWrite transaction; the HMAC over the exact raw body is the pre-auth credential'],
+    ['POST /api/v1/integrations/ticketing/:provider/tickets', 'integration/ticketing-routes.ts: withDurableWrite inserts the TicketLink and `ticket.linked` in ONE transaction after a provider-issued key exists'],
+    ['POST /api/v1/integrations/ticketing/tickets/:id/comment', 'integration/ticketing-routes.ts: withDurableWrite appends the outbound event and `ticket.commented` together after a provider 2xx'],
+    ['POST /api/v1/integrations/ticketing/tickets/:id/close', 'integration/ticketing-routes.ts: withDurableWrite updates the link state, appends the event and `ticket.closed` in ONE transaction after a provider 2xx'],
+    ['POST /api/v1/integrations/ticketing/webhook/:provider', 'integration/ticketing-routes.ts: the idempotent inbound event and `ticket.synced_inbound` commit in ONE withDurableWrite transaction; the HMAC over the exact raw body is the pre-auth credential'],
   ]);
 
   /**
@@ -1163,6 +1171,7 @@ describe('the classified mutation surface has no unwritten route', () => {
     // the worker to retry. It does not mutate business state; its audit trail is
     // the chain it attests.
     ['POST /api/v1/audit/checkpoints/run', 'an idempotent maintenance pass over audit-derived state: each signed checkpoint is inserted with a unique seq (an identical retry returns the existing row), a failed insert leaves no checkpoint for the worker to retry, and no business row is mutated'],
+    ['POST /api/v1/reports/schedule/test', 'it sends one SMTP test message and changes no row; the audit append is fail-closed but cannot un-send a delivered message, so the durable effect is the external email, not a database write'],
     // Rotation is an idempotent maintenance pass over ciphertext, not a
     // business-state mutation. Every row is compare-and-set on its exact old
     // ciphertext, and a failed/conflicting row is reported in `counts` (the route
@@ -1253,7 +1262,7 @@ describe('the classified mutation surface has no unwritten route', () => {
   }
 
   it('every mutation route on the classified routers is covered here', async () => {
-    const [policy, vuln, scan, posture, inventory, intel, settings, users, lifecycle, remediation, auth, agent, report, integration, audit] = await Promise.all([
+    const [policy, vuln, scan, posture, inventory, intel, settings, users, lifecycle, remediation, auth, agent, report, ticketing, integration, audit] = await Promise.all([
       import('../modules/policy/routes.js'),
       import('../modules/vuln/routes.js'),
       import('../modules/scan/routes.js'),
@@ -1267,6 +1276,7 @@ describe('the classified mutation surface has no unwritten route', () => {
       import('../modules/auth/routes.js'),
       import('../modules/agent/routes.js'),
       import('../modules/report/routes.js'),
+      import('../modules/integration/ticketing-routes.js'),
       import('../modules/integration/routes.js'),
       import('../modules/audit/routes.js'),
     ]);
@@ -1276,15 +1286,35 @@ describe('the classified mutation surface has no unwritten route', () => {
       ['scanRouter', (scan as any).scanRouter, MOUNTS],
       ['postureRouter', (posture as any).postureRouter, MOUNTS],
       ['inventoryRouter', (inventory as any).inventoryRouter, MOUNTS],
+      // F-18 stage 7: device lifecycle/heartbeat/self-update live in their own
+      // router, mounted under the inventory router. The guard reads top-level
+      // routers only, so the extracted router is listed explicitly with the
+      // same effective mount path.
+      ['deviceManagementRouter', (inventory as any).deviceManagementRouter, { ...MOUNTS, deviceManagementRouter: '/api/v1/devices' }],
       ['intelRouter', (intel as any).intelRouter, MOUNTS],
       ['settingsRouter', (settings as any).settingsRouter, MOUNTS],
       ['usersRouter', (users as any).usersRouter, MOUNTS],
       ['lifecycleRouter', (lifecycle as any).lifecycleRouter, MOUNTS],
       ['remediationRouter', (remediation as any).remediationRouter, ALSO_CLASSIFIED],
+      // F-18 stages 8-9: the task lifecycle and agent routes live in their own
+      // routers, mounted under the remediation root. They are listed explicitly
+      // because the guard reads top-level routers only.
+      ['taskRouter', (remediation as any).taskRouter, { ...ALSO_CLASSIFIED, taskRouter: '/api/v1/remediations' }],
+      ['resultRouter', (remediation as any).resultRouter, { ...ALSO_CLASSIFIED, resultRouter: '/api/v1/remediations' }],
+      ['verifyRouter', (remediation as any).verifyRouter, { ...ALSO_CLASSIFIED, verifyRouter: '/api/v1/remediations' }],
+      ['offlineRouter', (remediation as any).offlineRouter, { ...ALSO_CLASSIFIED, offlineRouter: '/api/v1/remediations' }],
+      // The aggregator is enumerated too so a future direct mutation route on
+      // it cannot disappear from this classification; its three subject
+      // routers are listed above because this loop does not recurse into use().
+      ['agentAggregatorRouter', (remediation as any).agentRouter, { ...ALSO_CLASSIFIED, agentAggregatorRouter: '/api/v1/remediations' }],
       ['authRouter', (auth as any).authRouter, ALSO_CLASSIFIED],
       ['enrollRouter', (auth as any).enrollRouter, ALSO_CLASSIFIED],
       ['agentRouter', (agent as any).agentRouter, ALSO_CLASSIFIED],
       ['reportRouter', (report as any).reportRouter, ALSO_CLASSIFIED],
+      // F-18 stage 1: the F-07 routes live in their own router, mounted under
+      // the integration router. The guard reads routers by their mount path, so
+      // an extracted router is listed here explicitly rather than disappearing.
+      ['ticketingRouter', (ticketing as any).ticketingRouter, { ...ALSO_CLASSIFIED, ticketingRouter: '/api/v1/integrations/ticketing' }],
       ['integrationRouter', (integration as any).integrationRouter, ALSO_CLASSIFIED],
       ['auditRouter', (audit as any).auditRouter, ALSO_CLASSIFIED],
     ];
@@ -1305,6 +1335,13 @@ describe('the classified mutation surface has no unwritten route', () => {
       }
     }
     // Non-vacuity: the enumeration must actually find the classified surface.
+    const remediationMounts = ((remediation.remediationRouter as any).stack || [])
+      .filter((layer: any) => layer.name === 'router')
+      .map((layer: any) => layer.handle);
+    expect(remediationMounts, 'task/agent routers are not mounted on the remediation root in order').toEqual([
+      (remediation as any).taskRouter,
+      (remediation as any).agentRouter,
+    ]);
     expect(discovered.length, 'no mutation routes were discovered — the guard would pass for free').toBeGreaterThan(10);
     expect(discovered).toContain('POST /api/v1/policies');
     expect(discovered).toContain('PUT /api/v1/settings');

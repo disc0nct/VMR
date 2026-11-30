@@ -91,6 +91,7 @@ async function fixture(): Promise<Fixture> {
   const finding: any = await prisma.finding.create({
     data: {
       tenantId: tenant, deviceId: device.id, vulnerabilityId: v.id, status: 'open', riskScore: 99,
+      evidenceKind: 'trivy',
       evidenceJson: JSON.stringify({ software: { name: PKG, version: '3.0.0', vendor: 'debian' }, matchedAlias: true }),
     } as any,
   });

@@ -214,14 +214,27 @@ describe("tenant isolation (H1/S1)", () => {
     }
   }, 60000);
 
-  it("every loadTask site in remediation routes enforces the tenant guard", async () => {
-    const src = fs.readFileSync(path.resolve(__dirname, "../src/modules/remediation/routes.ts"), "utf8");
-    // Route-level assertTaskInTenant (GET /:id, schedule, result, rollback,
-    // retry, verify) + core-level assertTaskTenantForUser (approve, reject,
-    // delete — shared by single + bulk paths).
-    const guardUses = (src.match(/assertTaskInTenant/g) || []).length
-      + (src.match(/assertTaskTenantForUser/g) || []).length;
-    expect(guardUses).toBeGreaterThanOrEqual(11);
+  it("each remediation route module retains its tenant-guard call sites", async () => {
+    // Supplement the behavioural cross-tenant probes below: the route modules
+    // must retain their guard calls, including the shared dispatch core used by
+    // the manual route, bulk path and worker. This is a count guard, not a
+    // substitute for exercising a foreign-device request through each handler.
+    const files: Array<[string, number]> = [
+      ["routes.ts", 1],
+      ["task-routes.ts", 4],
+      ["agent-result-routes.ts", 3],
+      ["agent-verify-routes.ts", 1],
+      ["agent-offline-routes.ts", 1],
+      ["dispatch.ts", 1],
+    ];
+    let total = 0;
+    for (const [file, min] of files) {
+      const src = fs.readFileSync(path.resolve(__dirname, `../src/modules/remediation/${file}`), "utf8");
+      const uses = (src.match(/assertTaskInTenant\(|assertTaskTenantForUser\(/g) || []).length;
+      expect(uses, `${file}: tenant guard call removed`).toBeGreaterThanOrEqual(min);
+      total += uses;
+    }
+    expect(total).toBeGreaterThanOrEqual(11);
   });
 });
 

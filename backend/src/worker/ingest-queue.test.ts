@@ -241,30 +241,68 @@ describe('ingest queue', () => {
     const cve1 = 'CVE-2099-INGQS1' + uid().toUpperCase();
     const cve2 = 'CVE-2099-INGQS2' + uid().toUpperCase();
     await createDevice(deviceId);
+    // Earlier tests in this file may have left a tick in flight. Drain against
+    // the CURRENT queue directory before redirecting this test to a temp one;
+    // otherwise the explicit tick below can return EMPTY and wait forever.
+    stopIngestWorker();
+    await drainIngestWorker(30000);
+    const prevQueueDir = process.env.VMR_INGEST_QUEUE_DIR;
+    const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-ingest-serialize-'));
+    process.env.VMR_INGEST_QUEUE_DIR = queueDir;
+    let releaseFirst: () => void = () => {};
+    let releaseSecond: () => void = () => {};
     try {
       const j1 = await enqueueIngestJob(deviceId, trivyBody(cve1, 'ingqser1'));
       const j2 = await enqueueIngestJob(deviceId, trivyBody(cve2, 'ingqser2'));
-      startIngestWorker({ concurrency: 2, pollMs: 30 });
-      // j1 is picked up first; while it is still in-flight, j2 must read
-      // pending (per-device claim) rather than processing concurrently.
-      // Pre-fix both go processing in the same batch.
-      let sawPending = false;
-      for (let i = 0; i < 200; i++) {
-        const s1 = getIngestJob(j1)?.status;
-        const s2 = getIngestJob(j2)?.status;
-        if (s1 === 'processing' && s2 === 'pending') { sawPending = true; break; }
-        if (s1 === undefined || s2 === undefined) break; // j1 already drained — missed the window
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(sawPending).toBe(true);
-      expect(await waitForIngestJob(j1, 30000)).toBe('done');
-      expect(await waitForIngestJob(j2, 30000)).toBe('done');
+      const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+      const entered: string[] = [];
+      let firstEnteredResolve!: () => void;
+      let secondEnteredResolve!: () => void;
+      const firstEntered = new Promise<void>((resolve) => { firstEnteredResolve = resolve; });
+      const secondEntered = new Promise<void>((resolve) => { secondEnteredResolve = resolve; });
+      const processGated = async (job: any) => {
+        entered.push(job.jobId);
+        if (job.jobId === j1) { firstEnteredResolve(); await firstGate; }
+        if (job.jobId === j2) { secondEnteredResolve(); await secondGate; }
+        return processInventoryJob(job.deviceId, job.body);
+      };
+      startIngestWorker({ concurrency: 2, pollMs: 600_000, process: processGated });
+
+      // ONE explicit tick. The first job stays inside the processor. If the
+      // per-device claim is broken, the second processor enters in this same
+      // tick and stays entered behind its own gate; the assertion below fails.
+      const tick1 = runIngestTick({ now: Date.now() + 60_000 });
+      await firstEntered;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(entered, 'second same-device processor entered while the first was in flight').toEqual([j1]);
+      expect(getIngestJob(j2)?.status).toBe('pending');
+      releaseFirst();
+      await tick1;
+      expect(readJournalEntries(j1).some((e: any) => e.event === 'done')).toBe(true);
+      expect(entered, 'second same-device processor entered in the first tick').toEqual([j1]);
+
+      // The next tick may take the second job, and only then.
+      const tick2 = runIngestTick({ now: Date.now() + 60_000 });
+      await secondEntered;
+      releaseSecond();
+      await tick2;
+      expect(readJournalEntries(j2).some((e: any) => e.event === 'done')).toBe(true);
+      expect(entered).toEqual([j1, j2]);
+
       // No duplicate findings from interleaved processing.
       const f1 = await prisma.finding.count({ where: { deviceId, vulnerability: { cveId: cve1 } } });
       const f2 = await prisma.finding.count({ where: { deviceId, vulnerability: { cveId: cve2 } } });
       expect(f1).toBe(1);
       expect(f2).toBe(1);
     } finally {
+      releaseFirst();
+      releaseSecond();
+      stopIngestWorker();
+      try { await drainIngestWorker(30000); } catch { /* drain failure is reported by its own contract */ }
+      if (prevQueueDir === undefined) delete process.env.VMR_INGEST_QUEUE_DIR;
+      else process.env.VMR_INGEST_QUEUE_DIR = prevQueueDir;
+      try { fs.rmSync(queueDir, { recursive: true, force: true }); } catch { /* best effort */ }
       await cleanupDevice(deviceId, [cve1, cve2]);
     }
   }, 90000);

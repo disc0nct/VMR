@@ -62,7 +62,7 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 |---|---|
 | `modules/` | 16 domain routers: `auth`, `inventory`, `vuln`, `lifecycle`, `remediation`, `policy`, `scan`, `report`, `audit`, `integration`, `intel`, `agent`, `posture`, `users`, `settings`, `ai` |
 | `lib/` | Every cross-cutting derivation and contract — see below |
-| `worker/` | Background workers self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
+| `worker/` | Background workers: 15 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
 | `middleware/` | `auth.ts` (JWT + RBAC), `async-handler.ts`, `rateLimit.ts`, `errorHandler.ts` |
 | `security/` | Adversarial regression suites (paranoia tests), not runtime code |
 
@@ -179,6 +179,7 @@ Imported for side effects by `main.ts`; each is registered with `worker-registry
 | `scan-watchdog` | 5 min | Budget overruns and offline alerts (30 min / 10 min / 6 h cooldown) |
 | `abandoned-runs-sweep` | 5 min (`ABANDONED_RUN_SWEEP_INTERVAL_MS`) | Close `OperationRun` rows whose owner died |
 | `audit-checkpoint` | 15 min (`AUDIT_CHECKPOINT_INTERVAL_MS`; `off` disables) | Sign contiguous UTC windows of the global audit chain into `AuditCheckpoint`; declines when the keyring is not provisioned |
+| `report-scheduler` | 5 min (`REPORT_SCHEDULER_INTERVAL_MS`; `off` disables) | Email due per-tenant reports through the `smtp` credential; advances the anchor on success and on a recorded failure |
 | `epss-refresh` | configurable | Pull EPSS scores |
 | `msrc-refresh` | 10 min | Pull Microsoft security updates + KB oracle |
 | `posture-sweep` | 24 h | Retain the latest posture audit per device |

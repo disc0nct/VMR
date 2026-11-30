@@ -3,7 +3,7 @@
 // The "Resolve fallback" button must appear EXACTLY when the server will
 // accept the resolve: failed status + a locate/version failure in the agent
 // report. Source of truth is the backend predicate isLocateVersionFailure
-// (backend/src/modules/remediation/routes.ts, Track C); this module mirrors
+// (backend/src/modules/remediation/agent-offline-routes.ts, Track C); this module mirrors
 // it 1:1 so the button never shows on tasks the endpoint 409s, and never
 // hides on tasks it accepts. A lock test below pins the two together: if
 // Track C edits its regex/codes, the mirror test fails until this file is

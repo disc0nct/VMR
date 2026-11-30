@@ -170,6 +170,10 @@ request per device.
   [`decisions/2026-11-27-ticketing-links.md`](decisions/2026-11-27-ticketing-links.md).
 - `TicketLinkEvent` - linkId, direction (inbound/outbound), kind, deliveryId
   (unique, so a replayed provider delivery is a no-op), body, createdAt.
+- `ReportSchedule` - one row per tenant: enabled, cadence (daily/weekly),
+  hourUtc, weekday, period, recipients, lastRunAt/lastStatus/lastError. The
+  anchor decides the next UTC occurrence. See
+  [`decisions/2026-11-28-scheduled-report-delivery.md`](decisions/2026-11-28-scheduled-report-delivery.md).
 - `OperationRun` — the resumable-operation record: id (caller-derived,
   `<kind>:<targetId>:<contentHash>`), kind, state (running/succeeded/failed/abandoned),
   attempt, step, errorCode/errorText, owner, leaseExpiresAt, contentHash.

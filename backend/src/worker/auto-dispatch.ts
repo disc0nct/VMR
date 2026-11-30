@@ -611,6 +611,10 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
   const blocked = () => { out.blocked = (out.blocked || 0) + 1; };
   for (const f of rows) {
     out.evaluated++;
+    // Correlation-only matches require analyst confirmation. They stay in the
+    // traversal so the sweep's blocked count remains honest, but never reach
+    // the automatic task creator (the ingest path already audits the reason).
+    if (String((f as any).evidenceKind || '') === 'correlation') { blocked(); continue; }
     try {
       // R6-4: per-row gate by the DEVICE tenant's policy (override).
       const devTid = String((f as any)?.device?.tenantId || (f as any)?.tenantId || '');
@@ -679,7 +683,7 @@ export async function sweepBacklogAutoRem(now: number = Date.now()): Promise<Swe
       // L2: 'cancelled' in the list above — a cancelled task must not be
       // re-queued by the next sweep (operator intent, same as 'rejected').
       if (recent) { blocked(); continue; }
-      await maybeAutoRemediate({ device: f.device, agentHeartbeat: f.device?.agent?.lastHeartbeat ?? null, tenantId: f.tenantId, createdFindingId: f.id, cveId, pkgRaw: pkg, targetVersionRaw: f.vulnerability?.fixedVersion, risk: Number(f.riskScore), vendorRaw: vendor, policyCache: sweepPolicyCache });
+      await maybeAutoRemediate({ device: f.device, agentHeartbeat: f.device?.agent?.lastHeartbeat ?? null, tenantId: f.tenantId, createdFindingId: f.id, cveId, pkgRaw: pkg, targetVersionRaw: f.vulnerability?.fixedVersion, risk: Number(f.riskScore), vendorRaw: vendor, source: f.evidenceKind === 'correlation' ? 'correlation' : 'trivy', policyCache: sweepPolicyCache });
       const created: any = await prisma.remediationTask.findFirst({ where: { findingId: f.id, action: act }, select: { id: true, status: true } });
       if (created && (requireApproval ? created.status === 'pending_approval' : created.status === 'scheduled')) out.queued++;
     } catch { blocked(); /* per-finding failures are covered by the trigger's own audit */ }

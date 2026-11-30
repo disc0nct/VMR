@@ -166,6 +166,10 @@ App-level routes: `GET /api/v1/health` (no auth).
 | GET | `/compliance/pdf` | read | Compliance PDF export. |
 | POST | `/evidence` | read | Post/update evidence. |
 | POST | `/compliance/persist` | read | Persist a compliance period. |
+| GET | `/schedule` | read | Tenant report schedule, next run (UTC), SMTP status. |
+| PUT | `/schedule` | write (SuperAdmin/TenantAdmin) | Create/update the per-tenant schedule. |
+| POST | `/schedule/test` | write (SuperAdmin/TenantAdmin) | Send a test email; 409 when SMTP is unconfigured. |
+| POST | `/schedule/run` | write (SuperAdmin/TenantAdmin) | Send the stored report now. |
 
 ### Audit (`/api/v1/audit`)
 

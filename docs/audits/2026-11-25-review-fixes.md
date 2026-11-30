@@ -27,11 +27,11 @@
 | F-13 in-memory rate limiting / unwired NATS | Medium | **Fixed** | `backend/src/worker/command-bus.ts`, `backend/src/lib/realtime.ts`, `docker-compose.yml`, `setup-onprem.sh`, `backend/package.json`, `package-lock.json`, current docs + decision record | NATS is removed. Local long-poll delivery is authoritative; Redis is the optional second hop and the existing rate limiter already uses Redis when `REDIS_URL` is set. The verdict is exactly `{delivered,outcome}` with `local-delivered|local-queued`; installer upgrades remove legacy env wiring and orphan containers. |
 | F-14 integration secrets not encrypted at rest | High | **Fixed** | `backend/src/lib/secret-box.ts` (new), `backend/src/lib/integration-credentials.ts` (new), `backend/src/lib/vault.ts`, `backend/src/modules/settings/routes.ts`, integration adapters/dispatcher, `docs/decisions/2026-11-25-secret-key-hierarchy.md` | Versioned AES-256-GCM envelopes, fresh per-secret DEKs, row-key/kid AAD, key ring, legacy read compatibility, CAS keyset rewrap, deletion/cache invalidation, and decision record were already implemented. The adapter/settings migration now routes Jira, ServiceNow, AWX, Wazuh/SIEM, Tactical, OCS, GLPI, Grafana, and webhook credentials through `integration:<provider>:<field>` vault rows (environment remains the explicit fallback). `GET/PUT /settings/integrations` exposes metadata and audited SuperAdmin writes without plaintext; `POST /settings/vault/rotate` is the authenticated rewrap entry point. Writes/clears commit the vault mutation and audit in one transaction. Residual: the per-key lock is process-local, and KMS/HSM is out of scope. |
 | F-15 no container/cloud asset sources | Medium | **Needs decision** | — | XL product scope; the review's recommendation (first-class sources with rebuild/IaC actions) is a roadmap item, not a fix. |
-| F-16 no scheduled reports | Medium | **Needs decision** | — | Depends on a delivery channel (F-08/F-14) and the period contract at scale. |
+| F-16 no scheduled reports | Medium | **Implemented** | `backend/src/modules/report/schedule.ts`, `backend/src/worker/report-scheduler.ts`, `backend/src/lib/smtp.ts`, `backend/src/modules/report/routes.ts`, `backend/src/lib/integration-credentials.ts`, migration `20261128001000_report_schedules`, 14 authored tests, `docs/decisions/2026-11-28-scheduled-report-delivery.md` | Per-tenant `ReportSchedule` (daily/weekly, UTC hour, period, recipients) driven by `lastRunAt`; SMTP transport through the encrypted integration registry with STARTTLS/implicit TLS and AUTH PLAIN; the period-contract summary is rendered as text+HTML. `delivered` is only claimed after the relay's DATA 2xx; a failure is recorded and retried at the next cadence. `GET/PUT /reports/schedule`, `POST /schedule/test`, `POST /schedule/run` are SuperAdmin/TenantAdmin except the read. No attachments and no OAuth relays (documented). |
 | F-17 snapshot preflight absent | Medium | **Fixed (unit)** | `agent/supervisor/main.go`, `snapshot_preflight_test.go` | LVM path queries `lvs`/`vgs` and refuses `lvcreate` when free bytes < 2 GiB + 20% headroom, with `preflight=insufficient-vg-free`, `freeBytes`, `requiredBytes`, exit 5. Fails OPEN on unparseable output. Proven by Go test; **not deployed to the lab VMs** (their agent binaries are older), so no live exit-5 replay. |
-| F-18 oversized modules | Medium | **Needs decision** | — | A staged extraction plan is required; changing module boundaries under the same commit as behaviour fixes would make both unreviewable. |
+| F-18 oversized modules | Medium | **Fixed** | `backend/src/modules/integration/ticketing-routes.ts`, `backend/src/modules/report/summary.ts`, `backend/src/modules/remediation/command.ts`, `backend/src/modules/remediation/candidate.ts`, `backend/src/modules/remediation/package-gates.ts`, `backend/src/modules/remediation/task-store.ts`, `backend/src/modules/remediation/task-support.ts`, `backend/src/modules/remediation/task-memory.ts`, `backend/src/modules/remediation/offline-contract.ts`, `backend/src/modules/remediation/dispatch.ts`, `backend/src/modules/inventory/ingest.ts`, `backend/src/modules/inventory/auto-remediate.ts`, `backend/src/modules/inventory/fallback-store.ts`, `backend/src/modules/inventory/device-management.ts`, `backend/src/modules/remediation/agent-routes.ts`, `backend/src/modules/remediation/agent-result-routes.ts`, `backend/src/modules/remediation/agent-verify-routes.ts`, `backend/src/modules/remediation/agent-offline-routes.ts`, `backend/src/modules/remediation/task-routes.ts`, `backend/src/modules/remediation/task-helpers.ts`, `docs/superpowers/plans/2026-11-28-module-splits.md` | The staged plan's six stages shipped. Stage 1 moved the F-07 ticketing surface into its own router (integration 1,180 → ~920), stage 2 moved `computeSummaryData` and helpers into `report/summary.ts` (report 1,745 → ~1,165), stage 3 moved the remediation command-envelope cluster into `remediation/command.ts` (5,983 → ~5,872), stage 4 moved the candidate-availability gate into `remediation/candidate.ts` (5,872 → ~5,780), stage 5 moved the pre-dispatch gate stack, task store/effects, leaf helpers, offline URL contract and `dispatchTaskCore` itself (remediation 5,783 → 4,341), and stage 6 moved the inventory ingest pipeline, auto-remediation trigger and fallback stores (inventory 4,017 → 2,226). URLs, tenant predicates, caps, signatures, redaction, transaction boundaries, route order and the memory-store identity are unchanged; every stage landed with the full backend gate (404 files / 3,505 tests). **Stages 7–10:** inventory device lifecycle/heartbeat/self-update into `inventory/device-management.ts` (inventory routes 2,226 → 1,017); the remediation agent lifecycle into `agent-result-routes.ts`/`agent-verify-routes.ts`/`agent-offline-routes.ts`; and the task lifecycle into `task-routes.ts` plus the shared contracts in `task-helpers.ts` (remediation routes 4,341 → 679). Every route module is now under the 1,500-line ceiling, and every stage landed with the full backend gate (404 files / 3,505 tests). |
 | F-19 launcher process ownership / post-rebuild death | High | **Fixed (observed defect)** | `scripts/rebuild.ps1` | The `UP (PID 0)` evidence is fixed. The “both processes were dead minutes later” root cause was not reproducible in this run; the honest fix is the readiness attribution above plus monitoring/HA (F-10/F-13), not a guess. |
-| F-20 composite closure-trust finding | Critical | **Partially fixed** | as F-01/F-02/F-03 | KEV urgency, no-op task state and audited automatic transitions are fixed; weak-match governance beyond the no-op case, the `mitigated` state and ownership remain open. |
+| F-20 composite closure-trust finding | Critical | **Fixed** | as F-01/F-02/F-03/F-05/F-06; `backend/src/modules/inventory/auto-remediate.ts`, `backend/src/modules/inventory/ingest.ts`, `backend/src/worker/auto-dispatch.ts`, `backend/src/modules/inventory/auto-remediate-open-status.test.ts`, `backend/src/worker/auto-dispatch.test.ts`, `docs/decisions/2026-11-29-weak-match-auto-remediation.md` | KEV urgency, no-op task state and audited automatic transitions are fixed; the mitigated state and individual ownership shipped in F-05/F-06. Weak/alias auto-remediation is now gated by finding source: correlation-only findings require analyst confirmation (ingest audits `window:'weak-match'`, backlog counts them blocked), while scanner-confirmed trivy findings retain the automatic path. The frontend already labels matched-alias evidence "weak match — confirm before remediating". |
 
 ## Independent QA pass
 
@@ -66,8 +66,8 @@ One further performance defect was found while re-running the evidence suites: `
 | F-13 NATS/throttling | Remove NATS, use Redis | **Implemented** (see `docs/decisions/2026-11-25-command-delivery-local-plus-redis.md`) |
 | F-14 integration secrets | Envelope encryption + rotation | **Implemented** — crypto core plus adapter/settings migration and authenticated rotation route; KMS/HSM remains out of scope |
 | F-15 asset coverage | Out of scope | Closed as a product decision |
-| F-16 scheduled reports | Email delivery | Next (after F-08/F-14) |
-| F-17 agent rollout | Roll to lab VMs now | **Deferred by user decision** — wait for a clean commit; artifact remains staged in TEMP and was not published |
+| F-16 scheduled reports | Email delivery | **Implemented** (per-tenant SMTP schedule, encrypted credential, period-contract body; see `docs/decisions/2026-11-28-scheduled-report-delivery.md`) |
+| F-17 agent rollout | Roll to lab VMs now | **Done (2026-11-28)** — both lab VMs re-enrolled on `0.2.0+8a5ffced2200`; stale pinned origins (`10.0.0.67`, `10.109.169.94`) repointed to `http://192.168.1.130:3001`; the orphaned identities were reset and re-enrolled; heartbeats are active (see the item below for the fixture-port collision that forced a second enrollment) |
 
 ## Verification
 
@@ -101,11 +101,11 @@ One further performance defect was found while re-running the evidence suites: `
 ## Remaining work (not silently skipped)
 
 1. **Two-way ticketing** (F-07) - **done**: durable per-finding links created only from provider-issued keys, dedupe, outbound comment/close, and a signed inbound webhook that updates the link's state without touching the finding lifecycle. GLPI two-way and automatic finding transitions are out of scope by decision.
-2. **Scheduled email reports** (F-16) — design complete; F-14 credential storage is now available. Implementation is the next product workstream.
+2. **Scheduled email reports** (F-16) - **done**: per-tenant UTC schedules, encrypted SMTP integration, text+HTML period-contract body, and a worker that records only a relay-accepted delivery. Attachments and OAuth relays are out of scope by decision.
 3. **Audit checkpoint service integration** (F-10) - **done**: schema/twin migration, store adapter, worker, routes, manual pass, and keyring provisioning are implemented and tested. Sealed-prefix content integrity (Merkle/proofs) remains, and `/audit/verify` stays authoritative for full content.
 4. **Credential writer/reader migration + trusted rotation entry point** (F-14) — **done**: adapters read vault-first with env fallback, `/settings/integrations` writes are audited, and `/settings/vault/rotate` is the authenticated rewrap route. Process-local locking and KMS remain documented limits.
-5. **Agent rollout** (F-17) — deferred by user decision until the working tree is committed; the tested Linux artifact remains staged in TEMP and has not been published.
-6. **Module splits** (F-18) — staged refactor plan; no behaviour change in the same commit.
+5. **Agent rollout** (F-17) - **done**: both lab VMs now run `0.2.0+8a5ffced2200` from the rebuilt `agent/dist` artifact. Their configs were repointed from stale origins (`10.0.0.67`, `10.109.169.94`) to `http://192.168.1.130:3001`; because the platform no longer held their device rows, the orphaned identities were moved to `/var/lib/vmr/identity.pre-reroll-<stamp>/` and each host re-enrolled with a fresh single-use token. Live devices: `HOST-debian-TZLCFYKC` (`cmx0rh78x0003139btzlcfykc`) and `HOST-ubuntu-server-HDL7I6TQ` (`cmx0rhln70292139bhdl7i6tq`), both `active`, `lastSeen` advancing. A parallel AI-fixture session briefly owned :3001 with a different database; its 404s made both agents wipe their identities, so they were re-enrolled once the real backend reclaimed the port. Final `GET /devices` shows both agents on `0.2.0+8a5ffced2200`, and `/reports/summary?period=7d` serves from the DB (devices=2). Observation: the lab CA predates the positive-serial fix, so enrollment logs `cannot derive CA pin ... negative serial number` and continues with CA-chain verification; re-keying the CA was deliberately not done (it would invalidate every enrolled device).
+6. **Module splits** (F-18) - **stages 1–10 done, target met**: staged plan published at `docs/superpowers/plans/2026-11-28-module-splits.md`; integration ticketing routes, the report summary computation, the remediation command cluster, the candidate gate, the dispatch orchestration, the inventory ingest/auto-remediation/fallback pipeline, the inventory device lifecycle, and the remediation task/agent/offline routers are extracted with no URL, metric, tenant-predicate, signature, verdict, route-order or transaction change. Every route module is under 1,500 lines (remediation routes 679, inventory routes 1,017).
 7. **Container/cloud sources** (F-15) — closed as out of scope by product decision.
 
 ## Verification (current tree)
@@ -333,3 +333,53 @@ behavior.
 - **Outbound boundaries:** comment and close are proven in `ticketing-routes.test.ts` against the pinned public transport, including the Jira close refusal (`409 CLOSE_TRANSITION_NOT_CONFIGURED`) before any provider call when `JIRA_CLOSE_TRANSITION_ID` is absent.
 - **Console:** `/integrations` rendered with no page or console errors.
 - **Commit:** `d9267a8` (local only, not pushed). A concurrent posture-truth change from another session is present in the working tree and was deliberately not staged or modified.
+
+### Final automated and live verification (F-16, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f16-final-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite; provisioned database unwritten by the suite.
+- **Backend typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Frontend:** `tsc --noEmit` clean; `eslint . --quiet` clean; `vitest run` **81 files / 1,147 passed**; `next build` OK.
+- **Documentation contract:** **24/24**.
+- **Live SQLite:** migration `20261128001000_report_schedules` applied (launcher migration/seed/chain preflight passed).
+- **Live report delivery:** with the `smtp` integration pointed at a loopback SMTP sink, `GET /reports/schedule` reported `smtpConfigured:true`; `PUT` created an enabled daily schedule (07:00 UTC, period `7d`, two recipients) with `nextRunAt=2026-11-29T07:00:00.000Z`; `POST /schedule/test` returned `delivered:true`; `POST /schedule/run` returned `delivered:true, recorded:true` for the 7d window, and the row showed `lastStatus=delivered` with a fresh `lastRunAt`. The test schedule was deleted afterwards (**0 rows**).
+- **Delivery boundaries:** the real socket exchange proves the SMTP handshake and the DATA acceptance; content, dot-stuffing, AUTH failure, invalid recipients and TLS derivation are pinned in `smtp.test.ts`. No external relay was contacted (no production credentials), which is stated rather than implied.
+- **Console:** `/reports` rendered its KPIs and period selector with no page errors after re-login.
+- **Commit:** `6ed68c1` (local only, not pushed).
+
+### Final automated and live verification (F-18 stage 1, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-final2-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/integration` **149/149** and `write-durability` + integration **187/187** (the guard discovers the extracted `ticketingRouter` by its explicit mount path).
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `integration/routes.ts` **1,180 -> 920 lines**; the extracted module is 282 lines. URLs (`/api/v1/integrations/ticketing/...`), the pre-auth webhook exact path in `main.ts`, and every transaction boundary are unchanged.
+- **Commit:** `64ad712` (local only, not pushed).
+
+### Final automated and live verification (F-18 stage 2, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-s2-final-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/report` + `src/lib/be061.test.ts` -> **148/148** (summary, cap, period contract, matrix, totals, validation units, scheduler).
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `report/routes.ts` **1,745 -> 1,165 lines**; `report/summary.ts` is 589. The scheduler imports `summary.js` directly; `matrix.test.ts` points at the new module. Tenant predicate, report caps, period contract and metrics are unchanged.
+- **Commit:** `adc9764` (local only, not pushed).
+
+### Final automated verification (F-18 stage 3, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-s3-final2-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/remediation` + `worker/auto-dispatch` + `worker/task-timeouts` + `worker/retry-resign-nonce` -> **434/434**.
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `remediation/routes.ts` **5,983 -> 5,872 lines**; `remediation/command.ts` is 120. `routes.ts` re-exports the same public surface, so `worker/task-timeouts.ts` and the tests are unchanged.
+- **Flake note:** the first full gate run hit the two known ingest timing tests (`ingest-concurrency`, `ingest-queue`) under load; both passed on the immediate rerun, and they are unrelated to this extraction.
+- **Commit:** `c1e2ec8` (local only, not pushed).
+
+### Final automated verification (F-18 stage 4, 2026-11-28)
+
+- **Backend:** `npx vitest run --fileParallelism false` (lane `test-f18-s4-final2-20261128.db`) -> **404 files, 3,505 passed, 5 skipped, 0 failed**; `agent/dist` unchanged by the suite.
+- **Targeted:** `src/modules/remediation` + `worker/auto-dispatch` -> **427/427**.
+- **Typecheck:** `npx tsc -p tsconfig.check.json --noEmit` -> clean.
+- **Documentation contract:** **24/24**.
+- **Shape:** `remediation/routes.ts` **5,872 -> 5,780 lines**; `remediation/candidate.ts` is 116. The six-hour TTL, authenticated-fact check, inventory-refresh retirement and verdict arithmetic are unchanged; `routes.ts` re-exports the same surface.
+- **Flake note:** one run hit the two known ingest timing tests, and another hit an `EBUSY` on the P0 foundation temp database; the P0 suite passed alone after clearing the locked temp dirs and the immediate full rerun was green. Both are environmental and unrelated to this extraction.
+- **Commit:** `f648f33` (local only, not pushed).

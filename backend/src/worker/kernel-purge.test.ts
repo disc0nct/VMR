@@ -31,7 +31,7 @@ async function headerFinding(d: any, cveTag: string, pkg: string) {
   const cve = `CVE-2099-KP${cveTag}${uid().toUpperCase()}`;
   cveIds.push(cve);
   const v: any = await prisma.vulnerability.create({ data: { cveId: cve, cvss: 9.0, fixedVersion: '5.15.0-138.148~20.04.1', aliases: `linux,trivy,${pkg}` } as any });
-  const f: any = await prisma.finding.create({ data: { tenantId: d.tenantId, deviceId: d.id, vulnerabilityId: v.id, status: 'open', riskScore: 70, evidenceJson: JSON.stringify({ software: { name: pkg, version: '5.15.0-46.49', vendor: 'debian' }, matchedAlias: true }) } as any });
+  const f: any = await prisma.finding.create({ data: { tenantId: d.tenantId, deviceId: d.id, vulnerabilityId: v.id, status: 'open', riskScore: 70, evidenceKind: 'trivy', evidenceJson: JSON.stringify({ software: { name: pkg, version: '5.15.0-46.49', vendor: 'debian' }, matchedAlias: true }) } as any });
   return f;
 }
 async function arm(allow: string[]) {

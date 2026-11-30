@@ -97,6 +97,7 @@ describe('backlog sweep includes analyst-TRIAGED findings (the intent the commen
           vulnerabilityId: vuln.id,
           status,
           riskScore: 96,
+          evidenceKind: 'trivy',
           evidenceJson: JSON.stringify({ software: { name: 'trg-pkg-' + tag, version: '1.0' } }),
         } as any,
       });
