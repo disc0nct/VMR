@@ -38,11 +38,62 @@ npx next build
   callbacks, effects, dep rules, cleanups) and hands back the real element
   tree, so `expect(renderedText).toContain(...)` IS a behavioural assertion.
   Source-text assertions are rejected as evidence.
-- Playwright specs (`npx playwright test`, `testMatch: 'e2e.spec.ts'`) live in
-  `frontend/tests/` and are excluded from vitest; `spec-collection.test.ts`
-  fails the build on any spec nobody runs.
+- Playwright specs (`npx playwright test --config playwright.config.ts`) live in
+  `frontend/tests/` and are excluded from vitest. The root config explicitly
+  collects `e2e.spec.ts`, `audit-paging.spec.ts`, and `ai-panel.spec.ts`;
+  `spec-collection.test.ts` fails the build on any spec nobody runs.
 - Known liability: `components/review-fixes.test.tsx` greps source text and
   must not grow new source-text assertions.
+
+## Ask AI fixture and collected browser smoke
+
+The AI provider fixture is `backend/src/modules/ai/test-fixture.ts`. It is an
+in-process web `Response`/`ReadableStream` transport with scripted success,
+slow/Stop, sanitized-error, prompt-feature, and held/release streaming
+scenarios. It never imports or calls the egress dialer, `fetch`, or a socket.
+Only exact `VMR_TEST_AI_FIXTURE=1` enables it, and `NODE_ENV=production` refuses
+it with `AI_TEST_TRANSPORT_REQUIRED` before transport/network use. Backend unit
+tests may instead inject an explicit transport; no test contacts a real provider.
+
+`frontend/tests/ai-panel.spec.ts` is a collected Playwright smoke, not a deferred
+or source-text test. It:
+
+- proves the signed-out login form before asserting the assistant is absent;
+- refuses to adopt/delete a pre-existing Analyst credential;
+- creates its own device/finding through authenticated APIs;
+- saves a fixture credential through the real Settings Modal and discovers a
+  fixture model through `/ai/models`;
+- measures held-stream text growth before the streaming screenshot, Stop's
+  aborted request and frozen transcript, sanitized provider failure, real
+  finding-pointer context, all six feature switches, conversation history opt-in/resume/delete, action chips, keyboard/focus,
+  mobile 390×844 bounds, and dark/light toast/FAB collision;
+- asserts every browser request is to the VMR console/API, never a provider;
+- attempts all owned cleanup operations, aggregates failures, restores tenant
+  settings, and never deletes the audit-author actor.
+
+Run the AI smoke against a seeded, migrated live stack with the fixture enabled
+on the backend:
+
+```bash
+npx playwright install --with-deps chromium
+npx playwright install --dry-run chromium
+npx playwright test --config playwright.config.ts ai-panel.spec.ts
+```
+
+The dry-run output must contain **`chromium v1243`**. CI installs the
+lockfile-pinned Playwright 1.63.0 Chromium and asserts that exact revision before
+running the collected set. The repo spec is the keyboard/overlay authority for
+that pinned browser: a separately MCP-managed Chrome 158 session did not
+consistently deliver trusted Escape to React Aria overlays, so it is not a
+substitute for the pinned Chromium gate.
+
+The full collected Playwright set currently has a known, independent baseline
+failure in `frontend/tests/audit-paging.spec.ts`: its first test observes zero
+`/audit?...` browser requests and fails at
+`expect(auditRequests.length).toBeGreaterThan(0)`. It reproduces when that spec
+runs alone; the AI smoke and the original end-to-end smoke pass. Do not hide it
+by skipping/reordering — record it as a baseline failure until audit paging is
+fixed.
 
 ## Agent — Go (`agent/supervisor/`)
 

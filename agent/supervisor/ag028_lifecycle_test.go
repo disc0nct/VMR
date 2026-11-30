@@ -176,7 +176,11 @@ func TestAG028TreeFixtureActuallyOutlivesItsParent(t *testing.T) {
 	}
 	sentinel := filepath.Join(t.TempDir(), "sentinel.txt")
 	argv := writeTreeFixture(t, sentinel, 1*time.Second)
+	// The production runner puts every child in its OWN process group before
+	// Start; a direct exec.Command does NOT. Without the same setup, the deferred
+	// terminateProcessTree would signal the test runner's own group on Unix.
 	cmd := exec.Command(argv[0], argv[1:]...)
+	applyProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("POSITIVE CONTROL FAILED: the fixture would not even start: %v", err)
 	}

@@ -113,7 +113,7 @@ existing install the script refuses until you say what it may do.
 | Run | Effect |
 | --- | --- |
 | `bash setup-onprem.sh` | **Refused** when the target already holds an install. Nothing is changed. |
-| `VMR_UPGRADE_ACK=upgrade bash setup-onprem.sh` | Keeps the existing `.env`, TLS material and any data in the directory; replaces only the code. Credentials are **preserved**, so live tokens and enrolled agents keep working. `.env` is copied to `.env.bak.<timestamp>` first. |
+| `VMR_UPGRADE_ACK=upgrade bash setup-onprem.sh` | Keeps TLS material and data and replaces only the code. Recognized credential values are **preserved**, so live tokens and enrolled agents keep working, but the installer **rewrites** `.env`, `backend/.env`, and `frontend/.env`; arbitrary manual keys are not retained. `.env` is copied to `.env.bak.<timestamp>` first. |
 | `VMR_UPGRADE_ACK=destructive bash setup-onprem.sh` | Replaces the directory outright and rotates every credential. The old `.env` is still backed up. |
 | `bash setup-onprem.sh --dry-run [--target <dir>]` | Prints the plan and changes nothing: no packages, no docker, no writes, no TLS, no health checks. |
 
@@ -186,6 +186,43 @@ explicitly not a security boundary:
 - POST /api/v1/users (SuperAdmin), /api/v1/policies, /api/v1/scans/trigger
 - POST /api/v1/intel/import (multipart bundle, signature enforced in prod)
 - GET /api/v1/audit (chainValid = real recompute), /api/v1/reports/compliance/pdf (real PDF)
+
+## Ask AI (optional, read-only)
+
+The floating assistant answers VMR navigation and remediation questions from a
+server-resolved finding/device pointer. It cannot create tasks, change
+findings/policies/scans, or send agent commands. Chat is browser-memory only by
+default. A tenant admin may enable Conversation history; a user then opts in per
+conversation to encrypted, owner-only threads kept for 30 days. There is no
+admin-browsable transcript and history starts off.
+
+Providers are OpenAI, Anthropic, Gemini, OpenRouter, **NVIDIA NIM** (hosted at
+`https://integrate.api.nvidia.com/v1`), OpenCode Go/Console, Ollama, vLLM, LM
+Studio, and a custom OpenAI-compatible endpoint. Settings provides a
+provider-backed model dropdown plus manual model-id fallback. Tenant admins
+manage the team key/endpoint, six feature toggles, context policy
+(`off|metadata_only|full`), and monthly token cap; `VMR_AI_DISABLED=1` overrides
+every tenant flag for chat/test and assistant visibility. `off` sends zero record-context bytes, but the user's message
+still goes to the selected provider.
+
+Personal/team credentials in the console/vault are the supported configuration.
+Optional deployment-managed fallbacks are forwarded to the backend only:
+
+- credential: `VMR_AI_PROVIDER`, `VMR_AI_BASE_URL`, `VMR_AI_NETWORK_MODE`,
+  `VMR_AI_MODEL`, `VMR_AI_API_KEY`;
+- controls/egress: `VMR_AI_DISABLED`, `VMR_AI_ALLOW_LOCAL_EGRESS`,
+  `VMR_AI_LOCAL_ORIGINS`, `VMR_AI_EGRESS_ALLOWLIST`, `VMR_AI_TIMEOUT_MS`,
+  `VMR_AI_MAX_RESPONSE_BYTES`;
+- reserved/currently inert: `VMR_AI_MAX_OUTPUT_TOKENS`,
+  `VMR_AI_USER_REQUESTS_PER_MIN`, `VMR_AI_TENANT_MAX_CONCURRENT`.
+
+None is a new production precondition. There is no model-server Compose service
+and no `NEXT_PUBLIC_AI_*` flag. `setup-onprem.sh` rewrites env files on
+acknowledged upgrades, so environment-only AI settings must be reapplied by the
+protected deployment process; durable console credentials survive that rewrite.
+See [`docs/runbook.md`](docs/runbook.md),
+[`docs/modules/ai.md`](docs/modules/ai.md), and the
+[AI credential/egress decision](docs/decisions/2026-11-27-ai-assistant-credentials-and-egress.md).
 
 ## CLI (vmrctl)
 ```
@@ -289,6 +326,7 @@ Screenshots dans `docs/rapport-pfe/rapport.md` (`screenshots/*.jpg` ; les captur
 - Plan: `docs/superpowers/plans/2026-09-02-pfe-gap-closure.md`
 - Install (on-prem + Windows sqlite): `docs/install.md`
 - Runbook (exploitation + RBAC): `docs/runbook.md`
+- Ask AI module/flow/decision: `docs/modules/ai.md`, `docs/flows/ai-ask.md`, `docs/decisions/2026-11-27-ai-assistant-credentials-and-egress.md`
 - Rapport PFE (§14-24, lab schema, benchmark, playbooks, T01-T10): `docs/rapport-pfe/rapport.md`
 - Playbooks (idempotence proof + .sig): `docs/playbooks/{windows_patch,linux_patch,app_update,rollback,precheck,postcheck}.md`
 - Benchmark OSS §15: `docs/benchmark-oss.md`

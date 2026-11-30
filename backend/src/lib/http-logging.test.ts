@@ -45,6 +45,9 @@ describe('HTTP access-log redaction', () => {
       .get('/probe')
       .set('Authorization', 'Bearer replayable-token-value')
       .set('Proxy-Authorization', 'Basic replayable-proxy-value')
+      .set('x-api-key', 'replayable-anthropic-key')
+      .set('api-key', 'replayable-generic-key')
+      .set('x-goog-api-key', 'replayable-google-key')
       .set('Cookie', 'vmr_token=replayable-cookie-value')
       .expect(200);
 
@@ -52,6 +55,9 @@ describe('HTTP access-log redaction', () => {
     expect(output).toContain('[redacted]');
     expect(output).not.toContain('replayable-token-value');
     expect(output).not.toContain('replayable-proxy-value');
+    expect(output).not.toContain('replayable-anthropic-key');
+    expect(output).not.toContain('replayable-generic-key');
+    expect(output).not.toContain('replayable-google-key');
     expect(output).not.toContain('replayable-cookie-value');
     expect(output).not.toContain('replayable-set-cookie-value');
   });

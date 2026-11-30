@@ -42,6 +42,7 @@ backend/backups/
 .audit/
 
 .playwright-mcp/
+test-results/
 
 backend/prisma/test.db*
 # Disposable E2E SQLite database and SQLite sidecars

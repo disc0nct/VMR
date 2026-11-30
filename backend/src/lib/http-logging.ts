@@ -13,6 +13,9 @@
 export const HTTP_LOG_REDACT_PATHS = [
   'req.headers.authorization',
   'req.headers["proxy-authorization"]',
+  'req.headers["x-api-key"]',
+  'req.headers["api-key"]',
+  'req.headers["x-goog-api-key"]',
   'req.headers.cookie',
   'res.headers["set-cookie"]',
 ] as const;

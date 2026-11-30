@@ -59,7 +59,7 @@ import (
 	"testing"
 )
 
-const serverRemediationRoutes = "backend/src/modules/remediation/routes.ts"
+const serverRemediationRoutes = "backend/src/modules/remediation/package-gates.ts"
 
 // managerCapabilityRow is ONE parsed row of the server's declared table.
 type managerCapabilityRow struct {

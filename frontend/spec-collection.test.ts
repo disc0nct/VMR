@@ -197,6 +197,10 @@ describe("playwright spec collection", () => {
     // it is a typo that would silently collect nothing.
     expect(collects("audit-paging.spec.ts", patterns)).toBe(true);
     expect(specs).toContain("audit-paging.spec.ts");
+    // Task 9's assistant smoke must be real collected coverage, not another
+    // authored-but-never-run spec or a silent DEFERRED entry.
+    expect(collects("ai-panel.spec.ts", patterns)).toBe(true);
+    expect(specs).toContain("ai-panel.spec.ts");
     // Still collecting the original T3 smoke chain: the list was widened, not
     // replaced, and a future edit that drops it must fail here.
     expect(collects("e2e.spec.ts", patterns)).toBe(true);

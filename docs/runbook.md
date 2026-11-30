@@ -137,8 +137,9 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 
 - **Vault:** new `SecretVault` rows are v2 AES-256-GCM envelopes with a fresh DEK per secret and a `VAULT_KEYS`/`VAULT_ACTIVE_KEY_ID` ring; legacy `iv:cipher:tag` rows remain readable under kid 1. `VAULT_MASTER_KEY` is the no-ring legacy source and remains required by the backend production preflight. Production rejects placeholders and repeated-byte ring keys.
 - **Vault outages:** a valid cache hit may serve for 5 min. On a cache miss, configured DB unavailability/read error/missing model or an unopenable persisted row fails closed; only a missing row may use env fallback. Durable set/delete/rewrap also refuse on configured DB outage/missing model. With DB + Redis configured, cache `GET`/`SETEX`/`DEL`/`SCAN` failures fail closed. The per-key lock is process-local; cross-process races remain.
-- **Vault rotation:** back up `SecretVault`; put the current legacy key bytes in ring kid `1`, add a random `openssl rand -hex 32` kid, select it, restart, then call the authenticated SuperAdmin route `POST /api/v1/settings/vault/rotate` (it records `vault.keys_rewrapped`). Require zero `conflicts`/`failed` and `rewrapped + alreadyActive == scanned` before retiring kid `1`; a run with any failed or conflicting row answers 409 `VAULT_ROTATION_INCOMPLETE` and audits `vault.rotation_incomplete`, and must not be treated as safe to retire the old key. A post-commit `SETEX` failure reports failure although the new row is durable and the cache is cold.
+- **Vault rotation:** back up the database, including `SecretVault` and `AiCredential`; put the current legacy key bytes in ring kid `1`, add a random `openssl rand -hex 32` kid, select it, restart, then call the authenticated SuperAdmin route `POST /api/v1/settings/vault/rotate` (it records `vault.keys_rewrapped`). Require zero `conflicts`/`failed` and `rewrapped + alreadyActive == scanned` before retiring kid `1`; a run with any failed or conflicting row answers 409 `VAULT_ROTATION_INCOMPLETE` and audits `vault.rotation_incomplete`, and must not be treated as safe to retire the old key. A post-commit `SETEX` failure reports failure although the new row is durable and the cache is cold.
 - **Integration credentials:** `GET /api/v1/settings/integrations` reports configured fields and their source (vault/environment) without returning secret plaintext. `PUT /api/v1/settings/integrations/:provider` stores provider credentials in `SecretVault` under `integration:<provider>:<field>` with an `integration.credential_set` audit in the same transaction; an empty string clears the vault row and restores the environment fallback. Adapters read the vault first, so a rotated credential takes effect without an environment edit or restart.
+- **AI credentials and threads:** personal/team keys live in `AiCredential.secretEnc` as secret-box v2 envelopes with AAD `ai:<tenantId>:<scopeKey>:<provider>`; thread titles/messages use `ai-thread:<tenantId>:<userId>:<threadId>[:<messageId>]`. Neither belongs in `SecretVault`, `PlatformSetting`, logs, or audit. The vault rotation route includes AI credential and thread rows; any conflict/failure keeps `VAULT_ROTATION_INCOMPLETE`. Full team endpoint metadata is admin-only and excluded from audit; thread text is never audited.
 - **Application secret rotation:** rotate provider tokens through the settings route above. Vault KEK rotation follows the ring/rewrap procedure.
 - **Audit checkpoints (F-10):** provision the dedicated signing ring once with `npm --prefix backend run checkpoint-keyring` (honours `VMR_CA_DIR`, refuses to overwrite). `worker/audit-checkpoint.ts` signs contiguous windows every 15 min; `GET /api/v1/audit/checkpoints` lists them, `GET /api/v1/audit/checkpoints/verify` checks signature/continuity/count/tail, and SuperAdmin `POST /api/v1/audit/checkpoints/run?graceMs=0` forces a bounded pass. Sealed-prefix **content** is still not re-hashed (`sealedPrefixContentVerified:false`); `GET /api/v1/audit/verify` remains the authoritative full-chain content verdict. A ring that no longer holds the newest checkpoint's key makes the worker decline (`keyring-mismatch`) rather than extend an unverifiable history; restore the ring that signed those rows.
 - **Ticketing sync (F-07):** set `TICKETING_WEBHOOK_SECRET` and point the provider webhook at `POST /api/v1/integrations/ticketing/webhook/{jira|servicenow}` with `X-VMR-Signature: sha256=<hex HMAC of the exact raw body>`. Create/link with `POST /integrations/ticketing/:provider/tickets`, comment/close with `/ticketing/tickets/:id/{comment,close}`. Jira close needs `JIRA_CLOSE_TRANSITION_ID`; ServiceNow uses `SNOW_CLOSE_STATE` (default 7). Inbound state updates the link only — the findings API remains the lifecycle authority.
@@ -158,7 +159,7 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
 
 - **Health:** `GET /health` (cacheKind) + `GET /api/v1/health`.
 - **Logs:** `pino` + `pino-http` + `morgan combined`.
-- **Backup (Windows):** `powershell -File .\backend\scripts\backup-windows.ps1` (stops servers, zips `prisma/dev.db` + `data/pki/` + `data/evidence/` + `backend/.env` + `frontend/.env` to `backend/backups/`, keeps exactly 7 COMPLETE timestamp groups, `-WhatIf` prints a non-writing plan and works while the stack is running). `manifest.json` pins every archived file by sha256 + byte length; `run-windows.ps1` uses the same routine for its pre-migration copy (`-PreMigration`) and `-PruneDir <dir>` prunes without taking a new backup.
+- **Backup (Windows):** `powershell -File .\backend\scripts\backup-windows.ps1` (stops servers, zips `prisma/dev.db` + `data/pki/` + `data/evidence/` + redacted copies of `backend/.env` and `frontend/.env` to `backend/backups/`, keeps exactly 7 COMPLETE timestamp groups, `-WhatIf` prints a non-writing plan and works while the stack is running). `manifest.json` pins every archived file by sha256 + byte length; `run-windows.ps1` uses the same routine for its pre-migration copy (`-PreMigration`) and `-PruneDir <dir>` prunes without taking a new backup. **The backup does not contain `VAULT_MASTER_KEY` or `VAULT_KEYS`.** Escrow those values separately; losing them makes existing vault/AI ciphertext (including conversation threads) unreadable and requires re-entering provider/integration secrets. Key rotation is the separate procedure above, not a backup restore.
 - **Restore (Windows):** `.\backend\scripts\restore-windows.ps1 -BackupZip backend\backups\vmr-backup-<ts>.zip -DryRun` (preview, changes nothing) then `-Force` (refuses if ports 3000/3001 are busy). The restore is fail-closed and atomic: it refuses unsafe/unknown paths, an incomplete snapshot, and any file that does not match its manifest pin; it runs the audit-chain gate (`npx tsx scripts/chain-check.ts`) on the STAGED database before touching live data; then it swaps live files with an automatic rollback. A backup taken before 2026-09-26 has no per-file pins and is refused — take a fresh backup. Afterwards `npx prisma generate --schema=prisma/schema.sqlite.prisma`, `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma` (seed skipped), then `npx tsx scripts/chain-check.ts` (must exit 0; `run-windows.ps1` refuses to start on a nonzero result).
 
 ## 7. Support & Validation
@@ -287,4 +288,279 @@ curl http://localhost:3001/api/v1/policies/orchestrator/status
   missing from a green run. For a live-fleet proof, stop the stack, copy dev.db to a scratch path,
   and drive the API against that copy. `VMR_TEST_DESTRUCTIVE=1` is GONE as a bypass: it authorised a
   permanent, unsnapshotted wipe of the live database, which is the BE-037 hazard.
+
+## 12. Ask AI — provider setup and operations
+
+Ask AI is a read-only advisory assistant. It can explain a selected finding/device,
+navigation, and the existing remediation workflow, but it cannot dispatch work,
+change findings/policies/scans, or enqueue agent commands. The browser sends a
+record pointer; the server re-resolves it under the caller's tenant.
+
+### 12.1 Configure a provider
+
+1. Apply migration `20261127182946_ask_ai` on both database providers. For a
+   controlled rollout, set `VMR_AI_DISABLED=1` while migrating, then restart the
+   backend when enabling AI.
+2. Open **Settings → AI Assistant**. A TenantAdmin/SuperAdmin manages the team
+   default, context policy, monthly token cap, and six feature switches
+   (**Conversation history** starts off). An Analyst/Operator may manage a
+   personal credential. Viewer/Auditor have no AI routes.
+3. Choose the provider, enter its model id and provider-issued key, then save.
+   Cloud providers require a key; local providers may be keyless. Blank key on an
+   update preserves the stored key. Use **Save and test** for a minimal
+   no-record-context completion.
+4. After the credential is saved, use the provider-backed model dropdown or
+   **Refresh models**. **Custom model ID…** remains available for custom
+   endpoints, new releases, or providers without discovery. A saved model stays
+   selected even when the provider stops listing it.
+5. Review the context policy before sending record context: `off` sends zero
+   record-context bytes, `metadata_only` is the default, and `full` is an explicit
+   admin opt-in that adds bounded hostname/OS/description/curated evidence. The
+   user's message still goes to the selected provider under every policy.
+
+| Provider | Preset / default endpoint | Setup notes |
+| --- | --- | --- |
+| OpenAI | `openai` / `https://api.openai.com/v1` | Provider API key; choose a current chat model from discovery or enter its id. |
+| Anthropic | `anthropic` / `https://api.anthropic.com/v1` | Provider API key; discovery follows the Messages model-list pagination. |
+| Gemini | `gemini` / `https://generativelanguage.googleapis.com/v1beta/openai` | Provider key through the OpenAI-compatible endpoint. |
+| OpenRouter | `openrouter` / `https://openrouter.ai/api/v1` | Provider key; model ids use the provider's catalog namespace. |
+| NVIDIA NIM | `nvidia` / `https://integrate.api.nvidia.com/v1` | Hosted NIM with bearer `NVIDIA_API_KEY`; keep catalog namespaces such as `nvidia/<model>` or `meta/<model>`. Self-hosted NIM uses the local custom/vLLM path below. |
+| OpenCode Go | `opencode-go` / `https://opencode.ai/inference/go/openai/v1` | OpenCode key and a paid/Go model; free-tier chat models may return 403. |
+| OpenCode Console | `opencode-console` / `https://opencode.ai/inference/openai/v1` | OpenCode Console key and an available model. |
+| Ollama | `ollama` / `http://127.0.0.1:11434/v1` | Usually keyless; operator local-egress switch and exact origin required. |
+| vLLM | `vllm` / `http://127.0.0.1:8000/v1` | Usually keyless; operator local-egress switch and exact origin required. |
+| LM Studio | `lmstudio` / `http://127.0.0.1:1234/v1` | Usually keyless; operator local-egress switch and exact origin required. |
+| Custom / self-hosted NIM | `custom` or `vllm`, team base URL | Tenant admin sets the team URL; operator allowlists a custom public host or exact local origin. |
+
+Keys are write-only. The API returns non-secret metadata including `keyRef`; the
+Modal shows provider/model/source, enabled state, and last four characters. The
+full team endpoint is visible only to TenantAdmin/SuperAdmin. Audit events omit
+the endpoint entirely and never contain plaintext, ciphertext, prompts, or
+responses.
+
+### 12.2 Local and self-hosted networking
+
+Local presets resolve from the **backend process**, not from the browser.
+
+- Windows-native backend on the same host: use the preset's `127.0.0.1` URL and
+  put the exact origin (scheme/host/port, no `/v1`) in `VMR_AI_LOCAL_ORIGINS`:
+  `VMR_AI_ALLOW_LOCAL_EGRESS=1` and, for Ollama,
+  `VMR_AI_LOCAL_ORIGINS=http://127.0.0.1:11434`.
+- Docker backend reaching a model server on the Docker host: use
+  `http://host.docker.internal:<port>/v1` as the team base URL and
+  `http://host.docker.internal:<port>` as the exact allowed origin. Docker
+  Desktop provides that hostname; on Linux, add an operator Compose override
+  such as `extra_hosts: ["host.docker.internal:host-gateway"]` to `backend`.
+- A model server in another container should use its Compose service DNS name and
+  port, for example `http://vllm:8000/v1`; the exact origin is
+  `http://vllm:8000`. VMR does not start that model server.
+- Self-hosted NVIDIA NIM normally exposes an OpenAI-compatible API. Use `vllm`
+  for the built-in port or `custom` with the team URL and the operator's exact
+  local-origin entry.
+- For a local HTTPS endpoint with a private CA, mount the CA certificate into the
+  backend container/host, set `NODE_EXTRA_CA_CERTS` to its absolute path, and
+  restart the backend. The hostname must still match the certificate and the
+  exact origin allowlist.
+
+A custom **public** HTTPS endpoint requires its hostname in
+`VMR_AI_EGRESS_ALLOWLIST`. Tenant admins cannot change that operator list. Every
+request re-resolves and pins the destination IP, re-checks the peer, refuses
+redirects, and applies timeout/byte caps. The direct path does not inherit
+`HTTPS_PROXY`; do not add an unvalidated proxy fallback.
+
+### 12.3 Feature controls, kill switch, usage, and cap
+
+All six tenant switches are admin-managed and audited. The first five are
+backend-enforced; **Action chips** is server-controlled and console-enforced:
+
+- **AI assistant** hides the bubble and disables chat/test; Settings credential
+  management remains available.
+- **Page context** forces effective policy to `off` while preserving the selected
+  policy.
+- **Navigation help** and **Remediation guidance** remove their server-owned
+  prompt references.
+- **Conversation history** is off by default. When on, a user must still opt in
+  per conversation before any thread row is written. Turning it off stops new
+  creates/appends and hides History, but owner reads/deletes remain available so
+  existing encrypted data is not trapped or silently erased.
+- **Action chips** make the console hide/clear deterministic shortcuts; model
+  output never creates a chip.
+
+`VMR_AI_DISABLED=1` is the operator kill switch and wins over every tenant flag
+for chat/test and assistant visibility. It is read-only in the API/UI.
+Credential/config management and model discovery remain separate management
+routes. Change the server environment and restart the backend for an immediate
+chat/test rollback; tenant switches apply without a redeploy. Do not use the kill
+switch as a substitute for removing a credential when the key itself is
+suspected compromised.
+
+`GET /api/v1/ai/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` returns inclusive UTC-day
+aggregates for the current month by default (maximum 366 days): own usage for
+Analyst/Operator, tenant totals plus `byUser` for TenantAdmin/SuperAdmin. Roles
+without `use_ai_assistant` (Auditor/Viewer) are not offered the usage summary or
+dashboard and make no `/ai/usage` request. The console opens it from
+**Settings → AI Assistant → View usage**. The dashboard
+shows four totals cards, a 60-day-capped daily token chart (with a table
+equivalent), by-model and tenant-only by-user tables. Requests are counted from
+this release onward; historical usage rows stay zero. The monthly cap is checked
+before a completion using estimated prompt tokens plus a 1,024 output-token
+reservation. It is a **soft** cap: bounded in-flight concurrency may overshoot it.
+Daily rows contain provider/model/token totals only, never text.
+
+`GET/PUT/DELETE /api/v1/ai/pricing` are TenantAdmin/SuperAdmin-only. The dashboard
+price editor accepts USD per 1M prompt and completion tokens (up to six decimals)
+and stores the corresponding micro-USD rate. While a rate save/delete is in
+flight, range and rate actions stay locked and the reload uses the latest chosen
+range. VMR ships no vendor rate. A model
+without a rate is shown as **No rate** and its requests as unpriced, never as a
+zero-cost estimate; an explicit zero rate is a real zero. Totals say
+“Estimated, not an invoice.” The compact Settings summary still shows the current
+month's prompt/completion totals and scope.
+
+Current fixed limits are 10 chat requests/user/minute, 60/tenant/minute, 3
+save-and-test requests/user/minute, 10 model-discovery requests/user/minute, two
+concurrent completions/user, four/tenant, a 120-second timeout, and a 256 KiB
+response cap. `VMR_AI_TIMEOUT_MS` and `VMR_AI_MAX_RESPONSE_BYTES` override the
+last two. `VMR_AI_MAX_OUTPUT_TOKENS`, `VMR_AI_USER_REQUESTS_PER_MIN`, and
+`VMR_AI_TENANT_MAX_CONCURRENT` are reserved names only and currently have no
+effect.
+
+Conversation-history bounds are separate from request limits: lists page 100
+threads at a time. Detail returns the newest messages that fit within 500 rows
+and a 1 MiB pre-decrypt budget, in ascending display order, with `truncated`
+when older turns are omitted; the console shows “Showing the most recent N of M
+messages.” and never filters the returned list client-side. The count is derived
+from the retained local transcript, so disabling history mid-thread does not
+make it stale. 500 physical
+messages is the hard write ceiling for normal and retry turns; both answer
+`AI_THREAD_LIMIT`. `CONFLICT` is not the ceiling: it is the lost
+assistant-reservation guard and keeps the server message. A thread expires 30
+days after its last committed activity. The startup/hourly maintenance pass
+reaps expired assistant reservations before retention; an unclean process kill
+therefore cannot pin a thread until the 30-day boundary.
+
+### 12.4 Conversation history operations
+
+1. Keep **Conversation history** off until the tenant has accepted encrypted
+   thread storage and the 30-day retention policy. Enable it in **Settings → AI
+   Assistant**. The switch is TenantAdmin/SuperAdmin-only and audited.
+2. A user opts in per conversation with **Save this conversation**. The first
+   saved send creates one encrypted owner thread, then sends the prompt with
+   `threadId`. A thread-creation failure leaves the draft in place and sends
+   nothing; it never silently becomes a memory-only turn. If that first saved
+   send fails, the console calls `DELETE /ai/threads/:id?ifEmpty=1` once. A 204
+   removes that just-created thread; a 409 reservation or any cleanup failure
+   preserves the original chat error and leaves the thread and its associations
+   intact for Retry/Reopen. While that conditional DELETE is pending, the console
+   locks send/retry/reopen/history actions so a retry cannot target a thread the
+   delete may win; the lock is released only after the 204/409/failure verdict.
+   The error-card Retry with save intent creates a new thread and reuses the
+   existing local user turn instead of sending memory-only or appending a
+   duplicate prompt. After a prior local conversation, only that current
+   user/answer is stored in the new thread; earlier local turns stay local and are
+   sent as request history.
+3. **History** lists only the caller's threads, with title, updated time and
+   message count. It follows `nextCursor` until null, supports resume, and
+   requires inline confirmation before delete. Deleting the active thread returns
+   the panel to a new local chat.
+4. Resumed answers show the citation manifest stored with that assistant turn.
+   A new prompt uses the current page pointer; VMR never replays a historical
+   pointer automatically. Legacy rows with no stored manifest remain readable
+   without fabricated citations.
+5. `done.persisted:true` means the assistant answer committed to the thread.
+   `false` on a normal/retry turn leaves that answer visible as not saved and the
+   console offers Retry. On regenerate, `false` restores the previous saved
+   answer and manifest, keeps it marked saved, and says **New answer not saved;
+   previous answer kept.** On a normal/retry saved turn an assistant error shows
+   **Not saved — the last turn failed.** even when a partial answer remains.
+   Regenerate is the exception: a provider/transport error or Stop restores the
+   previous saved answer and shows **Saved — previous answer was kept.** (or
+   “Previous answer kept — it was not saved.” when that prior answer was
+   unsaved). A resumed saved thread ending on an unanswered user turn offers
+   Retry. Disabling tenant history mid-flight keeps the association until that
+   turn settles, then clears it; do not label that turn not-saved while the
+   backend may still persist it. A later local send clears retained saved-error
+   context.
+   Saved Retry is also the action for a `done.persisted:false` saved turn;
+   Regenerate is shown only for an existing saved answer. Mode requests use
+   `threadMode:"retry"|"regenerate"` with `threadId` and **no message/history**.
+   Retry reuses the stored user row and produces one answer; Regenerate replaces
+   the existing assistant row in place, restores the old answer on failure/Stop,
+   and Stop returns to the completed state so Regenerate remains available. Each
+   successful mode turn leaves one user and one answer locally and after reload.
+   Terminal `AI_THREAD_TURN_IN_PROGRESS`, `AI_THREAD_TURN_STATE`, and
+   `AI_THREAD_LIMIT` do **not** offer mode Retry: use **Reopen conversation** to
+   resync (failures appear in the error card) or **New chat**. A saved **mode
+   retry** shows "Retry was refused — the saved conversation was not changed.";
+   a normal terminal saved send shows "The saved conversation was not changed."
+   Regenerate is the exception: the previous saved answer and manifest are restored and remain
+   saved while the terminal actions are shown. `CONFLICT` is the lost
+   assistant-reservation guard, not a ceiling or terminal code, so its server
+   message is shown and Retry remains available. Provider/transport/
+   incomplete-stream errors also keep Retry. A resumed saved thread ending in an
+   unanswered user turn shows Retry in the transcript. Local/memory retry remains
+   replace-and-resend. Thread endpoints never call a provider.
+6. Owner deletes are immediate. Tenant history being disabled is **not** a purge:
+   it blocks new writes and hides the UI while preserving owner reads/deletes.
+   For a formal data-removal request, have the owner delete the threads (or follow
+   the deployment's documented database-retention procedure) and keep a backup
+   until the operator's retention obligation allows removal.
+7. Thread titles and messages are encrypted with secret-box v2 AAD
+   `ai-thread:<tenantId>:<userId>:<threadId>[:<messageId>]`. They participate in
+   the existing key-rotation pass; require zero conflicts/failures before retiring
+   the old key. Losing `VAULT_MASTER_KEY`/`VAULT_KEYS` makes existing threads
+   unreadable just like AI provider credentials.
+8. A corrupt/tampered thread row fails closed as
+   `503 AI_KEY_STORAGE_UNAVAILABLE`; do not attempt a plaintext fallback or paste
+   thread text into tickets/logs.
+
+### 12.5 Sanitized troubleshooting
+
+Use the stable code and the non-secret provider/model/source metadata. Never put
+API keys, prompts, responses, full custom endpoint URLs, or raw provider response
+bodies into a ticket or log export.
+
+| Code | Operator check |
+| --- | --- |
+| `AI_NOT_CONFIGURED` | Save an enabled personal/team credential, or configure the complete optional environment fallback. |
+| `AI_DISABLED` | Check the tenant AI assistant flag and the operator `VMR_AI_DISABLED=1` override. |
+| `AI_KEY_STORAGE_UNAVAILABLE` / `AI_CREDENTIAL_UNREADABLE` | Check the existing vault key/ring and AI envelope integrity; do not fall back to plaintext or paste the key into logs. |
+| `AI_FORBIDDEN` | Check role and tenant; Viewer/Auditor cannot use AI, and only admins manage team settings/endpoints. |
+| `AI_CONTEXT_NOT_FOUND` | Re-select the record in its owning tenant; foreign ids are deliberately not disclosed. |
+| `NOT_FOUND` on a thread | The thread is not owned by this user or is already deleted. Do not probe ids or compare error text; list your own threads instead. |
+| `AI_THREAD_LIMIT` / `AI_THREAD_TURN_STATE` / `AI_THREAD_TURN_IN_PROGRESS` | The saved turn cannot safely repeat. Do not offer mode Retry; **Reopen conversation** to resync or start **New chat**. `AI_THREAD_LIMIT` is the 500-message ceiling for normal and retry. |
+| `409 CONFLICT` on a saved turn | Lost assistant-reservation guard, not the ceiling. Show the server message and keep Retry available; it is not in the terminal code list. |
+| `done.persisted:false` | Normal/retry: the answer is visible but not saved; use saved Retry (`threadMode:"retry"`), not Regenerate. Regenerate: the console restores the previous saved answer/manifest and reports “New answer not saved; previous answer kept.” Never claim the new answer is durable. |
+| `AI_KEY_STORAGE_UNAVAILABLE` on history | Check the vault key/ring and thread envelope integrity. Do not switch to plaintext or log thread content. |
+| `AI_LOCAL_EGRESS_DISABLED` / `AI_EGRESS_DENIED` | Check the operator switch, exact local origin or custom host allowlist, HTTPS, DNS/IP class, and redirect behavior. |
+| `AI_PROVIDER_AUTH` / `AI_PROVIDER_RATE_LIMIT` | Rotate/test the provider key or wait for the provider quota; VMR does not retry automatically. |
+| `AI_PROVIDER_TIMEOUT` / `AI_PROVIDER_UNAVAILABLE` | Check provider health, backend egress, CA trust (`NODE_EXTRA_CA_CERTS` for private local HTTPS), and timeout configuration. |
+| `AI_UPSTREAM_INVALID` / `AI_UPSTREAM_TOO_LARGE` | Check provider API compatibility or increase the operator byte cap within policy; do not bypass the pinned transport. |
+| `AI_TOKEN_CAP` | Review `/ai/usage` and the tenant monthly cap. |
+| `AI_INCOMPLETE_STREAM` / `AI_INVALID_STREAM` (console transport codes) | Retry once and check provider compatibility; preserve the sanitized code, not raw SSE. |
+
+### 12.6 Deployment fallback and escrow
+
+Console/vault configuration is the supported path. Optional `VMR_AI_*` values
+are a deployment-managed fallback only after enabled personal/team rows. Compose
+forwards them to the backend only; there is no model-server service, no
+`NEXT_PUBLIC_AI_*` flag, and no new production secret precondition.
+
+`setup-onprem.sh` **rewrites** `.env`, `backend/.env`, and `frontend/.env` on
+acknowledged upgrades. It preserves recognized deployment secrets but does not
+retain arbitrary manual keys, so an environment-only AI fallback or optional
+vault-ring setting can disappear on upgrade. Prefer durable console credentials;
+if an operator intentionally uses deployment fallbacks/ring values, reapply them
+through the deployment's protected environment/override process after the
+installer finishes.
+
+Backups include the database ciphertext (including encrypted owner threads) but
+redact env files. They do **not** contain `VAULT_MASTER_KEY` or `VAULT_KEYS`.
+Escrow those keys separately. Losing them requires re-entering integration/AI
+provider secrets and makes existing AI threads unreadable; it is not repaired by
+restoring a backup. Rotation uses the existing ring/rewrap procedure in section 5
+and includes AI credential and thread rows.
+
+The test-only `VMR_TEST_AI_FIXTURE=1` transport is refused in production and must
+never be used to troubleshoot a real provider deployment.
 

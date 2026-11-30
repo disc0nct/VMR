@@ -55,6 +55,12 @@ vi.mock("./auth", () => ({
   notifyAuthChange: () => {},
 }));
 
+vi.mock("./page-context", () => ({
+  useSetPageContext: () => {},
+  useRegisterAiActions: () => {},
+  useAiActionRegistry: () => ({ actions: [], run: () => {} }),
+}));
+
 vi.mock("./api", async () => {
   const actual = await vi.importActual<any>("./api");
   return { ...actual, fetchApi: vi.fn() };

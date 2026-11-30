@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState, useCallback, useMemo, useRef, Suspense, Fragment, useLayoutEffect } from "react";
 import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
 import { Shell, PageHeader, Content } from "../../components/shell";
 import { EmptyState, ErrorState, RefreshButton } from "../../components/ui";
 import { Pager } from "../../components/pager";
@@ -44,7 +45,7 @@ import {
 } from "@heroui/react";
 import type { SortDescriptor } from "@heroui/react";
 import { parseDate } from "@internationalized/date";
-import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, LayoutGrid, Package, RotateCcw, Tag, Wrench, X } from "lucide-react";
+import { ArrowUpCircle, Check, ChevronRight, EyeOff, FileText, LayoutGrid, Package, RotateCcw, Sparkles, Tag, Wrench, X } from "lucide-react";
 import { FaCheckCircle, FaExclamationTriangle, FaTimesCircle, FaHourglassHalf, FaQuestionCircle, FaShieldAlt, FaBan } from "react-icons/fa";
 import type { IconType } from "react-icons";
 import { fetchApi, requireArrayField } from "../../components/api";
@@ -66,6 +67,9 @@ import {
 import { isOperatorClosedStatus, MIN_JUSTIFICATION_CHARS, triageBlocker, triageOpeningStatus, triageSubmitDisabled, type MitigationDraft } from "../../lib/findings-triage";
 import { MITIGATION_CONTROL_TYPES } from "../../lib/finding-status";
 import { unavailableAction } from "../../lib/unavailable-action";
+import { useAiActionRegistry, useRegisterAiActions, useSetPageContext } from "../../components/page-context";
+import { buildAiActions } from "../../lib/ai-actions";
+import { AI_CONFIG_CHANGED_EVENT, isAiConfig, notifyAiOpen } from "../../lib/ai-types";
 import {
   FINDING_STATUS_ALL,
   FINDING_STATUS_TABS,
@@ -254,6 +258,11 @@ export { pageWindow } from "../../components/pager";
 
 export default function FindingsPage() {
   const { can, role } = useRole();
+  const canUseAi = capabilityFor(role, "use_ai_assistant").allowed;
+  const [assistantAvailable, setAssistantAvailable] = useState(false);
+  const [aiConfigVersion, setAiConfigVersion] = useState(0);
+  const pathname = usePathname();
+  const router = useRouter();
   const [findings, setFindings] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -412,6 +421,32 @@ export default function FindingsPage() {
     } catch {}
   }
   const [selected, setSelected] = useState<any | null>(null);
+  // The drawer's Ask AI action closes the drawer but keeps the selected record
+  // available to the assistant until another finding is opened.
+  const [pinnedFinding, setPinnedFinding] = useState<any | null>(null);
+  const activeFinding = selected ?? pinnedFinding;
+  // Gate the drawer handoff on the same server truth the floating assistant
+  // uses. A drawer that closes and dispatches with no panel is a dead end.
+  useEffect(() => {
+    if (!canUseAi) {
+      setAssistantAvailable(false);
+      return;
+    }
+    let alive = true;
+    fetchApi("/ai/config")
+      .then((body: unknown) => {
+        if (!alive) return;
+        if (!isAiConfig(body)) { setAssistantAvailable(false); return; }
+        setAssistantAvailable(body.enabled && !body.operatorDisabled && body.features.assistantEnabled);
+      })
+      .catch(() => { if (alive) setAssistantAvailable(false); });
+    return () => { alive = false; };
+  }, [canUseAi, aiConfigVersion]);
+  useEffect(() => {
+    const refresh = () => setAiConfigVersion((version) => version + 1);
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, refresh);
+  }, []);
   const [descExpanded, setDescExpanded] = useState(false);
   const [triageTarget, setTriageTarget] = useState<any | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -1070,8 +1105,13 @@ export default function FindingsPage() {
   // instead of breaking.
   const [linkedTasks, setLinkedTasks] = useState<any[] | null>(null);
   const [linkedLoading, setLinkedLoading] = useState(false);
-  // The selected finding's id, as a plain value.
-  const selectedId: string | null = selected?.id ? String(selected.id) : null;
+  // The active finding's id, as a plain value. "Active" means the open drawer
+  // selection OR the finding pinned by the drawer's Ask AI handoff.
+  const selectedId: string | null = activeFinding?.id ? String(activeFinding.id) : null;
+  // Re-run the linked-task read when the SAME id changes source (selected →
+  // pinned), because the drawer selection effect's cleanup would otherwise
+  // leave an in-flight read retired after the pin.
+  const activeFindingKey = selectedId ? `${selected ? "selected" : "pinned"}:${selectedId}` : null;
   // The drawer's task source. `total` is this list's OWN length because the
   // server read every task for this one finding with no limit — so the coverage
   // check the predicate applies is satisfied by a fact, not by an assumption.
@@ -1097,18 +1137,29 @@ export default function FindingsPage() {
         },
   );
   useEffect(() => {
-    if (!selected?.id) { setLinkedTasks(null); return; }
-    const embedded = (selected as any).linkedTasks;
-    if (Array.isArray(embedded)) { setLinkedTasks(embedded); return; }
+    if (!activeFinding?.id) { setLinkedTasks(null); setLinkedLoading(false); return; }
+    const embedded = (activeFinding as any).linkedTasks;
+    if (Array.isArray(embedded)) { setLinkedTasks(embedded); setLinkedLoading(false); return; }
     let alive = true;
     setLinkedLoading(true);
-    fetchApi(`/findings/${encodeURIComponent(String(selected.id))}`)
+    fetchApi(`/findings/${encodeURIComponent(String(activeFinding.id))}`)
       .then(j => { if (!alive) return; const lt = j?.finding?.linkedTasks; setLinkedTasks(Array.isArray(lt) ? lt : null); })
       .catch(() => { if (alive) setLinkedTasks(null); })
       .finally(() => { if (alive) setLinkedLoading(false); });
     return () => { alive = false; };
+    // `activeFinding` is a state-owned object (selected or pinned), stable
+    // until one of those states changes. Including it re-reads tasks when a
+    // refreshed row replaces the pinned snapshot.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected && (selected as any).id]);
+  }, [activeFindingKey, activeFinding]);
+
+  // Keep the pinned snapshot current with refreshed rows and mutations without
+  // stealing the drawer selection.
+  useEffect(() => {
+    if (!pinnedFinding) return;
+    const fresh = findings.find((finding) => String(finding.id) === String(pinnedFinding.id));
+    if (fresh && fresh !== pinnedFinding) setPinnedFinding(fresh);
+  }, [findings, pinnedFinding]);
 
   // Optimized batch triage: ONE request for the whole selection (single HTTP
   // round-trip; server applies per-item rules and reports each outcome).
@@ -1360,6 +1411,88 @@ export default function FindingsPage() {
     } catch (e: any) {
       setAssignMsg(e?.status ? (e.message || `Couldn't assign (error ${e.status}).`) : "Network error — cannot reach API (is backend on :3001?)");
     }
+  }
+
+  // ── Ask AI page context + deterministic action chips ──────────────────
+  // Only the pointer crosses the assistant boundary. The selected record and
+  // every handler stay page-local; the registry receives descriptors only.
+  const aiPointer = activeFinding?.id
+    ? {
+        type: "finding" as const,
+        id: String(activeFinding.id),
+        label: String(activeFinding.vulnerability?.cveId || activeFinding.id),
+      }
+    : null;
+  const aiOsRow = !!activeFinding?.evidenceJson?.os;
+  const aiOsPatchable = !aiOsRow || (!!activeFinding.evidenceJson.os.fixedBuild && activeFinding.evidenceJson.os.fixedBuild !== "*");
+  const aiRemediationAllowed = !!activeFinding && aiOsPatchable &&
+    canCreateRemediationForFinding(activeFinding, role, linkedTaskSource).allowed;
+  const aiActions = buildAiActions({
+    pointer: aiPointer,
+    role,
+    available: {
+      triage: canTriage,
+      remediation: activeFinding && aiRemediationAllowed
+        ? (activeFinding.evidenceJson?.os ? "kb" : "package")
+        : null,
+      evidence: !!activeFinding,
+      device: !!activeFinding?.deviceId,
+    },
+  });
+  // A click can land before the registration effect has replaced closures.
+  // Read the current render's subject/role/task scope from this ref so a stale
+  // descriptor can never act on the previously selected (or pinned) finding.
+  const aiFindingRef = useRef<{ finding: any; role: string | null; taskSource: RemediationTaskSource | null } | null>(null);
+  useLayoutEffect(() => {
+    aiFindingRef.current = activeFinding ? { finding: activeFinding, role, taskSource: linkedTaskSource } : null;
+    return () => { aiFindingRef.current = null; };
+  });
+  const aiHandlers: Record<string, () => void> = {};
+  if (aiActions.some((action) => action.id === "finding-triage")) {
+    aiHandlers["finding-triage"] = () => {
+      const current = aiFindingRef.current;
+      if (!current || !capabilityFor(current.role, "triage").allowed) return;
+      openTriageFor(current.finding);
+    };
+  }
+  if (aiActions.some((action) => action.id === "finding-remediate")) {
+    aiHandlers["finding-remediate"] = () => {
+      const current = aiFindingRef.current;
+      if (!current || !capabilityFor(current.role, "dispatch").allowed) return;
+      const finding = current.finding;
+      const osRow = !!finding?.evidenceJson?.os;
+      if (osRow && (!finding.evidenceJson.os.fixedBuild || finding.evidenceJson.os.fixedBuild === "*")) return;
+      if (!canCreateRemediationForFinding(finding, current.role, current.taskSource).allowed) return;
+      if (osRow) setKbPrompt(finding);
+      else void handleRemediate(finding);
+    };
+  }
+  if (aiActions.some((action) => action.id === "finding-evidence")) {
+    aiHandlers["finding-evidence"] = () => {
+      const current = aiFindingRef.current;
+      if (!current || !capabilityFor(current.role, "use_ai_assistant").allowed) return;
+      void openEvidence(current.finding);
+    };
+  }
+  if (aiActions.some((action) => action.id === "finding-device")) {
+    aiHandlers["finding-device"] = () => {
+      const current = aiFindingRef.current;
+      if (!current?.finding.deviceId || !capabilityFor(current.role, "use_ai_assistant").allowed) return;
+      router.push(`/devices/${current.finding.deviceId}`);
+    };
+  }
+  useSetPageContext(aiPointer);
+  useRegisterAiActions(pathname, aiActions, aiHandlers);
+  const { actions: registeredAiActions, run: runRegisteredAiAction } = useAiActionRegistry();
+
+  function askAiAboutSelected(): void {
+    if (!selected || !canUseAi || !assistantAvailable) return;
+    // Pin before clearing the drawer selection so the page-context layout
+    // effect publishes the same finding on the very next render.
+    setPinnedFinding(selected);
+    setSelected(null);
+    setDescExpanded(false);
+    notifyAiOpen();
   }
 
   return (
@@ -1950,7 +2083,7 @@ export default function FindingsPage() {
                             key={f.id}
                             id={f.id}
                             className="cursor-pointer"
-                            onAction={() => { setSelected(f); setDescExpanded(false); }}
+                            onAction={() => { setPinnedFinding(null); setSelected(f); setDescExpanded(false); }}
                           >
                             <Table.Cell className="pe-0">
                               <Checkbox
@@ -2237,6 +2370,23 @@ export default function FindingsPage() {
                 </div>
               ) : null}
               <div className="flex gap-2 pt-1 flex-wrap">
+                {selected && canUseAi && assistantAvailable ? (
+                  <Button variant="secondary" size="sm" onPress={askAiAboutSelected}>
+                    <Sparkles size={14} className="shrink-0" aria-hidden="true" />Ask AI
+                  </Button>
+                ) : null}
+                {registeredAiActions.length > 0 ? (
+                  <div className="mb-1 basis-full rounded-lg border border-accent/40 bg-accent-soft/20 p-2">
+                    <div className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-text-muted">Ask AI actions</div>
+                    <div role="group" aria-label="Ask AI actions" className="flex flex-wrap gap-2">
+                      {registeredAiActions.map((action) => (
+                        <Button key={action.id} variant="secondary" size="sm" data-ai-action-id={action.id} onPress={() => runRegisteredAiAction(action.id)}>
+                          {action.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
                 {canTriage ? (
                   <Button variant="primary" size="sm" onPress={() => selected && openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : (

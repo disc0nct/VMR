@@ -34,6 +34,12 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => sp.current,
 }));
 
+vi.mock("../../components/page-context", () => ({
+  useSetPageContext: () => {},
+  useRegisterAiActions: () => {},
+  useAiActionRegistry: () => ({ actions: [], run: () => {} }),
+}));
+
 vi.mock("../../components/api", async () => {
   const actual = await vi.importActual<any>("../../components/api");
   return { ...actual, fetchApi: vi.fn() };

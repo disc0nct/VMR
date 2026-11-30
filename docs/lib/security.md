@@ -84,6 +84,11 @@ its fonts and no external CDN is allowed.
 
 Key exports: `cspDirectives` and `getCspConfig()`.
 
+The Next console's `frontend/csp.js` separately allows `'self'` plus the
+build-time `NEXT_PUBLIC_API_URL` origin in `connect-src`. No AI provider origin
+is added. A runtime API override must match that baked origin; changing origins
+requires a rebuild or an explicit CSP change.
+
 ## `csrf.ts`
 
 Purpose: CSRF origin check for cookie-authenticated writes (FE-032).
@@ -148,6 +153,46 @@ Invariants:
   read/write races remain; multi-instance deployments need a distributed lock or
   versioned cache keys. See
   [`decisions/2026-11-25-secret-key-hierarchy.md`](../decisions/2026-11-25-secret-key-hierarchy.md).
+
+## `modules/ai/crypto.ts` + `credentials.ts`
+
+Purpose: provider-key envelope sealing/opening and scope-bound credential
+resolution for `AiCredential`, using the existing secret-box v2/key-ring
+hierarchy without the generic plaintext cache.
+
+Key exports:
+
+- `aiCredentialAad(tenantId, scopeKey, provider)` — exactly
+  `ai:<tenantId>:<scopeKey>:<provider>`; validates tenant/scope/provider shape.
+- `sealAiCredential(plaintext, aad, ring)` — fresh-DEK v2 seal; rejects generic
+  vault AAD.
+- `openAiCredential(ciphertext, aad, ring)` — v2-only open; legacy
+  `iv:ciphertext:tag` is rejected.
+- `rewrapAiCredentials(ring, db)` — scans non-null `secretEnc`, authenticates
+  active-kid rows, rewraps old-kid rows, and updates by `id` plus exact old
+  ciphertext. Returns the existing
+  `{scanned,rewrapped,alreadyActive,conflicts,failed}` counts.
+- `resolveAiCredential` / `resolveAiCredentialForScope` — enabled personal →
+  enabled team → optional environment, or one exact saved scope for save-and-test.
+
+Invariants:
+
+- Persisted AI secrets live only in `AiCredential.secretEnc`, never
+  `SecretVault`, `PlatformSetting`, logs, audit, API responses, or a plaintext
+  cache. The optional environment fallback remains process configuration and is
+  not persisted by the AI module.
+- Personal rows cannot store `baseUrl`/`networkMode`; custom/local personal
+  credentials inherit only an enabled matching team endpoint. A tenant key is
+  never paired with a personal URL.
+- Blank key updates preserve ciphertext. A provider change opens with old AAD
+  and re-seals with new provider AAD before the durable update.
+- `rewrapAllSecrets()` merges AI counts; any AI failure/conflict preserves
+  `VAULT_ROTATION_INCOMPLETE`.
+- Full team endpoint metadata is TenantAdmin/SuperAdmin-only and is omitted from
+  the stricter audit projection.
+
+Pins: `backend/src/modules/ai/crypto.test.ts`,
+`backend/src/modules/ai/credentials.test.ts`.
 
 ## `vault-transit.ts`
 
@@ -311,6 +356,46 @@ Invariants:
 - Two origin lists that must not be merged: `agentServerOrigins` (pinned)
   vs `enrollmentAddresses` (offered-only widening, bounded by production +
   https).
+
+## `public-destination.ts` + `modules/ai/egress.ts`
+
+Purpose: the pinned direct dial used for AI discovery/chat. It is the streaming
+sibling of the validated-public destination path, not an unvalidated `fetch`.
+
+Key exports:
+
+- `requestPinnedPublicUrlStream(...)` — public-only call-time DNS resolution,
+  socket-address pinning, connected-peer re-check, redirect refusal,
+  abort/timeout propagation, and a web-standard `Response`/byte stream. The AI
+  caller enforces HTTPS before invoking it.
+- `requestPinnedLocalUrlStream(...)` — the local-mode sibling used only after
+  the AI exact-origin/operator-switch gate; private/loopback targets are allowed
+  only there, while metadata/link-local remain blocked.
+- `requestAiUrl(url, init, policy, networkMode, provider, allowQuery?)` — AI URL
+  validation, selected-preset/custom-host authorization, local exact-origin
+  authorization, timeout/byte-cap wrapping, and sanitized AI error mapping.
+
+Invariants:
+
+- Public AI egress is HTTPS-only. Only the selected preset contributes an
+  implicit fixed host; `custom` contributes none and needs
+  `VMR_AI_EGRESS_ALLOWLIST`.
+- Every request resolves and pins again. A host that was public at save time but
+  is private now is refused.
+- Redirects are never followed; a caller-supplied `Host` header is removed so
+  the validated URL remains authoritative.
+- Local mode requires `VMR_AI_ALLOW_LOCAL_EGRESS=1` and an exact origin in
+  `VMR_AI_LOCAL_ORIGINS`. The list is operator-managed and cannot be widened by a
+  tenant admin.
+- The response cap counts bytes actually read, not only `Content-Length`.
+- The direct path does not inherit `HTTPS_PROXY` and never falls back to an
+  unvalidated proxy.
+- AI tests use the in-process `VMR_TEST_AI_FIXTURE=1` transport or an injected
+  transport; production refuses the fixture before transport/network use.
+
+Pins: `backend/src/lib/public-destination-streaming.test.ts`,
+`backend/src/lib/public-destination-inspection.test.ts`,
+`backend/src/modules/ai/egress.test.ts`, `backend/src/modules/ai/models.test.ts`.
 
 ## `realtime.ts`
 

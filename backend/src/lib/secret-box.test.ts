@@ -125,7 +125,17 @@ beforeEach(async () => {
   process.env.DATABASE_URL = 'file:./test.db';
   process.env.VAULT_KEYS = `1:${KEY_1},2:${KEY_2}`;
   process.env.VAULT_ACTIVE_KEY_ID = '1';
-  __setVaultStoreForTests({ available: async () => fakeDb.state.available, db: { secretVault: fakeDb } });
+  __setVaultStoreForTests({
+    available: async () => fakeDb.state.available,
+    db: {
+      secretVault: fakeDb,
+      aiCredential: { findMany: async () => [] },
+      // Rotation also walks sealed thread titles/messages; the double returns
+      // no rows so the keyset assertions below stay about SecretVault.
+      aiThread: { findMany: async () => [] },
+      aiThreadMessage: { findMany: async () => [] },
+    },
+  });
   fakeDb.state.rows.clear();
   fakeDb.state.available = true;
   fakeDb.state.beforeUpdate = null;
@@ -795,10 +805,33 @@ describe('vault — v2 and legacy compatibility', () => {
     await expect(deleteSecret('missing-model')).rejects.toThrow(/SecretVault model/);
     await expect(rewrapAllSecrets()).rejects.toThrow(/SecretVault model/);
 
-    __setVaultStoreForTests({ available: async () => true, db: { secretVault: fakeDb } });
+    __setVaultStoreForTests({
+      available: async () => true,
+      db: { secretVault: fakeDb, aiCredential: { findMany: async () => [] } },
+    });
     await setSecret('model-control', 'model-control-secret');
     expect(await getSecret('model-control'), 'positive control: operations resume with a real model').toBe('model-control-secret');
     delete process.env.INTEGRATION_VAULT_MISSING;
+  });
+
+  it('refuses rotation before writing any SecretVault row when thread models are missing', async () => {
+    process.env.VAULT_ACTIVE_KEY_ID = '2';
+    const key = 'integration:guard-before-write';
+    const before = sealEnvelope('guard-secret', key, ring('1'));
+    fakeDb.state.rows.set(key, before);
+    let updates = 0;
+    fakeDb.state.beforeUpdate = () => { updates += 1; };
+
+    __setVaultStoreForTests({
+      available: async () => true,
+      db: { secretVault: fakeDb, aiCredential: { findMany: async () => [] } },
+    });
+
+    await expect(rewrapAllSecrets()).rejects.toThrow(/AiCredential\/AiThread models/);
+    expect(fakeDb.state.rows.get(key), 'a missing AI model must not partially rotate the generic vault')
+      .toBe(before);
+    expect(updates, 'the guard fires before the first SecretVault write').toBe(0);
+    expect(fakeRedis.values.has(`vmr:vault:${key}`)).toBe(false);
   });
 
   it('refuses to cache or memory-fallback a durable write when the configured database is unavailable', async () => {

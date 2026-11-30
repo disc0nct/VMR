@@ -136,8 +136,10 @@ describe('the 10/10 gate precondition: reachable is not ready', () => {
       expect(thrown, 'a half-migrated database was accepted by the release gate').toBeInstanceOf(GateDatabaseRefused);
       const message = (thrown as GateDatabaseRefused).message;
       expect(message).toContain('Finding');
+      const listed = /All missing: ([^.]+)\./.exec(message)?.[1].split(', ');
+      expect(listed, 'the refusal must enumerate the missing models').toEqual(missing);
       expect(
-        message,
+        listed,
         'the refusal listed a table that DOES exist, so the message cannot be used to diagnose the run',
       ).not.toContain('Tenant');
     } finally {

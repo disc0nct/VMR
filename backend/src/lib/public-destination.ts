@@ -45,6 +45,7 @@ export type PublicDestinationErrorCode =
   | 'SSRF_RESOLVE_FAILED'
   | 'SSRF_TARGET_NOT_PUBLIC'
   | 'SSRF_DIAL_ADDRESS_CHANGED'
+  | 'SSRF_REDIRECT_BLOCKED'
   | 'SSRF_DIAL_FAILED';
 
 /**
@@ -84,7 +85,7 @@ export interface PublicDestination {
 export interface PinnedRequestInit {
   method?: string;
   headers?: Record<string, string>;
-  body?: string | Uint8Array | null;
+  body?: BodyInit | null;
   signal?: AbortSignal;
   /** Deadline used when the caller supplies no signal. */
   timeoutMs?: number;
@@ -124,6 +125,16 @@ export function __setPinnedTransportForTests(override: { resolver?: Resolver; co
     throw new Error('__setPinnedTransportForTests is vitest-only (refusing to swap the pinned transport outside tests)');
   }
   transportOverride = override;
+}
+
+/**
+ * Narrow read-only probe for callers that must prove a COMPLETE injected
+ * transport is active. A partial seam would fall back to the real default for
+ * the missing half, so it must not count as an injected transport.
+ */
+export function __hasPinnedTransportForTests(): boolean {
+  return typeof transportOverride?.resolver === 'function' &&
+    typeof transportOverride?.connect === 'function';
 }
 
 // --- address normalization -------------------------------------------------
@@ -272,6 +283,26 @@ export function isPrivateAddress(input: unknown): boolean {
 }
 
 /**
+ * Local mode deliberately admits only ordinary private/loopback targets. Cloud
+ * metadata, link-local, unspecified, multicast and reserved addresses remain
+ * forbidden even when an operator puts their origin on the local allowlist.
+ */
+function isLocalPrivateAddress(input: string): boolean {
+  const v4 = parseIpv4Bytes(input);
+  if (v4) {
+    const [a, b] = v4;
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  }
+  const v6 = parseIpv6Bytes(input);
+  if (!v6) return false;
+  if (isZero(v6, 0, 10) && v6[10] === 0xff && v6[11] === 0xff) {
+    return isLocalPrivateAddress(v6.slice(12).join('.'));
+  }
+  if (isZero(v6, 0, 15) && v6[15] === 1) return true; // ::1
+  return (v6[0] & 0xfe) === 0xfc; // fc00::/7 unique-local
+}
+
+/**
  * Canonical form for address comparison. An IPv4-mapped IPv6 literal and its
  * bare IPv4 twin are the SAME address and must compare equal - a dual-stack
  * socket on Windows reports `remoteAddress` as `::ffff:<ipv4>`, and treating
@@ -340,14 +371,19 @@ function normalizeAnswer(answer: unknown): DnsAnswer {
 /**
  * Resolve the target ONCE and pin the first answer.
  *
- * Every answer in the set must be public: a hostname with one public and one
- * private leg is refused whole, because the connection layer is free to pick
- * the private leg. The returned destination carries the address the socket
- * must use, plus the caller hostname for Host/SNI.
+ * Every answer in the set must be admissible: a hostname with one public and
+ * one private leg is refused whole in public mode, because the connection layer
+ * is free to pick the private leg. Local mode admits public addresses and
+ * ordinary private/loopback addresses, but never metadata, link-local,
+ * unspecified, multicast or reserved space. The returned destination carries
+ * the address the socket must use, plus the caller hostname for Host/SNI.
+ *
+ * Callers using `allowPrivate` must first enforce an exact-origin allowlist;
+ * this resolver does not confer that authorization.
  */
-export async function resolvePublicDestination(
+export async function resolvePinnedDestination(
   raw: unknown,
-  options: { resolver?: Resolver } = {},
+  options: { resolver?: Resolver; allowPrivate?: boolean } = {},
 ): Promise<PublicDestination> {
   const url = parseHttpUrl(raw);
   if (!url) {
@@ -372,10 +408,15 @@ export async function resolvePublicDestination(
 
   const normalized = answers.map(normalizeAnswer);
   for (const answer of normalized) {
-    if (isPrivateAddress(answer.address)) {
+    const admissible = options.allowPrivate
+      ? !isPrivateAddress(answer.address) || isLocalPrivateAddress(answer.address)
+      : !isPrivateAddress(answer.address);
+    if (!admissible) {
       throw new PublicDestinationError(
         'SSRF_TARGET_NOT_PUBLIC',
-        'target resolves to a private, loopback, link-local, unique-local, reserved or metadata address',
+        options.allowPrivate
+          ? 'local target resolves to a metadata, link-local, unspecified, multicast or otherwise unsafe address'
+          : 'target resolves to a private, loopback, link-local, unique-local, reserved or metadata address',
         400,
       );
     }
@@ -397,6 +438,14 @@ export async function resolvePublicDestination(
   };
 }
 
+/** Resolve and pin a destination that is public in every DNS answer. */
+export async function resolvePublicDestination(
+  raw: unknown,
+  options: { resolver?: Resolver } = {},
+): Promise<PublicDestination> {
+  return resolvePinnedDestination(raw, { resolver: options.resolver });
+}
+
 /**
  * The URL guard used at registration/probe time. Answers a boolean and never
  * throws, so a caller cannot mistake an exception for a public target.
@@ -414,7 +463,8 @@ export async function resolvePublicDestination(
  *
  *  - `SSRF_TARGET_NOT_PUBLIC`, `SSRF_URL_INVALID` - the guard actually ran and the target really is
  *    refused. `private: true`, and the caller may say so.
- *  - `SSRF_RESOLVE_FAILED`, `SSRF_DIAL_FAILED`, `SSRF_DIAL_ADDRESS_CHANGED` - the guard could NOT
+ *  - `SSRF_RESOLVE_FAILED`, `SSRF_DIAL_FAILED`, `SSRF_DIAL_ADDRESS_CHANGED`,
+ *    `SSRF_REDIRECT_BLOCKED` - the guard could NOT
  *    reach a verdict. `private: false`, because nothing was proved, and `error` is returned so the
  *    caller can report "could not verify" rather than "blocked as private".
  *
@@ -475,13 +525,18 @@ export function pinnedLookupFor(destination: PublicDestination) {
   };
 }
 
-function toResponse(statusCode: unknown, headers: unknown, body: Buffer): Response {
-  const status = typeof statusCode === 'number' && statusCode >= 200 && statusCode <= 599 ? statusCode : 502;
+function toHeaders(headers: unknown): Headers {
   const out = new Headers();
   for (const [key, value] of Object.entries((headers ?? {}) as Record<string, unknown>)) {
     if (typeof value === 'string') out.set(key, value);
     else if (Array.isArray(value)) out.set(key, value.map(String).join(', '));
   }
+  return out;
+}
+
+function toResponse(statusCode: unknown, headers: unknown, body: Buffer): Response {
+  const status = typeof statusCode === 'number' && statusCode >= 200 && statusCode <= 599 ? statusCode : 502;
+  const out = toHeaders(headers);
   // A body is illegal on these statuses; undici hands us an empty buffer.
   const nullBody = status === 204 || status === 205 || status === 304;
   return new Response(nullBody ? null : new Uint8Array(body), { status, headers: out });
@@ -595,6 +650,295 @@ export async function dialPinnedDestination(destination: PublicDestination, init
       /* socket already torn down */
     }
   }
+}
+
+// --- pinned streaming dial --------------------------------------------------
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function responseStatus(statusCode: unknown): number {
+  return typeof statusCode === 'number' && statusCode >= 200 && statusCode <= 599 ? statusCode : 502;
+}
+
+function assertNoRedirect(response: Response): void {
+  if (!REDIRECT_STATUSES.has(response.status)) return;
+  void response.body?.cancel().catch(() => undefined);
+  throw new PublicDestinationError('SSRF_REDIRECT_BLOCKED', 'redirects are not permitted on a pinned request', 502);
+}
+
+function streamingSignal(init: PinnedRequestInit, consumer: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(init.timeoutMs ?? 5_000);
+  return init.signal ? AbortSignal.any([init.signal, timeout, consumer]) : AbortSignal.any([timeout, consumer]);
+}
+
+function resolutionAbortError(signal: AbortSignal): PublicDestinationError {
+  return new PublicDestinationError(
+    'SSRF_DIAL_FAILED',
+    signal.reason?.name === 'TimeoutError'
+      ? 'pinned request timed out during DNS resolution'
+      : 'pinned request was aborted during DNS resolution',
+    502,
+  );
+}
+
+/** Resolve without letting a stalled DNS lookup outlive the request deadline. */
+async function awaitResolution<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) throw resolutionAbortError(signal);
+  let onAbort: () => void = () => undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(resolutionAbortError(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([operation(), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
+ * Make a seam-supplied web Response obey the same disconnect contract as the
+ * real undici body. Cancelling the returned body aborts the request signal and
+ * cancels the source; an aborted signal errors the body instead of leaving a
+ * consumer waiting forever.
+ */
+function abortableResponse(response: Response, signal: AbortSignal, onDisconnect: () => void): Response {
+  assertNoRedirect(response);
+  if (!response.body) return response;
+
+  const reader = response.body.getReader();
+  let controller: ReadableStreamDefaultController<Uint8Array>;
+  let settled = false;
+  let cancellation: Promise<void> | undefined;
+  const cancelSource = (reason?: unknown): Promise<void> => {
+    cancellation ??= reader.cancel(reason).then(
+      () => undefined,
+      () => undefined,
+    );
+    return cancellation;
+  };
+  const cleanup = () => signal.removeEventListener('abort', onAbort);
+  const onAbort = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    void cancelSource(signal.reason);
+    try {
+      controller.error(signal.reason ?? new PublicDestinationError('SSRF_DIAL_FAILED', 'pinned stream aborted', 502));
+    } catch {
+      /* consumer already closed */
+    }
+  };
+
+  const body = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      controller = streamController;
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    },
+    async pull(streamController) {
+      if (settled) return;
+      try {
+        const next = await reader.read();
+        if (settled) return;
+        if (next.done) {
+          settled = true;
+          cleanup();
+          streamController.close();
+          return;
+        }
+        streamController.enqueue(next.value);
+      } catch (error) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        streamController.error(error);
+      }
+    },
+    async cancel(reason) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+      }
+      onDisconnect();
+      await cancelSource(reason);
+    },
+  });
+
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+/**
+ * The real streaming dial: one pinned socket, no pool reuse, no redirects, and
+ * a web-standard body. The Agent stays alive until the consumer drains or
+ * cancels the body; destroying it at header time would truncate every LLM
+ * stream. The peer is checked at headers and again when the body completes.
+ */
+export async function dialPinnedDestinationStream(
+  destination: PublicDestination,
+  init: PinnedRequestInit = {},
+): Promise<Response> {
+  const consumer = new AbortController();
+  const signal = streamingSignal(init, consumer.signal);
+  let peer: net.Socket | null = null;
+  const agent = new Agent({
+    connect: pinnedConnector(destination, (socket) => {
+      peer = socket;
+    }),
+  });
+  const onAbort = () => {
+    void agent.destroy().catch(() => undefined);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  let result: Awaited<ReturnType<typeof undiciRequest>>;
+  try {
+    result = await undiciRequest(destination.url, {
+      dispatcher: agent,
+      method: String(init.method || 'GET').toUpperCase(),
+      headers: init.headers,
+      body: init.body ?? undefined,
+      signal,
+      maxRedirections: 0,
+      redirect: 'error',
+    } as any);
+  } catch (error) {
+    signal.removeEventListener('abort', onAbort);
+    await agent.destroy().catch(() => undefined);
+    if (error instanceof PublicDestinationError) throw error;
+    throw new PublicDestinationError('SSRF_DIAL_FAILED', 'pinned streaming request to the validated address failed', 502);
+  }
+
+  try {
+    assertNoRedirect(new Response(null, { status: responseStatus(result.statusCode), headers: toHeaders(result.headers) }));
+  } catch (error) {
+    signal.removeEventListener('abort', onAbort);
+    await agent.destroy().catch(() => undefined);
+    throw error;
+  }
+  try {
+    assertPeerAddress(destination, (peer as net.Socket | null)?.remoteAddress);
+  } catch (error) {
+    signal.removeEventListener('abort', onAbort);
+    await agent.destroy().catch(() => undefined);
+    throw error;
+  }
+
+  const status = responseStatus(result.statusCode);
+  const headers = toHeaders(result.headers);
+  if (!result.body || status === 204 || status === 205 || status === 304) {
+    signal.removeEventListener('abort', onAbort);
+    await agent.destroy().catch(() => undefined);
+    return new Response(null, { status, headers });
+  }
+
+  const iterator = (result.body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]();
+  let settled = false;
+  const cleanup = async () => {
+    signal.removeEventListener('abort', onAbort);
+    await agent.destroy().catch(() => undefined);
+  };
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (settled) return;
+      try {
+        const next = await iterator.next();
+        if (settled) return;
+        if (next.done) {
+          assertPeerAddress(destination, (peer as net.Socket | null)?.remoteAddress);
+          settled = true;
+          controller.close();
+          await cleanup();
+          return;
+        }
+        controller.enqueue(next.value);
+      } catch (error) {
+        if (settled) return;
+        settled = true;
+        controller.error(
+          error instanceof PublicDestinationError
+            ? error
+            : new PublicDestinationError('SSRF_DIAL_FAILED', 'pinned response stream failed', 502),
+        );
+        await cleanup();
+      }
+    },
+    async cancel() {
+      if (settled) return;
+      settled = true;
+      consumer.abort();
+      try {
+        await iterator.return?.();
+      } catch {
+        /* source already closed */
+      }
+      await cleanup();
+    },
+  });
+
+  return new Response(body, { status, headers });
+}
+
+async function requestPinnedUrlStream(
+  target: string,
+  init: PinnedRequestInit,
+  allowPrivate: boolean,
+): Promise<Response> {
+  const consumer = new AbortController();
+  const signal = streamingSignal(init, consumer.signal);
+  const resolver = init.resolver ?? transportOverride?.resolver;
+  const destination = await awaitResolution(
+    () => resolvePinnedDestination(target, { resolver, allowPrivate }),
+    signal,
+  );
+  const connect = init.dialer?.connect ?? transportOverride?.connect;
+  init.dialer?.connectedAddresses?.push(destination.address);
+
+  if (connect) {
+    const dialed = await connect(destination, { ...init, resolver: undefined, signal });
+    try {
+      assertPeerAddress(destination, dialed.peerAddress);
+      return abortableResponse(dialed.response, signal, () => consumer.abort());
+    } catch (error) {
+      consumer.abort();
+      await dialed.response.body?.cancel().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  if (init.dialer) {
+    const later = await awaitResolution(
+      () => (resolver ?? defaultResolver)(destination.hostname, { all: true }),
+      signal,
+    );
+    assertPeerAddress(destination, later?.[0]?.address);
+    return new Response('', { status: 200 });
+  }
+
+  return dialPinnedDestinationStream(destination, { ...init, signal });
+}
+
+/** Public-only streaming sibling of `requestPinnedPublicUrl`. */
+export async function requestPinnedPublicUrlStream(
+  target: string,
+  init: PinnedRequestInit = {},
+): Promise<Response> {
+  return requestPinnedUrlStream(target, init, false);
+}
+
+/**
+ * Streaming local dial. The caller MUST first enforce an exact-origin operator
+ * allowlist; this function only pins and re-checks the address for that origin.
+ */
+export async function requestPinnedLocalUrlStream(
+  target: string,
+  init: PinnedRequestInit = {},
+): Promise<Response> {
+  return requestPinnedUrlStream(target, init, true);
 }
 
 /**
