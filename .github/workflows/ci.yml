@@ -134,7 +134,7 @@ jobs:
       - working-directory: agent/supervisor
         run: go vet ./...
       - working-directory: agent/supervisor
-        run: go test ./... -count=1
+        run: go test ./... -count=1 -timeout 10m
       - working-directory: agent/supervisor
         run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /tmp/vmr-agent-linux-amd64 .
       - working-directory: agent/supervisor
@@ -162,6 +162,9 @@ jobs:
       # allows across its two collected specs. The backend ignores this flag
       # when NODE_ENV=production.
       VMR_E2E_LOGIN_UNLIMITED: '1'
+      # The browser lane exercises several AI turns across two collected specs.
+      # The backend ignores this flag when NODE_ENV=production.
+      VMR_E2E_AI_UNLIMITED: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -319,7 +322,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $r = Invoke-Pester -Path scripts\build-agents.contract.test.ps1 -Show Summary -PassThru
+          $r = Invoke-Pester -Path scripts\build-agents.contract.test.ps1 -Show All -PassThru
           "total=$($r.TotalCount) passed=$($r.PassedCount) failed=$($r.FailedCount) skipped=$($r.SkippedCount) time=$($r.Time)"
           if ($r.TotalCount -eq 0) { throw 'AGENT BUILD SUITE DISCOVERED NO TESTS' }
           if ($r.SkippedCount -gt 0) { throw "AGENT BUILD SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }

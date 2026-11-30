@@ -10,10 +10,20 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 // across instances. Exported names, options and call sites never change.
 const memoryUserLimiter = new RateLimiterMemory({ points: 100, duration: 60, keyPrefix: 'user' });
 const memoryIpLimiter = new RateLimiterMemory({ points: 1000, duration: 60, keyPrefix: 'ip' });
-const memoryAiChatUserLimiter = new RateLimiterMemory({ points: 10, duration: 60, keyPrefix: 'ai:chat:user' });
-const memoryAiChatTenantLimiter = new RateLimiterMemory({ points: 60, duration: 60, keyPrefix: 'ai:chat:tenant' });
-const memoryAiTestUserLimiter = new RateLimiterMemory({ points: 3, duration: 60, keyPrefix: 'ai:test:user' });
-const memoryAiModelsUserLimiter = new RateLimiterMemory({ points: 10, duration: 60, keyPrefix: 'ai:models:user' });
+// The browser lane exercises several AI turns across two collected specs. It
+// opts into a higher counter in non-production only; production ignores the
+// flag and keeps the published limits.
+export function e2eAiLimitPoints(points: number, env: NodeJS.ProcessEnv = process.env): number {
+  return env.VMR_E2E_AI_UNLIMITED === '1' && env.NODE_ENV !== 'production' ? 1000 : points;
+}
+const AI_CHAT_USER_POINTS = e2eAiLimitPoints(10);
+const AI_CHAT_TENANT_POINTS = e2eAiLimitPoints(60);
+const AI_TEST_USER_POINTS = e2eAiLimitPoints(3);
+const AI_MODELS_USER_POINTS = e2eAiLimitPoints(10);
+const memoryAiChatUserLimiter = new RateLimiterMemory({ points: AI_CHAT_USER_POINTS, duration: 60, keyPrefix: 'ai:chat:user' });
+const memoryAiChatTenantLimiter = new RateLimiterMemory({ points: AI_CHAT_TENANT_POINTS, duration: 60, keyPrefix: 'ai:chat:tenant' });
+const memoryAiTestUserLimiter = new RateLimiterMemory({ points: AI_TEST_USER_POINTS, duration: 60, keyPrefix: 'ai:test:user' });
+const memoryAiModelsUserLimiter = new RateLimiterMemory({ points: AI_MODELS_USER_POINTS, duration: 60, keyPrefix: 'ai:models:user' });
 
 export let userLimiter: RateLimiterMemory | RateLimiterRedis = memoryUserLimiter;
 export let ipLimiter: RateLimiterMemory | RateLimiterRedis = memoryIpLimiter;
@@ -54,7 +64,7 @@ export async function ensureRedisLimiters(): Promise<void> {
     });
     aiChatUserLimiter = new RateLimiterRedis({
       storeClient,
-      points: 10,
+      points: AI_CHAT_USER_POINTS,
       duration: 60,
       keyPrefix: 'ai:chat:user',
       insuranceLimiter: memoryAiChatUserLimiter,
@@ -62,7 +72,7 @@ export async function ensureRedisLimiters(): Promise<void> {
     });
     aiChatTenantLimiter = new RateLimiterRedis({
       storeClient,
-      points: 60,
+      points: AI_CHAT_TENANT_POINTS,
       duration: 60,
       keyPrefix: 'ai:chat:tenant',
       insuranceLimiter: memoryAiChatTenantLimiter,
@@ -70,7 +80,7 @@ export async function ensureRedisLimiters(): Promise<void> {
     });
     aiTestUserLimiter = new RateLimiterRedis({
       storeClient,
-      points: 3,
+      points: AI_TEST_USER_POINTS,
       duration: 60,
       keyPrefix: 'ai:test:user',
       insuranceLimiter: memoryAiTestUserLimiter,
