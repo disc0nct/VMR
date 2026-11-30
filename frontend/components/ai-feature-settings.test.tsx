@@ -215,6 +215,24 @@ describe("AI feature settings", () => {
     expect(configWrites()).toHaveLength(6);
   });
 
+  it("greys every dependent toggle while the assistant is off and keeps the master switch live", async () => {
+    fixture.config.features.assistantEnabled = false;
+    const host = mount();
+    await pump(host);
+    expect(toggle(host, "AI assistant").props.isDisabled, "The master switch must stay usable").toBeFalsy();
+    for (const label of ["Page context", "Navigation help", "Remediation guidance", "Action chips", "Conversation history"]) {
+      expect(toggle(host, label).props.isDisabled, `${label} must be held disabled`).toBe(true);
+    }
+    expect(treeHasText(host.tree(), "Turn on the AI assistant to change this setting.")).toBe(true);
+
+    change(host, toggle(host, "AI assistant"), true);
+    await pump(host);
+    expect(configWrites().at(-1)?.body).toEqual({ assistantEnabled: true });
+    for (const label of ["Page context", "Navigation help", "Remediation guidance", "Action chips", "Conversation history"]) {
+      expect(toggle(host, label).props.isDisabled, `${label} must re-enable with the assistant`).toBe(false);
+    }
+  });
+
   it("defaults Conversation history off and explains opt-in, owner-only access, and 30-day retention", async () => {
     const host = mount();
     await pump(host);

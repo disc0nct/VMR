@@ -47,7 +47,7 @@ Resolution order is **enabled personal row → enabled team row → optional `VM
 
 - `scopeKey` is the non-null unique sentinel `tenant:<tenantId>` or `user:<tenantId>:<userId>`.
 - A personal row cannot carry `baseUrl` or `networkMode`. Personal custom/local credentials inherit an enabled, matching team endpoint. A tenant key is never paired with a personal URL.
-- Only TenantAdmin/SuperAdmin can set a team endpoint. A custom team provider requires a base URL; changing away from a custom/overridden endpoint restores the new preset unless the admin explicitly supplies a replacement.
+- Only TenantAdmin/SuperAdmin can set a team endpoint. A custom team provider requires a base URL; changing away from a custom/overridden endpoint restores the new preset unless the admin explicitly supplies a replacement. The credential console shows the base-URL field only for the custom provider; preset providers keep their endpoint read-only.
 - Cloud providers require a key. Local providers may be keyless and then send no Authorization header.
 - Blank `apiKey` on update preserves the existing secret. Changing provider decrypts with the old AI AAD and re-seals under the new provider AAD.
 - `keyRef` is random, non-secret, preserved across updates, and used for model-list cache identity.
@@ -74,7 +74,7 @@ NVIDIA NIM uses the hosted `integrate.api.nvidia.com` endpoint and a bearer `NVI
 
 `GET /models` accepts no browser-supplied key or URL. It uses the saved/resolved credential and the same pinned transport as chat, calls `GET {baseUrl}/models`, normalizes `{id,label,contextWindow,maxOutput,deprecated}`, filters obvious non-chat entries, and bounds pagination/response bytes. Anthropic follows `after_id` pagination with a 20-page ceiling. A custom endpoint without a model-list API returns an empty list so the operator can use manual entry.
 
-Results are cached for five minutes under `keyRef` plus provider/base URL, or a non-secret caller/provider/base URL identity for environment fallback. Plaintext keys are never cache keys. `refresh=1` bypasses a successful cache entry. The settings dropdown preserves a saved model that disappears from the provider list and always offers **Custom model ID…** for new releases, custom endpoints, and discovery failures.
+Results are cached for five minutes under `keyRef` plus provider/base URL, or a non-secret caller/provider/base URL identity for environment fallback. Plaintext keys are never cache keys. `refresh=1` bypasses a successful cache entry. The settings dropdown preserves a saved model that disappears from the provider list and always offers **Custom model ID…** for new releases, custom endpoints, and discovery failures. Discovery in the credential console is scope-local: the Personal tab uses the saved personal credential and the Team tab uses the saved team credential. A scope with no saved key keeps **Refresh models** disabled and never borrows the other scope's key; saving a key enables discovery for that scope.
 
 ## Tenant feature controls
 
@@ -90,7 +90,7 @@ server-controlled flag that the console enforces locally.
 | `historyEnabled` | Backend-enforced: allows thread creation, normal appends and mode turns. **Default false.** Even when true, every conversation remains memory-only until the user opts in. Disabling it stops new creates/appends/mode turns but leaves owner reads/deletes available so data is not trapped; a turn already reserved under the flag finishes and persists. The console hides History. |
 | `actionChipsEnabled` | Server-controlled/console-enforced: the console clears/hides the deterministic page-action registry; model output can never create an action. |
 
-Only TenantAdmin/SuperAdmin can change these flags, and every change is audited through `withDurableWrite`. `VMR_AI_DISABLED=1` is an operator-only, read-only kill switch: `enabled = !operatorDisabled && assistantEnabled`, so it wins over every tenant setting for chat/test and hides the assistant. Credential/config management and model discovery remain separate management routes. Changing it requires an operator environment change and backend restart.
+Only TenantAdmin/SuperAdmin can change these flags, and every change is audited through `withDurableWrite`. `VMR_AI_DISABLED=1` is an operator-only, read-only kill switch: `enabled = !operatorDisabled && assistantEnabled`, so it wins over every tenant setting for chat/test and hides the assistant. Credential/config management and model discovery remain separate management routes. Changing it requires an operator environment change and backend restart. While `assistantEnabled` is off, the console disables and dims the five dependent switches (their saved values remain) and explains that the master switch must be turned on first; credential management, the context policy, and the token cap stay usable.
 
 ## Usage and estimated cost
 
@@ -144,6 +144,8 @@ The chat SSE `meta` event carries `contextPreview`: exactly the manifest for tha
 - renders named field groups, the server's field names verbatim, and `Grounded in` links (never values);
 - labels both fields and links **approximate** when `truncated` is true, because the server may keep links to related records whose fields were dropped by truncation;
 - attaches `Grounded in` to each answer from that answer's own `meta.contextPreview`, and includes it in the transcript export.
+
+Assistant answers render as Markdown in the console (headings, emphasis, lists, tables, fenced code, and links) through a React-element renderer, and user messages stay plain text. Raw HTML is escaped, remote Markdown images are not loaded (the alt text is shown), and links are restricted to relative, HTTP(S), and mailto targets; nothing is injected with `dangerouslySetInnerHTML`.
 
 **Deploy the frontend and backend together.** `AiMeta.contextPreview` is required and the frontend stream validator rejects a `meta` frame without it. A new frontend against a pre-preview backend fails every chat with `AI_INVALID_STREAM`; there is no compatible split rollout and no schema migration to coordinate.
 

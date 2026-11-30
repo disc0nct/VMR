@@ -270,13 +270,22 @@ export function AiFeatureSettings() {
           <div>
             {FEATURE_ROWS.map((row) => {
               const value = config ? config.features[row.key] : null;
-              const disabled = !capability.allowed || readState !== "ok" || savingKey !== null;
+              // Everything except the master switch depends on the assistant
+              // being on. A master that is off must visibly hold the dependent
+              // switches disabled, even though their saved values stay intact
+              // for when it is turned back on.
+              const dependent = row.key !== "assistantEnabled";
+              const masterOff = dependent && config?.features.assistantEnabled === false;
+              const disabled = !capability.allowed || readState !== "ok" || savingKey !== null || masterOff;
+              const rowReason = masterOff && capability.allowed && readState === "ok" && savingKey === null
+                ? "Turn on the AI assistant to change this setting."
+                : disabledReason;
               return (
-                <div key={row.key} className="flex items-start justify-between gap-4 border-b border-[var(--border-default)] py-3 last:border-0">
+                <div key={row.key} className={`flex items-start justify-between gap-4 border-b border-[var(--border-default)] py-3 last:border-0 ${masterOff ? "opacity-60" : ""}`}>
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium text-text-primary">{row.label}</div>
                     <div className="mt-1 text-xs leading-relaxed text-text-secondary">{row.description}</div>
-                    {disabled && disabledReason ? <div className="mt-1 text-xs text-text-muted">{disabledReason}</div> : null}
+                    {disabled && rowReason ? <div className="mt-1 text-xs text-text-muted">{rowReason}</div> : null}
                   </div>
                   <div className="flex shrink-0 items-center gap-2 pt-0.5">
                     <Chip color={value === null ? "warning" : value ? "success" : "default"} variant="soft" size="sm">
@@ -291,7 +300,7 @@ export function AiFeatureSettings() {
                     >
                       <Switch.Content><Switch.Control><Switch.Thumb /></Switch.Control></Switch.Content>
                     </Switch>
-                    {disabled && disabledReason ? unavailableReason(row.label, disabledReason) : null}
+                    {disabled && rowReason ? unavailableReason(row.label, rowReason) : null}
                   </div>
                 </div>
               );

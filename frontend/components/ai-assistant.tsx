@@ -21,12 +21,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { Label, Switch, TextArea, TextField } from "@heroui/react";
+import { Card, Chip, Kbd, Label, ScrollShadow, Surface, Switch, TextArea, TextField, Toolbar } from "@heroui/react";
 import { useAuth, type AuthUser } from "./auth";
 import { useRole } from "./rbac";
 import { useAiActionRegistry, usePageContext, useSetAiActionChipsEnabled } from "./page-context";
 import { fetchApi, fetchNoContent, API_CONTRACT_ERROR_CODE } from "./api";
 import { Button, EmptyState, Skeleton } from "./ui";
+import { AiMarkdown } from "./ai-markdown";
 import { useAiChat } from "../lib/use-ai-chat";
 import { useLatestRequest } from "../lib/latest-request";
 import {
@@ -1122,7 +1123,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                 <div className="mt-0.5 truncate text-2xs leading-relaxed text-text-muted">Read-only guidance · server-resolved context</div>
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-0.5">
+            <Toolbar aria-label="Assistant actions" className="flex shrink-0 items-center gap-0.5">
               <Button variant="ghost" size="sm" isIconOnly aria-label="New chat" title="New chat" disabled={busy || !hasContent} onPress={newChat}>
                 <MessageSquarePlus size={16} aria-hidden="true" />
               </Button>
@@ -1137,7 +1138,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
               </Button>
               <Button variant="ghost" size="sm" isIconOnly aria-label="AI settings" onPress={() => setSettingsOpen(true)}><Settings2 size={16} aria-hidden="true" /></Button>
               <Button variant="ghost" size="sm" isIconOnly aria-label="Close AI assistant" onPress={closePanel}><X size={16} aria-hidden="true" /></Button>
-            </div>
+            </Toolbar>
           </header>
 
           {historyOpen ? (
@@ -1173,15 +1174,16 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                   <Skeleton className="h-16 w-full" />
                 </div>
               ) : historyState === "failed" ? null : threads.length === 0 ? (
-                <div className="mt-4 rounded-xl border border-[var(--border-default)] bg-[var(--bg-code)]/40 p-4">
+                <Card variant="transparent" className="mt-4 gap-0 rounded-xl border border-[var(--border-default)] bg-[var(--bg-code)]/40 p-4">
                   <div className="text-sm font-medium text-text-primary">No saved conversations yet.</div>
                   <p className="mt-1 text-xs leading-relaxed text-text-secondary">Turn on Save this conversation, then send a message to create your first thread.</p>
-                </div>
+                </Card>
               ) : (
                 <>
                   <ul aria-label="Saved conversations" className="mt-4 space-y-2">
                     {threads.map((thread) => (
-                      <li key={thread.id} data-ai-thread-id={thread.id} className="rounded-xl border border-[var(--border-default)] bg-surface p-2">
+                      <li key={thread.id} data-ai-thread-id={thread.id}>
+                        <Card variant="transparent" className="gap-0 rounded-xl border border-[var(--border-default)] bg-surface p-2">
                         <div className="flex items-start gap-2">
                           <div className="min-w-0 flex-1">
                             <Button
@@ -1219,6 +1221,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                             </div>
                           </div>
                         ) : null}
+                        </Card>
                       </li>
                     ))}
                   </ul>
@@ -1232,13 +1235,13 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
             </div>
           ) : (
             <>
-          <div className="shrink-0 space-y-1.5 border-b border-[var(--border-default)] px-4 py-2">
+          <Surface variant="transparent" className="shrink-0 space-y-1.5 border-b border-[var(--border-default)] px-4 py-2">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-2xs uppercase tracking-[0.08em] text-text-muted">Context</div>
                 <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
                   <span className="min-w-0 flex-1 truncate text-xs font-medium text-text-primary">{pointerText}</span>
-                  <span data-ai-policy="capsule" className="shrink-0 rounded-full border border-[var(--border-default)] bg-[var(--bg-code)] px-1.5 py-0.5 text-2xs text-text-secondary">{POLICY_LABEL[displayedPolicy]}</span>
+                  <span data-ai-policy="capsule" className="shrink-0"><Chip size="sm" variant="secondary" color="default" className="h-5 border border-[var(--border-default)] px-1.5 text-2xs">{POLICY_LABEL[displayedPolicy]}</Chip></span>
                 </div>
               </div>
               <Button variant="ghost" size="sm" className="shrink-0 px-2 text-2xs" onPress={() => setSettingsOpen(true)}>Change</Button>
@@ -1260,7 +1263,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
               </Button>
             </div>
             {contextOpen ? (
-              <div id="ai-context-sent-details" role="region" aria-label="Context sent details" className="space-y-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)]/50 p-2.5 text-2xs leading-relaxed text-text-secondary">
+              <Surface variant="transparent" id="ai-context-sent-details" role="region" aria-label="Context sent details" className="space-y-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-code)]/50 p-2.5 text-2xs leading-relaxed text-text-secondary">
                 <div className="font-medium text-text-primary">Applies to your next message.</div>
                 <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1">
                   <dt className="text-text-muted">Provider</dt><dd className="mono break-all text-text-secondary">{providerText}</dd>
@@ -1316,10 +1319,10 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                   ) : null}
                 </div>
                 <p>The server re-resolves the selected record under your tenant and role. Raw evidence, command output, credentials, enrollment material, and host IP are never sent.</p>
-              </div>
+              </Surface>
             ) : null}
             <div role="status" aria-live="polite" className="min-h-4 text-2xs text-text-secondary">{statusText}</div>
-          </div>
+          </Surface>
 
           {chipsEnabled && actions.length > 0 ? (
             <div role="group" aria-label="Page actions" className="flex shrink-0 flex-nowrap gap-2 overflow-x-auto border-b border-[var(--border-default)] px-4 py-1.5">
@@ -1346,7 +1349,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
             </div>
           ) : null}
 
-          <div ref={transcriptRef} data-ai-transcript="true" className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+          <ScrollShadow ref={transcriptRef} data-ai-transcript="true" size={24} className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
             {showThreadTruncation ? (
               <div
                 data-ai-thread-truncation="true"
@@ -1365,7 +1368,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
               />
             ) : chat.messages.length === 0 ? (
               <>
-                <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-code)]/40 p-2.5">
+                <Card variant="transparent" className="gap-0 rounded-xl border border-[var(--border-default)] bg-[var(--bg-code)]/40 p-2.5">
                   <div className="flex items-center gap-2 text-sm font-medium text-text-primary"><Sparkles size={15} className="text-accent" aria-hidden="true" />Ask about this page</div>
                   <p className="mt-1 text-xs leading-relaxed text-text-secondary">
                     {pointer
@@ -1374,7 +1377,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                         : `The server will resolve ${pointer.type === "finding" ? "this finding" : "this device"} under your tenant and role. Raw evidence and command output are never sent.`
                       : "No record is selected. Ask a general question about findings, remediation, or the console."}
                   </p>
-                </div>
+                </Card>
                 <div className="space-y-1.5">
                   {quickStarts.map((suggestion) => <Button key={suggestion} variant="secondary" size="sm" className="w-full justify-start" disabled={busy} onPress={() => void send(suggestion)}>{suggestion}</Button>)}
                 </div>
@@ -1393,7 +1396,8 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                 const answerPreview = assistant ? message.meta?.contextPreview ?? message.contextPreview ?? null : null;
                 const answerGrounding = !!answerPreview && (answerPreview.grounding.length > 0 || answerPreview.truncated);
                 return (
-                  <div key={index} data-message-role={message.role} className={`rounded-xl border p-3 ${assistant ? "mr-2 border-[var(--border-accent)] bg-surface" : "ml-6 border-[var(--border-default)] bg-[var(--bg-code)]"}`}>
+                  <div key={index} data-message-role={message.role}>
+                  <Card variant="transparent" className={`gap-0 rounded-xl border p-3 ${assistant ? "mr-2 border-[var(--border-accent)] bg-surface" : "ml-6 border-[var(--border-default)] bg-[var(--bg-code)]"}`}>
                     <div className="mb-1 flex items-center justify-between gap-2">
                       <div className="text-2xs font-semibold uppercase tracking-wide text-text-muted">{assistant ? "AI" : "You"}</div>
                       {assistant ? (
@@ -1406,7 +1410,11 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                         </div>
                       ) : null}
                     </div>
-                    <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-text-primary">{message.text}</p>
+                    {assistant ? (
+                      <AiMarkdown>{message.text}</AiMarkdown>
+                    ) : (
+                      <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-text-primary">{message.text}</p>
+                    )}
                     {assistant && answerGrounding && answerPreview ? (
                       <div data-ai-grounding="answer" className="mt-2 border-t border-[var(--border-default)] pt-2">
                         {answerPreview.grounding.length > 0 ? (
@@ -1457,6 +1465,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                         )}
                       </div>
                     ) : null}
+                  </Card>
                   </div>
                 );
               })
@@ -1550,7 +1559,7 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                 </div>
               </div>
             ) : null}
-          </div>
+          </ScrollShadow>
 
           {configured ? (
             <form
@@ -1595,8 +1604,10 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
               ) : null}
               {pointer ? (
                 <div className="flex min-w-0">
-                  <span data-ai-policy="composer" className={`inline-flex max-w-full items-center gap-1 truncate rounded-full border px-2 py-0.5 text-2xs ${displayedPolicy === "off" ? "border-[var(--border-default)] bg-[var(--bg-code)] text-text-muted" : "border-[var(--border-accent)] bg-accent/5 text-text-secondary"}`}>
-                    {displayedPolicy === "off" ? "Context off" : `Context on · ${contextLabel}`}
+                  <span data-ai-policy="composer" className="flex min-w-0 max-w-full">
+                    <Chip size="sm" variant="secondary" color={displayedPolicy === "off" ? "default" : "accent"} className={`h-5 max-w-full border px-1.5 text-2xs ${displayedPolicy === "off" ? "border-[var(--border-default)]" : "border-[var(--border-accent)] bg-accent/5"}`}>
+                      {displayedPolicy === "off" ? "Context off" : `Context on · ${contextLabel}`}
+                    </Chip>
                   </span>
                 </div>
               ) : null}
@@ -1621,7 +1632,12 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="shrink-0 text-2xs text-text-muted">{draft.length}/4000</span>
-                  <span className="truncate text-2xs text-text-muted">Enter sends · Shift+Enter for a new line</span>
+                  <span className="flex min-w-0 items-center gap-1 truncate text-2xs text-text-muted">
+                    <Kbd variant="light" className="h-4 min-w-4 px-1 text-[9px]"><Kbd.Abbr keyValue="enter" /></Kbd>
+                    sends <span className="opacity-60">·</span>
+                    <Kbd variant="light" className="h-4 min-w-4 px-1 text-[9px]"><Kbd.Abbr keyValue="shift" /><Kbd.Abbr keyValue="enter" /></Kbd>
+                    new line
+                  </span>
                 </div>
                 {streaming ? (
                   <Button variant="secondary" size="sm" onPress={chat.stop}><Square size={13} aria-hidden="true" />Stop</Button>

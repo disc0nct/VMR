@@ -102,6 +102,12 @@ function endpointDisclosure(host: HookHost<any>): any {
   return found;
 }
 
+function refreshButton(host: HookHost<any>): any {
+  const found = findNode(host.tree(), (element) => nodeText(element).trim() === "Refresh models");
+  if (!found) throw new Error("No Refresh models button");
+  return found;
+}
+
 function modalFooter(host: HookHost<any>): any {
   const found = findNode(host.tree(), (element) => element.type === Modal.Footer);
   if (!found) throw new Error("No Modal.Footer");
@@ -464,6 +470,43 @@ describe("write-only AI credential Modal", () => {
     expect(treeHasText(host.tree(), "GPT Refreshed")).toBe(true);
   });
 
+  it("uses only the selected scope's saved key and disables refresh when none exists", async () => {
+    fixture.mine = null;
+    fixture.team = null;
+    fixture.resolved = null;
+    const host = mount("TenantAdmin");
+    await pump(host);
+    expect(refreshButton(host).props.disabled).toBe(true);
+    expect(api.mock.calls.some(([path]) => String(path).startsWith("/ai/models"))).toBe(false);
+    expect(treeHasText(host.tree(), "Save this personal provider once to discover its models")).toBe(true);
+
+    switchScope(host, "tenant-default");
+    await pump(host);
+    expect(refreshButton(host).props.disabled).toBe(true);
+    expect(api.mock.calls.some(([path]) => String(path).startsWith("/ai/models"))).toBe(false);
+    expect(treeHasText(host.tree(), "Save this team provider once to discover its models")).toBe(true);
+  });
+
+  it("refreshes team models with the team key instead of borrowing the personal key", async () => {
+    fixture.team = {
+      id: "team-1", keyRef: "team-ref", scope: "tenant-default", provider: "anthropic",
+      model: "claude-team", networkMode: "cloud", last4: "2222", source: "tenant", enabled: true,
+    };
+    const host = mount("TenantAdmin");
+    await pump(host);
+    expect(api).toHaveBeenCalledWith("/ai/models?scope=me", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+
+    switchScope(host, "tenant-default");
+    await pump(host);
+    expect(api).toHaveBeenCalledWith("/ai/models?scope=tenant-default", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(api.mock.calls.some(([path]) => String(path).includes("scope=auto"))).toBe(false);
+    expect(refreshButton(host).props.disabled).toBe(false);
+
+    press(host, "Refresh models");
+    await pump(host);
+    expect(api).toHaveBeenCalledWith("/ai/models?scope=tenant-default&refresh=1", expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  });
+
   it("does not let a late discovery response interrupt explicit manual entry", async () => {
     let finish!: (value: any) => void;
     let markStarted!: () => void;
@@ -663,12 +706,14 @@ describe("write-only AI credential Modal", () => {
     await pump(host);
     expect(keysOf(endpointDisclosure(host).props.expandedKeys)).toEqual([]);
     expect(treeHasText(host.tree(), "Preset endpoint")).toBe(true);
+    expect(findNode(host.tree(), (element) => element.type === TextField && element.props.name === "ai-team-base-url")).toBeNull();
 
     const provider = findNode(host.tree(), (element) => element.type === Select && element.props["aria-label"] === "AI provider");
     host.act(() => (provider!.props.onChange as (value: string) => void)("custom"));
     await pump(host);
     expect(keysOf(endpointDisclosure(host).props.expandedKeys)).toEqual(["endpoint"]);
     expect(treeHasText(host.tree(), "Endpoint required")).toBe(true);
+    expect(field(host, "ai-team-base-url")).toBeTruthy();
   });
 
   it("opens stored custom endpoint settings and summarizes the stored host", async () => {
@@ -683,6 +728,7 @@ describe("write-only AI credential Modal", () => {
     await pump(host);
     expect(keysOf(endpointDisclosure(host).props.expandedKeys)).toEqual(["endpoint"]);
     expect(treeHasText(host.tree(), "models.example")).toBe(true);
+    expect(field(host, "ai-team-base-url").props.value).toBe("https://models.example/v1");
   });
 
   it("explicitly clears a custom team endpoint when switching to a preset", async () => {
@@ -698,7 +744,7 @@ describe("write-only AI credential Modal", () => {
     const provider = findNode(host.tree(), (element) => element.type === Select && element.props["aria-label"] === "AI provider");
     host.act(() => (provider!.props.onChange as (value: string) => void)("openai"));
     await pump(host);
-    expect(field(host, "ai-team-base-url").props.value).toBe("");
+    expect(findNode(host.tree(), (element) => element.type === TextField && element.props.name === "ai-team-base-url")).toBeNull();
     type(host, "ai-model", "gpt-preset");
     press(host, "Save");
     await pump(host);
@@ -837,7 +883,10 @@ describe("write-only AI credential Modal", () => {
     press(host, "Save");
     await pump(host);
     expect(treeHasText(host.tree(), savedNotice)).toBe(true);
-    type(host, "ai-team-base-url", "https://other.example/v1");
+    // A preset provider no longer offers a free-form base URL; an inherited
+    // override is cleared explicitly instead of being edited in place.
+    expect(findNode(host.tree(), (element) => element.type === TextField && element.props.name === "ai-team-base-url")).toBeNull();
+    press(host, "Clear team endpoint");
     expect(provesTextAbsent(host.tree(), savedNotice)).toBe(true);
 
     press(host, "Save");

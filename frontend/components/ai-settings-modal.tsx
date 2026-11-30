@@ -164,16 +164,19 @@ export function AiSettingsModal({
   const selectedCredential = credentials
     ? scope === "me" ? credentials.mine : credentials.tenantDefault
     : null;
-  const resolvedProvider = config?.resolvedProvider ?? null;
-  const discoveryScope: Scope | "auto" = selectedCredential ? scope : "auto";
-  const canDiscoverModels = selectedCredential
-    ? form.provider === selectedCredential.provider
-    : resolvedProvider?.provider === form.provider;
-  const modelRequestKey = !canDiscoverModels
-    ? null
-    : selectedCredential
-      ? `${scope}:${selectedCredential.keyRef}:${selectedCredential.provider}:${selectedCredential.baseUrl ?? ""}`
-      : `auto:${resolvedProvider!.provider}:${resolvedProvider!.model}`;
+  // Discovery is strictly scope-local: the Personal tab uses the personal row
+  // and the Team tab uses the team row. Falling back to `auto` let the Team
+  // tab refresh models with a personal key (and vice versa), so a scope with
+  // no saved key looked configured when it was not.
+  const discoveryScope: Scope = scope;
+  const scopeHasStoredKey = !!selectedCredential &&
+    (!!selectedCredential.last4 || LOCAL_PROVIDERS.has(selectedCredential.provider));
+  const canDiscoverModels = !!selectedCredential &&
+    scopeHasStoredKey &&
+    form.provider === selectedCredential.provider;
+  const modelRequestKey = canDiscoverModels
+    ? `${scope}:${selectedCredential.keyRef}:${selectedCredential.provider}:${selectedCredential.baseUrl ?? ""}`
+    : null;
 
   useEffect(() => {
     if (!open || readState !== "ok" || busy !== null || !modelRequestKey) {
@@ -600,7 +603,7 @@ export function AiSettingsModal({
       : modelReadState === "ok" && models.length === 0
         ? "This provider did not return a model list. Enter a model ID manually."
         : !modelRequestKey
-          ? "Save this provider once to discover its models, or enter a model ID manually."
+          ? `Save this ${scope === "me" ? "personal" : "team"} provider once to discover its models, or enter a model ID manually.`
           : "";
 
   return (
@@ -772,11 +775,13 @@ export function AiSettingsModal({
                           </Accordion.Heading>
                           <Accordion.Panel>
                             <Accordion.Body>
-                              <div className="grid gap-4 pb-3 sm:grid-cols-2">
-                                <TextField name="ai-team-base-url" value={form.baseUrl} onChange={changeBaseUrl} isDisabled={busy !== null} className="w-full">
-                                  <Label className="mb-1 block text-xs font-medium text-text-primary">Team base URL</Label>
-                                  <Input aria-label="Team base URL" placeholder={selectedCredential?.baseUrlHost ?? "https://models.example/v1"} className="w-full mono text-xs" autoComplete="off" />
-                                </TextField>
+                              <div className={`grid gap-4 pb-3 ${form.provider === "custom" ? "sm:grid-cols-2" : ""}`}>
+                                {form.provider === "custom" ? (
+                                  <TextField name="ai-team-base-url" value={form.baseUrl} onChange={changeBaseUrl} isDisabled={busy !== null} className="w-full">
+                                    <Label className="mb-1 block text-xs font-medium text-text-primary">Team base URL</Label>
+                                    <Input aria-label="Team base URL" placeholder={selectedCredential?.baseUrlHost ?? "https://models.example/v1"} className="w-full mono text-xs" autoComplete="off" />
+                                  </TextField>
+                                ) : null}
                                 <div>
                                   <div className="mb-1 text-xs font-medium text-text-primary">Network mode</div>
                                   <Select aria-label="Team network mode" value={form.networkMode} isDisabled={busy !== null} onChange={(value) => {
@@ -790,7 +795,9 @@ export function AiSettingsModal({
                                   </Select>
                                 </div>
                                 <div className="text-xs leading-relaxed text-text-muted sm:col-span-2">
-                                  Tenant admins can see the stored endpoint. Leaving it unchanged preserves it; changing a preset provider to a custom endpoint requires the full URL. Tenant admins cannot widen the operator&apos;s egress allowlists.
+                                  {form.provider === "custom"
+                                    ? <>Custom endpoints are tenant-admin managed. The URL must be an absolute HTTP(S) URL without credentials, query, or fragment. Tenant admins cannot widen the operator&apos;s egress allowlists.</>
+                                    : <>This provider uses its preset endpoint, so no base URL is needed. Choose Custom OpenAI-compatible to set one. Tenant admins cannot widen the operator&apos;s egress allowlists.</>}
                                   {selectedCredential?.baseUrlHost ? (
                                     <div className="mt-2 flex flex-wrap items-center gap-2">
                                       <Button type="button" variant="secondary" size="sm" disabled={busy !== null || form.provider === "custom"} onPress={() => { clearFeedback(); setForm((current) => ({ ...current, baseUrl: "", clearBaseUrl: true })); }}>Clear team endpoint</Button>

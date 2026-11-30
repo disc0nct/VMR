@@ -54,6 +54,7 @@ import { fetchApi, fetchNoContent } from "./api";
 import { streamAiChat } from "../lib/ai-stream";
 import type { AiChatRequest, AiContextPreview, AiMeta, AiStreamEvent } from "../lib/ai-types";
 import { AiAssistant, AiAssistantSession, savedThreadErrorMessage } from "./ai-assistant";
+import { AiMarkdown } from "./ai-markdown";
 import { AiSettingsModal } from "./ai-settings-modal";
 import { Button as UiButton } from "./ui";
 
@@ -782,6 +783,25 @@ describe("streaming, stop, retry, and plain-text output", () => {
     const answer = findNode(assistantTree(host), (element) => element.props["data-message-role"] === "assistant");
     expect(answer?.props["aria-live"]).toBeUndefined();
     expect(answer?.props.dangerouslySetInnerHTML).toBeUndefined();
+  });
+
+  it("routes assistant answers through the Markdown renderer", async () => {
+    const host = mount();
+    await pump(host);
+    press(host, "Open AI assistant");
+    typePrompt(host, "Format the answer");
+    submit(host);
+    emit(host, { type: "delta", data: { text: "## Summary\n\n**bold** and `inline`" } });
+    emit(host, done);
+    calls[0].resolve();
+    await pump(host);
+
+    const answer = findNode(assistantTree(host), (element) => element.props["data-message-role"] === "assistant");
+    expect(answer, "positive control: the assistant answer must render").toBeTruthy();
+    const markdown = findNode(answer, (element) => element.type === AiMarkdown);
+    expect(markdown, "assistant text must go through the Markdown renderer").toBeTruthy();
+    expect(String(markdown?.props.children)).toContain("## Summary");
+    expect(findNode(answer, (element) => element.props.dangerouslySetInnerHTML !== undefined)).toBeNull();
   });
 
   it("Stop aborts and invalidates the generation so late chunks cannot paint", async () => {
