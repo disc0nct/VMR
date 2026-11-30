@@ -125,6 +125,7 @@ jobs:
 
   agent:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -237,6 +238,12 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: package-lock.json
+      # The agent-build contract verifies toolchain markers with the real Go
+      # toolchain; the runner image does not ship Go 1.27.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache-dependency-path: agent/supervisor/go.sum
       - run: npm ci
       - working-directory: backend
         run: npm run prisma:generate:sqlite
