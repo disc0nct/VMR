@@ -166,6 +166,9 @@ jobs:
       # The browser lane exercises several AI turns across two collected specs.
       # The backend ignores this flag when NODE_ENV=production.
       VMR_E2E_AI_UNLIMITED: '1'
+      # Across three collected specs the browser lane also exceeds the general
+      # 100/min user limiter, which turns findings/config reads into 429s.
+      VMR_E2E_RATE_UNLIMITED: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
