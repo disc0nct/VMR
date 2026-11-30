@@ -287,7 +287,7 @@ func TestActionVocabularyIsConsistentAcrossLanguages(t *testing.T) {
 	}
 
 	shared := setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1])
-	server := setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/routes.ts"))[1])
+	server := setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/task-helpers.ts"))[1])
 	if len(shared) < 15 || len(server) < 15 {
 		t.Fatalf("extracted shared=%d server=%d - too few to compare", len(shared), len(server))
 	}
@@ -408,7 +408,7 @@ func TestActionVocabularyIsConsistentAcrossLanguages(t *testing.T) {
 func TestActionVocabularyCountsAreReported(t *testing.T) {
 	agent := len(commandAllowedActions)
 	shared := len(setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1]))
-	server := len(setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/routes.ts"))[1]))
+	server := len(setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/task-helpers.ts"))[1]))
 	t.Logf("action vocabulary: shared=%d server createSchema=%d agent gate=%d", shared, server, agent)
 	if agent == 0 {
 		t.Fatal("the agent gate is empty, which would make every comparison above vacuous")
