@@ -35,8 +35,8 @@ function Pass($label) { Write-Output "  PASS  $label" }
 function Fail($label, $detail) { Write-Output "  FAIL  $label"; if ($detail) { Write-Output "        $detail" }; $script:Failed = $true }
 
 $tsx = @(
-  (Join-Path $backend 'node_modules\tsx\dist\cli.mjs'),
-  (Join-Path $repo 'node_modules\tsx\dist\cli.mjs')
+  (Join-Path $backend 'node_modules/tsx/dist/cli.mjs'),
+  (Join-Path $repo 'node_modules/tsx/dist/cli.mjs')
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $tsx) {
   Write-Output 'SKIP: tsx is not installed (run `npm ci` at the repo root). Runtime gate not exercised.'
@@ -58,14 +58,14 @@ $mainEntry = Join-Path $backend 'src\main.ts'
 # The harness lives in a temp dir, so bare package specifiers do not resolve:
 # node-forge is imported by absolute file URL (it is the backend's own dependency).
 $forge = @(
-  (Join-Path $backend 'node_modules\node-forge\lib\index.js'),
-  (Join-Path $repo 'node_modules\node-forge\lib\index.js')
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  (Join-Path $backend 'node_modules/node-forge/lib/index.js'),
+  (Join-Path $repo 'node_modules/node-forge/lib/index.js')
+) | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
 if (-not $forge) {
   Write-Output 'SKIP: node-forge is not installed (run `npm ci`). Runtime gate not exercised.'
   exit 0
 }
-$forgeUrl = ([uri]$forge).AbsoluteUri
+$forgeUrl = ([uri](Resolve-Path $forge).Path).AbsoluteUri
 $harnessSource = @'
 // Disposable-TLS harness for scripts/tls-deployment-smoke.ps1 (P1 Task 33).
 // Minted at run time; never part of the repository.
@@ -76,9 +76,16 @@ import path from 'node:path';
 import { X509Certificate, createHash, generateKeyPairSync } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
-// tsx rewrites process.argv[1] to the SCRIPT, so the layout is
-// argv[0]=node, argv[1]=this file, then the step arguments.
-const [, , step, scratch, host, mainEntry, contractUrl, forgeUrl, tsxCli] = process.argv;
+// tsx rewrites process.argv[1] to the SCRIPT, but positional argument order
+// differs between PowerShell hosts; the harness reads named environment
+// variables instead so Linux pwsh and Windows PowerShell agree.
+const step = process.env.VMR_T33_STEP;
+const scratch = process.env.VMR_T33_SCRATCH;
+const host = process.env.VMR_T33_HOST;
+const mainEntry = process.env.VMR_T33_MAIN_ENTRY;
+const contractUrl = process.env.VMR_T33_CONTRACT_URL;
+const forgeUrl = process.env.VMR_T33_FORGE_URL;
+const tsxCli = process.env.VMR_T33_TSX;
 const forge = (await import(forgeUrl)).default;
 
 function mint(dir, name, cn, sans) {
@@ -132,7 +139,7 @@ const baseEnv = () => ({
   VMR_PUBLIC_API_URL: `https://${host}:3443/api/v1`,
   JWT_SECRET: '2f4c1d9a8b7e6f5a3c2d1e0b9a8f7e6d5c4b3a2918f7e6d5c4b3a29183746f5e',
   ENROLL_TOKEN_SECRET: '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c',
-  VAULT_MASTER_KEY: 'a'.repeat(64),
+  VAULT_MASTER_KEY: '7f3c9a1e5b8d2046c4a9f1e7b3d6082a5c9e1f4b7d0a3c6e9f2b5d8a1c4e7f0b',
   WEBHOOK_SECRET: '3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d',
 });
 
@@ -244,9 +251,27 @@ function Invoke-Step($step, $Host_) {
   # text so a failure report is readable instead of PowerShell's noise.
   $previous = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
-  $out = & $node.Source $tsx $harness $step $Scratch $Host_ $mainEntry $contractUrl $forgeUrl $tsx 2>&1
-  $code = $LASTEXITCODE
-  $ErrorActionPreference = $previous
+  $vars = @{
+    VMR_T33_STEP = $step
+    VMR_T33_SCRATCH = $Scratch
+    VMR_T33_HOST = $Host_
+    VMR_T33_MAIN_ENTRY = $mainEntry
+    VMR_T33_CONTRACT_URL = $contractUrl
+    VMR_T33_FORGE_URL = $forgeUrl
+    VMR_T33_TSX = $tsx
+  }
+  $saved = @{}
+  foreach ($k in $vars.Keys) {
+    $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+    [Environment]::SetEnvironmentVariable($k, [string]$vars[$k], 'Process')
+  }
+  try {
+    $out = & $node.Source $tsx $harness 2>&1
+    $code = $LASTEXITCODE
+  } finally {
+    foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+    $ErrorActionPreference = $previous
+  }
   return @{ Code = $code; Out = (($out | ForEach-Object { $_.ToString() }) -join "`n") }
 }
 

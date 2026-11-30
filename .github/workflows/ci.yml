@@ -245,6 +245,20 @@ jobs:
           go-version: "1.27"
           cache-dependency-path: agent/supervisor/go.sum
       - run: npm ci
+      # The build-agents contract derives the legacy marker from the real
+      # C:\tools\go-1.20.14 toolchain the launcher documents. The runner has
+      # no legacy Go, so install the exact pinned version.
+      - name: install legacy Go 1.20.14 for the agent build contract
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'go1.20.14.zip'
+          Invoke-WebRequest -Uri 'https://go.dev/dl/go1.20.14.windows-amd64.zip' -OutFile $zip
+          $dest = Join-Path $env:RUNNER_TEMP 'go1.20.14'
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          New-Item -ItemType Directory -Force 'C:\tools\go-1.20.14' | Out-Null
+          Copy-Item (Join-Path $dest 'go\*') 'C:\tools\go-1.20.14' -Recurse -Force
+          & 'C:\tools\go-1.20.14\bin\go.exe' version
       - working-directory: backend
         run: npm run prisma:generate:sqlite
       - name: pin Pester 4
