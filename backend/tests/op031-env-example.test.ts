@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { unsignedImportPermitted } from '../src/modules/intel/ingestor.js';
 import { epssConfigFromEnv } from '../src/worker/epss-config.js';
 import { isDemoFallbackEnabled } from '../src/lib/demo-users.js';
+import { getEffectiveAiConfig } from '../src/modules/ai/config.js';
+import { requireDb } from './require-db.js';
 
 /**
  * OP-031 — a documented escape hatch that does not exist.
@@ -79,6 +82,17 @@ function documentedValue(key: string): string | undefined {
     if (m) return m[1] === '' ? undefined : m[1];
   }
   return undefined;
+}
+
+/** Every KEY= line in the shipped example, including commented optional keys. */
+function documentedKeys(): Set<string> {
+  const keys = new Set<string>();
+  for (const raw of EXAMPLE.split(/\r?\n/)) {
+    const line = raw.replace(/^#+\s*/, '');
+    const match = /^([A-Z][A-Z0-9_]*)=/.exec(line);
+    if (match) keys.add(match[1]);
+  }
+  return keys;
 }
 
 /** The comment block the file ships for `key`, used to prove the value is documented. */
@@ -227,5 +241,73 @@ describe('OP-031b — the EPSS knobs the example documents are the ones the code
     // records as "selected nothing and looked healthy".
     expect(() => epssConfigFromEnv({ EPSS_REFRESH: 'on', EPSS_REFRESH_BATCH: '0' })).toThrow(/EPSS_REFRESH_BATCH/);
     expect(() => epssConfigFromEnv({ EPSS_REFRESH: 'on', EPSS_REFRESH_INTERVAL_MS: '0' })).toThrow(/EPSS_REFRESH_INTERVAL_MS/);
+  });
+});
+
+describe('OP-031c — Ask AI and vault-ring deployment settings are documented', () => {
+  it('documents every optional AI fallback plus the key-ring entries the runbook uses', () => {
+    const keys = documentedKeys();
+    // POSITIVE CONTROLS for the parser: it must see a real required key and
+    // reject a key that does not exist, or an empty result would pass below.
+    expect(keys.has('JWT_SECRET')).toBe(true);
+    expect(keys.has('VMR_AI_NOT_A_REAL_SETTING')).toBe(false);
+
+    const required = [
+      'VMR_AI_DISABLED',
+      'VMR_AI_PROVIDER',
+      'VMR_AI_BASE_URL',
+      'VMR_AI_NETWORK_MODE',
+      'VMR_AI_MODEL',
+      'VMR_AI_API_KEY',
+      'VMR_AI_ALLOW_LOCAL_EGRESS',
+      'VMR_AI_LOCAL_ORIGINS',
+      'VMR_AI_EGRESS_ALLOWLIST',
+      'VMR_AI_TIMEOUT_MS',
+      'VMR_AI_MAX_RESPONSE_BYTES',
+      'VMR_AI_MAX_OUTPUT_TOKENS',
+      'VMR_AI_USER_REQUESTS_PER_MIN',
+      'VMR_AI_TENANT_MAX_CONCURRENT',
+      'VAULT_KEYS',
+      'VAULT_ACTIVE_KEY_ID',
+    ];
+    const missing = required.filter((key) => !keys.has(key));
+    expect(missing, `backend/.env.example omits deployment settings named by the runbook: ${missing.join(', ')}`).toEqual([]);
+
+    // These four values are live reader contracts, not merely key names.
+    expect(documentedValue('VMR_AI_DISABLED')).toBe('1');
+    expect(documentedValue('VMR_AI_ALLOW_LOCAL_EGRESS')).toBe('1');
+    expect(documentedValue('VMR_AI_TIMEOUT_MS')).toBe('120000');
+    expect(documentedValue('VMR_AI_MAX_RESPONSE_BYTES')).toBe('262144');
+  });
+
+  it('the documented operator kill switch disables AI, and only the exact value does', async () => {
+    await requireDb('AI env example');
+    // A unique absent tenant reads code defaults without inheriting another
+    // suite's persisted AiTenantConfig row in the shared sequential test DB.
+    const tenantId = `ai-env-example-${randomUUID()}`;
+    const documented = documentedValue('VMR_AI_DISABLED');
+    expect(documented, 'backend/.env.example must document the operator kill-switch value').toBeDefined();
+
+    const saved = process.env.VMR_AI_DISABLED;
+    try {
+      delete process.env.VMR_AI_DISABLED;
+      const enabled = await getEffectiveAiConfig(tenantId);
+      expect(enabled.enabled, 'POSITIVE CONTROL: AI must be enabled when the operator switch is unset').toBe(true);
+      expect(enabled.operatorDisabled).toBe(false);
+
+      process.env.VMR_AI_DISABLED = documented;
+      const disabled = await getEffectiveAiConfig(tenantId);
+      expect(disabled.enabled).toBe(false);
+      expect(disabled.operatorDisabled).toBe(true);
+
+      for (const value of ['true', 'yes', 'on', '0', 'off']) {
+        process.env.VMR_AI_DISABLED = value;
+        expect((await getEffectiveAiConfig(tenantId)).operatorDisabled,
+          `VMR_AI_DISABLED=${JSON.stringify(value)} must not override tenant settings`).toBe(false);
+      }
+    } finally {
+      if (saved === undefined) delete process.env.VMR_AI_DISABLED;
+      else process.env.VMR_AI_DISABLED = saved;
+    }
   });
 });

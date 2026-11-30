@@ -15,6 +15,11 @@ model Tenant {
   devices              Device[]
   policies             Policy[]
   maintenanceBlackouts MaintenanceBlackout[]
+  aiCredentials       AiCredential[]
+  aiTenantConfig      AiTenantConfig?
+  aiUsageDaily        AiUsageDaily[]
+  aiThreads           AiThread[]
+  aiModelPrices       AiModelPrice[]
 }
 
 model User {
@@ -37,6 +42,9 @@ model User {
   enabled        Boolean    @default(true)
   createdAt    DateTime     @default(now())
   auditEvents  AuditEvent[]
+  aiCredentials AiCredential[]
+  aiUsageDaily  AiUsageDaily[]
+  aiThreads     AiThread[]
 
   @@index([tenantId])
 }
@@ -890,4 +898,119 @@ model SchemaRepairAudit {
   createdAt      DateTime @default(now())
 
   @@index([provider])
+}
+
+// Ask AI: one credential per user or tenant scope. scopeKey is deliberately
+// non-null so both providers enforce the nullable-userId uniqueness trap at the
+// database boundary. secretEnc is a secret-box v2 envelope, never plaintext.
+model AiCredential {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  scopeKey    String   @unique
+  provider    String
+  model       String
+  baseUrl     String?
+  networkMode String?
+  secretEnc   String?
+  keyRef      String   @unique
+  labelLast4  String?
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([tenantId, userId])
+  @@index([tenantId, enabled])
+}
+
+model AiTenantConfig {
+  tenantId                  String   @id
+  tenant                    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  assistantEnabled          Boolean  @default(true)
+  contextEnabled            Boolean  @default(true)
+  navigationHelpEnabled     Boolean  @default(true)
+  remediationGuidanceEnabled Boolean  @default(true)
+  actionChipsEnabled        Boolean  @default(true)
+  historyEnabled            Boolean  @default(false)
+  contextPolicy             String   @default("metadata_only")
+  monthlyTokenCap           Int?
+  updatedAt                 DateTime @updatedAt
+}
+
+model AiUsageDaily {
+  tenantId        String
+  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  day             String
+  provider        String
+  model           String
+  promptTokens    Int      @default(0)
+  completionTokens Int     @default(0)
+  requests        Int      @default(0)
+  estimated       Boolean  @default(false)
+
+  @@id([tenantId, userId, day, provider, model])
+  @@index([tenantId, day])
+}
+
+// Administrator-entered, tenant-scoped model rates. Rates are micro-USD per
+// million tokens, so $3.00/1M is 3_000_000. No vendor rate is seeded.
+model AiModelPrice {
+  tenantId                         String
+  tenant                           Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  provider                         String
+  model                            String
+  promptRateMicroUsdPerMillion     Int
+  completionRateMicroUsdPerMillion Int
+  updatedAt                        DateTime @updatedAt
+  updatedBy                        String?
+
+  @@id([tenantId, provider, model])
+  @@index([tenantId])
+}
+
+// Ask AI persistent conversations: one owner in one tenant, opt-in per thread.
+// titleEnc/textEnc are secret-box v2 envelopes with the AAD
+// ai-thread:<tenantId>:<userId>:<threadId>:<messageId> (the title uses the
+// reserved `title` message component), never plaintext. All scalar columns, so
+// no SQLite/Postgres JSON duality applies.
+model AiThread {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  titleEnc    String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  messages    AiThreadMessage[]
+
+  @@index([tenantId, userId, updatedAt])
+}
+
+model AiThreadMessage {
+  id              String      @id @default(cuid())
+  threadId        String
+  thread          AiThread    @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  role            String
+  textEnc         String
+  provider        String?
+  model           String?
+  source          String?
+  contextPolicy   String?
+  contextType     String?
+  contextId       String?
+  contextLabel    String?
+  usagePrompt     Int?
+  usageCompletion Int?
+  contextPreviewJson String?
+  reservedAt      DateTime?
+  expiresAt       DateTime?
+  createdAt       DateTime    @default(now())
+
+  @@index([threadId, createdAt])
+  @@index([expiresAt])
 }

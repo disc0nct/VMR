@@ -63,7 +63,7 @@ powershell -File .\stop-windows.ps1
 
 **SQLite guard:** tout nouveau champ persisté passe par `isSqliteUrl()` → `JSON.stringify` si `file:` else `Json`. `backend/prisma/schema.sqlite.prisma` : `EvidenceJson String?`, `ConfigJson String`, `ResultJson String?`, `RollbackJson String?`, etc. `backend/prisma/schema.prisma` (postgres) garde `Json`. Testé via `precheck.test.ts`, `rollback.test.ts`.
 
-**Données:** `backend/prisma/dev.db` (3,7 Mo seedé). Sauvegarde: copier `dev.db` + `data/pki/` (CA + `commands.ed25519.json`) + `data/evidence/`.
+**Données:** `backend/prisma/dev.db` (3,7 Mo seedé). Sauvegarde: copier `dev.db` + `data/pki/` (CA + `commands.ed25519.json`) + `data/evidence/`. Les copies d'env archivées sont **rédigées** : une sauvegarde ne contient ni `VAULT_MASTER_KEY` ni `VAULT_KEYS`. Conservez ces clés séparément dans un coffre ; leur perte impose de ressaisir les secrets intégration/AI, tandis que la rotation suit la procédure ring/rewrap existante.
 
 ## 3. On-prem — Docker (Linux/macOS ou Docker Desktop)
 
@@ -116,6 +116,13 @@ ENROLL_TOKEN_SECRET=<openssl rand -hex 32>
 VAULT_MASTER_KEY=<openssl rand -hex 32>
 LOG_LEVEL=info
 ```
+
+**Réinstallation / upgrade:** `setup-onprem.sh` exige un acquittement explicite
+puis **réécrit** `.env`, `backend/.env` et `frontend/.env`. Les secrets reconnus
+sont conservés, mais une clé manuelle non reconnue peut disparaître. C'est
+pourquoi la configuration durable AI dans la console/vault est le chemin pris en
+charge ; un fallback `VMR_AI_*` uniquement dans l'environnement doit être réappliqué
+par le processus de déploiement protégé après l'upgrade.
 
 **Migrations prod (postgres):**
 ```bash
@@ -212,5 +219,5 @@ Note: lancer vitest avec `--fileParallelism false` (vitest flag, not jest `--run
 - **PKI:** `backend/data/pki/` (`ca.crt`, `ca.key` 0600, `commands.ed25519.json`, `crl.json`).
 - **Evidence:** `backend/data/evidence/<device>/<finding>/pre|post|diff.json` + `X-Bundle-SHA256` header sur `bundle.zip`.
 - **Audit:** hash-chain `h_n = sha256(h_{n-1} || event)` vérifiée via `GET /api/v1/audit` (`chainValid`).
-- **Scripts Windows:** `powershell -File .\backend\scripts\backup-windows.ps1` (arrête les serveurs, zippe `prisma/dev.db` + `data/pki/` + `data/evidence/` + `backend/.env` + `frontend/.env` vers `backend/backups/`, 7 groupes horodatés COMPLETS conservés, `-WhatIf` affiche un plan sans rien écrire et fonctionne même pile démarrée) ; le `manifest.json` épingle chaque fichier archivé par sha256 + taille. `powershell -File .\backend\scripts\restore-windows.ps1 -BackupZip backend\backups\vmr-backup-<ts>.zip -DryRun` (prévisualise sans rien écrire) puis `-Force` (restaure ; refuse si les ports 3000/3001 sont occupés). La restauration est fail-closed et atomique : chemins non sûrs/inconnus, snapshot incomplet et tout fichier dont le hash ne correspond pas au manifeste sont refusés AVANT toute écriture ; la porte de chaîne d'audit (`npx tsx scripts/chain-check.ts`) tourne sur la base STAGÉE avant le moindre contact avec le live ; l'installation se fait par swap avec rollback automatique. Une sauvegarde antérieure au 2026-09-26 n'a pas d'épingles par fichier et sera refusée — refaites une sauvegarde. Après toute restauration : `npx prisma generate --schema=prisma/schema.sqlite.prisma`, `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`, seed ignoré, puis `npx tsx scripts/chain-check.ts` (sortie 0 exigée ; `run-windows.ps1` refuse de démarrer sinon).
+- **Scripts Windows:** `powershell -File .\backend\scripts\backup-windows.ps1` (arrête les serveurs, zippe `prisma/dev.db` + `data/pki/` + `data/evidence/` + des copies **rédigées** de `backend/.env` et `frontend/.env` vers `backend/backups/`, 7 groupes horodatés COMPLETS conservés, `-WhatIf` affiche un plan sans rien écrire et fonctionne même pile démarrée) ; le `manifest.json` épingle chaque fichier archivé par sha256 + taille. La sauvegarde ne contient **pas** `VAULT_MASTER_KEY`/`VAULT_KEYS` : ces clés doivent être conservées séparément dans un coffre, sinon les secrets chiffrés existants doivent être ressaisis après restauration. `powershell -File .\backend\scripts\restore-windows.ps1 -BackupZip backend\backups\vmr-backup-<ts>.zip -DryRun` (prévisualise sans rien écrire) puis `-Force` (restaure ; refuse si les ports 3000/3001 sont occupés). La restauration est fail-closed et atomique : chemins non sûrs/inconnus, snapshot incomplet et tout fichier dont le hash ne correspond pas au manifeste sont refusés AVANT toute écriture ; la porte de chaîne d'audit (`npx tsx scripts/chain-check.ts`) tourne sur la base STAGÉE avant le moindre contact avec le live ; l'installation se fait par swap avec rollback automatique. Une sauvegarde antérieure au 2026-09-26 n'a pas d'épingles par fichier et sera refusée — refaites une sauvegarde. Après toute restauration : `npx prisma generate --schema=prisma/schema.sqlite.prisma`, `npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma`, seed ignoré, puis `npx tsx scripts/chain-check.ts` (sortie 0 exigée ; `run-windows.ps1` refuse de démarrer sinon).
 - **Intel:** `GET /api/v1/intel/status` retourne des valeurs stub par défaut — les compteurs (`cveCount`/`kevCount`) se remplissent après le premier `POST /api/v1/intel/import`.

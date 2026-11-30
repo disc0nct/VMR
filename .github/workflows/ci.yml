@@ -155,6 +155,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: file:./e2e.db
+      # One API base for the browser build, its baked CSP connect-src, and the
+      # Playwright client. A bare next build collapses connect-src to 'self'.
+      NEXT_PUBLIC_API_URL: http://localhost:3001/api/v1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -175,8 +178,18 @@ jobs:
         run: npm run seed
       - working-directory: frontend
         run: npx next build
-      - run: npx playwright install --with-deps chromium
+      # npm ci installs the lockfile-pinned Playwright 1.63.0. Assert the
+      # browser revision it selects as well as installing it, so a lockfile
+      # change cannot silently move the e2e lane to another Chromium build.
+      - run: |
+          npx playwright install --with-deps chromium
+          browsers="$(npx playwright install --dry-run chromium)"
+          grep 'chromium v1243' <<< "$browsers" > /dev/null
       - name: boot stack and run smoke
+        env:
+          # Explicit test-only provider transport. The backend refuses this
+          # fixture when NODE_ENV=production; CI's e2e boot is development mode.
+          VMR_TEST_AI_FIXTURE: '1'
         run: |
           (cd backend && node dist/main.js > /tmp/vmr-backend.log 2>&1 & echo $! > /tmp/vmr-backend.pid)
           (cd frontend && npx next start -p 3000 > /tmp/vmr-frontend.log 2>&1 & echo $! > /tmp/vmr-frontend.pid)

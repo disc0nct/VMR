@@ -10,9 +10,17 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 // across instances. Exported names, options and call sites never change.
 const memoryUserLimiter = new RateLimiterMemory({ points: 100, duration: 60, keyPrefix: 'user' });
 const memoryIpLimiter = new RateLimiterMemory({ points: 1000, duration: 60, keyPrefix: 'ip' });
+const memoryAiChatUserLimiter = new RateLimiterMemory({ points: 10, duration: 60, keyPrefix: 'ai:chat:user' });
+const memoryAiChatTenantLimiter = new RateLimiterMemory({ points: 60, duration: 60, keyPrefix: 'ai:chat:tenant' });
+const memoryAiTestUserLimiter = new RateLimiterMemory({ points: 3, duration: 60, keyPrefix: 'ai:test:user' });
+const memoryAiModelsUserLimiter = new RateLimiterMemory({ points: 10, duration: 60, keyPrefix: 'ai:models:user' });
 
 export let userLimiter: RateLimiterMemory | RateLimiterRedis = memoryUserLimiter;
 export let ipLimiter: RateLimiterMemory | RateLimiterRedis = memoryIpLimiter;
+export let aiChatUserLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiChatUserLimiter;
+export let aiChatTenantLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiChatTenantLimiter;
+export let aiTestUserLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiTestUserLimiter;
+export let aiModelsUserLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiModelsUserLimiter;
 
 // Redis upgrade state. A Redis outage at runtime degrades to the memory
 // insurance limiters (never 500/429-everyone); the verify loop below also
@@ -21,7 +29,7 @@ let redisLimitersActive = false;
 let activeStoreClient: any = null;
 let redisWarned = false;
 
-async function ensureRedisLimiters(): Promise<void> {
+export async function ensureRedisLimiters(): Promise<void> {
   if (!process.env.REDIS_URL) return;
   try {
     const { getSharedRedis } = await import('../lib/redis-shared.js');
@@ -42,6 +50,38 @@ async function ensureRedisLimiters(): Promise<void> {
       duration: 60,
       keyPrefix: 'ip',
       insuranceLimiter: memoryIpLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiChatUserLimiter = new RateLimiterRedis({
+      storeClient,
+      points: 10,
+      duration: 60,
+      keyPrefix: 'ai:chat:user',
+      insuranceLimiter: memoryAiChatUserLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiChatTenantLimiter = new RateLimiterRedis({
+      storeClient,
+      points: 60,
+      duration: 60,
+      keyPrefix: 'ai:chat:tenant',
+      insuranceLimiter: memoryAiChatTenantLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiTestUserLimiter = new RateLimiterRedis({
+      storeClient,
+      points: 3,
+      duration: 60,
+      keyPrefix: 'ai:test:user',
+      insuranceLimiter: memoryAiTestUserLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiModelsUserLimiter = new RateLimiterRedis({
+      storeClient,
+      points: 10,
+      duration: 60,
+      keyPrefix: 'ai:models:user',
+      insuranceLimiter: memoryAiModelsUserLimiter,
       rejectIfRedisNotReady: true,
     });
     redisLimitersActive = true;

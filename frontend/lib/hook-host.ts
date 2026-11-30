@@ -147,7 +147,7 @@ export function installDomStub(): void {
  * Element-tree helpers (the page's real output, unrendered)
  * ------------------------------------------------------------------ */
 
-type El = { type: unknown; props: Record<string, unknown> & { children?: unknown } };
+type El = { type: unknown; key?: unknown; props: Record<string, unknown> & { children?: unknown } };
 
 function isEl(node: unknown): node is El {
   return !!node && typeof node === "object" && (node as El).props !== undefined && "type" in (node as object);
@@ -545,7 +545,8 @@ function escapeRe(s: string): string {
  * ------------------------------------------------------------------ */
 
 type Cell = Record<string, unknown> & { __kind: string };
-type EffectCell = { __kind: "effect"; deps: unknown[] | null; ran: boolean; cleanup?: () => void; fn?: () => unknown };
+type EffectCell = { __kind: "effect"; layout: boolean; deps: unknown[] | null; ran: boolean; cleanup?: () => void; fn?: () => unknown };
+type EffectPhase = "all" | "layout" | "passive";
 
 export type HookHostOptions = {
   /**
@@ -556,6 +557,10 @@ export type HookHostOptions = {
    * all. Everything else in the tree is left unrendered.
    */
   seam?: unknown;
+  /** Ordered child component types to execute (for provider/consumer integration harnesses). */
+  seams?: unknown[];
+  /** Leave passive effects pending until flushPassiveEffects() is called. */
+  manualPassiveEffects?: boolean;
 };
 
 /** `P` (the component's props type) is carried for call-site inference only. */
@@ -564,8 +569,12 @@ export type HookHost<P = unknown> = {
   render(): unknown;
   /** Run a real event handler, then settle. Returns the fresh tree. */
   act(fn: () => void): unknown;
+  /** Flush passive effects (and any layout rerenders they cause) to quiescence. */
+  flushPassiveEffects(): unknown;
   /** The component's latest real element tree. */
   tree(): unknown;
+  /** The latest real output of one declared seam component. */
+  seamTree(type: unknown): unknown;
   /** Unmount: every effect cleanup runs (asserted by the debounce tests). */
   unmount(): void;
   /** How many times the component function ran. */
@@ -585,10 +594,12 @@ export function createHookHost<P extends object>(
   }
 
   const currentProps: P = { ...props };
+  const seamTypes = options.seams ?? (options.seam ? [options.seam] : []);
+  const contextValues = new Map<unknown, unknown>();
+  const seamTrees = new Map<unknown, unknown>();
   let tree: unknown = null;
   let dirty = false;
   let renderCount = 0;
-  let seamEl: El | null = null;
 
   const makeDispatcher = (cells: Cell[]) => {
     let cursor = 0;
@@ -631,16 +642,16 @@ export function createHookHost<P extends object>(
         return dispatcher.useMemo(() => fn, deps);
       },
       useEffect(fn: () => unknown, deps?: unknown[]) {
-        const c = cell(() => ({ __kind: "effect", deps: null, ran: false, fn: undefined, cleanup: undefined }));
+        const c = cell(() => ({ __kind: "effect", layout: false, deps: null, ran: false, fn: undefined, cleanup: undefined }));
         if (depsChanged(c.deps, deps)) {
           c.deps = deps ?? null;
           c.ran = false;
           c.fn = fn;
         }
       },
-      // Context is out of scope for this host; a page under test must mock the
-      // context hooks it uses (the suites mock components/auth).
-      useContext: () => undefined,
+      // Provider elements rendered by a declared seam publish their value here,
+      // so later seams consume the REAL React context rather than a mock hook.
+      useContext: (context: unknown) => contextValues.get(context),
       useId: () => ":r0:",
       useDebugValue: () => undefined,
       useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
@@ -654,17 +665,24 @@ export function createHookHost<P extends object>(
       use: (v: unknown) => v,
       startTransition: (fn: () => void) => fn(),
     };
-    // Layout effects are flushed with the same deps rules as passive effects:
-    // in the browser they only differ in WHEN they run, and this host has a
-    // single flush point.
-    dispatcher.useLayoutEffect = (fn: () => unknown, deps?: unknown[]) => dispatcher.useEffect(fn, deps);
+    dispatcher.useLayoutEffect = (fn: () => unknown, deps?: unknown[]) => {
+      const c = cell(() => ({ __kind: "effect", layout: true, deps: null, ran: false, fn: undefined, cleanup: undefined }));
+      if (depsChanged(c.deps, deps)) {
+        c.deps = deps ?? null;
+        c.ran = false;
+        c.fn = fn;
+      }
+    };
     return dispatcher;
   };
 
   const pageCells: Cell[] = [];
   const pageDispatcher = makeDispatcher(pageCells);
-  const seamCells: Cell[] = [];
-  const seamDispatcher = makeDispatcher(seamCells);
+  const NO_SEAM_KEY = Symbol("no-seam-key");
+  const seamStates = seamTypes.map(() => {
+    const cells: Cell[] = [];
+    return { cells, dispatcher: makeDispatcher(cells), key: NO_SEAM_KEY as unknown };
+  });
 
   const renderOne = (
     dispatcher: ReturnType<typeof makeDispatcher>,
@@ -683,15 +701,31 @@ export function createHookHost<P extends object>(
     }
   };
 
-  const runEffects = (cells: Cell[]) => {
+  const runEffects = (cells: Cell[], phase: EffectPhase): boolean => {
+    let ran = false;
     for (const c of cells) {
       if (!c || c.__kind !== "effect") continue;
       const e = c as EffectCell;
       if (e.ran || !e.fn) continue;
+      if (phase !== "all" && (phase === "layout") !== e.layout) continue;
       e.ran = true;
+      ran = true;
       if (typeof e.cleanup === "function") e.cleanup();
       e.cleanup = e.fn() as (() => void) | undefined;
     }
+    return ran;
+  };
+
+  const collectContextValues = (root: unknown): void => {
+    const visit = (node: unknown) => {
+      if (!isEl(node)) return;
+      const type = node.type as { $$typeof?: symbol } | null;
+      if (type && typeof type === "object" && type.$$typeof === Symbol.for("react.context") && "value" in node.props) {
+        contextValues.set(type, node.props.value);
+      }
+    };
+    visit(root);
+    walk(root, (element) => { visit(element); });
   };
 
   const runCleanups = (cells: Cell[]) => {
@@ -704,18 +738,35 @@ export function createHookHost<P extends object>(
     }
   };
 
+  const effectPhase = (): EffectPhase => options.manualPassiveEffects ? "layout" : "all";
+
   const pass = (): unknown => {
+    contextValues.clear();
     tree = renderOne(pageDispatcher, () => (Component as (p: P) => unknown)(currentProps), true);
-    runEffects(pageCells);
-    if (options.seam) {
-      seamEl = findNode(tree, (el) => el.type === options.seam) as El | null;
-      renderOne(
-        seamDispatcher,
-        seamEl ? () => (seamEl!.type as (p: unknown) => unknown)(seamEl!.props) : null,
+    collectContextValues(tree);
+    runEffects(pageCells, effectPhase());
+    seamTypes.forEach((type, index) => {
+      const element = (isEl(tree) && tree.type === type ? tree : findNode(tree, (candidate) => candidate.type === type)) as El | null;
+      const state = seamStates[index];
+      const nextKey = element?.key;
+      if (state.key !== nextKey) {
+        // React unmounts a keyed child and discards its hook cells before the
+        // replacement paints. Mirror that here so an account boundary cannot
+        // retain a prior session's state.
+        runCleanups(state.cells);
+        state.cells = [];
+        state.dispatcher = makeDispatcher(state.cells);
+        state.key = nextKey;
+      }
+      const seamTree = renderOne(
+        state.dispatcher,
+        element ? () => (element!.type as (p: unknown) => unknown)(element!.props) : null,
         false,
       );
-      runEffects(seamCells);
-    }
+      seamTrees.set(type, seamTree);
+      collectContextValues(seamTree);
+      runEffects(state.cells, effectPhase());
+    });
     return tree;
   };
 
@@ -737,6 +788,21 @@ export function createHookHost<P extends object>(
     return out;
   };
 
+  const flushPassiveEffects = (): unknown => {
+    for (let index = 0; index < 25; index++) {
+      let ran = runEffects(pageCells, "passive");
+      for (const state of seamStates) ran = runEffects(state.cells, "passive") || ran;
+      if (!ran) break;
+      const stateChanged = dirty;
+      settle();
+      // A no-deps passive effect is pending again after every render by design;
+      // only a state update requires another passive generation.
+      if (!stateChanged) break;
+      if (index === 24) throw new Error("createHookHost: passive effects did not quiesce after 25 generations");
+    }
+    return tree;
+  };
+
   return {
     render: settle,
     act(fn: () => void) {
@@ -744,10 +810,12 @@ export function createHookHost<P extends object>(
       dirty = true;
       return settle();
     },
+    flushPassiveEffects,
     tree: () => tree,
+    seamTree: (type: unknown) => seamTrees.get(type) ?? null,
     unmount() {
       runCleanups(pageCells);
-      runCleanups(seamCells);
+      for (const state of seamStates) runCleanups(state.cells);
     },
     renders: () => renderCount,
   };

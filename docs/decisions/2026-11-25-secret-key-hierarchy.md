@@ -1,11 +1,13 @@
 # Secret encryption uses a versioned key ring with one fresh DEK per secret
 
 Date: 2026-11-25
-Status: Accepted — crypto/vault core, integration credential writer/reader migration, and trusted rotation route implemented; distributed locking and KMS remain out of scope
-Finding: F-14 — integration secrets not encrypted at rest
+Updated: 2026-11-27 — AI credential envelopes and rewrap contract
+Status: Accepted — crypto/vault core, integration and AI credential writers/readers, and trusted rotation route implemented; distributed locking and KMS remain out of scope
+Finding: F-14 — integration secrets not encrypted at rest; Ask AI extends the same envelope hierarchy with scope-bound AAD
 Decision shape: see `docs/decisions/README.md`
 Implemented by: `backend/src/lib/secret-box.ts`, `backend/src/lib/vault.ts`,
 `backend/src/lib/deploy-contract.ts`, `backend/src/lib/integration-credentials.ts`,
+`backend/src/modules/ai/crypto.ts`, `backend/src/modules/ai/credentials.ts`,
 `backend/src/modules/settings/routes.ts`, adapter reads in
 `backend/src/modules/integration/routes.ts`,
 `backend/src/modules/integration/dispatcher.ts`,
@@ -18,7 +20,8 @@ Implemented by: `backend/src/lib/secret-box.ts`, `backend/src/lib/vault.ts`,
 Pinned by: `backend/src/lib/secret-box.test.ts`, `backend/src/lib/vault.test.ts`,
 `backend/src/lib/deploy-contract.test.ts`, `backend/src/lib/integration-credentials.test.ts`,
 `backend/src/modules/settings/integration-credentials.test.ts`,
-`backend/src/modules/integration/credential-read.test.ts`
+`backend/src/modules/integration/credential-read.test.ts`,
+`backend/src/modules/ai/crypto.test.ts`, `backend/src/modules/ai/credentials.test.ts`
 Verification: these suites execute in the full backend gate; final-QA
 fail-closed, cache-outage, key-validation, and cache-race regressions are
 included. No frozen test count is asserted here.
@@ -35,6 +38,7 @@ included. No frozen test count is asserted here.
     "dekBytes": 32,
     "freshDekPerSeal": true,
     "payloadAad": "vmr:secret-box:v2:payload:<SecretVault.key>",
+    "aiCredentialPayloadAad": "ai:<tenantId>:<scopeKey>:<provider>",
     "dekWrapAad": "vmr:secret-box:v2:dek:<kid>"
   },
   "keyRing": {
@@ -58,9 +62,13 @@ included. No frozen test count is asserted here.
   },
   "rewrap": {
     "entryPoint": "vault.rewrapAllSecrets",
-    "compareAndSet": ["SecretVault.key", "SecretVault.value read before rewrap"],
+    "compareAndSet": {
+      "secretVault": ["SecretVault.key", "SecretVault.value read before rewrap"],
+      "aiCredential": ["AiCredential.id", "AiCredential.secretEnc read before rewrap"]
+    },
     "counts": ["scanned", "rewrapped", "alreadyActive", "conflicts", "failed"],
     "activeRows": "authenticated before being counted as alreadyActive",
+    "aiFailures": "merged into the same counts and VAULT_ROTATION_INCOMPLETE refusal",
     "schemaChange": false
   },
   "deletion": {
@@ -101,6 +109,17 @@ included. No frozen test count is asserted here.
     "rotationRoute": "POST /api/v1/settings/vault/rotate",
     "statusDisclosure": "configured/source/field metadata only; secret field values are never returned",
     "clearSemantics": "an empty value deletes the vault row and restores the environment fallback"
+  },
+  "aiCredentials": {
+    "table": "AiCredential.secretEnc",
+    "aad": "ai:<tenantId>:<scopeKey>:<provider>",
+    "scopeKey": ["tenant:<tenantId>", "user:<tenantId>:<userId>"],
+    "opening": "openEnvelope only; legacy iv:ciphertext:tag is rejected",
+    "plaintextCache": false,
+    "platformSettingStorage": false,
+    "providerChange": "decrypt with old provider AAD, re-seal with new provider AAD before the durable update",
+    "rewrap": "rewrapAiCredentials scans non-null secretEnc and updates by id + exact old ciphertext",
+    "disclosure": "no plaintext/ciphertext in API, logs, or audit; full endpoint is also excluded from audit"
   }
 }
 ```
@@ -113,9 +132,11 @@ and a second AES-256-GCM operation wraps the DEK under the active key-encryption
 key (KEK). Reusing a DEK, deriving it from the plaintext, or encrypting the
 payload directly with a KEK is rejected by this contract.
 
-**The context is authenticated twice.** Payload AAD is
+**The context is authenticated twice.** For `SecretVault`, payload AAD is
 `vmr:secret-box:v2:payload:<SecretVault.key>`, so moving a valid envelope to a
-different vault row fails authentication. DEK-wrap AAD is
+different vault row fails authentication. AI credentials use the distinct
+payload AAD `ai:<tenantId>:<scopeKey>:<provider>`, binding ciphertext to its
+tenant, personal/team scope, and provider. DEK-wrap AAD is
 `vmr:secret-box:v2:dek:<kid>`, so changing the kid fails even when two ring
 entries happen to contain identical key bytes. The version and kid are carried
 in the stored value; no schema column is added.
@@ -191,6 +212,19 @@ value. `POST /api/v1/settings/vault/rotate` (SuperAdmin) is the trusted
 SIEM, AWX, tactical, OCS, GLPI, Grafana, and the outbound webhook signer all read
 through this registry.
 
+**AI credentials use the same envelope hierarchy with a separate AAD and no
+plaintext cache.** `backend/src/modules/ai/crypto.ts` seals `AiCredential.secretEnc`
+as a v2 envelope under `ai:<tenantId>:<scopeKey>:<provider>` and opens only v2
+values. A provider change decrypts with the old provider AAD and re-seals with
+the new one before the row update. AI keys are never stored in `PlatformSetting`
+or `SecretVault`, and neither API responses, logs, nor audit events contain the
+key or ciphertext. `rewrapAiCredentials` joins `rewrapAllSecrets()`: it
+authenticates active-kid rows, rewraps old-kid rows, and updates by `id` plus the
+exact old ciphertext so a concurrent credential save wins. Its
+`scanned/rewrapped/alreadyActive/conflicts/failed` counts merge into the existing
+rotation result; any AI failure or conflict keeps
+`VAULT_ROTATION_INCOMPLETE` authoritative.
+
 ## What was rejected
 
 - **One permanent master key.** It cannot rotate without either re-encrypting
@@ -259,6 +293,17 @@ through this registry.
 - Clearing a credential reports success while the vault row remains: **reject**.
 - A non-SuperAdmin can rewrite provider credentials or rewrap the key ring:
   **reject**.
+- An AI credential omits/changes tenant, scope, or provider AAD, accepts legacy
+  hex, uses the generic plaintext cache, or is stored in `PlatformSetting`:
+  **reject**.
+- An AI provider change reuses ciphertext without opening under the old AAD and
+  re-sealing under the new provider AAD: **reject**.
+- AI rows are omitted from rotation, an active AI row is not authenticated, or
+  an AI conflict/failure is dropped from the rotation-incomplete counts:
+  **reject**.
+- AI rewrap updates by id alone and can overwrite a concurrent credential save:
+  **reject**.
+- An AI API/log/audit path contains plaintext or ciphertext: **reject**.
 - A change adds key-id, wrapped-DEK, or rotation-state schema columns:
   **reject as out of scope** for this decision.
 
@@ -282,14 +327,16 @@ authoritative ring when either vault variable is present.
    a supported raw string, entry `1` must be the 64-hex encoding of
    `SHA-256(exact UTF-8 bytes of VAULT_MASTER_KEY)` — the same derivation the
    legacy path uses. Never insert the raw string itself into `VAULT_KEYS`.
-5. Back up `SecretVault`, then set
+5. Back up the database, including `SecretVault` and `AiCredential`, then set
    `VAULT_KEYS="1:<legacy 64-hex key>,2:<new random 64-hex>"` with
    `VAULT_ACTIVE_KEY_ID="2"` and restart. Generate the new key with
-   `openssl rand -hex 32`; do not use a repeated-byte value.
+   `openssl rand -hex 32`; do not use a repeated-byte value. Escrow the master/ring
+   keys separately: backup env-file copies are redacted and do **not** contain
+   `VAULT_MASTER_KEY` or `VAULT_KEYS`.
 6. Run `POST /api/v1/settings/vault/rotate` as a SuperAdmin (or
-   `rewrapAllSecrets()` in a trusted maintenance process). The route records
-   `vault.keys_rewrapped`; a post-rotation audit failure answers
-   `AUDIT_UNAVAILABLE` with the completed counts.
+   `rewrapAllSecrets()` in a trusted maintenance process). The route includes AI
+   rows in the same counts and records `vault.keys_rewrapped`; a post-rotation
+   audit failure answers `AUDIT_UNAVAILABLE` with the completed counts.
 7. Require `conflicts === 0`, `failed === 0`, and `rewrapped + alreadyActive ===
    scanned` before removing kid 1. Keep the old key until the backup and rollback
    window have expired.

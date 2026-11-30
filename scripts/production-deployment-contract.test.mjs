@@ -114,6 +114,8 @@ const CONTRACT_KEYS = [
   'JWT_SECRET',
   'ENROLL_TOKEN_SECRET',
   'VAULT_MASTER_KEY',
+  'VAULT_KEYS',
+  'VAULT_ACTIVE_KEY_ID',
   'WEBHOOK_SECRET',
   'N8N_WEBHOOK_URL',
   'TLS_CERT_PATH',
@@ -215,6 +217,25 @@ const PUBLIC_CONTRACT_KEYS = [
   'VMR_PUBLIC_API_URL',
   'NEXT_PUBLIC_API_URL',
 ];
+
+// Optional deployment-managed AI settings. They are forwarded to the API only:
+// none is a production precondition, a browser flag, or a model-server service.
+const OPTIONAL_AI_ENV = {
+  VMR_AI_DISABLED: '1',
+  VMR_AI_PROVIDER: 'nvidia',
+  VMR_AI_BASE_URL: 'https://models.example.test/v1',
+  VMR_AI_NETWORK_MODE: 'cloud',
+  VMR_AI_MODEL: 'meta/example',
+  VMR_AI_API_KEY: 'ai-deployment-fallback-key',
+  VMR_AI_ALLOW_LOCAL_EGRESS: '1',
+  VMR_AI_LOCAL_ORIGINS: 'http://127.0.0.1:11434,http://host.docker.internal:1234',
+  VMR_AI_EGRESS_ALLOWLIST: 'models.example.test',
+  VMR_AI_TIMEOUT_MS: '4321',
+  VMR_AI_MAX_RESPONSE_BYTES: '654321',
+  VMR_AI_MAX_OUTPUT_TOKENS: '2048',
+  VMR_AI_USER_REQUESTS_PER_MIN: '7',
+  VMR_AI_TENANT_MAX_CONCURRENT: '3',
+};
 
 /**
  * A disposable self-signed certificate for the host under test, so the preflight
@@ -399,6 +420,57 @@ test('the compose backend service forwards every secret the production preflight
         `(${JSON.stringify(without.problems)}), so the preflight does not actually require it and the ` +
         `assertion above is vacuous`,
     );
+  }
+});
+
+test('compose forwards optional AI deployment fallbacks only to the backend', (t) => {
+  const compose = loadCompose();
+  const operatorEnv = { ...OPERATOR_PRODUCTION, ...OPTIONAL_AI_ENV };
+  const backend = serviceEnv(compose, 'backend', operatorEnv);
+  const frontend = serviceEnv(compose, 'frontend', operatorEnv);
+  const buildArgs = frontendBuildArgs(compose, operatorEnv);
+
+  // POSITIVE CONTROLS: the parsed service environments are live, not empty
+  // objects that would make every forwarding/absence assertion below vacuous.
+  assert.equal(backend.JWT_SECRET, OPERATOR_PRODUCTION.JWT_SECRET);
+  assert.equal(frontend.NEXT_PUBLIC_API_URL, OPERATOR_PRODUCTION.VMR_PUBLIC_API_URL);
+  assert.equal(buildArgs.NEXT_PUBLIC_API_URL, OPERATOR_PRODUCTION.VMR_PUBLIC_API_URL);
+
+  for (const [name, value] of Object.entries(OPTIONAL_AI_ENV)) {
+    assert.equal(backend[name], value, `compose did not forward optional ${name} to the backend`);
+    assert.equal(Object.hasOwn(frontend, name), false, `${name} must not become a console runtime setting`);
+    assert.equal(Object.hasOwn(buildArgs, name), false, `${name} must not become a console build setting`);
+  }
+
+  // Unset means empty/off, never a repository-provided credential or a new
+  // production requirement. The existing real-preflight tests above prove a
+  // complete production environment without any VMR_AI_* value is accepted.
+  const emptyBackend = serviceEnv(compose, 'backend', {});
+  for (const name of Object.keys(OPTIONAL_AI_ENV)) {
+    assert.equal(emptyBackend[name], '', `unset ${name} must remain optional and empty`);
+  }
+  t.diagnostic(`forwarded ${Object.keys(OPTIONAL_AI_ENV).length} optional AI settings to backend only`);
+});
+
+test('compose forwards the optional vault key ring without making it a production precondition', (t) => {
+  const compose = loadCompose();
+  const ring = {
+    VAULT_KEYS: `1:${randomBytes(32).toString('hex')},2:${randomBytes(32).toString('hex')}`,
+    VAULT_ACTIVE_KEY_ID: '2',
+  };
+  const backend = serviceEnv(compose, 'backend', { ...OPERATOR_PRODUCTION, ...ring });
+  const frontend = serviceEnv(compose, 'frontend', { ...OPERATOR_PRODUCTION, ...ring });
+
+  assert.equal(backend.JWT_SECRET, OPERATOR_PRODUCTION.JWT_SECRET, 'positive control: backend env resolution is live');
+  assert.equal(frontend.NEXT_PUBLIC_API_URL, OPERATOR_PRODUCTION.VMR_PUBLIC_API_URL,
+    'positive control: frontend env resolution is live');
+  for (const [name, value] of Object.entries(ring)) {
+    assert.equal(backend[name], value, `compose did not forward optional ${name} to the backend`);
+    assert.equal(Object.hasOwn(frontend, name), false, `${name} must not reach the console`);
+  }
+  const emptyBackend = serviceEnv(compose, 'backend', {});
+  for (const name of Object.keys(ring)) {
+    assert.equal(emptyBackend[name], '', `unset ${name} must remain optional and empty`);
   }
 });
 
@@ -815,4 +887,51 @@ test('the documented quick starts name the mode they run in', () => {
     readme.includes('VMR_CONSOLE_URL') && install.includes('VMR_CONSOLE_URL'),
     'the runbooks must document the console origin the deployment contract requires',
   );
+});
+
+// ===========================================================================
+// 5. CI browser lane: the origin in the build and the origin in the CSP
+// ===========================================================================
+test('the CI e2e browser build and its CSP use the same API origin', (t) => {
+  const apiOrigin = 'http://localhost:3001';
+  const apiBase = `${apiOrigin}/api/v1`;
+  const ci = yaml.load(read('.github/workflows/ci.yml'));
+  const e2e = ci?.jobs?.e2e;
+  assert.ok(e2e, 'ci.yml has no e2e job');
+  assert.equal(
+    e2e.env?.NEXT_PUBLIC_API_URL,
+    apiBase,
+    'the e2e job must inherit one API base in both next build and Playwright',
+  );
+
+  const frontendBuilds = (e2e.steps || []).filter(
+    (step) => step['working-directory'] === 'frontend' && step.run === 'npx next build',
+  );
+  assert.equal(frontendBuilds.length, 1, 'the e2e job must run exactly one frontend next build');
+  const effectiveBuildEnv = { ...(e2e.env || {}), ...(frontendBuilds[0].env || {}) };
+  assert.equal(effectiveBuildEnv.NEXT_PUBLIC_API_URL, apiBase);
+  assert.equal(
+    ci.jobs.frontend?.env?.NEXT_PUBLIC_API_URL,
+    undefined,
+    'the production frontend job environment must not be widened for the e2e lane',
+  );
+
+  const cspPath = require.resolve('../frontend/csp.js');
+  const previous = process.env.NEXT_PUBLIC_API_URL;
+  process.env.NEXT_PUBLIC_API_URL = apiBase;
+  try {
+    delete require.cache[cspPath];
+    const { CSP_DIRECTIVES } = require(cspPath);
+    const connect = String(CSP_DIRECTIVES).match(/connect-src[^;]*/)?.[0] || '';
+    assert.match(connect, /'self'/, 'positive control: the CSP must always keep self');
+    assert.ok(
+      connect.split(/\s+/).includes(apiOrigin),
+      `the built CSP must allow ${apiOrigin}; got ${connect}`,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.NEXT_PUBLIC_API_URL;
+    else process.env.NEXT_PUBLIC_API_URL = previous;
+    delete require.cache[cspPath];
+    t.diagnostic(`CI e2e API base ${apiBase} is present in connect-src`);
+  }
 });

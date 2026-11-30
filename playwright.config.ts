@@ -13,7 +13,7 @@ import { defineConfig } from '@playwright/test';
 // a spec that runs in the `e2e` job against a booted stack.
 export default defineConfig({
   testDir: 'frontend/tests',
-  testMatch: ['e2e.spec.ts', 'audit-paging.spec.ts'],
+  testMatch: ['e2e.spec.ts', 'audit-paging.spec.ts', 'ai-panel.spec.ts'],
   timeout: 120000,
   retries: process.env.CI ? 2 : 0,
   workers: 1,
