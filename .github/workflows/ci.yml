@@ -135,7 +135,7 @@ jobs:
       - working-directory: agent/supervisor
         run: go vet ./...
       - working-directory: agent/supervisor
-        run: go test ./... -count=1 -timeout 10m
+        run: timeout --signal=KILL 8m go test ./... -count=1 -timeout 7m -v
       - working-directory: agent/supervisor
         run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /tmp/vmr-agent-linux-amd64 .
       - working-directory: agent/supervisor
