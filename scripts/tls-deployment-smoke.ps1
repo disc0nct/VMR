@@ -30,6 +30,13 @@ $Scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("vmr-t33-tls-" + [guid]:
 # UTF-8 WITHOUT BOM: Windows PowerShell 5.1's default for WriteAllText is a BOM,
 # which JSON.parse (and the TS loader) reject.
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+# [uri] treats a POSIX path as RELATIVE, so its AbsoluteUri is empty on Linux.
+# Build the file URL explicitly so the tsx harness can import it on both hosts.
+function Get-FileUrl([string]$Path) {
+  $full = (Resolve-Path -LiteralPath $Path).Path -replace '\\', '/'
+  if (-not $full.StartsWith('/')) { $full = '/' + $full }
+  return 'file://' + $full
+}
 
 function Pass($label) { Write-Output "  PASS  $label" }
 function Fail($label, $detail) { Write-Output "  FAIL  $label"; if ($detail) { Write-Output "        $detail" }; $script:Failed = $true }
@@ -51,10 +58,10 @@ New-Item -ItemType Directory -Path $Scratch -Force | Out-Null
 # The harness uses top-level await, so it must be treated as ESM. The scratch dir
 # is outside the repo, so it needs its own package.json to say so.
 [System.IO.File]::WriteAllText((Join-Path $Scratch 'package.json'), '{ "type": "module" }', $Utf8NoBom)
-$contractUrl = ([uri](Join-Path $backend 'src\lib\deploy-contract.ts')).AbsoluteUri
+$contractUrl = Get-FileUrl (Join-Path $backend 'src/lib/deploy-contract.ts')
 # The boot gate runs the entrypoint as a SCRIPT (a path tsx can execute), not as
 # a URL, so it is passed through as a plain path.
-$mainEntry = Join-Path $backend 'src\main.ts'
+$mainEntry = Join-Path $backend 'src/main.ts'
 # The harness lives in a temp dir, so bare package specifiers do not resolve:
 # node-forge is imported by absolute file URL (it is the backend's own dependency).
 $forge = @(
@@ -65,7 +72,7 @@ if (-not $forge) {
   Write-Output 'SKIP: node-forge is not installed (run `npm ci`). Runtime gate not exercised.'
   exit 0
 }
-$forgeUrl = ([uri](Resolve-Path $forge).Path).AbsoluteUri
+$forgeUrl = Get-FileUrl $forge
 $harnessSource = @'
 // Disposable-TLS harness for scripts/tls-deployment-smoke.ps1 (P1 Task 33).
 // Minted at run time; never part of the repository.
