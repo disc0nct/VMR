@@ -24,27 +24,17 @@
  *   4. Nothing bounded a retry: a down dependency cost one full attempt
  *      (up to a 900s child) on every tick, forever.
  *
- * WHY REAL CHILDREN IN PART A. The four error shapes node collapses into one
- * non-null `err` are asserted against the actual `child_process.execFile`, not
- * against a hand-built error object. A test double would only prove the double
- * works. Part A also pins the classification itself, which every other test
- * here depends on.
+ * The pure child-classification cases now live beside their implementation in
+ * `lib/trivy/child-process.test.ts`; this file keeps the worker-level publication
+ * and retry contracts that require the real orchestration.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  runChecked,
-  extractZip,
-  trivyShouldAttempt,
-  trivyNoteFailure,
-  trivyNoteSuccess,
   BACKOFF_BASE_MS,
-  BACKOFF_MAX_MS,
-  CHILD_MAX_BUFFER,
   __resetTrivySyncState,
   syncTrivyDbIfStale,
   syncTrivyMirror,
@@ -52,8 +42,6 @@ import {
   type TrivyExecFile,
   type TrivySyncEnv,
 } from './trivy-release.js';
-
-const NODE = process.execPath;
 
 /** temp dir, so nothing here can write into agent/dist. */
 function tmp(prefix: string): string {
@@ -146,66 +134,6 @@ function harness(opts: {
 }
 
 // ---------------------------------------------------------------------------
-
-describe('A. child-exit classification against real child_process', () => {
-  const real = execFile as unknown as TrivyExecFile;
-
-  it('treats a clean exit-0 as success', async () => {
-    const r = await runChecked(real, NODE, ['-e', 'process.exit(0)'], { timeout: 20_000 });
-    expect(r).toMatchObject({ ok: true, childCode: 0, signal: null, timedOut: false });
-  });
-
-  it('treats a NONZERO exit as a failure carrying its exit code', async () => {
-    const r = await runChecked(real, NODE, ['-e', 'process.exit(3)'], { timeout: 20_000 });
-    // This is the defect: the old callback ignored `err` and resolved, so a
-    // failing trivy was recorded as a completed download.
-    expect(r.ok).toBe(false);
-    expect(r.childCode).toBe(3);
-    expect(r.timedOut).toBe(false);
-    expect(r.error).toContain('exit 3');
-  });
-
-  it('treats a child killed by our own timeout as a failure, not a success', async () => {
-    const r = await runChecked(real, NODE, ['-e', 'setTimeout(() => {}, 60000)'], { timeout: 400 });
-    expect(r.ok).toBe(false);
-    expect(r.timedOut).toBe(true);
-    expect(r.signal).toBe('SIGTERM');
-    expect(r.childCode).toBeNull();
-  });
-
-  it('treats a missing binary (spawn error) as a failure, not a success', async () => {
-    const missing = path.join(os.tmpdir(), 'vmr-t23-no-such-binary-9f2a.exe');
-    const r = await runChecked(real, missing, ['--version'], { timeout: 20_000 });
-    expect(r.ok).toBe(false);
-    expect(r.childCode).toBe('ENOENT');
-  });
-
-  it('classifies a child whose stdout exceeds maxBuffer as a failure', async () => {
-    // `tar -tzf` on a large archive can produce a big listing; the point here is
-    // that a truncated/overrun child can never read as success.
-    const r = await runChecked(real, NODE, ['-e', `process.stdout.write("x".repeat(${CHILD_MAX_BUFFER + 4096}))`], { timeout: 30_000 });
-    expect(r.ok).toBe(false);
-    expect(r.childCode).toBe('ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
-  });
-
-  it('handles an exec that throws synchronously as a failure, not a success', async () => {
-    const boom: TrivyExecFile = () => { throw new Error('spawn exploded'); };
-    const r = await runChecked(boom, NODE, ['-e', ''], { timeout: 1000 });
-    expect(r.ok).toBe(false);
-    expect(r.error).toContain('spawn exploded');
-  });
-
-  it('runs a verification child with its stdout ignored and still classifies it', async () => {
-    // The archive re-read passes stdio:['ignore','ignore','pipe'] so a huge
-    // listing cannot trip maxBuffer. Prove the option is honoured and that a
-    // nonzero exit through it is still a failure.
-    const ok = await runChecked(real, NODE, ['-e', 'process.exit(0)'], { timeout: 20_000, stdio: ['ignore', 'ignore', 'pipe'] });
-    expect(ok.ok).toBe(true);
-    const bad = await runChecked(real, NODE, ['-e', 'process.exit(7)'], { timeout: 20_000, stdio: ['ignore', 'ignore', 'pipe'] });
-    expect(bad.ok).toBe(false);
-    expect(bad.childCode).toBe(7);
-  });
-});
 
 describe('B. a failed child never becomes a successful db sync', () => {
   const dirs: string[] = [];
@@ -414,26 +342,6 @@ describe('C. retry cost: a down dependency must not cost a full attempt per tick
     expect(h.calls.length).toBeGreaterThan(first);
   });
 
-  it('clears the verdict after a success so the next tick runs normally', () => {
-    const s: TrivyBackoff = { negativeUntil: 0, failures: 0 };
-    trivyNoteFailure(s, 1000, 'boom');
-    expect(trivyShouldAttempt(s, 1000)).toBe(false);
-    trivyNoteSuccess(s);
-    expect(trivyShouldAttempt(s, 1000)).toBe(true);
-    expect(s.failures).toBe(0);
-  });
-
-  it('doubles the window on repeated failures instead of re-arming the same one', () => {
-    const s: TrivyBackoff = { negativeUntil: 0, failures: 0 };
-    const w1 = trivyNoteFailure(s, 0);
-    const w2 = trivyNoteFailure(s, 0);
-    const w3 = trivyNoteFailure(s, 0);
-    expect(w2).toBe(w1 * 2);
-    expect(w3).toBe(w1 * 4);
-    for (let i = 0; i < 20; i++) trivyNoteFailure(s, 0);
-    expect(s.negativeUntil).toBe(BACKOFF_MAX_MS);
-  });
-
   it('collapses concurrent callers onto one run (no two archives to the same path)', async () => {
     const dir = tmp('sf'); const cacheDir = tmp('sfcache'); dirs.push(dir, cacheDir);
     fs.mkdirSync(path.join(cacheDir, 'db'), { recursive: true });
@@ -605,39 +513,5 @@ describe('D. the engine mirror never advances on a failed child', () => {
     expect(r.db?.childCode).toBe(1);
     expect(r.db?.error).toMatch(/db download failed/);
     expect(fs.readFileSync(path.join(dir, 'trivy-db.tar.gz'), 'utf8')).toBe('PREVIOUS-COMPLETE-SEED');
-  });
-});
-
-describe('E. extraction helper passes paths out of band', () => {
-  it('never interpolates the archive path into the PowerShell command text', async () => {
-    const calls: Call[] = [];
-    const fake: TrivyExecFile = (file, args, o, cb) => { calls.push({ file, args: (args || []).map(String), opts: o }); setImmediate(() => cb(null, '', '')); return undefined; };
-    const archive = "C:\\mirror's dir\\a.zip";
-    const dest = 'C:\\mirror dir\\out';
-    await extractZip(fake, archive, dest, 'win32');
-    expect(calls).toHaveLength(1);
-    const argv = calls[0].args;
-    // The script text names no path: the values cross the process boundary
-    // as ENVIRONMENT, which Windows PowerShell 5.1 actually binds. The old
-    // form appended the paths as argv after -Command and read them as
-    // $args[0]/$args[1] — live, those were NULL and Expand-Archive refused
-    // ("Cannot validate argument on parameter 'LiteralPath'"), so every
-    // engine install on Windows died at the extract stage while this test
-    // stayed green against the mocked contract. The real child is what the
-    // assertions below must describe.
-    expect(argv[3]).toContain('Expand-Archive');
-    expect(argv[3]).toContain('-LiteralPath');
-    expect(argv[3]).toContain('$env:VMR_TRIVY_ARCHIVE');
-    expect(argv[3]).toContain('$env:VMR_TRIVY_DEST');
-    expect(argv[3]).not.toContain('mirror');
-    expect(argv.join(' ')).not.toContain(archive);
-    expect(argv.join(' ')).not.toContain(dest);
-    // The paths arrive in the child's environment, merged over the parent's.
-    expect(calls[0].opts?.env?.VMR_TRIVY_ARCHIVE).toBe(archive);
-    expect(calls[0].opts?.env?.VMR_TRIVY_DEST).toBe(dest);
-    // And the POSIX branch keeps its plain argv form.
-    await extractZip(fake, '/mirror/a.zip', '/mirror/out', 'linux');
-    expect(calls[calls.length - 1].file).toBe('unzip');
-    expect(calls[calls.length - 1].args).toContain('/mirror/a.zip');
   });
 });

@@ -16,6 +16,15 @@
     "build": "npm --workspaces run build --if-present",
     "lint": "npm --workspaces run lint --if-present",
     "test": "npm --workspaces run test --if-present",
+    "test:pg": "node scripts/test-postgres.mjs",
+    "test:supply-chain": "vitest run scripts/supply-chain.contract.test.mjs --fileParallelism false",
+    "audit:security": "node scripts/security-audit.mjs",
+    "audit:go": "node scripts/govulncheck.mjs",
+    "sbom": "node scripts/sbom.mjs",
+    "sbom:npm": "node scripts/sbom.mjs npm",
+    "sbom:trivy": "node scripts/sbom.mjs trivy-fs",
+    "scan:fs": "node scripts/scan-filesystem.mjs",
+    "scan:images": "node scripts/scan-images.mjs",
     "intel:import": "node vmrctl.js intel-import"
   },
   "engines": {
@@ -28,6 +37,7 @@
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.63.0",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.7",

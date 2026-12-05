@@ -1171,6 +1171,7 @@ describe('the classified mutation surface has no unwritten route', () => {
     // the worker to retry. It does not mutate business state; its audit trail is
     // the chain it attests.
     ['POST /api/v1/audit/checkpoints/run', 'an idempotent maintenance pass over audit-derived state: each signed checkpoint is inserted with a unique seq (an identical retry returns the existing row), a failed insert leaves no checkpoint for the worker to retry, and no business row is mutated'],
+    ['POST /api/v1/audit/archives/run', 'a bounded copy-on-write maintenance pass: identical archives are idempotent, conflicts and failed writes are refused, no AuditEvent row is deleted or rewritten, and the signed archive is its own evidence'],
     ['POST /api/v1/reports/schedule/test', 'it sends one SMTP test message and changes no row; the audit append is fail-closed but cannot un-send a delivered message, so the durable effect is the external email, not a database write'],
     // Rotation is an idempotent maintenance pass over ciphertext, not a
     // business-state mutation. Every row is compare-and-set on its exact old
@@ -1280,6 +1281,19 @@ describe('the classified mutation surface has no unwritten route', () => {
       import('../modules/integration/routes.js'),
       import('../modules/audit/routes.js'),
     ]);
+    // backend-splits: the agent aggregator mounts subject routers. The guard
+    // reads top-level routers only, so the router that owns the two POST
+    // endpoints is enumerated explicitly, and the mount order is asserted below.
+    const [agentInstaller, agentBootstrap, agentMsu, agentTrivyMirror, agentPostureMirror, agentManagerMirror, agentPackageMirror, agentResultKey] = await Promise.all([
+      import('../modules/agent/installer.js'),
+      import('../modules/agent/bootstrap.js'),
+      import('../modules/agent/msu.js'),
+      import('../modules/agent/trivy-mirror.js'),
+      import('../modules/agent/posture-mirror.js'),
+      import('../modules/agent/manager-mirror.js'),
+      import('../modules/agent/package-mirror.js'),
+      import('../modules/agent/result-key.js'),
+    ]);
     const routers: Array<[string, any, Record<string, string>]> = [
       ['policyRouter', (policy as any).policyRouter, MOUNTS],
       ['vulnRouter', (vuln as any).vulnRouter, MOUNTS],
@@ -1310,6 +1324,10 @@ describe('the classified mutation surface has no unwritten route', () => {
       ['authRouter', (auth as any).authRouter, ALSO_CLASSIFIED],
       ['enrollRouter', (auth as any).enrollRouter, ALSO_CLASSIFIED],
       ['agentRouter', (agent as any).agentRouter, ALSO_CLASSIFIED],
+      // backend-splits: result-key enrollment lives in its own router mounted
+      // under the agent root. It is the agent aggregator's only mutation
+      // surface, and its routes are classified in NOT_A_DURABLE_WRITE below.
+      ['agentResultKeyRouter', (agentResultKey as any).resultKeyRouter, { ...ALSO_CLASSIFIED, agentResultKeyRouter: '/api/v1/agent' }],
       ['reportRouter', (report as any).reportRouter, ALSO_CLASSIFIED],
       // F-18 stage 1: the F-07 routes live in their own router, mounted under
       // the integration router. The guard reads routers by their mount path, so
@@ -1341,6 +1359,23 @@ describe('the classified mutation surface has no unwritten route', () => {
     expect(remediationMounts, 'task/agent routers are not mounted on the remediation root in order').toEqual([
       (remediation as any).taskRouter,
       (remediation as any).agentRouter,
+    ]);
+    // backend-splits: the agent aggregator must mount its subject routers in
+    // the order the original file registered their routes. A reordering is a
+    // behaviour change (`/managers/manifest` before `/managers/:kind` is what
+    // makes the manifest reachable), so the order is asserted by identity.
+    const agentMounts = ((agent.agentRouter as any).stack || [])
+      .filter((layer: any) => layer.name === 'router')
+      .map((layer: any) => layer.handle);
+    expect(agentMounts, 'agent subject routers are not mounted in registration order').toEqual([
+      (agentInstaller as any).installerRouter,
+      (agentBootstrap as any).bootstrapRouter,
+      (agentMsu as any).msuRouter,
+      (agentTrivyMirror as any).trivyRouter,
+      (agentPostureMirror as any).postureRouter,
+      (agentManagerMirror as any).managerRouter,
+      (agentPackageMirror as any).packageRouter,
+      (agentResultKey as any).resultKeyRouter,
     ]);
     expect(discovered.length, 'no mutation routes were discovered — the guard would pass for free').toBeGreaterThan(10);
     expect(discovered).toContain('POST /api/v1/policies');

@@ -19,6 +19,79 @@ They differ; new persisted fields must handle both (see below).
   from `backend/` and sync the pg twin manually. `prisma generate` must run per
   checkout (sqlite + postgres twins: `npm run prisma:generate:sqlite`).
 
+## PostgreSQL parity gate
+
+`npm run test:pg` is the focused, no-skip PostgreSQL gate. It generates the
+SQLite Prisma client, provisions an isolated SQLite fixture lane, and runs:
+
+- `backend/tests/migration-provider.test.ts`
+- `backend/tests/postgres-migration-wiring.test.ts`
+- `backend/tests/migrate-postgres.test.ts`
+- `backend/src/worker/be-059-lease-missing-pg.test.ts`
+
+`VMR_REQUIRE_POSTGRES=1` is always set for the test process. The wrapper also
+reads Vitest's JSON report and rejects zero tests, missing files, skipped/pending
+tests, and malformed or absent evidence even if Vitest itself exits zero. The
+SQLite fixture name is a fresh `test-pg-<uuid>.db`; `dev.db` is never a test
+input or fallback.
+
+### Docker (automatic disposable server)
+
+From the repository root, after the normal root install:
+
+```bash
+npm ci
+npm run test:pg
+```
+
+With no `VMR_TEST_POSTGRES_URL`, the script asks Docker Compose v2 for a free
+loopback port, then runs a one-off container from the **existing `postgres`
+service** in `docker-compose.yml`. It uses a unique `vmr-pg-test-<uuid>` project,
+a fresh `vmr_test` database/user, a generated password, and that project's own
+`pgdata` volume. It waits for `pg_isready`; a timeout is a hard failure. A
+`finally` path removes the named container and runs `compose down --volumes`
+for that unique project after success, test failure, or partial startup. The
+operator's normal Compose project, port 5432, credentials, and volume are not
+adopted. Docker/Compose being absent or unhealthy fails with setup instructions.
+
+### External PostgreSQL (including Windows PowerShell)
+
+Use a **disposable PostgreSQL 16+ server**. The URL role needs `CREATEDB`
+because the provider tests create and drop their own databases; the server and
+the database named in the URL are not stopped or dropped by the wrapper.
+
+```powershell
+npm ci
+$env:VMR_TEST_POSTGRES_URL = "postgresql://vmr_test:<test-password>@127.0.0.1:55432/vmr_test"
+npm run test:pg
+Remove-Item Env:VMR_TEST_POSTGRES_URL
+```
+
+An explicit URL takes precedence over Docker. Only `postgresql://` and
+`postgres://` URLs with a host and database are accepted. `DATABASE_URL` and
+`POSTGRES_PASSWORD` are deliberately ignored as server-selection fallbacks, so
+a production credential cannot silently turn this test into a live migration.
+Do not point this variable at production data.
+
+### Exact CI-equivalent commands
+
+CI's backend job provisions the isolated inputs, supplies its disposable
+PostgreSQL service URL, and runs the full backend suite with PostgreSQL
+mandatory. The exact local equivalent is:
+
+```powershell
+npm ci
+npm --workspace backend run prisma:generate:sqlite
+npm --workspace backend run test:provision -- --ci
+$env:VMR_TEST_POSTGRES_URL = "postgresql://vmr_test:<test-password>@127.0.0.1:55432/vmr_test"
+$env:VMR_REQUIRE_POSTGRES = "1"
+npm --workspace backend run test:sqlite -- --fileParallelism false
+Remove-Item Env:VMR_TEST_POSTGRES_URL, Env:VMR_REQUIRE_POSTGRES
+```
+
+`npm run test:pg` is the smaller focused gate for iteration; the commands above
+match the full CI backend test invocation and its environment.
+
 ## Prisma models
 
 ### Core fleet
@@ -107,6 +180,17 @@ request per device.
   chainVersion/hashAlgorithm, createdAt, keyId/keyFingerprint, statementJson
   (exact canonical signed bytes), signature, persistedAt. See
   [`decisions/2026-11-25-audit-checkpoints.md`](decisions/2026-11-25-audit-checkpoints.md).
+- `AuditArchiveSegment` - one copy-on-write row per `checkpointSeq` (unique):
+  window boundaries, prevHead/head, firstSeq/lastSeq/firstEventId/lastEventId,
+  eventCount/totalEvents, chainVersion/hashAlgorithm, archiveSha256,
+  manifestSha256, archiveSizeBytes, keyId/keyFingerprint, signature, storageRef
+  (unique, resolver-owned relative name), manifestJson (exact signed bytes),
+  createdAt, persistedAt. No foreign key into `AuditEvent` and no cascade:
+  archiving never deletes or rewrites audit rows, and database retention is
+  unchanged. Twin migrations:
+  `backend/prisma/migrations/20261129020000_audit_archive_segments` and
+  `backend/prisma/postgres-migrations/20261129020000_audit_archive_segments`. See
+  [`decisions/2026-11-29-audit-archive.md`](decisions/2026-11-29-audit-archive.md).
 - `TicketLink` - one row per (findingId, provider): tenantId, externalKey,
   externalUrl, externalId, state (open/in_progress/resolved/closed),
   lastSyncedAt, timestamps. Unique `(findingId, provider)`. See

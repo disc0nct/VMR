@@ -12,8 +12,7 @@ import { isSqliteUrl, hasConfiguredDatabase } from './db.js';
 import { VmrError } from './errors.js';
 import { runInTransaction, type RunContext } from './operation-run.js';
 import { normalizeOs, lifecycleStateFor, EOL_SLA_DAYS, type LifecycleState, type OsIdentity } from './lifecycle.js';
-import { applyEolUplift, eolSlaCap, computeRiskScore, computeSlaDue } from './risk.js';
-import { findingRiskFor, epssMaturity } from './finding-risk.js';
+import { findingRiskFor, nextSlaDue } from './finding-risk.js';
 import { isDetectorVuln as isDetectorVulnShared } from './finding-risk.js';
 import { osPackageLabel, eolPackageLabel } from './finding-package.js';
 import { findingIndexFields } from './finding-index.js';
@@ -130,14 +129,6 @@ export async function refreshDeviceLifecycle(deviceId: string): Promise<{ state:
   return out;
 }
 
-// Base risk from the current vulnerability + device data (NO uplift), then
-// callers apply applyEolUplift for the EOL pass. Round-5 C2: this base now
-// includes the EPSS exploit-maturity term (it was silently dropped here, so
-// windows-os/EOL rows drifted from every EPSS-aware recompute).
-function baseRisk(vuln: any, device: any): number {
-  return computeRiskScore({ cvss: vuln?.cvss, isKev: vuln?.kev === true, criticality: device.criticality || 3, exploitMaturity: epssMaturity(vuln) });
-}
-
 async function detectEol(ctx: RunContext, device: any, identity: OsIdentity, lc: { state: LifecycleState; daysSinceEol: number | null; release?: any }) {
   // P1 Task 13: every write below is `ctx.tx`, so the detector finding and the
   // device's lifecycle state commit or roll back TOGETHER, and the audit events
@@ -170,7 +161,8 @@ async function detectEol(ctx: RunContext, device: any, identity: OsIdentity, lc:
 
   const evidence: any = { lifecycle: { state: lc.state, daysSinceEol: lc.daysSinceEol, eolDate: eolIso, product: identity.product, cycle: identity.cycle }, pkg: eolPackageLabel(identity.product, identity.cycle, device) };
   const storedEvidence = (isSqlite ? JSON.stringify(evidence) : evidence) as any;
-  const slaDue = new Date(Date.now() + EOL_SLA_DAYS * MS_PER_DAY);
+  const now = new Date();
+  const slaDue = new Date(now.getTime() + EOL_SLA_DAYS * MS_PER_DAY);
 
   const existing = await tx.finding.findMany({ where: { deviceId: device.id, vulnerabilityId: detectorVuln.id } });
   const openDetector = existing.find((f: any) => f.status === 'open');
@@ -178,11 +170,11 @@ async function detectEol(ctx: RunContext, device: any, identity: OsIdentity, lc:
   let isNewDetection = false;
   if (openDetector) {
     // refresh evidence + re-anchor the SLA; risk stays pinned at 95
-    detectorFinding = await tx.finding.update({ where: { id: openDetector.id }, data: { riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence, ...findingIndexFields(evidence) } });
+    detectorFinding = await tx.finding.update({ where: { id: openDetector.id }, data: { riskScore: DETECTOR_RISK, slaDue: nextSlaDue(openDetector.slaDue, slaDue), evidenceJson: storedEvidence, ...findingIndexFields(evidence) } });
   } else if (existing.length) {
     // re-detection after a resolve: reopen the singleton detector row
     const latest = [...existing].sort((a: any, b: any) => new Date(b.lastSeen).getTime() - new Date(a.lastSeen).getTime())[0];
-    detectorFinding = await tx.finding.update({ where: { id: latest.id }, data: { status: 'open', riskScore: DETECTOR_RISK, slaDue, evidenceJson: storedEvidence, ...findingIndexFields(evidence) } });
+    detectorFinding = await tx.finding.update({ where: { id: latest.id }, data: { status: 'open', riskScore: DETECTOR_RISK, slaDue: nextSlaDue(latest.slaDue, slaDue), evidenceJson: storedEvidence, ...findingIndexFields(evidence) } });
     isNewDetection = true;
   } else {
     detectorFinding = await tx.finding.create({
@@ -195,15 +187,12 @@ async function detectEol(ctx: RunContext, device: any, identity: OsIdentity, lc:
   // Recompute this device's other OPEN findings only: uplift risk and compress
   // SLA to now+15d. ALL detector findings (current AND stale) are excluded —
   // their risk is pinned, and a stale detector must keep its 95 until resolved.
-  const capDays = eolSlaCap(lc.state);
-  const capDue = new Date(Date.now() + (capDays ?? EOL_SLA_DAYS) * MS_PER_DAY);
   const openFindings = await tx.finding.findMany({ where: { deviceId: device.id, status: 'open' }, include: { vulnerability: true } as any });
   for (const f of openFindings as any[]) {
     if (isDetectorVuln(f.vulnerability)) continue;
-    const risk = applyEolUplift(baseRisk(f.vulnerability, device), lc.state);
-    const cur = f.slaDue ? new Date(f.slaDue).getTime() : Infinity;
-    const slaDue = Number.isFinite(cur) ? new Date(Math.min(cur, capDue.getTime())) : capDue;
-    await tx.finding.update({ where: { id: f.id }, data: { riskScore: risk, slaDue } }).catch(() => {});
+    const computed = findingRiskFor(f.vulnerability, { ...device, lifecycleState: lc.state }, { now });
+    const slaDue = nextSlaDue(f.slaDue, computed.slaDue);
+    await tx.finding.update({ where: { id: f.id }, data: { riskScore: computed.riskScore, slaDue } }).catch(() => {});
   }
 
   if (isNewDetection) {
@@ -271,9 +260,10 @@ async function resolveEol(ctx: RunContext, device: any, lc: { state: LifecycleSt
   const openFindings = await tx.finding.findMany({ where: { deviceId: device.id, status: 'open' }, include: { vulnerability: true } as any });
   for (const f of openFindings as any[]) {
     if (isDetectorVuln(f.vulnerability)) continue;
-    const base = baseRisk(f.vulnerability, device);
-    if (f.riskScore !== base) {
-      await tx.finding.update({ where: { id: f.id }, data: { riskScore: base } }).catch(() => {});
+    const computed = findingRiskFor(f.vulnerability, { ...device, lifecycleState: lc.state });
+    const slaDue = nextSlaDue(f.slaDue, computed.slaDue);
+    if (f.riskScore !== computed.riskScore || !f.slaDue || new Date(f.slaDue).getTime() !== slaDue.getTime()) {
+      await tx.finding.update({ where: { id: f.id }, data: { riskScore: computed.riskScore, slaDue } }).catch(() => {});
     }
   }
 }

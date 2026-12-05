@@ -1,5 +1,5 @@
 /**
- * BE-059 wave-10, item 3: `leaseMissing` has never run on PostgreSQL.
+ * BE-059 wave-10, item 3: `leaseMissing` had never run on PostgreSQL.
  *
  * WHAT THIS IS, PRECISELY, AND WHAT IT IS NOT.
  *
@@ -11,11 +11,11 @@
  * provably CANNOT act on, and the sweeper's own header says a zero that is never
  * printed cannot be told apart from a query that did not run.
  *
- * All four of the sweeper's queries were exercised on SQLite only, in a
- * repository that ships a PostgreSQL twin and runs its Docker deploy on it. So
- * `IS NULL` and the `lt`/`gte`/`lte` range bounds - the constructs most likely to
- * compile or compare differently across the two providers - had never executed on
- * the dialect an operator actually deploys.
+ * Until this case, all four of the sweeper's queries were exercised on SQLite
+ * only, in a repository that ships a PostgreSQL twin and runs its Docker deploy
+ * on it. So `IS NULL` and the `lt`/`gte`/`lte` range bounds - the constructs most
+ * likely to compile or compare differently across the two providers - had never
+ * executed on the dialect an operator actually deploys.
  *
  * THIS IS A COVERAGE GAP AND NOT A BEHAVIOURAL ONE. MEASURED 2026-09-29 by
  * extracting the `model OperationRun` block from both schemas and stripping
@@ -41,22 +41,24 @@
  * sets `VMR_TEST_POSTGRES_URL` from a `postgres:16-alpine` service, so the half
  * runs there.
  *
- * MEASURED, AND THE HONEST LIMIT OF THIS FILE: on the machine this was written
- * on there is no Docker and no local PostgreSQL, so the PostgreSQL half STOOD
- * DOWN and this lane has NOT seen it pass. It is coverage added and NOT a
- * verified closure; the confirmation is the `backend` CI job, and a green local
- * run of this file says nothing about it. The second describe block exists so
- * that the stand-down cannot be mistaken for the whole file having run: it pins
- * the four-way accounting on the dialect this lane CAN execute, using the same
- * fixture shape and the same expected numbers the PostgreSQL half asserts - so
- * when CI runs the PostgreSQL half, the expectations it is checking against have
- * already been shown to be the right ones for a correct implementation.
+ * MEASURED 2026-12-05, AND HOW TO RE-READ IT. The PostgreSQL half now runs the
+ * REAL sweeper against a disposable PostgreSQL 16.16 (server_version_num=160016)
+ * with a temporary PostgreSQL client generated under an ignored `node_modules`
+ * directory and passed through the sweeper's `db` injection seam. That run passed
+ * 4/4 in this file; the full `npm run test:pg` gate passed 73/73 with the report
+ * verifier accepting Vitest's Windows forward-slash paths. Without a server the
+ * half still stands down LOUDLY (recorded, printed as THIS IS NOT A PASS, counted
+ * as skipped, and a hard failure under `CI`/`VMR_REQUIRE_POSTGRES=1`), so a green
+ * run of this file on a machine with no PostgreSQL still says nothing about the
+ * PostgreSQL half. The second describe block pins the four-way accounting on the
+ * dialect such a lane CAN execute, using the same fixture shape and the same
+ * expected numbers the PostgreSQL half asserts.
  */
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prisma } from '../lib/prisma.js';
@@ -68,14 +70,15 @@ import {
   probePostgresAvailability,
   standDownPostgresTest,
 } from '../../tests/migration-fixtures.js';
-import { runProviderGate } from '../../scripts/provider-gate.js';
-import { ABANDONED_RUN_GRACE_MS, abandonedRunsOutcomeLine, sweepAbandonedRuns } from './abandoned-runs-sweep.js';
+import { migratePostgres } from '../../scripts/migrate-postgres.js';
+import { abandonedRunsOutcomeLine, sweepAbandonedRuns } from './abandoned-runs-sweep.js';
 
 // From import.meta.url, never process.cwd(): the root and per-workspace vitest
 // configs both collect this file, and a cwd-derived path has two answers for one
 // file.
 const here = path.dirname(fileURLToPath(import.meta.url));
 const backendDir = path.resolve(here, '..', '..');
+const repoRoot = path.resolve(backendDir, '..');
 
 afterAll(async () => {
   await dropAllDisposablePostgresDatabases().catch(() => undefined);
@@ -206,66 +209,167 @@ describe('BE-059 w10: the four counters account for their own row shapes, on the
   }, 30_000);
 });
 
+describe('BE-059 w10: the sweep uses its injected operation-run store', () => {
+  it('accounts for and mutates the injected rows instead of the module-level SQLite client', async () => {
+    const at = Date.now();
+    const rows = [
+      { id: 'injected-dead', kind: 'inventory_ingest', targetId: 'dead', tenantId: null, owner: 'dead', attempt: 1, startedAt: new Date(at - 3_600_000), leaseExpiresAt: new Date(at - 2 * 3_600_000), state: 'running' },
+      { id: 'injected-grace', kind: 'inventory_ingest', targetId: 'grace', tenantId: null, owner: 'grace', attempt: 1, startedAt: new Date(at - 120_000), leaseExpiresAt: new Date(at - 60_000), state: 'running' },
+      { id: 'injected-live', kind: 'inventory_ingest', targetId: 'live', tenantId: null, owner: 'live', attempt: 1, startedAt: new Date(at - 60_000), leaseExpiresAt: new Date(at + 600_000), state: 'running' },
+      { id: 'injected-none', kind: 'inventory_ingest', targetId: 'none', tenantId: null, owner: 'none', attempt: 1, startedAt: new Date(at - 60_000), leaseExpiresAt: null, state: 'running' },
+    ];
+    const db = {
+      operationRun: {
+        findMany: async ({ where, take }: any) => rows.filter((row) => {
+          if (where.id?.in) return where.id.in.includes(row.id) && row.state === where.state;
+          return row.state === where.state && row.leaseExpiresAt && row.leaseExpiresAt < where.leaseExpiresAt.lt;
+        }).slice(0, take),
+        count: async ({ where }: any) => rows.filter((row) => {
+          if (row.state !== where.state) return false;
+          // The sweep passes `leaseExpiresAt: null` for the invisible-row
+          // counter; the in-grace counter passes `{ gte, lte }`. Both shapes
+          // are real, and treating the first as an object threw
+          // "Cannot convert undefined or null to object".
+          if (where.leaseExpiresAt === null) return row.leaseExpiresAt === null;
+          return row.leaseExpiresAt !== null && row.leaseExpiresAt >= where.leaseExpiresAt.gte && row.leaseExpiresAt <= where.leaseExpiresAt.lte;
+        }).length,
+        updateMany: async ({ where, data }: any) => {
+          const matched = rows.filter((row) => row.state === where.state && row.leaseExpiresAt && row.leaseExpiresAt < where.leaseExpiresAt.lt);
+          for (const row of matched) row.state = data.state;
+          return { count: matched.length };
+        },
+      },
+    };
+
+    const out = await sweepAbandonedRuns(at, { db: db as any, auditBudgetMs: 0 });
+    expect(out.status, out.error).toBe('ran');
+    expect(out.abandoned).toBe(1);
+    expect(out.leaseMissing).toBe(1);
+    expect(out.deferredInGrace).toBe(1);
+    expect(rows.find((row) => row.id === 'injected-dead')?.state).toBe('abandoned');
+    expect(rows.find((row) => row.id === 'injected-grace')?.state).toBe('running');
+    expect(rows.find((row) => row.id === 'injected-live')?.state).toBe('running');
+    expect(rows.find((row) => row.id === 'injected-none')?.state).toBe('running');
+    expect(await prisma.operationRun.findUnique({ where: { id: 'injected-dead' } })).toBeNull();
+  });
+
+  it('an injected store is not gated by the SQLite availability probe', async () => {
+    await requireDb('w10/injected-not-gated');
+
+    const emptyStore = {
+      operationRun: {
+        findMany: async () => [],
+        count: async () => 0,
+        updateMany: async () => ({ count: 0 }),
+      },
+    };
+
+    // POSITIVE CONTROL AND THE INJECTION IN ONE CASE. The first pass proves the
+    // probe is genuinely broken (it is the probe, not a missing DATABASE_URL,
+    // that answers `unavailable`); the second passes a working store while the
+    // probe stays broken. Before the gate was `if (!opts.db && !(await
+    // isDbAvailable()))`, the second pass also answered `unavailable` and this
+    // call count would be 2 - so the assertion on the spy distinguishes a
+    // correctly conditioned gate from one that consults SQLite regardless.
+    const probe = vi.spyOn(prisma as any, '$queryRaw').mockRejectedValue(new Error('w10 gate probe unavailable'));
+    try {
+      const control = await sweepAbandonedRuns(Date.now());
+      expect(control.status, 'the unavailable probe still produced a pass, so the counterweight below proves nothing').toBe('unavailable');
+      expect(probe, 'the availability probe was never called').toHaveBeenCalled();
+
+      const injected = await sweepAbandonedRuns(Date.now(), { db: emptyStore as any, auditBudgetMs: 0 });
+      expect(injected.status, 'an injected store was refused because the SQLite singleton was unreachable').toBe('ran');
+      expect(injected.abandoned).toBe(0);
+      expect(probe, 'the injected pass consulted the SQLite availability probe').toHaveBeenCalledTimes(1);
+    } finally {
+      probe.mockRestore();
+    }
+  });
+});
+
 describe('BE-059 w10: the same four counters, executed on PostgreSQL', () => {
   /**
-   * Run the REAL sweep, in a REAL child process, against a REAL disposable
-   * PostgreSQL that the native migration history has just built.
+   * The PostgreSQL client is GENERATED INTO AN IGNORED TEMPORARY DIRECTORY, not
+   * swapped into the checkout.
    *
-   * WHY A CHILD PROCESS AND NOT A SECOND CLIENT. `abandoned-runs-sweep.ts`
-   * reaches its database through the `prisma` singleton in `src/lib/prisma.ts`,
-   * which is bound to `DATABASE_URL` at import. In a test process that URL is
-   * the SQLite file, so pointing the sweeper at PostgreSQL in-process is not
-   * possible without either re-importing the world under a second module
-   * identity or re-declaring the four queries by hand. The second of those is
-   * precisely the restated-expression defect this repository has been bitten by
-   * four times, and a restated query would prove that MY copy matches itself.
-   * So the child imports the shipped module with `DATABASE_URL` pointing at
-   * PostgreSQL and calls the shipped `sweepAbandonedRuns`. There is one copy of
-   * the queries in this test file: none.
+   * `prisma generate` has ONE destination per checkout by default
+   * (`node_modules/.prisma/client`), and replacing it makes every later SQLite
+   * suite in the same tree talk to a client that cannot open `dev.db` - a false
+   * red with no visible cause. An explicit `output` in a copy of the schema keeps
+   * this client local to the test, and that same copy is the evidence that the
+   * generated client really is the PostgreSQL dialect: `schemaText` is asserted
+   * to contain `provider = "postgresql"` before it is used.
+   *
+   * The directory lives under `node_modules` (ignored, and not source) because
+   * the generated client resolves `@prisma/client/runtime/*` upward from its own
+   * location. A directory under the OS temp root would not resolve it.
    */
-  const CHILD = String.raw`
-  import path from 'node:path';
-  import { pathToFileURL } from 'node:url';
-  const backendDir = process.env.VMR_W10_PG_BACKEND;
-  const url = (p) => pathToFileURL(path.join(backendDir, p)).href;
-  const tag = Math.random().toString(36).slice(2, 10);
-  const make = (key, leaseAgeMs) => ({ key, id: 'w10pg_' + key + ':' + tag });
-  try {
-    const { prisma } = await import(url('src/lib/prisma.js'));
-    const sweep = await import(url('src/worker/abandoned-runs-sweep.js'));
-    const now = Date.now();
-    const rows = [
-      make('dead', now - 2 * 60 * 60_000),
-      make('inGrace', now - 60_000),
-      make('live', now + 10 * 60_000),
-      make('noLease', null),
-    ];
-    for (const r of rows) {
-      await prisma.operationRun.create({
-        data: {
-          id: r.id, kind: 'inventory_ingest', targetId: 'w10pg_dev_' + r.key,
-          tenantId: null, state: 'running', attempt: 1, owner: 'w10pg-dead-process',
-          leaseExpiresAt: r.leaseAgeMs == null ? null : new Date(r.leaseAgeMs),
-          startedAt: new Date(now - 60_000),
-        },
-      });
-    }
-    const out = await sweep.sweepAbandonedRuns(now);
-    // The rows read back, so a counter can be checked against what the writer
-    // actually did rather than against the counter's own arithmetic.
-    const after = {};
-    for (const r of rows) {
-      const row = await prisma.operationRun.findUnique({ where: { id: r.id }, select: { state: true, leaseExpiresAt: true } });
-      after[r.key] = { state: row && row.state, leaseNull: row ? row.leaseExpiresAt === null : null };
-    }
-    const ids = rows.map((r) => r.id);
-    for (const id of ids) await prisma.operationRun.deleteMany({ where: { id } }).catch(() => undefined);
-    process.stdout.write('###W10PG###' + JSON.stringify({ out, after, ids }) + '\n');
-  } catch (e) {
-    process.stdout.write('###W10PG###' + JSON.stringify({ error: String(e && e.message || e).slice(0, 400) }) + '\n');
+  function prismaCliPath(): string {
+    const requireFromBackend = createRequire(path.join(backendDir, 'noop.js'));
+    const packagePath = requireFromBackend.resolve('prisma/package.json');
+    const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as { bin?: string | Record<string, string> };
+    const bin = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.prisma;
+    if (!bin) throw new Error('could not resolve the prisma CLI entry');
+    return path.join(path.dirname(packagePath), bin);
   }
-  process.exit(0);
-  `;
+
+  function generateDisposablePostgresClient(databaseUrl: string): { PrismaClient: any; directory: string; schemaText: string } {
+    const directory = fs.mkdtempSync(path.join(repoRoot, 'node_modules', '.vmr-pg-client-'));
+    try {
+      const source = fs.readFileSync(path.join(backendDir, 'prisma', 'schema.prisma'), 'utf8');
+      const output = directory.replace(/\\/g, '/');
+      const schemaText = source.replace(
+        /generator\s+client\s*\{[^}]*\}/,
+        // `engineType = "binary"` is load-bearing ON WINDOWS: the default
+        // library engine maps a `.dll.node` into this process, and Windows
+        // refuses to delete a mapped file, so the `finally` cleanup below
+        // cannot remove the generated directory. The binary engine runs as a
+        // child process that `$disconnect()` stops, and the directory is then
+        // removable.
+        `generator client {\n  provider = "prisma-client-js"\n  engineType = "binary"\n  output   = "${output}"\n}`,
+      );
+      if (schemaText === source) throw new Error('the PostgreSQL schema has no generator client block to redirect');
+      const schemaPath = path.join(directory, 'schema.prisma');
+      fs.writeFileSync(schemaPath, schemaText, 'utf8');
+      const result = spawnSync(process.execPath, [prismaCliPath(), 'generate', `--schema=${schemaPath}`], {
+        cwd: backendDir,
+        encoding: 'utf8',
+        timeout: 300_000,
+        env: { ...process.env, DATABASE_URL: databaseUrl },
+      });
+      if (result.status !== 0) {
+        throw new Error(
+          `temporary PostgreSQL client generation failed (exit ${result.status})\n` +
+          `${(result.stderr || result.stdout || '').slice(-1200)}`,
+        );
+      }
+      const requireFromOutput = createRequire(path.join(directory, 'noop.js'));
+      const generated = requireFromOutput(path.join(directory, 'index.js'));
+      if (typeof generated?.PrismaClient !== 'function') {
+        throw new Error('the temporary generated client did not export PrismaClient');
+      }
+      return { PrismaClient: generated.PrismaClient, directory, schemaText };
+    } catch (error) {
+      fs.rmSync(directory, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  async function removeGeneratedClient(directory: string): Promise<void> {
+    // Windows releases the binary engine's file handles just after
+    // `$disconnect()` resolves; a single immediate `rmSync` can still see
+    // EPERM. Bound the retry so a genuinely undeletable directory fails the
+    // test instead of being swallowed.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        fs.rmSync(directory, { recursive: true, force: true });
+        return;
+      } catch (error) {
+        if (attempt >= 19) throw error;
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
+      }
+    }
+  }
 
   it('counts a NULL-lease run the same way, and never reclaims it', async (ctx) => {
     const name = 'BE-059 w10: the same four counters, executed on PostgreSQL > counts a NULL-lease run the same way, and never reclaims it';
@@ -282,88 +386,133 @@ describe('BE-059 w10: the same four counters, executed on PostgreSQL', () => {
     // A DISPOSABLE database of our own. A shared one would let another test's
     // migration history decide this test's verdict.
     const pgUrl = await disposablePostgresUrl('vmr_w10_lease');
-    // Build the tables with the NATIVE history, through the shipped provider
-    // gate, so this is the schema a Docker deploy actually gets rather than a
-    // `db push` of whatever the model says today.
-    const gate = await runProviderGate({
-      sqliteUrl: `file:${path.join(os.tmpdir(), `w10-gate-${randomUUID().slice(0, 8)}.db`).replace(/\\/g, '/')}`,
-      sqliteSchema: 'prisma/schema.sqlite.prisma',
-      postgresSchema: 'prisma/schema.prisma',
-      migrationDir: 'prisma/postgres-migrations',
-      baseline: 'prisma/postgres-migrations/20260924000000_baseline/migration.sql',
-      postgresUrl: pgUrl,
+    // Build the tables with the NATIVE history, through the shipped runner
+    // directly - NOT `runProviderGate`: that command runs `prisma generate`
+    // against the checkout's one destination, which is exactly the client swap
+    // this case exists to avoid.
+    await migratePostgres({
+      databaseUrl: pgUrl,
+      dir: path.join(backendDir, 'prisma', 'postgres-migrations'),
+      baseline: path.join(backendDir, 'prisma', 'postgres-migrations', '20260924000000_baseline', 'migration.sql'),
     });
-    expect(gate.status, `the native PostgreSQL history did not apply: ${JSON.stringify(gate.postgres).slice(0, 300)}`).toBe('pass');
 
-    // The child, with DATABASE_URL pointing at PostgreSQL.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-w10pg-'));
-    const file = path.join(dir, 'child.mjs');
-    fs.writeFileSync(file, CHILD, 'utf8');
-    let cwd = backendDir;
-    for (let up = backendDir; ; up = path.dirname(up)) {
-      if (fs.existsSync(path.join(up, 'node_modules', 'tsx'))) { cwd = up; break; }
-      if (path.dirname(up) === up) break;
-    }
-    let r: any;
+    const checkoutClientSchema = path.join(repoRoot, 'node_modules', '.prisma', 'client', 'schema.prisma');
+    const checkoutClientBefore = fs.readFileSync(checkoutClientSchema, 'utf8');
+    let generated: { PrismaClient: any; directory: string; schemaText: string } | null = null;
+    let pg: any = null;
+    const ids: string[] = [];
     try {
-      const res = spawnSync(process.execPath, ['--import', 'tsx', file], {
-        cwd,
-        encoding: 'utf8',
-        timeout: 240_000,
-        env: {
-          ...process.env,
-          // 'test': the module must not self-schedule (this case drives it), and
-          // the DATABASE_URL below must reach the `prisma` singleton at import.
-          NODE_ENV: 'test',
-          LOG_LEVEL: 'silent',
-          DATABASE_URL: pgUrl,
-          VMR_W10_PG_BACKEND: backendDir,
-        },
-      });
-      const marker = (res.stdout || '').split('###W10PG###');
-      if (marker.length < 2) {
-        throw new Error(`child produced no report (exit ${res.status})\nSTDOUT:\n${res.stdout || ''}\nSTDERR:\n${res.stderr || ''}`);
+      generated = generateDisposablePostgresClient(pgUrl);
+      expect(generated.schemaText, 'the temporary client was not generated from the PostgreSQL schema').toContain('provider = "postgresql"');
+      // The end state is the requirement: the checkout's client is BYTE-IDENTICAL
+      // after generation. A future edit that drops the explicit `output` would
+      // replace it and this test would say so, rather than letting every later
+      // SQLite suite fail for an unexplained reason.
+      expect(
+        fs.readFileSync(checkoutClientSchema, 'utf8'),
+        'the temporary PostgreSQL generation replaced the checkout Prisma client',
+      ).toBe(checkoutClientBefore);
+
+      pg = new generated.PrismaClient({ datasources: { db: { url: pgUrl } } });
+      await pg.$connect();
+
+      const now = Date.now();
+      const tag = randomUUID().replace(/-/g, '').slice(0, 12);
+      const rows = [
+        { key: 'dead', id: `w10pg_dead:${tag}`, state: 'running', leaseExpiresAt: new Date(now - 2 * 60 * 60_000) },
+        { key: 'inGrace', id: `w10pg_grace:${tag}`, state: 'running', leaseExpiresAt: new Date(now - 60_000) },
+        { key: 'live', id: `w10pg_live:${tag}`, state: 'running', leaseExpiresAt: new Date(now + 10 * 60_000) },
+        { key: 'noLease', id: `w10pg_none:${tag}`, state: 'running', leaseExpiresAt: null },
+      ];
+      for (const row of rows) {
+        ids.push(row.id);
+        await pg.operationRun.create({
+          data: {
+            id: row.id,
+            kind: 'inventory_ingest',
+            targetId: `w10pg_dev_${row.key}`,
+            tenantId: null,
+            state: row.state,
+            attempt: 1,
+            owner: 'w10pg-dead-process',
+            leaseExpiresAt: row.leaseExpiresAt,
+            startedAt: new Date(now - 60_000),
+          },
+        });
       }
-      r = JSON.parse(marker[1].trim());
+      // Positive control: PostgreSQL really holds the four rows before the
+      // sweep is asked anything, so a counter can never be explained by an
+      // empty database.
+      expect(await pg.operationRun.count({ where: { id: { in: ids } } })).toBe(4);
+
+      // THE INJECTED PATH. No DATABASE_URL swap and no module singleton: the
+      // sweeper is handed this client directly. `auditBudgetMs: 0` is
+      // deliberate - the audit module writes through the SQLite singleton in a
+      // test process, and this case is about the PostgreSQL read/write/range
+      // semantics, not the audit chain. The reclaim is still fully reported
+      // (`abandoned`, `unaudited`), so nothing is hidden by it.
+      const out = await sweepAbandonedRuns(now, { db: pg as any, auditBudgetMs: 0 });
+
+      const after: Record<string, { state: string | null; leaseNull: boolean | null }> = {};
+      for (const row of rows) {
+        const read = await pg.operationRun.findUnique({
+          where: { id: row.id },
+          select: { state: true, leaseExpiresAt: true },
+        });
+        after[row.key] = { state: read?.state ?? null, leaseNull: read ? read.leaseExpiresAt === null : null };
+      }
+
+      // THE SAME FOUR NUMBERS the SQLite half above asserts. Positive control
+      // first: the pass really ran and really did work, so a `leaseMissing` of 1
+      // cannot be satisfied by a sweep that read an empty table.
+      expect(out.status, `the PostgreSQL pass did not run: ${out.error ?? ''}`).toBe('ran');
+      expect(out.abandoned, 'the PostgreSQL pass did not reclaim exactly the one dead run').toBe(1);
+      // `leaseMissing` is THE case. On SQLite it is a number; on PostgreSQL it is
+      // an `IS NULL` the provider compiled itself, and this case is the execution
+      // that proves it. EXACT, for the reason the SQLite half above sets
+      // out: a `>= 1` here would be satisfied by a query with no NULL filter at
+      // all, and would then be a second unfailable test inside the same row.
+      expect(out.leaseMissing, 'the NULL filter is not being applied on PostgreSQL - this counter is reporting lease-bearing runs too').toBe(1);
+      // The in-grace HOLD, which is the `gte`/`lte` range - the other construct the
+      // two providers could have compiled differently.
+      expect(out.deferredInGrace, 'the in-grace run was held with no count on PostgreSQL').toBe(1);
+      // The budget was zero, so the reclaim is reported but its narration is
+      // deliberately suppressed; the two counters must still add up.
+      expect(out.audited).toBe(0);
+      expect(out.auditBudgetExhausted, 'a zero audit budget did not report which bound bit').toBe(true);
+      expect(out.unaudited, 'the PostgreSQL reclaim was not reported as an unaudited row').toBe(1);
+      expect(out.abandonedIds).toEqual([]);
+
+      // AND THE ROWS, read back from PostgreSQL itself.
+      expect(after.dead.state, 'the past-lease run was not reclaimed on PostgreSQL').toBe('abandoned');
+      expect(after.inGrace.state, 'an in-grace run was reclaimed on PostgreSQL').toBe('running');
+      expect(after.live.state, 'a run with a LIVE lease was reclaimed on PostgreSQL').toBe('running');
+      // THE POINT OF THE FILE. `lt` against NULL is not true in PostgreSQL, so
+      // this row must survive - and a provider that quietly turned the NULL into a
+      // match would abandon a run on no evidence, which is the defect class this
+      // whole sweeper was filed for.
+      expect(after.noLease.state, 'a run with NO lease was reclaimed on PostgreSQL, and no predicate can match NULL').toBe('running');
+      expect(after.noLease.leaseNull, 'the NULL-lease row did not stay NULL, so the case is not the case').toBe(true);
+
+      // THE INJECTION IS REAL, not the SQLite singleton wearing a different
+      // database's rows: the same id must not exist in the test process's own
+      // SQLite file.
+      expect(
+        await prisma.operationRun.findUnique({ where: { id: rows[0].id } }),
+        'the injected PostgreSQL pass wrote the module-level SQLite client',
+      ).toBeNull();
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (pg && ids.length) {
+        await pg.operationRun.deleteMany({ where: { id: { in: ids } } }).catch(() => undefined);
+      }
+      if (pg) await pg.$disconnect().catch(() => undefined);
+      if (generated) await removeGeneratedClient(generated.directory);
     }
-    expect(r.error, `the sweep failed on PostgreSQL: ${r.error ?? ''}`).toBeFalsy();
-
-    // THE SAME FOUR NUMBERS the SQLite half above asserts. Positive control
-    // first: the pass really ran and really did work, so a `leaseMissing` of 1
-    // cannot be satisfied by a sweep that read an empty table.
-    expect(r.out.status, `the PostgreSQL pass did not run: ${r.out?.error ?? ''}`).toBe('ran');
-    expect(r.out.abandoned, 'the PostgreSQL pass reclaimed nothing, so the assertions below prove nothing').toBeGreaterThanOrEqual(1);
-    expect(r.out.abandonedIds).toContain(r.ids[0]);
-    expect(r.out.audited, 'a PostgreSQL pass named no reclaimed row').toBeGreaterThanOrEqual(1);
-
-    // `leaseMissing` is THE case. On SQLite it is a number; on PostgreSQL it is
-    // an `IS NULL` the provider compiled itself, and this is the first time that
-    // has ever been executed. EXACT, for the reason the SQLite half above sets
-    // out: a `>= 1` here would be satisfied by a query with no NULL filter at
-    // all, and would then be a second unfailable test inside the same row.
-    expect(r.out.leaseMissing, 'the NULL filter is not being applied on PostgreSQL - this counter is reporting lease-bearing runs too').toBe(1);
-    // The in-grace HOLD, which is the `gte`/`lte` range - the other construct the
-    // two providers could have compiled differently.
-    expect(r.out.deferredInGrace, 'the in-grace run was held with no count on PostgreSQL').toBeGreaterThanOrEqual(1);
-
-    // AND THE ROWS, read back from PostgreSQL itself.
-    expect(r.after.dead.state, 'the past-lease run was not reclaimed on PostgreSQL').toBe('abandoned');
-    expect(r.after.inGrace.state, 'an in-grace run was reclaimed on PostgreSQL').toBe('running');
-    expect(r.after.live.state, 'a run with a LIVE lease was reclaimed on PostgreSQL').toBe('running');
-    // THE POINT OF THE FILE. `lt` against NULL is not true in PostgreSQL, so
-    // this row must survive - and a provider that quietly turned the NULL into a
-    // match would abandon a run on no evidence, which is the defect class this
-    // whole sweeper was filed for.
-    expect(r.after.noLease.state, 'a run with NO lease was reclaimed on PostgreSQL, and no predicate can match NULL').toBe('running');
-    expect(r.after.noLease.leaseNull, 'the NULL-lease row did not stay NULL, so the case is not the case').toBe(true);
   // MEASUREMENT: NOT AVAILABLE. This case stood down on the machine it was
   // written on (no Docker, no local PostgreSQL), so there is no local timing to
   // record and none is invented. The 300 s is a ceiling, not a budget: a
-  // disposable CREATE DATABASE, the full native history, and a tsx child boot.
-  // It is deliberately below the 240 s spawnSync timeout only in the sense that
-  // the child cannot outlive its own spawn - a hang here fails the test rather
-  // than being reported as a slow pass.
+  // disposable CREATE DATABASE, the full native history, one `prisma generate`
+  // into a temp output, and the four-row sweep. A hang here fails the test
+  // rather than being reported as a slow pass.
   }, 300_000);
 });

@@ -24,7 +24,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { prisma } from '../lib/prisma.js';
 import {
-  compareSemver,
   syncTrivyDbIfStale,
   __resetTrivySyncState,
   type TrivySyncEnv,
@@ -218,24 +217,5 @@ describe('H. a refresh request is a refresh, whatever the archive mtime says', (
     expect(r.stage).toBeUndefined();
     // A dependency-free skip must not arm a backoff.
     expect(env.backoff!.db.negativeUntil).toBe(0);
-  });
-});
-
-describe('G. version comparison delegates to the canonical dialect-aware compare', () => {
-  it('orders plain semver', () => {
-    expect(compareSemver('0.75.1', '0.74.0')).toBe(1);
-    expect(compareSemver('0.74.0', '0.75.1')).toBe(-1);
-    expect(compareSemver('0.74.0', '0.74.0')).toBe(0);
-  });
-
-  it('does not treat a prerelease as newer than its release', () => {
-    // The hand-rolled 3-segment loop this replaced called 0.75.0-rc.1 newer
-    // than 0.75.0, which would have made the worker "upgrade" to a prerelease.
-    expect(compareSemver('0.75.0', '0.75.0-rc.1')).toBe(1);
-    expect(compareSemver('0.75.0-rc.1', '0.75.0')).toBe(-1);
-  });
-
-  it('compares a fourth segment rather than truncating it', () => {
-    expect(compareSemver('0.75.1.2', '0.75.1')).toBe(1);
   });
 });

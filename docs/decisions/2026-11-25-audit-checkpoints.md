@@ -1,8 +1,9 @@
 # Signed checkpoints attest prefix continuity; only the tail content is re-hashed
 
 Date: 2026-11-25
-Status: Accepted — supplemental service integrated; sealed-prefix content remains limited
-Remaining for F-10: a sealed-prefix content-integrity design (for example Merkle inclusion proofs); schema/service/worker/routes are integrated
+Status: Accepted — supplemental service integrated; sealed-prefix content is limited to archived windows
+Remaining for F-10: unarchived prefixes still have no sealed-content proof; see
+`docs/decisions/2026-11-29-audit-archive.md` for the copy-on-write extension.
 Finding: F-10 — `backend/src/modules/audit/routes.ts`,
 `backend/src/lib/audit-chain.ts`
 Decision shape: see `docs/decisions/README.md`
@@ -14,6 +15,8 @@ Implemented by: `backend/src/lib/audit-checkpoint.ts`,
 `backend/prisma/migrations/20261127001000_audit_checkpoints/migration.sql`,
 `backend/scripts/create-audit-checkpoint-keyring.ts`, and the dedicated keyring helpers in
 `backend/src/lib/pki.ts`
+Extended by: `docs/decisions/2026-11-29-audit-archive.md` (archives extend
+checkpoint content verification; they do not replace checkpoints)
 Pinned by: `backend/src/lib/audit-checkpoint.test.ts`,
 `backend/src/lib/audit-checkpoint-verify.test.ts`,
 `backend/src/lib/audit-checkpoint-store.test.ts`,
@@ -77,6 +80,15 @@ Pinned by: `backend/src/lib/audit-checkpoint.test.ts`,
     "keyringMismatch": "if the newest checkpoint's keyId is absent from the ring, the worker declines instead of extending an unverifiable history",
     "manualRunGraceMs": "SuperAdmin may supply graceMs; scheduled runs use the default one-hour grace",
     "sealedPrefixLimitation": "unchanged; /audit/verify remains the authoritative full-chain content verdict"
+  },
+  "archiveExtension": {
+    "decision": "docs/decisions/2026-11-29-audit-archive.md",
+    "relationship": "archives extend checkpoint verification; they do not replace checkpoints",
+    "checkpointVerifyStillClaimsSealedContent": false,
+    "archivedPrefixContent": "verified by GET /api/v1/audit/verify?mode=incremental only when every checkpoint through the anchor has a verified archive",
+    "unarchivedPrefixContent": "still not verified; full-chain GET /api/v1/audit/verify remains the fallback",
+    "auditEventDeletion": "none; database retention is unchanged",
+    "externalWormRetention": "operator responsibility"
   }
 }
 ```
@@ -141,11 +153,23 @@ undetectable by this verifier. Every result therefore exposes
 it cannot replace the authoritative full-chain `GET /api/v1/audit/verify`, which
 re-hashes every event and checks every link.
 
+**Archives extend this decision; they do not replace it.** A sealed checkpoint
+window may be copied, byte for byte, into a signed JSONL archive (see
+`docs/decisions/2026-11-29-audit-archive.md`). The archive verifier re-hashes the
+actual event bodies, and `GET /api/v1/audit/verify?mode=incremental` may then
+report `sealedPrefixContentVerified: true` for the archived prefix — only when
+every checkpoint through the newest fully valid one has a verified archive.
+Checkpoint verification itself still reports `false`: an unarchived prefix has no
+content proof, and this decision does not pretend otherwise. Archiving is
+copy-on-write: no `AuditEvent` row is deleted and database retention is unchanged.
+
 **Retention does not change in this decision.** Checkpoints are append-only and
 must be retained at least as long as the audit prefix they attest. Deleting a
 checkpoint while retaining its prefix weakens verification; deleting the prefix
 while retaining its checkpoint makes the count oracle fail. A future retention
 change must update both together and preserve the external verification export.
+The archive extension is copy-on-write for the same reason: it adds an
+independently verifiable copy, not permission to delete `AuditEvent` rows.
 
 ## What was rejected
 
@@ -154,9 +178,10 @@ change must update both together and preserve the external verification export.
   The checkpoint proves that the holder of the active key attested the recorded
   prefix summary, not the content of sealed event bodies; historical
   authenticity of those summaries still depends on retaining the referenced
-  retired keys. A Merkle root/inclusion proof or another content-integrity design
-  remains necessary before scale-preserving verification can claim sealed-body
-  integrity. Naming the current limitation does not repair it.
+  retired keys. Sealed-body integrity is supplied separately by the byte-exact
+  signed archives in `docs/decisions/2026-11-29-audit-archive.md`, for archived
+  windows only. A Merkle root/inclusion proof remains rejected as unnecessary
+  while the archive holds the exact bytes.
 - **Re-hashing the whole ledger on every verification.** That is the scale
   defect F-10 identifies. A checkpoint endpoint that secretly walks every sealed
   row has not fixed it.
@@ -200,6 +225,15 @@ change must update both together and preserve the external verification export.
   **reject**.
 - A change ships the checkpoint model without both SQLite and PostgreSQL
   migrations: **reject**.
+- A change makes checkpoint verification itself claim sealed-prefix content
+  because an archive exists: **reject**; only
+  `GET /api/v1/audit/verify?mode=incremental` may claim it, for a fully archived
+  and verified prefix.
+- A change deletes or rewrites `AuditEvent` rows once they are archived:
+  **reject**; the archive is a copy, not a retention change.
+- A change makes archives replace checkpoints or removes the checkpoint
+  signature/continuity path: **reject**; archives depend on checkpoints as their
+  anchor.
 
 ## Out of scope and exact integration work left
 
@@ -227,8 +261,8 @@ registration, frontend state, or retention jobs. The orchestrator must:
    or replace `GET /api/v1/audit/verify`.
 7. Add integration tests against both dialects, including restart/downtime
    catch-up, key rotation, restore with a missing keyring, and endpoint parity.
-8. Design and implement sealed-prefix content integrity (for example a Merkle
-   root with inclusion proofs, or another auditable equivalent), integrate it
-   with the checkpoint service, and prove that an in-place sealed-body edit is
-   detected. Until service integration and this content-integrity design are
-   supplied, F-10 is not fixed and checkpoint verification remains supplemental.
+8. Sealed-prefix content integrity is supplied by the copy-on-write archives in
+   `docs/decisions/2026-11-29-audit-archive.md`, for archived windows only. Until
+   a window is archived and verified, an in-place sealed-body edit remains
+   undetectable by checkpoint verification alone; the authoritative answer for
+   such a prefix is still the full-chain `GET /api/v1/audit/verify`.

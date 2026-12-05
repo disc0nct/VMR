@@ -54,6 +54,7 @@
  * double-release leases and re-report workers that already drained.
  */
 import { setTimeout as delay } from 'node:timers/promises';
+import { recordWorkerTick, workerLagSeconds } from '../lib/metrics.js';
 
 /** Timers a worker armed through this module. `clear()` is idempotent. */
 export interface WorkerTimerHandle {
@@ -74,6 +75,29 @@ export interface WorkerRegistration {
   release?: () => void;
   /** Timers obtained from `scheduleWorkerTick`. */
   timers?: WorkerTimerHandle;
+  /** Expected repeat cadence, when the worker owns a raw timer instead of `scheduleWorkerTick`. */
+  intervalMs?: number;
+}
+
+export interface WorkerSnapshot {
+  name: string;
+  runs: number;
+  failures: number;
+  intervalMs: number | null;
+  lastTickAt: string | null;
+  lastSuccessAt: string | null;
+  lastDurationSeconds: number | null;
+  lagSeconds: number | null;
+  freshness: 'fresh' | 'stale' | 'never';
+}
+
+interface WorkerTelemetry {
+  runs: number;
+  failures: number;
+  intervalMs: number | null;
+  lastTickMs: number | null;
+  lastSuccessMs: number | null;
+  lastDurationMs: number | null;
 }
 
 export interface ShutdownReport {
@@ -102,6 +126,16 @@ interface Entry {
 
 const entries: Entry[] = [];
 const byName = new Map<string, Entry>();
+const telemetry = new Map<string, WorkerTelemetry>();
+
+function statsFor(name: string): WorkerTelemetry {
+  let stats = telemetry.get(name);
+  if (!stats) {
+    stats = { runs: 0, failures: 0, intervalMs: null, lastTickMs: null, lastSuccessMs: null, lastDurationMs: null };
+    telemetry.set(name, stats);
+  }
+  return stats;
+}
 
 let stopping = false;
 let shutdownPromise: Promise<ShutdownReport> | null = null;
@@ -130,12 +164,16 @@ export function registerWorker(reg: WorkerRegistration): void {
   const entry: Entry = { name, reg: { ...reg, name }, stopFailed: false };
   entries.push(entry);
   byName.set(name, entry);
+  if (reg.intervalMs != null && Number.isFinite(reg.intervalMs) && reg.intervalMs > 0) {
+    statsFor(name).intervalMs = reg.intervalMs;
+  }
 }
 
 /** Test-only: forget every registration so a suite can start clean. */
 export function __resetWorkerRegistryForTests(): void {
   entries.length = 0;
   byName.clear();
+  telemetry.clear();
   stopping = false;
   shutdownPromise = null;
 }
@@ -163,6 +201,9 @@ export function scheduleWorkerTick(
   fn: () => unknown,
   opts: ScheduleOptions,
 ): WorkerTimerHandle {
+  if (opts.intervalMs != null && Number.isFinite(opts.intervalMs) && opts.intervalMs > 0) {
+    statsFor(name).intervalMs = opts.intervalMs;
+  }
   const handles: any[] = [];
   if (opts.firstDelayMs != null) {
     const t = setTimeout(() => { void runSafely(name, fn); }, opts.firstDelayMs);
@@ -199,10 +240,61 @@ export function scheduleWorkerTick(
  */
 async function runSafely(name: string, fn: () => unknown): Promise<void> {
   try {
-    await fn();
+    await runWorkerTick(name, fn);
   } catch (e) {
     console.warn(`[worker:${name}] tick failed`, String((e as any)?.message || e).slice(0, 200));
   }
+}
+
+/** One observed execution. The original rejection is re-thrown for the caller's existing safety boundary. */
+export async function runWorkerTick<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    const result = await fn();
+    const durationMs = Math.max(0, performance.now() - startedAt);
+    const finishedAt = Date.now();
+    const stats = statsFor(name);
+    stats.runs++;
+    stats.lastTickMs = finishedAt;
+    stats.lastSuccessMs = finishedAt;
+    stats.lastDurationMs = durationMs;
+    recordWorkerTick(name, durationMs, true, finishedAt);
+    return result;
+  } catch (error) {
+    const durationMs = Math.max(0, performance.now() - startedAt);
+    const finishedAt = Date.now();
+    const stats = statsFor(name);
+    stats.runs++;
+    stats.failures++;
+    stats.lastTickMs = finishedAt;
+    stats.lastDurationMs = durationMs;
+    recordWorkerTick(name, durationMs, false, finishedAt);
+    throw error;
+  }
+}
+
+/** Registered-worker truth only. Hidden timers are reported separately by the status surface. */
+export function workerSnapshots(now: number = Date.now()): WorkerSnapshot[] {
+  const names = new Set([...entries.map((entry) => entry.name), ...telemetry.keys()]);
+  return [...names].sort().map((name) => {
+    const stats = statsFor(name);
+    const lagMs = stats.lastTickMs == null ? null : Math.max(0, now - stats.lastTickMs);
+    const lagSeconds = lagMs == null ? null : lagMs / 1000;
+    const freshness = stats.lastTickMs == null ? 'never'
+      : lagMs !== null && lagMs > Math.max(1_000, (stats.intervalMs ?? 15 * 60_000) * 2) ? 'stale' : 'fresh';
+    if (lagSeconds != null) workerLagSeconds.set(lagSeconds, { worker: name });
+    return {
+      name,
+      runs: stats.runs,
+      failures: stats.failures,
+      intervalMs: stats.intervalMs,
+      lastTickAt: stats.lastTickMs == null ? null : new Date(stats.lastTickMs).toISOString(),
+      lastSuccessAt: stats.lastSuccessMs == null ? null : new Date(stats.lastSuccessMs).toISOString(),
+      lastDurationSeconds: stats.lastDurationMs == null ? null : stats.lastDurationMs / 1000,
+      lagSeconds,
+      freshness,
+    };
+  });
 }
 
 /** The default drain budget. Below the 10s force-exit timer in main.ts, so a

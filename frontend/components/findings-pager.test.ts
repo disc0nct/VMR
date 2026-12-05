@@ -121,7 +121,7 @@ function paintedPageNumbers(pagerTree: unknown): string[] {
 function paintedPageEntryCount(pagerTree: unknown): number {
   const parents = new Map<any, any>();
   walk(pagerTree, (el: any, parent: any) => { parents.set(el, parent); return undefined; });
-  const prev = findNode(pagerTree, (e: any) => e.props["aria-label"] === "Previous page");
+  const prev = findNode(pagerTree, (e: any) => e.props["aria-label"] === "Prev page");
   if (!prev) throw new Error(`Pager: the Previous control was not rendered`);
   const prevItem = parents.get(prev);
   const list = prevItem ? parents.get(prevItem) : null;

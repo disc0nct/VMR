@@ -11,6 +11,13 @@ export interface RiskInput {
   hasExploit?: boolean;
 }
 
+/** Dynamic by design: operators can enable the model without rebuilding, and
+ * every value except exactly 1/true (case-insensitive) keeps v1 behaviour. */
+export function isRiskModelV2Enabled(): boolean {
+  const value = process.env.RISK_MODEL_V2;
+  return value === '1' || value?.toLowerCase() === 'true';
+}
+
 export function exposureScore(input: Pick<RiskInput, 'exposure' | 'internetFacing'>): number {
   if (input.exposure != null) return Math.max(0, Math.min(10, input.exposure));
   if (input.internetFacing) return 8;
@@ -36,15 +43,21 @@ export function computeRiskScore(input: RiskInput): number {
   return Math.max(0, Math.min(100, Math.round(raw)));
 }
 
-export function computeSlaDue(riskScore: number, isKev: boolean, cvss?: number | null): Date {
-  const now = new Date();
+/** Effective SLA window, including the EOL cap. Shared by due-date derivation
+ * and the read-only model diff so a reported bucket cannot drift from routing. */
+export function slaDaysFor(riskScore: number, isKev: boolean, cvss?: number | null, lifecycleState = ''): number {
   let days = 60;
   if (isKev || (cvss && cvss >= 9)) days = riskScore >= 90 ? 1 : 7;
   else if (riskScore >= 70) days = 14;
   else if (riskScore >= 40) days = 30;
   else days = 60;
+  const cap = eolSlaCap(lifecycleState);
+  return cap == null ? days : Math.min(days, cap);
+}
+
+export function computeSlaDue(riskScore: number, isKev: boolean, cvss?: number | null, now: Date = new Date()): Date {
   const due = new Date(now);
-  due.setDate(due.getDate() + days);
+  due.setDate(due.getDate() + slaDaysFor(riskScore, isKev, cvss));
   return due;
 }
 

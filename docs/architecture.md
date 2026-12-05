@@ -11,7 +11,7 @@ How VMR is built: an on-prem vulnerability management and remediation platform �
 | Agent | Go 1.27, single static binary, one dependency (`golang.org/x/sys`) |
 | Data | SQLite (Windows/dev) **or** PostgreSQL 16; Redis and MinIO optional |
 | Contracts | TypeScript in `shared/` + mirrored Go; no runtime between them |
-| Runtime | Node `>=22.19.0` (root `engines`, which the workspaces inherit; images `node:22.19-alpine`) |
+| Runtime | Node `>=22.19.0` (root `engines`, which the workspaces inherit; images `node:22.23.5-alpine`) |
 
 **Why the Node floor is 22.19.0:** `undici` declares `engines.node >= 22.19.0` and the backend imports it at runtime for outbound fetches. `run-windows.ps1` refuses an older runtime before it starts installing, so the failure is a named refusal rather than a mid-install surprise.
 
@@ -60,7 +60,7 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 
 | Path | Holds |
 |---|---|
-| `modules/` | 15 domain routers: `auth`, `inventory`, `vuln`, `lifecycle`, `remediation`, `policy`, `scan`, `report`, `audit`, `integration`, `intel`, `agent`, `posture`, `users`, `settings` |
+| `modules/` | 16 domain routers: `auth`, `inventory`, `vuln`, `lifecycle`, `remediation`, `policy`, `scan`, `report`, `audit`, `integration`, `intel`, `agent`, `posture`, `users`, `settings`, `status` |
 | `lib/` | Every cross-cutting derivation and contract — see below |
 | `worker/` | Background workers: 14 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
 | `middleware/` | `auth.ts` (JWT + RBAC), `async-handler.ts`, `rateLimit.ts`, `errorHandler.ts` |
@@ -69,14 +69,14 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 **`lib/` is grouped by responsibility, not by feature:**
 
 - **Database boundary** — `db.ts` (mutation/read boundary), `prisma.ts`, `json-field.ts`, `denormalize.ts`.
-- **Single derivations** — `statuses.ts` (finding lifecycle), `finding-package.ts`, `finding-risk.ts` / `risk.ts`, `version.ts` (dialect-aware compare), `windows-os.ts`, `policy.ts`, `tenant.ts`, `agent-binary.ts`.
+- **Single derivations** — `statuses.ts` (finding lifecycle), `finding-package.ts`, `finding-risk.ts` / `risk.ts`, `asset-exposure.ts` (fresh listener evidence), `device-context.ts` (context/model projection), `risk-recompute.ts` (bounded post-commit keyset recompute), `version.ts` (dialect-aware compare), `windows-os.ts`, `policy.ts`, `tenant.ts`, `agent-binary.ts`.
 - **Security** — `pki.ts` (CA, command key, CRL), `mtls.ts`, `csrf.ts`, `csp.ts`, `vault.ts` / `vault-transit.ts`, `session.ts`, `totp.ts`, `cap.ts`, `idempotency.ts`, `errors.ts`, `deploy-contract.ts`.
 - **Wire contracts** — `command-envelope.ts`, `result-proof.ts`, `remediation-contract.ts`, `artifact-manifest.ts`.
-- **Operations** — `operation-run.ts`, `audit-chain.ts`, `realtime.ts`, `agent-mirror.ts`, `msu-*.ts`, `offline-pkg-sources.ts`.
+- **Operations** — `operation-run.ts`, `audit-chain.ts`, `realtime.ts`, `agent-mirror.ts`, `msu-*.ts`, `offline-pkg-sources.ts`, `metrics.ts` (dependency-free Prometheus registry), `status.ts` (bounded operational snapshot).
 
 ### Mounts (`main.ts:720-761`)
 
-`/api/v1/auth`, `/devices`, `/findings`, `/lifecycle`, `/remediations`, `/policies`, `/scans`, `/reports`, `/audit`, `/integrations`, `/intel`, `/agent/offline-pkg`, `/agent`, `/agent/est`, `/posture`, `/users`, `/settings`; `/agents` is the legacy alias of the device router and `/enroll` is an enrollment-only alias (deliberately not the whole auth router). Unmatched `/api/v1/*` answers a JSON 404 (`main.ts:766`), never Express' HTML page.
+`/api/v1/auth`, `/devices`, `/findings`, `/lifecycle`, `/remediations`, `/policies`, `/scans`, `/reports`, `/audit`, `/integrations`, `/intel`, `/agent/offline-pkg`, `/agent`, `/agent/est`, `/posture`, `/users`, `/settings`, `/status`; `/agents` is the legacy alias of the device router and `/enroll` is an enrollment-only alias (deliberately not the whole auth router). `/metrics` sits outside the `/api/v1` JWT gate and uses its own fail-closed bearer token. Unmatched `/api/v1/*` answers a JSON 404 (`main.ts:766`), never Express' HTML page.
 
 ### Request pipeline (`main.ts`)
 
@@ -125,6 +125,15 @@ Three credentials, one gate:
 | Policy & reporting | `Policy`, `MaintenanceBlackout`, `ComplianceReport` |
 | Integrity | `AuditEvent`, `IdempotencyKey`, `SchemaRepairAudit` |
 
+Device context is operator-owned and additive: `owner`, lowercase-slug
+`environment`, nullable tri-state `internetFacing` (null=unknown), and `portsAt`.
+`portsAt` is stamped only when a ports snapshot is persisted. Risk model v2 is
+opt-in through `RISK_MODEL_V2`; it uses only fresh (<=7 days), non-loopback TCP
+listeners for observed exposure, never services or inferred internet reachability.
+Every existing-row risk recompute uses `nextSlaDue` (earlier of existing and
+computed), so model/context changes can tighten but never postpone a deadline.
+The device detail payload carries `assetExposure` and the current `riskModel`.
+
 Two conventions matter more than the list. **Denormalized index columns** (`Finding.evidenceKind/evidencePkg/evidenceKb`, `RemediationTask.targetCve/targetPkg`) are stamped at every writer by `lib/finding-index.ts`, self-healed at boot by `lib/denormalize.ts`, and backfilled by `backend/scripts/round6-denormalize.ts`; queries use those scalar columns, never JSON text. **Policy reads go through `lib/policy.ts`** with two scopes: permissive policies (`auto_remediate`, orchestrator routing) are `override` — own tenant only, fail closed; restrictive policies (`freeze`, `maintenance_window`, `exclusion`) are `union` — own tenant plus `default`, because a tenant may add restrictions but not remove the global safety net.
 
 ### Flow 1 — inventory to findings
@@ -149,9 +158,13 @@ Two conventions matter more than the list. **Denormalized index columns** (`Find
 
 `appendAudit` writes a row whose `hashChain` is sha256 over a canonical payload that includes the **previous row's hash**, and whose persisted `prevHash` is that same value. The verifier checks both halves — content and link — because a link-only edit used to walk straight past a content-only recompute (`lib/audit-chain.ts:170`, `:327`). Three consumers share one implementation: `GET /api/v1/audit/verify`, `backend/scripts/chain-check.ts` (the post-restore operator gate), and the contract test that keeps the gate fail-closed. Legacy payload shapes are tolerated explicitly and reported as `legacyTolerated`, never silently.
 
+`worker/audit-checkpoint.ts` signs contiguous UTC windows of that chain. `worker/audit-archive.ts` then seals unarchived checkpoint windows into byte-exact signed JSONL (`lib/audit-archive.ts`) and verifies them independently (`lib/audit-archive-verify.ts`). Archives are copy-on-write: no audit row is deleted and database retention is unchanged. `GET /api/v1/audit/verify` stays full-chain by default; explicit `?mode=incremental` verifies the full archived prefix plus the unsealed tail, and reports `sealedPrefixContentVerified: true` only when every archive through the anchor actually verified. See `docs/decisions/2026-11-29-audit-archive.md`.
+
 ## Background workers
 
-Imported for side effects by `main.ts:47-60`; each is registered with `worker-registry.ts`, which stops them before Prisma disconnects on shutdown and bounds the drain. `worker/trivy-release.ts` is started explicitly (`main.ts:61`) rather than self-scheduled, because it exists to watch for a release artifact; it still polls the release feed on a 12 h interval. `worker/lifecycle-feed.ts` is the 16th worker: it self-registers from `modules/lifecycle/routes.ts:20` on a 7 d interval.
+Imported for side effects by `main.ts`'s worker block; each is registered with `worker-registry.ts`, which stops them before Prisma disconnects on shutdown and bounds the drain. Registry-scheduled ticks record process-local runs, failures, duration, last success, last tick and derived lag; the ingest worker instruments its raw timer through the same `runWorkerTick` boundary. `worker/trivy-release.ts` is started explicitly rather than self-scheduled, because it exists to watch for a release artifact; it still polls the release feed on a 12 h interval. `worker/lifecycle-feed.ts` also self-registers from `modules/lifecycle/routes.ts` on a 7 d interval.
+
+Two legacy timers remain deliberately outside that ownership: the 15 s liveness sweeper (`lib/liveness.ts`) and the 24 h compliance snapshot cron (`modules/report/routes.ts`). `/api/v1/status` names them under `unownedTimers` with `drained:false`; it never implies the registry drains them.
 
 | Worker | Cadence | Job |
 |---|---|---|
@@ -164,6 +177,7 @@ Imported for side effects by `main.ts:47-60`; each is registered with `worker-re
 | `scan-watchdog` | 5 min | Budget overruns and offline alerts (30 min / 10 min / 6 h cooldown) |
 | `abandoned-runs-sweep` | 5 min (`ABANDONED_RUN_SWEEP_INTERVAL_MS`) | Close `OperationRun` rows whose owner died |
 | `audit-checkpoint` | 15 min (`AUDIT_CHECKPOINT_INTERVAL_MS`; `off` disables) | Sign contiguous UTC windows of the global audit chain into `AuditCheckpoint`; declines when the keyring is not provisioned |
+| `audit-archive` | 5 min (`AUDIT_ARCHIVE_INTERVAL_MS`; `off` disables) | Seal pending checkpoint windows into signed copy-on-write JSONL archives under `AUDIT_ARCHIVE_DIR`; bounded `AUDIT_ARCHIVE_MAX_PER_PASS` (default 4, max 96); declines when the keyring or directory is missing |
 | `report-scheduler` | 5 min (`REPORT_SCHEDULER_INTERVAL_MS`; `off` disables) | Email due per-tenant reports through the `smtp` credential; advances the anchor on success and on a recorded failure |
 | `epss-refresh` | configurable | Pull EPSS scores |
 | `msrc-refresh` | 10 min | Pull Microsoft security updates + KB oracle |
@@ -180,8 +194,9 @@ Imported for side effects by `main.ts:47-60`; each is registered with `worker-re
 | `/findings` | Findings table + filter bar + triage drawer + evidence |
 | `/remediations` | Task queue, status tabs, bulk actions, result proof, fallback bundles |
 | `/posture` | Posture score, catalog findings, audits, posture remediations |
-| `/devices`, `/devices/[id]` | Fleet list; per-host inventory, findings, posture, installed software, remediation tasks, evidence |
+| `/devices`, `/devices/[id]` | Fleet list; per-host inventory, editable owner/environment/internet-facing context, exposure/model summary, findings, posture, installed software, remediation tasks, evidence |
 | `/scans` | Scan history (targeted rescan is triggered from the device page) |
+| `/status` | Analyst+ operational snapshot: registered workers, queue/lease age, scan and dispatch latency, ingest failures, explicit stale/error/empty states, manual refresh |
 | `/eol` | Lifecycle / end-of-life releases (nav label "Lifecycle") |
 | `/policies`, `/users`, `/audit`, `/reports`, `/integrations`, `/settings` | Configuration and evidence surfaces |
 | `/login` | Login, MFA, and deep-link resume via `?next=` |
@@ -244,6 +259,7 @@ The deployment contract (`lib/deploy-contract.ts`) is resolved once at boot and 
 | `MTLS_CA_PATH`, `VMR_CRL_DP_URL` | Optional client-cert request and CRL distribution point (default off) |
 | `REDIS_URL`, `S3_ENDPOINT` / `S3_BUCKET` | Optional shared cache/realtime fan-out and evidence backends; with both `DATABASE_URL` and `REDIS_URL` configured, a Redis outage fails vault cache operations closed |
 | `VMR_PUBLIC_READ`, `CORS_ORIGIN` | Read-gate opt-out; additional console origins |
+| `RISK_MODEL_V2` | Exposure-aware risk scoring; default off, only `1`/case-insensitive `true` enables. Review `backend/scripts/risk-model-diff.ts` before enabling |
 
 **Production refuses to boot** on: shipped/placeholder secrets and short
 JWT/enrollment secrets, a non-absolute or plain-http public origin, a missing

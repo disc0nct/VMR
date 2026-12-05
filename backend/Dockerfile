@@ -1,11 +1,11 @@
-FROM node:22.19-alpine
+FROM node:22.23.5-alpine
 # OP-011: the floor is the DIRECT DEPENDENCY floor, not a habit. backend depends
 # on undici@8.10.2, whose own engines.node is ">=22.19.0", and src/lib/msu-egress.ts
 # imports it at MODULE LOAD (it is reached through the lifecycle routes), so a
-# node:20 image could not even load the backend. The image tag is pinned to the
-# same minor the root engines field now names, and
-# scripts/documentation-contract.test.mjs re-derives the floor from the lockfile
-# and refuses any image or engine floor below it.
+# node:20 image could not even load the backend. The image is pinned newer on the
+# same Node 22 line for the supply-chain image gate; the root engines field stays
+# at the dependency floor, and scripts/documentation-contract.test.mjs derives
+# that floor from the lockfile and refuses any image or engine below it.
 #
 # OP-010: the BUILD CONTEXT is the repository root (docker-compose.yml:
 # `build: { context: ., dockerfile: backend/Dockerfile }`), because the single

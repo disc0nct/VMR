@@ -11,6 +11,7 @@
  * reads that child's props and says so.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Tabs } from "@heroui/react";
 import { createHookHost, findNode, installDomStub, nodeText, treeHasText, walk } from "../lib/hook-host";
 import { MIN_ROLE_FOR, minRoleFor, roleCan } from "../components/rbac";
 
@@ -95,7 +96,8 @@ describe("FE-023 — the All tab badge counts the queue, not the current page", 
     const out: Record<string, string> = {};
     walk(host.tree(), (el) => {
       const id = el.props.id;
-      if (typeof id === "string" && STATUSES.includes(id)) out[id] = nodeText(el);
+      // Panels carry the same ids as their tabs; only the tab holds the badge.
+      if (el.type === Tabs.Tab && typeof id === "string" && STATUSES.includes(id)) out[id] = nodeText(el);
       return undefined;
     });
     return out;

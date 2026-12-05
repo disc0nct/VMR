@@ -1,162 +1,189 @@
 /**
- * Playwright — Posture page action contract (FE-C008 / FE-C009) and the device
- * detail action composition (FE-C006 / FE-C010).
+ * Posture page action contract (FE-C008 / FE-C009) and the device detail
+ * action composition (FE-C006 / FE-C010), in a REAL browser.
+ *
+ * COLLECTED. `playwright.config.ts` names this file, and
+ * `frontend/spec-collection.test.ts` fails the build if a spec under
+ * frontend/tests is not collected. The old revision was authored but never
+ * executed; its selectors (a computed `columnheader` role, an `alert--danger`
+ * class, and a "requires Operator+" sentence that the console never renders)
+ * are fixed here against the components' real output.
+ *
+ * Every test needs the deterministic console fixture (an `e2e-*` Linux host
+ * with an inventory finding and a posture audit). It THROWS when the fixture is
+ * empty - there is no `test.skip` and no silently vacuous absence assertion.
  *
  * Run: npx playwright test frontend/tests/posture-actions.spec.ts
- * Prereq: backend http://localhost:3001 + frontend http://localhost:3000
- *         running (`run-windows.ps1`), seeded with `npx tsx src/seed.ts`.
- *
- * NOT a vitest suite. `@playwright/test` is a root devDependency only, and
- * `frontend/vitest.config.ts` excludes `tests/**` so `npm test` never tries to
- * collect this file. It is also outside `playwright.config.ts`'s current
- * `testMatch` ('e2e.spec.ts'), so it must be invoked by explicit path — change
- * testMatch to pick it up in a normal run.
- *
- * The vitest counterpart of everything asserted here is
- * `app/posture/posture-state.test.tsx` and
- * `app/devices/[id]/device-actions.test.tsx`, which run the real components
- * through the hook host. This file exists for the things a hook host cannot
- * see: real focus order, real key activation, and real layout overflow.
- *
- * Every test declares what it needs and SKIPS (never passes vacuously) when
- * the stack has no data to exercise it.
  */
-import { test, expect, type Page } from "@playwright/test";
-import { getApiBase } from "../components/api";
+import { test, expect } from "@playwright/test";
+import { capabilityFor } from "../components/rbac";
+import {
+  VIEWER,
+  ensureConsoleFixture,
+  login,
+  signInBrowser,
+  type ConsoleFixture,
+} from "./support/console-fixture";
 
-const API = getApiBase();
-const FRONT = process.env.PLAYWRIGHT_BASE_URL || "http://localhost:3000";
+let fixture: ConsoleFixture;
 
-/** Sign in and leave the session cookie + localStorage the console reads. */
-async function signIn(page: Page, email: string, password: string): Promise<void> {
-  const res = await page.request.post(`${API}/auth/login`, { data: { email, password } });
-  expect(res.status(), `login failed for ${email}`).toBe(200);
-  const { token } = await res.json();
-  await page.goto(`${FRONT}/login`);
-  await page.evaluate((t) => {
-    localStorage.setItem("vmr_token", t);
-    document.cookie = `vmr_token=${t}; path=/`;
-  }, token);
-}
+test.beforeAll(async ({ request }) => {
+  fixture = await ensureConsoleFixture(request);
+});
 
-/** The seeded demo fleet is only present with DEMO_SEED=1. */
-async function hasHosts(page: Page): Promise<boolean> {
-  const res = await page.request.get(`${API}/posture/findings?page=1&pageSize=1`, { headers: { Authorization: `Bearer ${await page.evaluate(() => localStorage.getItem("vmr_token"))}` } });
-  if (!res.ok()) return false;
-  const j = await res.json();
-  return Array.isArray(j.devices) && j.devices.length > 0;
-}
+/** The exact refusal the console derives for a Viewer on this action. */
+const VIEWER_POSTURE_REASON = capabilityFor("Viewer", "posture_remediate").reason;
 
 test.describe("Posture — request state and action capability", () => {
   test.beforeEach(async ({ page }) => {
-    await signIn(page, "admin@vmr.local", "Admin123!");
+    await signInBrowser(page, fixture.token);
   });
 
   test("a pending load paints a busy state, never the empty state", async ({ page }) => {
-    // Hold both posture responses open so the empty copy would be visible if
-    // the page still painted it while waiting.
+    // Hold the posture response open so the empty copy would be visible if the
+    // page still painted it while waiting.
     await page.route("**/posture/findings**", async (route) => {
-      await new Promise((r) => setTimeout(r, 4000));
+      await new Promise((resolve) => setTimeout(resolve, 4000));
       await route.continue();
     });
-    await page.goto(`${FRONT}/posture`);
+    await page.goto("/posture");
     const busy = page.locator('[role="status"][aria-busy="true"]');
-    await expect(busy.first()).toBeVisible({ timeout: 5000 });
+    await expect(busy.first()).toBeVisible({ timeout: 10_000 });
     await expect(page.getByText("No posture audits yet")).toHaveCount(0);
     await expect(page.getByText("No posture findings yet")).toHaveCount(0);
   });
 
   test("the empty state appears once a genuinely empty fleet settles", async ({ page }) => {
-    test.skip(await hasHosts(page), "fleet has posture hosts — the empty branch cannot be observed");
-    await page.goto(`${FRONT}/posture`);
-    await expect(page.locator('[role="status"][aria-busy="true"]')).toHaveCount(0, { timeout: 10000 });
+    // The branch is exercised with an explicit empty answer instead of relying
+    // on the stack happening to have no hosts - the retired `test.skip` meant
+    // the empty state was never observed on a populated database at all.
+    await page.route("**/posture/findings?**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          devices: [],
+          findings: [],
+          total: 0,
+          page: 1,
+          pageSize: 20,
+          skippedHosts: [],
+          truncated: { audits: false, remediations: false },
+          catalog: [],
+        }),
+      }),
+    );
+    await page.route("**/posture/remediations", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ remediations: [] }) }),
+    );
+    await page.goto("/posture");
+    await expect(page.locator('[role="status"][aria-busy="true"]')).toHaveCount(0, { timeout: 10_000 });
     await expect(page.getByText("No posture audits yet")).toBeVisible();
   });
 
   test("no interactive element is nested inside another", async ({ page }) => {
-    await page.goto(`${FRONT}/posture`);
-    // Nested interactives: a link/button/[role=button] inside one of the same.
-    const nested = page.locator("a button, a a, button button, button a, [role='button'] button, [role='button'] a, a [role='button']");
+    await page.goto("/posture");
+    await expect(page.getByRole("heading", { name: /^Posture$/i })).toBeVisible();
+    // POSITIVE CONTROL: the page really rendered its host card and controls.
+    await expect(page.getByText(fixture.hostname).first()).toBeVisible({ timeout: 20_000 });
+    const nested = page.locator(
+      "a button, a a, button button, button a, [role='button'] button, [role='button'] a, a [role='button']",
+    );
     expect(await nested.count(), "nested interactive elements on /posture").toBe(0);
   });
 
   test("a failed action is announced as a failure, not a neutral note", async ({ page }) => {
-    test.skip(!(await hasHosts(page)), "no posture hosts to request an audit for");
     await page.route("**/posture/devices/*/audit-request", (route) =>
-      route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "auditor unreachable" }) }),
+      route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "auditor unreachable" }),
+      }),
     );
-    await page.goto(`${FRONT}/posture`);
-    await page.getByRole("button", { name: /Run audit now/i }).first().click();
-    const failed = page.getByText(/Audit request failed/i).first();
-    await expect(failed).toBeVisible({ timeout: 10000 });
-    // The alert carrying that text must be a DANGER alert, not the neutral accent.
-    await expect(failed.locator("xpath=ancestor::*[contains(@class,'alert')][1]")).toHaveAttribute("data-status", "danger");
+    await page.goto("/posture");
+    const runAudit = page.getByRole("button", { name: new RegExp(`^Run audit now on ${fixture.hostname}$`) });
+    await expect(runAudit).toBeVisible({ timeout: 20_000 });
+    await runAudit.click();
+    const failed = page.getByText(/Audit request failed: auditor unreachable/i).first();
+    await expect(failed).toBeVisible({ timeout: 10_000 });
+    // The alert carrying that text must be the DANGER variant. The previous
+    // selector looked for a `data-status` attribute, which HeroUI never emits;
+    // its status lives in the `alert--danger` class on the alert root.
+    const alert = page.locator(".alert--danger").filter({ hasText: /Audit request failed/i }).first();
+    await expect(alert).toBeVisible();
+    await expect(alert).toHaveAttribute("data-slot", "alert-root");
   });
 
   test("the card link and the card action are independent controls", async ({ page }) => {
-    test.skip(!(await hasHosts(page)), "no posture hosts to open");
     await page.route("**/posture/devices/*/audit-request", (route) =>
       route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ queued: true }) }),
     );
-    await page.goto(`${FRONT}/posture`);
+    await page.goto("/posture");
 
-    const link = page.getByRole("link", { name: /open device/i }).first();
-    const action = page.getByRole("button", { name: /Run audit now/i }).first();
-    await expect(link).toBeVisible();
+    const link = page.getByRole("link", { name: new RegExp(`^Open device ${fixture.hostname}$`) }).first();
+    const action = page.getByRole("button", { name: new RegExp(`^Run audit now on ${fixture.hostname}$`) }).first();
+    await expect(link).toBeVisible({ timeout: 20_000 });
     await expect(action).toBeVisible();
+
     // Neither may contain the other.
     expect(await link.locator("button").count()).toBe(0);
     expect(await action.locator("a").count()).toBe(0);
 
-    // Enter on the ACTION must not navigate — the old composition was a link
+    // Enter on the ACTION must not navigate - the old composition was a link
     // with a button in it, so activating the button also followed the link.
     await action.focus();
     await page.keyboard.press("Enter");
-    await expect(page).toHaveURL(new RegExp("/posture$"), { timeout: 5000 });
-    await expect(page.getByText(/Audit requested on/i).first()).toBeVisible({ timeout: 10000 });
+    await expect(page).toHaveURL(/\/posture$/, { timeout: 5_000 });
+    await expect(page.getByText(new RegExp(`Audit requested on ${fixture.hostname}`)).first()).toBeVisible({
+      timeout: 10_000,
+    });
 
     // Enter on the LINK does navigate.
     await link.focus();
     await page.keyboard.press("Enter");
-    await expect(page).toHaveURL(/\/devices\//, { timeout: 10000 });
+    await expect(page).toHaveURL(/\/devices\//, { timeout: 15_000 });
   });
 
-  test("a read-only role is offered no live audit control", async ({ page }) => {
-    await signIn(page, "viewer@vmr.local", "Viewer123!");
-    test.skip(!(await hasHosts(page)), "no posture hosts to inspect");
-    await page.goto(`${FRONT}/posture`);
-    // Every posture action cell reads "read-only" and no action button is live.
-    await expect(page.getByRole("button", { name: /Run audit now/i })).toHaveCount(0);
+  test("a read-only role is offered no live audit control, and is told the exact refusal", async ({ page, request }) => {
+    const viewerToken = await login(request, VIEWER);
+    await signInBrowser(page, viewerToken, "Viewer", VIEWER.email);
+    await page.goto("/posture");
+
+    // POSITIVE CONTROL: the page rendered the fixture host, so the absence
+    // claim below is about a live card and not about an empty page.
+    await expect(page.getByText(fixture.hostname).first()).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole("button", { name: /^Run audit now/i })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Remediate$/i })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Approve$/i })).toHaveCount(0);
+
+    // The refusal is the capability table's ONE sentence, including the role
+    // actually signed in and the minimum role it needs - not the retired
+    // "requires Operator+" string (posture_remediate is Analyst-tier).
+    expect(VIEWER_POSTURE_REASON, "the Viewer refusal must be a real sentence").toMatch(/Posture remediation:/);
+    await expect(page.getByText(new RegExp(`read-only ${fixture.hostname}`)).first()).toBeVisible();
+    await expect(page.getByText(VIEWER_POSTURE_REASON).first()).toBeVisible();
   });
 });
 
 test.describe("Device detail — one focusable control per action", () => {
   test.beforeEach(async ({ page }) => {
-    await signIn(page, "admin@vmr.local", "Admin123!");
+    await signInBrowser(page, fixture.token);
   });
 
-  async function firstDeviceId(page: Page): Promise<string | null> {
-    const token = await page.evaluate(() => localStorage.getItem("vmr_token"));
-    const res = await page.request.get(`${API}/devices`, { headers: { Authorization: `Bearer ${token}` } });
-    if (!res.ok()) return null;
-    const j = await res.json();
-    const first = (j.devices ?? [])[0];
-    return first ? String(first.id) : null;
-  }
-
   test("the status tab strip never overflows the page", async ({ page }) => {
-    const id = await firstDeviceId(page);
-    test.skip(!id, "no device to open");
     for (const width of [390, 768, 1440]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.goto(`${FRONT}/devices/${id}`);
-      await expect(page.getByRole("tablist", { name: "Status" })).toBeVisible({ timeout: 10000 });
+      await page.goto(`/devices/${fixture.deviceId}`);
+      await expect(page.getByRole("heading", { name: /^Device details$/i })).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByRole("tablist", { name: "Status" })).toBeVisible({ timeout: 20_000 });
+
       // The document itself must not gain a horizontal scrollbar, and the
       // strip must not push the page wider than the viewport.
-      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
       expect(overflow, `horizontal overflow at ${width}px`).toBeLessThanOrEqual(1);
+
       // Every status stays keyboard-reachable (it scrolls into view on focus).
       const tabs = page.getByRole("tab");
       const n = await tabs.count();
@@ -168,25 +195,36 @@ test.describe("Device detail — one focusable control per action", () => {
   });
 
   test("no tooltip trigger wraps a real control", async ({ page }) => {
-    const id = await firstDeviceId(page);
-    test.skip(!id, "no device to open");
-    await page.goto(`${FRONT}/devices/${id}`);
-    // A role=button/tabIndex wrapper around a real button/link.
-    const nested = page.locator("[role='button'] button, [role='button'] a, [tabindex='0'] button, [tabindex='0'] a");
+    await page.goto(`/devices/${fixture.deviceId}`);
+    await expect(page.getByRole("heading", { name: /^Device details$/i })).toBeVisible({ timeout: 20_000 });
+    // POSITIVE CONTROL: the findings table's row controls really rendered, so
+    // a wrapper around one would be caught below.
+    await expect(page.getByRole("button", { name: /^Evidence$/ }).first()).toBeVisible({ timeout: 20_000 });
+    // The defect is a Tooltip.Trigger (HeroUI renders it as a role=button div
+    // with data-slot="tooltip-trigger") WRAPPING a real control. A bare
+    // [tabindex='0'] ancestor selector also matches every button inside a
+    // HeroUI Table.Content grid (role=grid, tabindex=0 by design) and the
+    // focusable scroll regions - neither is a nested control, and axe does
+    // not flag either. Tabindex=-1 helpers are not tab stops, so excluded.
+    const nested = page.locator(
+      "[data-slot='tooltip-trigger'] button, [data-slot='tooltip-trigger'] a, [role='button'] button:not([tabindex='-1']), [role='button'] a",
+    );
     expect(await nested.count(), "nested interactive elements on the device page").toBe(0);
   });
 
-  test("a read-only role sees a disabled control with a keyboard-reachable reason", async ({ page }) => {
-    const id = await firstDeviceId(page);
-    test.skip(!id, "no device to open");
-    await signIn(page, "viewer@vmr.local", "Viewer123!");
-    await page.goto(`${FRONT}/devices/${id}`);
+  test("a read-only role sees a disabled control with a keyboard-reachable reason", async ({ page, request }) => {
+    const viewerToken = await login(request, VIEWER);
+    await signInBrowser(page, viewerToken, "Viewer", VIEWER.email);
+    await page.goto(`/devices/${fixture.deviceId}`);
+    await expect(page.getByRole("heading", { name: /^Device details$/i })).toBeVisible({ timeout: 20_000 });
 
-    const audit = page.getByRole("button", { name: /Run audit now/i });
-    await expect(audit).toBeDisabled();
+    const audit = page.getByRole("button", { name: /^Run audit now/i }).first();
+    await expect(audit, "the read-only device page offered no audit control").toBeVisible();
+    await expect(audit, "the read-only audit control is not actually disabled").toBeDisabled();
+
     // Exactly ONE focus stop explains why, and it has a name.
-    const reasons = page.getByRole("button", { name: /why .* unavailable/i });
-    expect(await reasons.count()).toBeGreaterThan(0);
+    const reasons = page.getByRole("button", { name: /^Why Run audit now is unavailable$/ });
+    expect(await reasons.count(), "the disabled audit control has no named explanation").toBeGreaterThan(0);
     await reasons.first().focus();
     await expect(reasons.first()).toBeFocused();
   });

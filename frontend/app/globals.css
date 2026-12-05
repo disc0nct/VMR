@@ -55,6 +55,8 @@
   --color-vermilion: var(--danger);
   --color-amber: var(--warning);
   --color-teal: var(--accent);
+  /* WCAG AA text on white: default teal-600 (#0d9488) is ~3.2:1. */
+  --color-teal-600: #0F766E;
   --color-teal0: var(--accent);
   --color-amber0: var(--warning);
   --font-display: "Space Grotesk", Inter, sans-serif;
@@ -87,13 +89,13 @@
   /* Text */
   --text-primary: #0F172A;
   --text-secondary: #475569;
-  --text-muted: #94A3B8;
+  --text-muted: #475569;
   --text-inverse: #F8FAFC;
   --text-sidebar: #94A3B8;
   --text-sidebar-active: #F8FAFC;
   /* Semantic */
-  --accent: #0284C7;
-  --accent-hover: #0369A1;
+  --accent: #0369A1;
+  --accent-hover: #075985;
   --danger: #DC2626;
   --danger-hover: #B91C1C;
   --warning: #D97706;

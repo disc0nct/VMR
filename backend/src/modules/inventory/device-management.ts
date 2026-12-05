@@ -19,6 +19,9 @@ import { markAlive, markOfflineNow } from '../../lib/liveness.js';
 import { waitForCommands, pushCommands } from '../../lib/realtime.js';
 import { evaluateProvisionStreak, parseProvisionBlock } from '../../lib/provision-health.js';
 import { taskIndexFields } from '../../lib/finding-index.js';
+import { deviceRiskContextPayload } from '../../lib/device-context.js';
+import { isRiskModelV2Enabled } from '../../lib/risk.js';
+import { recomputeDeviceRisks } from '../../lib/risk-recompute.js';
 import { agentBinaryFile as canonicalAgentBinaryFile } from '../../lib/agent-binary.js';
 import { agentBinaryDir } from '../../lib/agent-mirror.js';
 import { openAttemptLeases, describeLease, type UnresolvedAttemptReport } from '../agent/attempt-lease.js';
@@ -1045,12 +1048,15 @@ const updateDeviceSchema = z.object({
   arch: z.string().min(1).max(32).optional(),
   group: z.string().min(1).max(128).optional(),
   criticality: z.number().int().min(1).max(4).optional(),
+  owner: z.string().trim().min(1).max(120).nullable().optional(),
+  environment: z.string().trim().toLowerCase().regex(/^[a-z0-9][a-z0-9._-]{0,31}$/).nullable().optional(),
+  internetFacing: z.boolean().nullable().optional(),
 }).strict();
 
 deviceManagementRouter.put('/:id', asyncHandler(async (req, res) => {
   const parsed = updateDeviceSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.issues.map((i: any) => `${i.path.join('.')}: ${i.message}`).join('; ') });
-  if (Object.keys(parsed.data).length === 0) return res.status(400).json({ error: 'no updatable fields provided (hostname, os, osVersion, arch, group, criticality)' });
+  if (Object.keys(parsed.data).length === 0) return res.status(400).json({ error: 'no updatable fields provided (hostname, os, osVersion, arch, group, criticality, owner, environment, internetFacing)' });
   const result = await withDurableWrite<any>(async (tx: any) => {
     const dev: any = await tx.device.findUnique({ where: { id: req.params.id } });
     if (!dev) return null;
@@ -1059,9 +1065,9 @@ deviceManagementRouter.put('/:id', asyncHandler(async (req, res) => {
       const tid = await currentTenantId(req);
       if (tid && String(dev.tenantId) !== String(tid)) return null; // tenant guard (TN2)
     }
-    const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality };
+    const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality, owner: dev.owner ?? null, environment: dev.environment ?? null, internetFacing: dev.internetFacing ?? null };
     const updated = await tx.device.update({ where: { id: req.params.id }, data: { ...parsed.data, lastSeen: new Date() } });
-    return { device: updated, source: 'db', before, after: parsed.data };
+    return { device: { ...updated, ...deviceRiskContextPayload(updated) }, source: 'db', before, after: parsed.data };
   }, (_tx: any, value: any) => {
     // P1 Task 8: the rename/regroup and its `device.updated` event are one
     // transaction. A device that exists under a new identity with no record of
@@ -1074,12 +1080,21 @@ deviceManagementRouter.put('/:id', asyncHandler(async (req, res) => {
     await ensureFallbackSeeded();
     const dev = devices.find((d: any) => d.id === req.params.id);
     if (!dev) return null;
-    const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality };
+    const before = { hostname: dev.hostname, os: dev.os, osVersion: dev.osVersion, arch: dev.arch, group: dev.group, criticality: dev.criticality, owner: dev.owner ?? null, environment: dev.environment ?? null, internetFacing: dev.internetFacing ?? null };
     Object.assign(dev, parsed.data, { lastSeen: new Date().toISOString() });
     await auditDevice('device.updated', dev.id, { before, after: parsed.data });
-    return { device: dev, source: 'memory' };
+    return { device: { ...dev, ...deviceRiskContextPayload(dev) }, source: 'memory', before, after: parsed.data };
   }, { op: 'inventory:update-device' });
   if (!result) return res.status(404).json({ error: 'Device not found' });
+  const riskContextChanged = result.before?.criticality !== result.device?.criticality
+    || result.before?.internetFacing !== result.device?.internetFacing;
+  if (result.source === 'db' && riskContextChanged && isRiskModelV2Enabled()) {
+    try {
+      result.riskRecompute = await recomputeDeviceRisks(String(result.device.id), { device: result.device });
+    } catch (e) {
+      result.riskRecompute = { status: 'failed', error: String((e as Error)?.message || e).slice(0, 200) };
+    }
+  }
   res.json(result);
 }));
 

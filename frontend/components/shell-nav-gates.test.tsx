@@ -67,10 +67,10 @@ const ALL_ROLES = ["SuperAdmin", "TenantAdmin", "Analyst", "Operator", "Auditor"
  * it goes red the moment a gate changes.
  */
 const EXPECTED: Record<string, string[]> = {
-  SuperAdmin: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Lifecycle", "Policies", "Users", "Audit", "Reports", "Integrations", "Settings"],
-  TenantAdmin: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Lifecycle", "Policies", "Audit", "Reports", "Integrations", "Settings"],
-  Analyst: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Lifecycle", "Policies", "Audit", "Reports", "Integrations", "Settings"],
-  Operator: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Lifecycle", "Policies", "Audit", "Reports", "Integrations", "Settings"],
+  SuperAdmin: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Status", "Lifecycle", "Policies", "Users", "Audit", "Reports", "Integrations", "Settings"],
+  TenantAdmin: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Status", "Lifecycle", "Policies", "Audit", "Reports", "Integrations", "Settings"],
+  Analyst: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Status", "Lifecycle", "Policies", "Audit", "Reports", "Integrations", "Settings"],
+  Operator: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Status", "Lifecycle", "Policies", "Audit", "Reports", "Integrations", "Settings"],
   Auditor: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Audit", "Reports"],
   Viewer: ["Dashboard", "Findings", "Remediations", "Posture", "Devices", "Scans", "Reports"],
 };
@@ -149,7 +149,7 @@ describe("per-role visibility — the exact set each role is entitled to", () =>
 });
 
 describe("a read-only role loses exactly the gated pages and keeps the rest", () => {
-  it("an Auditor keeps the read pages and loses Lifecycle, Policies, Integrations, Settings, Users", () => {
+  it("an Auditor keeps the read pages and loses Status, Lifecycle, Policies, Integrations, Settings, Users", () => {
     const { labels, nodes } = renderNav("Auditor");
     expect(nodes, "Auditor: no nav items rendered").toBeGreaterThan(0);
     // Positive control for each absence: the items around it ARE present.
@@ -157,7 +157,7 @@ describe("a read-only role loses exactly the gated pages and keeps the rest", ()
     expect(labels).toContain("Audit");
     expect(labels).toContain("Reports");
 
-    for (const gated of ["Lifecycle", "Policies", "Integrations", "Settings", "Users"]) {
+    for (const gated of ["Status", "Lifecycle", "Policies", "Integrations", "Settings", "Users"]) {
       expect(labels, `Auditor was shown the ${gated} page`).not.toContain(gated);
     }
   });
@@ -270,10 +270,10 @@ describe("canViewPage: ungated is an answer, a typo is a denial", () => {
   });
 
   it("the nav covers every console page, so a route cannot exist without a gate", () => {
-    expect(NAV.length).toBe(13);
+    expect(NAV.length).toBe(14);
     expect(NAV.map((n) => n.href).sort()).toEqual([
       "/", "/audit", "/devices", "/eol", "/findings", "/integrations",
-      "/policies", "/posture", "/remediations", "/reports", "/scans", "/settings", "/users",
+      "/policies", "/posture", "/remediations", "/reports", "/scans", "/settings", "/status", "/users",
     ]);
   });
 });

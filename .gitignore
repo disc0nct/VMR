@@ -41,7 +41,16 @@ backend/backups/
 # Internal audit evidence (untracked by design — session-local review notes)
 .audit/
 
+# Generated supply-chain reports and SBOMs; CI uploads these as artifacts.
+/artifacts/supply-chain/
+
 .playwright-mcp/
+
+# Playwright generated output. These are diagnostics and uploaded by CI on
+# failure, never tracked: test-results also holds failure screenshots/traces.
+test-results/
+playwright-report/
+blob-report/
 
 backend/prisma/test.db*
 # Disposable E2E SQLite database and SQLite sidecars

@@ -515,6 +515,25 @@ describe('refreshEpssScores against the catalog', () => {
     }
   });
 
+  it('recomputes changed EPSS findings without pushing an earlier SLA deadline later', async () => {
+    await seedFixtures();
+    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    const device = await prisma.device.create({ data: { id: `dev_epss_deadline_${Date.now()}`, tenantId: tenant!.id, hostname: 'epss-deadline-host', os: 'Linux', osVersion: '22.04', arch: 'x64', criticality: 2 } });
+    const vuln = await prisma.vulnerability.findUnique({ where: { cveId: CVE_SCORED } });
+    const earlier = new Date(Date.now() + 86400000);
+    const finding = await prisma.finding.create({ data: { tenantId: tenant!.id, deviceId: device.id, vulnerabilityId: vuln!.id, status: 'open', riskScore: 0, slaDue: earlier } });
+    try {
+      const summary = await refreshEpssScores();
+      expect(summary.recomputed).toBe(1);
+      const after = await prisma.finding.findUnique({ where: { id: finding.id } });
+      expect(after!.riskScore).toBeGreaterThan(0);
+      expect(after!.slaDue).toEqual(earlier);
+    } finally {
+      await prisma.device.delete({ where: { id: device.id } }).catch(() => {});
+      await dropFixtures();
+    }
+  });
+
   it('does not re-stamp a stale cached score as a fresh success while FIRST is down', async () => {
     await seedFixtures();
     // A row that already carries a score, plus a stale cache entry for it. The

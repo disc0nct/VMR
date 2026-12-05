@@ -56,6 +56,7 @@ vi.mock("../../../components/remediation-actions", () => ({
 }));
 
 import { fetchApi } from "../../../components/api";
+import { DeviceContextModal } from "../../../components/device-context-panel";
 import DevicePage from "./page";
 
 const api = vi.mocked(fetchApi);
@@ -147,6 +148,63 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("device context summary and edit handoff", () => {
+  it("keeps summary rows in the page, exposes modal payload/open props and merges only the saved device", async () => {
+    const contextDevice = {
+      id: "dev-1",
+      hostname: "HOST-1",
+      os: "Windows",
+      osBuild: "10.0.19045",
+      criticality: 2,
+      group: "servers",
+      owner: null,
+      environment: null,
+      internetFacing: null,
+      portsAt: null,
+      assetExposure: { exposure: 2, internetFacing: false, source: "observed", listeningPorts: 0, runningServices: 0 },
+      riskModel: { enabled: false, version: "v1" },
+    };
+    api.mockImplementation(async (path: string) => {
+      const p = String(path);
+      if (p.startsWith("/devices/dev-1/posture")) return null;
+      if (p.startsWith("/posture/devices/")) return { audits: [] };
+      if (p.startsWith("/remediations?")) return { tasks: [], total: 0 };
+      if (p.startsWith("/findings?")) return { findings: [{ id: "f-1", status: "open", riskScore: 70, vulnerability: { cveId: "CVE-2026-1000" }, evidenceJson: {} }], total: 1 };
+      if (p === "/devices/dev-1") return contextDevice;
+      return {};
+    });
+    const host = mount();
+    await pump(host);
+    expect(treeHasText(host.tree(), "Owner")).toBe(true);
+    expect(treeHasText(host.tree(), "Unassigned")).toBe(true);
+    expect(treeHasText(host.tree(), "Environment")).toBe(true);
+    expect(treeHasText(host.tree(), "Internet-facing")).toBe(true);
+    expect(treeHasText(host.tree(), "Unknown — not asserted")).toBe(true);
+    expect(treeHasText(host.tree(), "Risk model v1 — context is not scored")).toBe(true);
+    expect(hasControl(host, "Edit details")).toBe(true);
+
+    let modal = findNode(host.tree(), (e) => e.type === DeviceContextModal);
+    expect(modal).toBeTruthy();
+    expect(modal!.props.isOpen).toBe(false);
+    expect(modal!.props.payload).toBe(contextDevice);
+    host.act(() => click(host, "Edit details"));
+    await pump(host);
+    modal = findNode(host.tree(), (e) => e.type === DeviceContextModal);
+    expect(modal!.props.isOpen).toBe(true);
+
+    const readsBefore = api.mock.calls.filter((c) => c[0] === "/devices/dev-1").length;
+    host.act(() => (modal!.props.onSaved as any)({ ...contextDevice, owner: "Team Ops", environment: "prod", internetFacing: true, riskModel: { enabled: true, version: "v2" } }));
+    await pump(host);
+    expect(treeHasText(host.tree(), "Team Ops")).toBe(true);
+    expect(treeHasText(host.tree(), "prod")).toBe(true);
+    expect(treeHasText(host.tree(), "Yes — operator asserted")).toBe(true);
+    expect(treeHasText(host.tree(), "Risk model v2 — context is scored")).toBe(true);
+    expect(treeHasText(host.tree(), "CVE-2026-1000")).toBe(true);
+    expect(api.mock.calls.filter((c) => c[0] === "/devices/dev-1").length).toBe(readsBefore);
+    expect(findNode(host.tree(), (e) => e.type === DeviceContextModal)!.props.isOpen).toBe(true);
+  });
 });
 
 describe("FE-003 — the rollback modal names the task it will roll back", () => {

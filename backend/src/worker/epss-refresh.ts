@@ -512,7 +512,7 @@ async function refreshEpssScoresInner(): Promise<EpssRefreshSummary> {
   let recomputeFailed = 0;
   if (changedIds.length) {
     try {
-      const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../lib/finding-risk.js');
+      const { findingRiskFor, nextSlaDue, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../lib/finding-risk.js');
       // Paged (no 3000-row cap): keyset walk id-asc (`id > lastId`, no
       // skip/take offsets for concurrent inserts to shift). Order is
       // cosmetic here; coverage is what matters.
@@ -536,8 +536,9 @@ async function refreshEpssScoresInner(): Promise<EpssRefreshSummary> {
             return summary;
           }
           if (isDetectorVuln(f.vulnerability)) continue;
-          const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
-          if (f.riskScore === riskScore) continue;
+          const { riskScore, slaDue: computedDue } = findingRiskFor(f.vulnerability, f.device);
+          const slaDue = nextSlaDue(f.slaDue, computedDue);
+          if (f.riskScore === riskScore && f.slaDue && f.slaDue.getTime() === slaDue.getTime()) continue;
           try {
             await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } });
             recomputed++;

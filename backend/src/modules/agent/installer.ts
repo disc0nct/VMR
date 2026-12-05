@@ -1,0 +1,587 @@
+// Agent installer scripts. The THREE routes are registered here in their
+// original order; the aggregator mounts this router first.
+import { Router } from 'express';
+import path from 'node:path';
+import os from 'node:os';
+import fs from 'node:fs';
+import { getOrCreateSigningKey, serverKeyFingerprint } from '../../lib/pki.js';
+import { verifyArtifactManifest, verifyArtifactManifestMetadata } from '../../lib/artifact-manifest.js';
+import { getLanUrls, resolveServerUrl, resolveBootstrapOrigin, assertBootstrapOriginQuery, backendPort, invalidServerUrl, configuredPublicUrl, scriptOneLine, escapePsDoubleQuoted, escapePsSingleQuoted, escapeShDoubleQuoted, escapeShSingleQuoted } from '../../lib/net.js';
+import { artifactPath, manifestError, DIST_FILES, MAX_MANIFEST_BYTES, MAX_BOOTSTRAP_ARTIFACT_BYTES } from './artifacts.js';
+
+export const installerRouter = Router();
+
+function windowsInstallScript(serverUrl: string, failover: string[] = [], manifestUrl = '', keyFingerprint = ''): string {
+  // S2: the failover list is baked into the agent config — drop anything that
+  // is not a connectable http(s) URL so attacker bytes never ride along.
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
+  const failoverJson = JSON.stringify(failoverList);
+  return `# VMR Agent - Windows Plug & Play Install
+# ONE COMMAND. No Python, no deps, no manual steps.
+# Generated: ${new Date().toISOString()}
+# Server: ${scriptOneLine(serverUrl)}
+# Signed artifact manifest: ${scriptOneLine(manifestUrl || 'server default')}
+# Expected server key fingerprint: ${scriptOneLine(keyFingerprint || 'server default')}
+# NOTE: pure ASCII (no em-dashes) - PowerShell reads downloaded .ps1 files as
+# ANSI, and multi-byte UTF-8 punctuation corrupts string parsing there.
+# S2: serverUrl is escaped for the double-quoted assignment below (explicit
+# ?serverUrl= is validated in resolveServerUrl; Host-derived fallbacks are
+# attacker-controlled too, hence defense in depth here).
+$ErrorActionPreference = "Stop"
+$ServerUrl = "${escapePsDoubleQuoted(serverUrl)}"
+$ExpectedServerKeyFingerprint = "${escapePsDoubleQuoted(keyFingerprint)}"
+# Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
+# a command line - both persist in console transcripts, Task Scheduler
+# definitions and service configs. Export it in THIS shell before running:
+#   $env:VMR_ENROLL_TOKEN = '<enrollToken from the console: Devices > Enroll>'
+$Token = $env:VMR_ENROLL_TOKEN
+if ([string]::IsNullOrEmpty($Token)) {
+  Write-Host "ERROR: VMR_ENROLL_TOKEN is not set." -ForegroundColor Red
+  Write-Host "  Mint a token in the console (Devices > Enroll), then run:"
+  Write-Host "    " + '$env:VMR_ENROLL_TOKEN = ' + "'<paste token>'" + '; .\\install.ps1'
+  exit 1
+}
+$DataDir = "$env:ProgramData\\VMR"
+
+Write-Host ""
+Write-Host "=== VMR Agent - Plug & Play Install ===" -ForegroundColor Cyan
+Write-Host "Server: $ServerUrl"
+Write-Host ""
+
+# 1. Admin check
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Write-Host "ERROR: Run as Administrator" -ForegroundColor Red; exit 1
+}
+
+# 2. Download agent (single binary - includes collectors, enrollment, service)
+New-Item -ItemType Directory -Force -Path $DataDir, "$DataDir\\queue" | Out-Null
+Write-Host "[1/4] Downloading agent..." -ForegroundColor Yellow
+$agentUrl = "$ServerUrl/api/v1/agent/download/vmr-agent-windows-amd64.exe"
+Write-Host "      from $agentUrl"
+Invoke-WebRequest -Uri $agentUrl -OutFile "$DataDir\\vmr-agent.exe" -UseBasicParsing -TimeoutSec 120
+$dlLen = (Get-Item "$DataDir\\vmr-agent.exe").Length
+if ($dlLen -lt 2000000) {
+  Write-Host "ERROR: download too small ($dlLen bytes) - the server did not return the agent binary." -ForegroundColor Red
+  Write-Host "      hint: on the server, run the backend from the repo with agent/dist built (see agent/README.md)" -ForegroundColor Yellow
+  Remove-Item "$DataDir\\vmr-agent.exe" -Force -ErrorAction SilentlyContinue
+  exit 1
+}
+Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
+
+# 2b. Write config with server failover list (used if the primary address ever changes).
+# Preserve serverPubKey from a previous install - reinstalling keeps the device
+# identity, and without the key the agent refuses every signed command (fail-closed).
+$OldPub = ""
+if (Test-Path "$DataDir\\config.json") {
+  try { $OldPub = (Get-Content "$DataDir\\config.json" -Raw | ConvertFrom-Json).serverPubKey } catch {}
+}
+if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
+$ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
+$DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
+Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
+
+# 3. Install as Windows service (the agent auto-enrolls on first boot using the token).
+# H6: the token travels via the VMR_ENROLL_TOKEN environment reference
+# (-tokenEnv), NEVER as a -token value on the command line (visible in
+# process listings and persisted in service/scheduled-task definitions).
+# Guard: with ErrorActionPreference=Stop, any stderr line the agent writes (debug
+# output) becomes a TERMINATING NativeCommandError under 2>&1 - run the native
+# call with Continue restored locally, then decide on $LASTEXITCODE.
+Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -tokenEnv VMR_ENROLL_TOKEN 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  # Fallback: scheduled task
+  Write-Host "      Service install failed, using scheduled task" -ForegroundColor Yellow
+  $action = New-ScheduledTaskAction -Execute "$DataDir\\vmr-agent.exe" -Argument "-config \`"$DataDir\\config.json\`" -server \`"$ServerUrl\`" -tokenEnv VMR_ENROLL_TOKEN"
+  $trigger = New-ScheduledTaskTrigger -AtLogon
+  Register-ScheduledTask -TaskName "VMR Agent" -Action $action -Trigger $trigger -RunLevel Highest -Force | Out-Null
+  Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-tokenEnv","VMR_ENROLL_TOKEN" -WindowStyle Hidden
+} else {
+  Write-Host "      OK (auto-start on boot)" -ForegroundColor Green
+}
+$ErrorActionPreference = $PrevEap
+
+Write-Host "[3/4] Waiting for enrollment + first scan..." -ForegroundColor Yellow
+Start-Sleep -Seconds 10
+$deviceId = "unknown"
+# PS3+ null-coalescing is not available on PS 5.0/5.1 - plain if/else instead.
+$deviceId = "unknown"
+try { $tmpId = Get-Content "$DataDir\\device_id" -ErrorAction SilentlyContinue; if ($tmpId) { $deviceId = "$tmpId" } } catch {}
+Write-Host "      Device ID: $deviceId" -ForegroundColor Green
+
+Write-Host "[4/4] Agent will auto-install trivy; osquery installs on Windows (Linux needs a mirrored .deb)" -ForegroundColor Yellow
+Start-Sleep -Seconds 5
+
+Write-Host ""
+Write-Host "=== VMR Agent Installed - Plug && Play ===" -ForegroundColor Cyan
+Write-Host "  Device ID: $deviceId"
+Write-Host "  Service:   auto-start on boot"
+Write-Host "  Scan:      every 6h + heartbeat every 30s"
+Write-Host "  Tools:     trivy auto-install; osquery on Windows (Linux needs a mirrored .deb)"
+Write-Host "  Console:   http://localhost:3000"
+Write-Host ""
+`;
+}
+
+function linuxInstallScript(serverUrl: string, failover: string[] = [], manifestUrl = '', keyFingerprint = ''): string {
+  // S2: the failover list is baked into the agent config — drop anything that
+  // is not a connectable http(s) URL so attacker bytes never ride along.
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
+  const failoverJson = JSON.stringify(failoverList);
+  return `#!/bin/bash
+# VMR Agent — Linux Plug & Play Install
+# ONE COMMAND. No Python, no deps, no manual steps.
+# Generated: ${new Date().toISOString()}
+# Server: ${scriptOneLine(serverUrl)}
+# Signed artifact manifest: ${scriptOneLine(manifestUrl || 'server default')}
+# Expected server key fingerprint: ${scriptOneLine(keyFingerprint || 'server default')}
+set -e
+SERVER_URL="${escapeShDoubleQuoted(serverUrl)}"
+EXPECTED_SERVER_KEY_FINGERPRINT="${escapeShDoubleQuoted(keyFingerprint)}"
+# Enroll token (H6 hygiene): NEVER baked into this script. Export before running:
+#   export VMR_ENROLL_TOKEN='<enrollToken from the console: Devices > Enroll>'
+TOKEN="\${VMR_ENROLL_TOKEN:-}"
+if [ -z "$TOKEN" ]; then
+  echo "ERROR: VMR_ENROLL_TOKEN is not set."
+  echo "  Mint a token in the console (Devices > Enroll), then run:"
+  echo "    export VMR_ENROLL_TOKEN='<paste token>'; curl -s $SERVER_URL/api/v1/agent/install.sh | sudo -E bash"
+  exit 1
+fi
+DATA_DIR="/var/lib/vmr"
+
+echo ""
+echo "=== VMR Agent — Plug & Play Install ==="
+echo "Server: $SERVER_URL"
+
+# 1. Root check
+if [ "$EUID" -ne 0 ]; then echo "ERROR: Run as root (sudo)"; exit 1; fi
+
+# 2. Download agent binary (single binary — includes collectors, enrollment, service)
+mkdir -p "$DATA_DIR/queue"
+chmod 700 "$DATA_DIR"
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64) AGENT_FILE="vmr-agent-linux-amd64" ;;
+  aarch64|arm64) AGENT_FILE="vmr-agent-linux-arm64" ;;
+  *) echo "ERROR: Unsupported arch $ARCH"; exit 1 ;;
+esac
+echo "[1/4] Downloading agent ($AGENT_FILE)..."
+AGENT_URL="$SERVER_URL/api/v1/agent/download/$AGENT_FILE"
+echo "      from $AGENT_URL"
+# A stale DIRECTORY at the binary path (left by a previous failed install) makes
+# curl fail with "curl: (23) Failed writing body (0 != N)" — it receives bytes but
+# cannot open the output file. Remove it before downloading.
+if [ -d "$DATA_DIR/vmr-agent" ]; then
+  echo "      removing stale directory $DATA_DIR/vmr-agent from a previous failed install"
+  rm -rf "$DATA_DIR/vmr-agent"
+fi
+# Stop a running agent first so the binary can be replaced cleanly.
+if command -v systemctl &>/dev/null && systemctl is-active --quiet vmr-agent.service 2>/dev/null; then
+  echo "      stopping existing vmr-agent.service"
+  systemctl stop vmr-agent.service 2>/dev/null || true
+fi
+# Writability pre-check with an actionable error. curl error 23 ("Failed writing
+# body", 0 bytes written) ALWAYS means the local file cannot be created —
+# disk full, read-only mount, or bad permissions — never a server problem.
+if ! touch "$DATA_DIR/.writetest" 2>/dev/null; then
+  echo "ERROR: cannot write to $DATA_DIR"
+  echo "      diagnose on this host: df -h $DATA_DIR ; ls -ld $DATA_DIR ; mount | grep ' /var '"
+  df -h "$DATA_DIR" 2>/dev/null || true
+  ls -ld "$DATA_DIR" 2>/dev/null || true
+  exit 1
+fi
+rm -f "$DATA_DIR/.writetest"
+# Download to a .tmp file (atomic move only on success — never leave a truncated binary).
+DOWNLOAD_OK=0
+# --retry-all-errors needs curl >= 7.71 (Ubuntu 20.04 ships 7.68) — detect support.
+CURL_RETRY="--retry 3"
+if command -v curl &>/dev/null && curl --help 2>/dev/null | grep -q "retry-all-errors"; then
+  CURL_RETRY="$CURL_RETRY --retry-all-errors"
+fi
+if command -v curl &>/dev/null; then
+  if curl -fSL $CURL_RETRY --connect-timeout 20 "$AGENT_URL" -o "$DATA_DIR/vmr-agent.tmp" 2>"$DATA_DIR/download.err"; then
+    DOWNLOAD_OK=1
+  else
+    echo "      curl failed:"
+    sed 's/^/      /' "$DATA_DIR/download.err" 2>/dev/null || true
+  fi
+elif command -v wget &>/dev/null; then
+  if wget --tries=3 --timeout=20 -q "$AGENT_URL" -O "$DATA_DIR/vmr-agent.tmp" 2>"$DATA_DIR/download.err"; then
+    DOWNLOAD_OK=1
+  else
+    echo "      wget failed:"
+    sed 's/^/      /' "$DATA_DIR/download.err" 2>/dev/null || true
+  fi
+else
+  echo "ERROR: curl or wget required"; exit 1
+fi
+if [ "$DOWNLOAD_OK" != "1" ]; then
+  echo "Download failed"
+  echo "      hint: check the server is reachable: curl -s $SERVER_URL/api/v1/health"
+  rm -f "$DATA_DIR/vmr-agent.tmp"
+  exit 1
+fi
+# Sanity: the real agent binary is several MB. A few KB means the server returned
+# an error page (e.g. artifact not built) — show it instead of installing garbage.
+SIZE=$(wc -c < "$DATA_DIR/vmr-agent.tmp" 2>/dev/null | tr -d ' ' || echo 0)
+if [ -z "$SIZE" ] || [ "$SIZE" -lt 2000000 ]; then
+  echo "ERROR: download too small (\${SIZE:-0} bytes) — the server did not return the agent binary."
+  echo "      server reply (first bytes):"
+  head -c 500 "$DATA_DIR/vmr-agent.tmp" 2>/dev/null; echo ""
+  echo "      hint: on the server, run the backend from the repo with agent/dist built (see agent/README.md)"
+  rm -f "$DATA_DIR/vmr-agent.tmp"
+  exit 1
+fi
+mv -f "$DATA_DIR/vmr-agent.tmp" "$DATA_DIR/vmr-agent"
+echo "      OK ($SIZE bytes)"
+chmod 700 "$DATA_DIR/vmr-agent"
+
+# 3. Write config — agent auto-enrolls on first boot using the token.
+# serverUrls is the failover list the agent rotates through if the primary moves.
+# Preserve serverPubKey from a previous install: reinstalling keeps the existing
+# device identity (device_id is not deleted), and without the key the agent
+# refuses every signed command (fail-closed) — including uninstall.
+echo "[2/4] Configuring..."
+FAILOVER_JSON='${escapeShSingleQuoted(failoverJson)}'
+OLD_PUB=""
+if [ -f "$DATA_DIR/config.json" ]; then
+  OLD_PUB=$(sed -n 's/.*"serverPubKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\\1/p' "$DATA_DIR/config.json" 2>/dev/null | head -1)
+  [ -n "$OLD_PUB" ] && echo "      preserving serverPubKey from previous install"
+fi
+cat > "$DATA_DIR/config.json" <<EOF2
+{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR","serverPubKey":"$OLD_PUB","serverKeyFingerprint":"$EXPECTED_SERVER_KEY_FINGERPRINT"}
+EOF2
+
+# 4. Create systemd service (auto-start on boot, auto-restart on crash)
+echo "[3/4] Installing systemd service..."
+cat > /etc/systemd/system/vmr-agent.service <<EOF3
+[Unit]
+Description=VMR Agent - Vulnerability Management & Remediation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$DATA_DIR/vmr-agent -config $DATA_DIR/config.json
+Restart=always
+RestartSec=10
+User=root
+
+[Install]
+WantedBy=multi-user.target
+EOF3
+systemctl daemon-reload
+systemctl enable --now vmr-agent.service
+
+# 5. Wait for enrollment + first scan
+echo "[4/4] Waiting for enrollment + first scan..."
+sleep 10
+DEVICE_ID=$(cat "$DATA_DIR/device_id" 2>/dev/null || echo "enrolling...")
+
+echo ""
+echo "=== VMR Agent Installed — Plug & Play ==="
+echo "  Device ID: $DEVICE_ID"
+echo "  Service:   auto-start on boot (systemd)"
+echo "  Scan:      every 6h + heartbeat every 30s"
+echo "  Tools:     trivy auto-install; osquery on Windows (Linux needs a mirrored .deb)"
+echo "  Logs:      journalctl -u vmr-agent -f"
+echo "  Console:   http://localhost:3000"
+echo ""
+`;
+}
+
+// Extra LAN addresses baked into install configs as the agent failover list.
+function failoverExtras(primary: string): string[] {
+  // AG-007: a configured origin is an allow-list of one. Never mix Host/LAN
+  // discoveries into a production bootstrap config, and never bake a
+  // candidate whose scheme the primary does not use (a TLS primary must not
+  // gain a plaintext LAN fallback).
+  if (configuredPublicUrl() || process.env.NODE_ENV === 'production') return [];
+  try {
+    const primaryScheme = new URL(primary).protocol.replace(':', '');
+    return getLanUrls(backendPort()).urls
+      .map(u => u.url)
+      .filter(u => u && u !== primary && new URL(u).protocol.replace(':', '') === primaryScheme);
+  } catch {
+    return [];
+  }
+}
+
+function installerServerUrl(req: any): string {
+  if (process.env.NODE_ENV === 'production') {
+    const origin = resolveBootstrapOrigin(req).origin;
+    assertBootstrapOriginQuery(req, origin);
+    return origin;
+  }
+  return resolveServerUrl(req);
+}
+
+function requireManifestOrigin(raw: unknown, expectedOrigin: string): URL {
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error('manifest URL is required');
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new Error('manifest URL is invalid');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error('manifest URL is invalid');
+  if (parsed.origin !== expectedOrigin) throw new Error('manifest origin is not configured');
+  return parsed;
+}
+
+async function fetchPinnedManifest(parsed: URL): Promise<any> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    // redirect:error is deliberate: a same-origin manifest may not bounce the
+    // privileged request to another host. The caller has already checked the
+    // exact origin before this function is reached.
+    const response = await fetch(parsed, { redirect: 'error', signal: controller.signal, headers: { accept: 'application/json' } });
+    if (!response.ok) throw new Error('manifest fetch failed');
+    const declared = Number(response.headers.get('content-length') || 0);
+    if (Number.isFinite(declared) && declared > MAX_MANIFEST_BYTES) throw new Error('manifest is too large');
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) throw new Error('manifest is too large');
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error('manifest is not JSON');
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readPinnedArtifact(url: URL, limit: number): Promise<Buffer | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const response = await fetch(url, { redirect: 'error', signal: controller.signal });
+    if (response.status === 404) {
+      try { await response.body?.cancel(); } catch {}
+      return null;
+    }
+    if (!response.ok) throw new Error('artifact fetch failed');
+    const declared = Number(response.headers.get('content-length') || 0);
+    if (Number.isFinite(declared) && declared > limit) throw new Error('artifact is too large');
+    if (!response.body) throw new Error('artifact response has no body');
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) break;
+        const chunk = Buffer.from(part.value);
+        total += chunk.length;
+        if (total > limit) throw new Error('artifact is too large');
+        chunks.push(chunk);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyInstallerManifest(rawUrl: unknown, expectedOrigin: string): Promise<{ url: string; fingerprint: string }> {
+  const parsed = requireManifestOrigin(rawUrl, expectedOrigin);
+  const manifest = await fetchPinnedManifest(parsed);
+  let key: { publicKeyB64: string; privateKeyB64: string };
+  try {
+    key = getOrCreateSigningKey();
+  } catch {
+    throw new Error('signing trust material is unavailable');
+  }
+  const verified = verifyArtifactManifestMetadata(manifest, key.publicKeyB64);
+  if (!verified.ok || verified.manifest.origin !== expectedOrigin) throw new Error('manifest verification failed');
+  const file = verified.manifest.file;
+  if (!DIST_FILES[file]) throw new Error('manifest artifact is not allow-listed');
+
+  // When the artifact is locally staged, verify the exact bytes as well as
+  // the signed metadata. The temporary/remote path is intentionally not
+  // written into the live distribution directory.
+  const local = artifactPath(file);
+  if (local && fs.existsSync(local)) {
+    const result = verifyArtifactManifest(verified.manifest, fs.readFileSync(local), key.publicKeyB64, expectedOrigin);
+    if (!result.ok) throw new Error('artifact bytes failed verification');
+  } else {
+    // A remote manifest may describe an artifact served by the same origin.
+    // A 404 is tolerated for the probe/manifest-only contract; any other
+    // transport error is a failed trust decision.
+    const artifactUrl = new URL(`/api/v1/agent/download/${encodeURIComponent(file)}`, expectedOrigin);
+    const bytes = await readPinnedArtifact(artifactUrl, MAX_BOOTSTRAP_ARTIFACT_BYTES);
+    if (bytes) {
+      // Stage remote bytes privately, verify, and always remove the staging
+      // directory. A failed download/verification never leaves executable
+      // bytes in a cache or distribution directory.
+      const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'vmr-bootstrap-'));
+      const staged = path.join(staging, file);
+      try {
+        fs.writeFileSync(staged, bytes, { mode: 0o600 });
+        const result = verifyArtifactManifest(verified.manifest, fs.readFileSync(staged), key.publicKeyB64, expectedOrigin);
+        if (!result.ok) throw new Error('artifact bytes failed verification');
+      } finally {
+        fs.rmSync(staging, { recursive: true, force: true });
+      }
+    }
+  }
+  return { url: parsed.toString(), fingerprint: verified.manifest.keyFingerprint };
+}
+
+function manifestKeyFingerprint(): string {
+  try {
+    return serverKeyFingerprint();
+  } catch {
+    return '';
+  }
+}
+
+async function sendInstaller(req: any, res: any, kind: 'windows' | 'win7' | 'linux'): Promise<void> {
+  void (req.query.token as string | undefined);
+  let serverUrl: string;
+  try {
+    serverUrl = installerServerUrl(req);
+  } catch (e: any) {
+    const status = e?.status === 400 ? 400 : 503;
+    if (status === 400) return res.status(400).json({ error: 'bootstrap origin is operator-configured', code: 'BOOTSTRAP_ORIGIN_CONFLICT' });
+    return res.status(503).json({ error: 'bootstrap origin is not configured', code: 'BOOTSTRAP_ORIGIN_UNCONFIGURED' });
+  }
+  let manifestUrl = '';
+  let keyFingerprint = manifestKeyFingerprint();
+  const rawManifest = req.query?.manifestUrl;
+  if (rawManifest !== undefined && rawManifest !== null && String(rawManifest).trim()) {
+    try {
+      const configured = configuredPublicUrl();
+      if (configured) {
+        let serverOrigin = '';
+        try { serverOrigin = new URL(serverUrl).origin; } catch { throw new Error('server origin is invalid'); }
+        if (serverOrigin !== configured) throw new Error('server origin is not configured');
+      }
+      const verified = await verifyInstallerManifest(rawManifest, resolveBootstrapOrigin(req).origin);
+      manifestUrl = verified.url;
+      keyFingerprint = verified.fingerprint;
+    } catch {
+      return manifestError(res);
+    }
+  }
+  const failover = failoverExtras(serverUrl);
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="install${kind === 'windows' ? '.ps1' : kind === 'win7' ? '-win7.ps1' : '.sh'}"`);
+  if (kind === 'windows') return res.send(windowsInstallScript(serverUrl, failover, manifestUrl, keyFingerprint));
+  if (kind === 'win7') return res.send(windowsInstallScriptLegacy(serverUrl, failover, manifestUrl, keyFingerprint));
+  return res.send(linuxInstallScript(serverUrl, failover, manifestUrl, keyFingerprint));
+}
+
+function windowsInstallScriptLegacy(serverUrl: string, failover: string[] = [], manifestUrl = '', keyFingerprint = ''): string {
+  // S2: the failover list is baked into the agent config — drop anything that
+  // is not a connectable http(s) URL so attacker bytes never ride along.
+  const failoverList = [serverUrl, ...failover.filter(u => u && u !== serverUrl)].filter(u => !invalidServerUrl(u));
+  const failoverJson = JSON.stringify(failoverList);
+  return `# VMR Agent - Windows 7 / Server 2008 R2 Install (PowerShell 2.0 compatible)
+# Generated: ${new Date().toISOString()}
+# Server: ${scriptOneLine(serverUrl)}
+# Signed artifact manifest: ${scriptOneLine(manifestUrl || 'server default')}
+# Expected server key fingerprint: ${scriptOneLine(keyFingerprint || 'server default')}
+$ErrorActionPreference = "Stop"
+$ServerUrl = "${escapePsDoubleQuoted(serverUrl)}"
+$ExpectedServerKeyFingerprint = "${escapePsDoubleQuoted(keyFingerprint)}"
+# Enroll token (H6 hygiene): NEVER baked into this script and NEVER passed on
+# a command line. Export it in THIS shell before running:
+#   $env:VMR_ENROLL_TOKEN = '<enrollToken from the console: Devices > Enroll>'
+$Token = $env:VMR_ENROLL_TOKEN
+if ([string]::IsNullOrEmpty($Token)) {
+  Write-Host "ERROR: VMR_ENROLL_TOKEN is not set. Mint a token in the console (Devices > Enroll), then run:" -ForegroundColor Red
+  Write-Host "  " + '$env:VMR_ENROLL_TOKEN = ' + "'<paste token>'" + '; .\\install-win7.ps1'
+  exit 1
+}
+$DataDir = "$env:ProgramData\\VMR"
+
+Write-Host ""
+Write-Host "=== VMR Agent - Windows 7 Install ===" -ForegroundColor Cyan
+Write-Host "Server: $ServerUrl"
+Write-Host ""
+
+# 1. Admin check
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Write-Host "ERROR: Run as Administrator" -ForegroundColor Red; exit 1
+}
+
+# 2. Download the Win7-compatible agent binary (Go 1.20 build; modern Go cannot run on Win7)
+New-Item -ItemType Directory -Force -Path $DataDir, "$DataDir\\queue" | Out-Null
+Write-Host "[1/4] Downloading agent (Windows 7 build)..." -ForegroundColor Yellow
+$agentUrl = "$ServerUrl/api/v1/agent/download/vmr-agent-windows-amd64-win7.exe"
+Write-Host "      from $agentUrl"
+$client = New-Object System.Net.WebClient
+$client.DownloadFile($agentUrl, "$DataDir\\vmr-agent.exe")
+$dlLen = (Get-Item "$DataDir\\vmr-agent.exe").Length
+if ($dlLen -lt 2000000) {
+  Write-Host "ERROR: download too small ($dlLen bytes) - the server did not return the agent binary." -ForegroundColor Red
+  Remove-Item "$DataDir\\vmr-agent.exe" -Force -ErrorAction SilentlyContinue
+  exit 1
+}
+Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
+
+# 2b. Write config with failover list. Preserve serverPubKey from a previous
+# install: reinstalling keeps the device identity, and without the key the agent
+# refuses every signed command (fail-closed). PS2.0 lacks the JSON cmdlet, so
+# peek at the key with a regex on the raw text.
+$OldPub = ""
+if (Test-Path "$DataDir\\config.json") {
+  try {
+    $OldJson = [System.IO.File]::ReadAllText("$DataDir\\config.json")
+    if ($OldJson -match '"serverPubKey"\\s*:\\s*"([^"]*)"') { $OldPub = $Matches[1] }
+  } catch {}
+}
+if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
+$ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
+$DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
+Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
+
+# 3. Install as Windows service (x/sys svc works on Win7). Fallback: schtasks
+# (PS2.0/Win7 has no ScheduledTasks module). H6: the token travels via the
+# VMR_ENROLL_TOKEN environment reference (-tokenEnv), NEVER as a -token
+# value on the command line. Guard: with ErrorActionPreference=Stop,
+# PS2.0 turns every native stderr line (agent debug output) into a TERMINATING
+# error under 2>&1 - so run the native calls with Continue restored locally.
+Write-Host "[2/4] Installing service..." -ForegroundColor Yellow
+$PrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& "$DataDir\\vmr-agent.exe" -svc install -config "$DataDir\\config.json" -server $ServerUrl -tokenEnv VMR_ENROLL_TOKEN 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "      Service install failed, using scheduled task" -ForegroundColor Yellow
+  schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "VMR Agent" /TR "$DataDir\\vmr-agent.exe -config $DataDir\\config.json -server $ServerUrl -tokenEnv VMR_ENROLL_TOKEN" 2>&1 | Out-Null
+  Start-Process -FilePath "$DataDir\\vmr-agent.exe" -ArgumentList "-config","$DataDir\\config.json","-server",$ServerUrl,"-tokenEnv","VMR_ENROLL_TOKEN" -WindowStyle Hidden
+} else {
+  Write-Host "      OK (auto-start on boot)" -ForegroundColor Green
+}
+$ErrorActionPreference = $PrevEap
+
+Write-Host "[3/4] Waiting for enrollment + first scan..." -ForegroundColor Yellow
+Start-Sleep -Seconds 10
+$deviceId = "unknown"
+if (Test-Path "$DataDir\\device_id") { $deviceId = (Get-Content "$DataDir\\device_id" -ErrorAction SilentlyContinue | Select-Object -First 1) }
+if ([string]::IsNullOrEmpty($deviceId)) { $deviceId = "unknown" }
+Write-Host "      Device ID: $deviceId" -ForegroundColor Green
+
+Write-Host "[4/4] Agent will auto-install trivy; osquery installs on Windows (Linux needs a mirrored .deb)" -ForegroundColor Yellow
+Start-Sleep -Seconds 5
+
+Write-Host ""
+Write-Host "=== VMR Agent Installed - Plug && Play ===" -ForegroundColor Cyan
+Write-Host "  Device ID: $deviceId"
+Write-Host "  Service:   auto-start on boot"
+Write-Host "  Console:   http://localhost:3000"
+Write-Host ""
+`;
+}
+
+installerRouter.get('/install.ps1', (req, res) => { void sendInstaller(req, res, 'windows'); });
+installerRouter.get('/install-win7.ps1', (req, res) => { void sendInstaller(req, res, 'win7'); });
+installerRouter.get('/install.sh', (req, res) => { void sendInstaller(req, res, 'linux'); });

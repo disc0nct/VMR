@@ -47,6 +47,31 @@ export const API = new Proxy(Object.create(null) as Record<string | symbol, unkn
   },
 }) as unknown as string;
 
+export type AssetExposure = {
+  exposure: number;
+  internetFacing: boolean;
+  source: "operator" | "observed";
+  listeningPorts: number;
+  runningServices: number;
+};
+
+export type RiskModel = { enabled: boolean; version: "v1" | "v2" };
+
+export type DeviceContextPayload = {
+  id: string;
+  hostname?: string;
+  criticality: number;
+  group: string;
+  owner: string | null;
+  environment: string | null;
+  internetFacing: boolean | null;
+  portsAt?: string | null;
+  assetExposure?: AssetExposure;
+  riskModel?: RiskModel;
+};
+
+export type DeviceContextUpdate = Pick<DeviceContextPayload, "criticality" | "group" | "owner" | "environment" | "internetFacing">;
+
 export function getToken(): string | null {
   try {
     return typeof window !== "undefined" ? localStorage.getItem("vmr_token") : null;

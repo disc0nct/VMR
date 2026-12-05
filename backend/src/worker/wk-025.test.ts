@@ -38,6 +38,9 @@
  * relationship between the two is changed. A test that only ever served a
  * mismatch would pass against a worker that refused everything, including
  * bytes that are correct.
+ *
+ * The pure parser and allow-list cases live in `lib/trivy/checksum.test.ts` and
+ * `lib/trivy/fetch.test.ts`; this file keeps the caller-wiring proofs.
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -49,18 +52,6 @@ import {
   __resetTrivySyncState,
   type TrivySyncEnv,
 } from './trivy-release.js';
-import * as trivyRelease from './trivy-release.js';
-
-/**
- * Read through `as any` ON PURPOSE, for the same reason `be-032.test.ts` does:
- * `parseChecksumManifest` and `TRIVY_ASSET_HOSTS` are part of this fix, so a
- * named import would make the REVERTED tree fail `tsc` — and "the package does
- * not compile" is not evidence that a behaviour changed. Reading them
- * dynamically keeps the package compiling on both trees, so the revert proof
- * observes real assertion failures.
- */
-const parseChecksumManifest: (t: string) => Map<string, string> = (trivyRelease as any).parseChecksumManifest;
-const TRIVY_ASSET_HOSTS: readonly string[] = (trivyRelease as any).TRIVY_ASSET_HOSTS;
 
 const VERSION = '0.99.0';
 const ASSETS = [
@@ -144,45 +135,6 @@ afterEach(async () => {
   for (const d of dirs.splice(0)) {
     try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* temp will do */ }
   }
-});
-
-describe('WK-025: the checksum manifest parser', () => {
-  it('POSITIVE CONTROL: it reads the manifest shape sha256sum emits, and only that', () => {
-    expect(typeof parseChecksumManifest, 'parseChecksumManifest is not exported - nothing parses a manifest').toBe('function');
-    const d = createHash('sha256').update('hello').digest('hex');
-    const text = [
-      '# comment',
-      '',
-      `${d}  trivy_0.99.0_Linux-64bit.tar.gz`,
-      `${d.toUpperCase()} *trivy_0.99.0_Windows-64bit.zip`,
-      'not-a-digest  ignored.txt',
-      'short  also-ignored.txt',
-    ].join('\n');
-    const map = parseChecksumManifest(text);
-    expect(map.get('trivy_0.99.0_Linux-64bit.tar.gz')).toBe(d);
-    // The binary-mode `*` prefix and uppercase hex are both real sha256sum
-    // output; a parser that understood only one form would silently stop
-    // enforcing, which is why both are asserted.
-    expect(map.get('trivy_0.99.0_Windows-64bit.zip')).toBe(d);
-    expect(map.has('ignored.txt')).toBe(false);
-    expect(map.has('also-ignored.txt')).toBe(false);
-    // An empty/hostile manifest yields an empty map, and the caller REFUSES on
-    // an empty map - it is never treated as "no checks to run".
-    expect(parseChecksumManifest('').size).toBe(0);
-    expect(parseChecksumManifest('# nothing here\n').size).toBe(0);
-  });
-});
-
-describe('WK-025: the redirect allow-list', () => {
-  it('names GitHub and its two asset hosts, and nothing else', () => {
-    // A first version hard-coded the check inline; a test that cannot name the
-    // list cannot catch a host being added by accident.
-    expect(Array.isArray(TRIVY_ASSET_HOSTS), 'TRIVY_ASSET_HOSTS is not exported - the redirect pin is not addressable').toBe(true);
-    expect(TRIVY_ASSET_HOSTS).toContain('github.com');
-    expect(TRIVY_ASSET_HOSTS).toContain('objects.githubusercontent.com');
-    expect(TRIVY_ASSET_HOSTS).not.toContain('evil.example.invalid');
-    expect(TRIVY_ASSET_HOSTS.some((h: string) => h.includes('*') || h.includes('://'))).toBe(false);
-  });
 });
 
 describe('WK-025: a release asset is verified against the release manifest before it is extracted', () => {

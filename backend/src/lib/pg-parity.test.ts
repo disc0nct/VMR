@@ -102,7 +102,14 @@ describe('pg-parity: no substring filters on JSON-duality columns in production 
     // WRITE_RE is the module-scope constant (P1 Task 13 hoisted it out of this
     // body so the completeness case below can read the SAME list).
     const STRING_ON_BOTH = new Set([
-      'modules/posture/routes.ts', // PostureRemediation.*Json: String on both dialects by design
+      // backend-splits: the posture command/remediation/sweep handlers moved
+      // out of routes.ts. PostureRemediation.*Json and PostureAuditRequest
+      // resultJson remain String on BOTH dialects by design, so every module
+      // that writes them is allowlisted here.
+      'modules/posture/remediation-routes.ts',
+      'modules/posture/remediation-state.ts',
+      'modules/posture/commands.ts',
+      'modules/posture/sweep.ts',
       'modules/lifecycle/routes.ts', // EolException.approvalsJson: String on both dialects by design
     ]);
     const src = path.resolve(__dirname, '..');

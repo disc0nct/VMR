@@ -23,6 +23,7 @@ if (process.env.NODE_ENV !== 'test') startLivenessSweeper();
 // Canonical activation predicate (shared lib) — lifecycle/routes.ts re-exports it.
 import { exceptionActiveState } from '../lifecycle/routes.js';
 import { postureGradeFor } from '../../lib/posture-grade.js';
+import { deviceRiskContextPayload } from '../../lib/device-context.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import {
   processInventoryJob,
@@ -309,6 +310,7 @@ inventoryRouter.get('/', asyncHandler(async (req, res) => {
       const isOnline = isLive(d.id, d.agent?.lastHeartbeat, now);
       return {
         ...d,
+        ...deviceRiskContextPayload(d, new Date(now)),
         hostId: d.hostId || deriveHostId(d.hostname, d.id),
         ip: d.agent?.ipAddress,
         online: isOnline,
@@ -325,7 +327,7 @@ inventoryRouter.get('/', asyncHandler(async (req, res) => {
   }, async () => {
     await ensureFallbackSeeded();
     const filtered = group ? devices.filter(d => d.group === group) : devices;
-    const withLifecycle = filtered.map((d: any) => ({ ...d, hostId: d.hostId || deriveHostId(d.hostname, d.id), lifecycle: fallbackLifecyclePayload(d) }));
+    const withLifecycle = filtered.map((d: any) => ({ ...d, ...deviceRiskContextPayload(d), hostId: d.hostId || deriveHostId(d.hostname, d.id), lifecycle: fallbackLifecyclePayload(d) }));
     return { devices: withLifecycle, total: filtered.length, source: 'fallback' };
   });
   res.json(data);
@@ -395,13 +397,13 @@ inventoryRouter.get('/:id', asyncHandler(async (req, res) => {
       const n = String(ev?.software?.name || ev?.pkg || ev?.package || '').toLowerCase();
       if (n) patchedNames.add(n);
     }
-    return { device: { ...d, hostId: d.hostId || deriveHostId(d.hostname, d.id), ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson), provisionHealth: provisionHealthOf(d.agent), selfUpdate: selfUpdateStatusFor(d) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
+    return { device: { ...d, ...deviceRiskContextPayload(d), hostId: d.hostId || deriveHostId(d.hostname, d.id), ip: d.agent?.ipAddress, online: isOnline, lastHeartbeat: d.agent?.lastHeartbeat?.toISOString() || null, heartbeatAgeSeconds: hb ? Math.round(hbAgeMs / 1000) : null, lifecycle: deviceLifecyclePayload(d, exc), pendingReboot: mergeReboot(rebootTaskDerived.get(d.id), d.pendingRebootJson), hotfixCoverage: hotfix.get(d.id) || null, ports: parseSnapshotJson((d as any).portsJson), services: parseSnapshotJson((d as any).servicesJson), provisionHealth: provisionHealthOf(d.agent), selfUpdate: selfUpdateStatusFor(d) }, software: sw, scannerPatchedNames: [...patchedNames], source: 'db' };
   }, async () => {
     await ensureFallbackSeeded();
     const d = devices.find(x => x.id === req.params.id);
     if (!d) return null;
     const sw = softwareDb.filter(s => s.deviceId === d.id);
-    return { device: { ...d, hostId: d.hostId || deriveHostId(d.hostname, d.id), lifecycle: fallbackLifecyclePayload(d), ports: [], services: [] }, software: sw, scannerPatchedNames: [], source: 'fallback' };
+    return { device: { ...d, ...deviceRiskContextPayload(d), hostId: d.hostId || deriveHostId(d.hostname, d.id), lifecycle: fallbackLifecyclePayload(d), ports: [], services: [] }, software: sw, scannerPatchedNames: [], source: 'fallback' };
   });
   if (!data) return res.status(404).json({ error: 'Device not found', code: 'NOT_FOUND' });
   res.json(data);

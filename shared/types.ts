@@ -1,4 +1,30 @@
-export type Device = { id: string; hostId?: string; hostname: string; os: string; osVersion: string; arch: string; criticality: number; lastSeen: string; group: string; ip?: string; certFingerprint?: string };
+export type AssetExposure = {
+  exposure: number;
+  internetFacing: boolean;
+  source: "operator" | "observed";
+  listeningPorts: number;
+  runningServices: number;
+};
+export type RiskModel = { enabled: boolean; version: "v1" | "v2" };
+export type Device = {
+  id: string;
+  hostId?: string;
+  hostname: string;
+  os: string;
+  osVersion: string;
+  arch: string;
+  criticality: number;
+  lastSeen: string;
+  group: string;
+  owner?: string | null;
+  environment?: string | null;
+  internetFacing?: boolean | null;
+  portsAt?: string | null;
+  assetExposure?: AssetExposure;
+  riskModel?: RiskModel;
+  ip?: string;
+  certFingerprint?: string;
+};
 export type Vulnerability = { id: string; cveId: string; cvss: number | null; kev: boolean; description: string; advisoryUrl?: string; fixedVersion?: string };
 export type Finding = {
   id: string;
@@ -24,7 +50,7 @@ export type RemediationTask = {
   // (agent/supervisor/action_vocabulary_contract_test.go) fails if the agent's real gate and the
   // server's createSchema enum disagree with it.
   //  - agent/supervisor/command_envelope.go `commandAllowedActions` is the REAL gate (23 actions).
-  //  - backend/src/modules/remediation/routes.ts `createSchema.action` is a SUBSET (20):
+  //  - backend/src/modules/remediation/task-helpers.ts `createSchema.action` is a SUBSET (20):
   //    self_update_windows/_linux are aliases no server caller sends, and posture_audit is a
   //    measurement that flows through /posture/* rather than a remediation. Both are DECLARED
   //    asymmetries in the contract, not accidents.

@@ -56,6 +56,14 @@ model Device {
   lastSeen             DateTime              @default(now())
   certFingerprint      String?               @unique
   group                String                @default("default")
+  // Operator-owned asset context. internetFacing is nullable tri-state:
+  // null=unknown, true=asserted internet-facing, false=asserted not.
+  owner                String?
+  environment          String?
+  internetFacing       Boolean?
+  // Freshness boundary for observed exposure; stamped only with a persisted
+  // ports snapshot, never by a services-only or empty collector cycle.
+  portsAt              DateTime?
   osBuild              String?
   lifecycleState       String                @default("unknown")
   lifecycleCheckedAt   DateTime?
@@ -686,6 +694,40 @@ model AuditCheckpoint {
 
   @@index([createdAt])
   @@index([windowEnd])
+}
+
+// Copy-on-write archive metadata for one signed checkpoint window. The exact
+// JSONL and manifest bytes live under the audit archive resolver; AuditEvent
+// rows are never deleted or rewritten by archival.
+model AuditArchiveSegment {
+  id               String   @id @default(cuid())
+  version          Int      @default(1)
+  checkpointSeq    Int      @unique
+  windowStart      String
+  windowEnd        String
+  prevHead         String
+  head             String
+  firstSeq         Int?
+  lastSeq          Int?
+  firstEventId     String?
+  lastEventId      String?
+  eventCount       Int
+  totalEvents      Int
+  chainVersion     String
+  hashAlgorithm    String
+  archiveSha256    String
+  manifestSha256   String
+  archiveSizeBytes Int
+  keyId            String
+  keyFingerprint   String
+  signature        String
+  storageRef       String   @unique
+  manifestJson     String
+  createdAt        String
+  persistedAt      DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([head])
 }
 
 // F-07: one external ticket per (finding, provider). The link is the durable

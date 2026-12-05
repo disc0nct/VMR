@@ -401,14 +401,15 @@ export async function recomputeFindingRisks(tenantId?: string | null): Promise<{
   if (tenantId === null) return { recomputed: 0, scoped: null };
   let recomputed = 0;
   try {
-    const { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
+    const { findingRiskFor, nextSlaDue, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
     const where: any = { status: { in: [...RISK_RECOMPUTABLE_STATUSES] } };
     if (tenantId) where.tenantId = tenantId;
     const findings = await prisma.finding.findMany({ where, include: { vulnerability: true, device: true } });
     for (const f of findings) {
       if (isDetectorVuln(f.vulnerability)) continue;
-      const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
-      if (f.riskScore === riskScore && f.slaDue && Math.abs(f.slaDue.getTime() - slaDue.getTime()) < 1000) continue;
+      const { riskScore, slaDue: computedDue } = findingRiskFor(f.vulnerability, f.device);
+      const slaDue = nextSlaDue(f.slaDue, computedDue);
+      if (f.riskScore === riskScore && f.slaDue && f.slaDue.getTime() === slaDue.getTime()) continue;
       await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } });
       recomputed++;
     }
@@ -519,14 +520,15 @@ export async function ingestBundle(bundle: Buffer, filename: string, signatureB6
     // the old criticality-3 default via findingRiskFor's own fallback.
     let recomputed = 0;
     const findings: any[] = vulnMod.findings;
-    const { findingRiskFor: riskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
+    const { findingRiskFor: riskFor, nextSlaDue, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } = await import('../../lib/finding-risk.js');
     for (const f of findings) {
       const vuln = vulns.find((x: any) => x.id === f.vulnerabilityId || x.cveId === f.vulnerability?.cveId) || f.vulnerability;
       if (!vuln || isDetectorVuln(vuln)) continue;
       if (!RISK_RECOMPUTABLE_STATUSES.includes(String(f.status))) continue;
-      const { riskScore: risk, slaDue } = riskFor(vuln, (f as any).device || { criticality: 3 });
+      const { riskScore: risk, slaDue: computedDue } = riskFor(vuln, (f as any).device || { criticality: 3 });
+      const slaDue = nextSlaDue(f.slaDue, computedDue);
       f.riskScore = risk;
-      f.slaDue = slaDue instanceof Date ? slaDue.toISOString() : String(slaDue);
+      f.slaDue = slaDue.toISOString();
       f.vulnerability = vuln;
       recomputed++;
     }

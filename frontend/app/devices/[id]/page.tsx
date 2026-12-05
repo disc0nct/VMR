@@ -12,6 +12,7 @@ import { evidenceDiffProps } from "../../../lib/evidence-view";
 import { taskParamSummary } from "../../../lib/task-params";
 import { portLabel, portProcessLabel } from "../../../lib/net-snapshot";
 import { DeleteDeviceButton } from "../../../components/delete-device";
+import { DeviceContextModal } from "../../../components/device-context-panel";
 import { PopupToast } from "../../../components/toast";
 import { EolExceptionModal, EolStateBadge, EOL_DATE_STATES, exceptionStateLabel, eolDateFromDaysSince } from "../../../components/eol-exception-modal";
 import { humanAction, humanStatus, statusChipColor, timeAgo, fmtDateTime, shortHash, prettyOs } from "../../../components/format";
@@ -97,6 +98,7 @@ export default function DevicePage() {
   const { can, role } = useRole();
   const canApprove = can("approve");
   const canDeleteDevice = can("delete_device");
+  const canEditDeviceContext = can("edit_device_context");
 
   /* FE-010. Six header buttons on this page refused with the two words
      "Requires Operator+" - a ROLE, not a reason. A screen-reader user tabbing
@@ -189,6 +191,7 @@ export default function DevicePage() {
   const [rebootDelay, setRebootDelay] = useState("60");
   const [rebootMessage, setRebootMessage] = useState("VMR scheduled reboot");
   const [excModalOpen, setExcModalOpen] = useState(false);
+  const [contextEditOpen, setContextEditOpen] = useState(false);
   // Remediation tasks card is collapsible (long history buries the evidence section)
   const [tasksOpen, setTasksOpen] = useState(false);
   // Installed software is long too (1.8k+ rows) — collapsible, same pattern
@@ -916,6 +919,9 @@ export default function DevicePage() {
                 <Chip color="warning" variant="soft" size="sm">Manager {d.provisionHealth.kind} failing ×{d.provisionHealth.consecutiveFailures}</Chip>
               )}
               {d.certFingerprint && <Chip color="default" variant="soft" size="sm" className="font-mono text-2xs">Certificate verified</Chip>}
+              {canEditDeviceContext && (
+                <Button variant="ghost" onClick={() => setContextEditOpen(true)}>Edit details</Button>
+              )}
               {canDeleteDevice && (
                 <DeleteDeviceButton
                   deviceId={String(d.id)}
@@ -932,6 +938,11 @@ export default function DevicePage() {
             <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Operating system</dt><dd>{prettyOs(d.os, d.osVersion)}</dd></div>
             <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Architecture</dt><dd>{d.arch}</dd></div>
             <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Criticality</dt><dd>tier {d.criticality}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Owner</dt><dd>{d.owner || "Unassigned"}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Environment</dt><dd>{d.environment || "Unknown"}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Internet-facing</dt><dd>{d.internetFacing === true ? "Yes — operator asserted" : d.internetFacing === false ? "No — operator asserted" : "Unknown — not asserted"}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Risk model</dt><dd>{d.riskModel?.enabled ? "Risk model v2 — context is scored" : "Risk model v1 — context is not scored"}</dd></div>
+            <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Exposure</dt><dd>{d.assetExposure ? `exposure ${d.assetExposure.exposure}/10 via ${d.assetExposure.source}` : "unknown"}</dd></div>
             <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">Last seen</dt><dd>{lastActiveIso ? <>{timeAgo(lastActiveIso)} ({fmtDateTime(lastActiveIso)})</> : "never"}</dd></div>
             <div className="flex gap-2"><dt className="text-text-muted w-36 shrink-0">IP address</dt><dd>{ip || "unknown"}</dd></div>
           </dl>
@@ -1338,6 +1349,7 @@ export default function DevicePage() {
                         ))}
                       </Tabs.List>
                     </Tabs.ListContainer>
+                    {[FINDING_STATUS_ALL, ...FINDING_STATUS_TABS].map(tab => <Tabs.Panel key={tab} id={tab}>{null}</Tabs.Panel>)}
                   </Tabs>
                 </div>
               </div>
@@ -1511,7 +1523,7 @@ export default function DevicePage() {
                 onPageSize={(s) => { setFindingsPageSize(s); setFindingsPage(1); }}
               />
               <div className="mono text-[11px] text-text-muted pt-1">
-                Sorted KEV-first, risk desc — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent hover:underline">view all in Findings</Link>
+                Sorted KEV-first, risk desc — <Link href={`/findings?deviceId=${deviceId}`} className="text-accent underline underline-offset-2">view all in Findings</Link>
               </div>
             </div>
           </Card>
@@ -1788,6 +1800,16 @@ export default function DevicePage() {
           </Modal.Dialog>
         </Modal.Container>
       </Modal.Backdrop>
+      <DeviceContextModal
+        isOpen={contextEditOpen}
+        payload={d}
+        canEdit={canApprove}
+        onClose={() => setContextEditOpen(false)}
+        onSaved={(updated: any) => {
+          setData((current: any) => current ? { ...current, device: { ...(current.device || current), ...updated } } : current);
+          setStatusMsg("Device details saved.");
+        }}
+      />
       {/* EOL exception request modal (shared with the Lifecycle page) */}
       {excModalOpen && (
         <EolExceptionModal

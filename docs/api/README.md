@@ -2,11 +2,53 @@
 
 Full route inventory of the Express backend (`backend/src/modules/**/routes.ts`), mounted under `/api/v1` by `backend/src/main.ts`.
 
+The machine-readable contract is [`openapi.json`](./openapi.json), generated from the live Express tree. The block below is generated with it; the domain tables further down are hand-maintained prose and may lag behind the tree.
+
+<!-- openapi:route-count:start -->
+<!-- Generated from the mounted Express app. Edit the generator, never this block. -->
+
+| Mount | Operations |
+| --- | --- |
+| `/api/v1/agent` | 23 |
+| `/api/v1/agent/est` | 2 |
+| `/api/v1/agent/offline-pkg` | 1 |
+| `/api/v1/agents` | 10 |
+| `/api/v1/audit` | 11 |
+| `/api/v1/auth` | 10 |
+| `/api/v1/devices` | 10 |
+| `/api/v1/enroll` | 3 |
+| `/api/v1/findings` | 10 |
+| `/api/v1/integrations` | 20 |
+| `/api/v1/intel` | 4 |
+| `/api/v1/lifecycle` | 15 |
+| `/api/v1/policies` | 6 |
+| `/api/v1/posture` | 10 |
+| `/api/v1/remediations` | 19 |
+| `/api/v1/reports` | 13 |
+| `/api/v1/scans` | 3 |
+| `/api/v1/settings` | 16 |
+| `/api/v1/status` | 1 |
+| `/api/v1/users` | 4 |
+| `/metrics` | 1 |
+| `app` | 2 |
+| **Total** | **194** |
+<!-- openapi:route-count:end -->
+
+## Machine-readable contract
+
+[`openapi.json`](./openapi.json) is OpenAPI 3.1 generated from the **live Express route tree**, not from a hand-written route list. Mounts are identity-checked in `backend/scripts/openapi/mounts.ts` (each live layer must be the imported router at the declared prefix), so a moved or duplicated mount fails generation instead of being documented under the wrong prefix.
+
+- Regenerate: `npm --prefix backend run openapi:generate`
+- Verify without writing: `npm --prefix backend run openapi:check` (fails on any byte drift, including the route-count block above)
+- Every operation carries `x-vmr-auth` (`class`, `enforcedAt`, `writeRoles`/`requiredRoles`) and a `4XX`/`5XX` reference to the one flat `{error, code}` envelope.
+- Request bodies are `JsonObject` unless the route exports a Zod schema (`x-vmr-validation: zod`) or declares multipart. Success bodies are `JsonObject` unless the handler shape was read and named; no Zod-to-OpenAPI generator and no invented key lists.
+- Contract tests: `backend/tests/openapi.contract.test.ts` (mounted tree ↔ document, both directions; mount identities; refs; operationIds; roles; README counts), `frontend/lib/openapi-paths.contract.test.ts` (console path tripwire), `backend/tests/vmrctl-openapi.contract.test.ts` (CLI path tripwire), and `agent/supervisor/openapi_contract_test.go` (agent paths and action enum).
+
 ## How to read the table
 
 - **Auth** column: `pre` = unauthenticated by design (enrollment/login bootstrap); `user` = user JWT + role check; `agent` = device identity (mTLS fingerprint / enroll token / device JWT fallback); `none` = open endpoint.
 - Router-level RBAC noted inline: `read` = any authenticated role, `write` = SuperAdmin/TenantAdmin/Analyst/Operator (Auditor/Viewer excluded).
-- The global gate (`backend/src/main.ts`): agent paths (`agents/:id/(heartbeat|inventory|result|posture)`, `remediations/:id/result`, `agent/*`) use device identity; exact `PRE_AUTH_ROUTES` are pre-auth; `POST /auth/logout` is pre-auth by design; other GETs require a JWT unless `VMR_PUBLIC_READ=true` (a development-only opt-in that makes read endpoints anonymous).
+- The global gate (`backend/src/main.ts`): `agents/:id/(heartbeat|inventory|result|posture)`, `POST devices/:id/(inventory|posture)` and `remediations/:id/result` use device identity; exact `PRE_AUTH_ROUTES` are pre-auth; `POST /auth/logout` is pre-auth by design; other GETs require a JWT unless `VMR_PUBLIC_READ=true` (a development-only opt-in that makes read endpoints anonymous). Most `/agent/*` bootstrap/download routes are anonymous by design, but the discovery manifests (`server-urls`, `msu-catalog`, `trivy|posture|managers|packages/manifest`) require a device fingerprint or an authenticated JWT; `openapi.json` records each decision in `x-vmr-auth`.
 
 ## Mounted routers
 
@@ -176,10 +218,14 @@ App-level routes: `GET /api/v1/health` (no auth).
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | GET | `/` | read | Audit events. |
-| GET | `/verify` | user, read (Auditor) | Full-chain hash verification. |
+| GET | `/verify` | user, read (Auditor) | Full-chain hash verification by default; `?mode=incremental` verifies the fully archived checkpoint prefix + unsealed tail and never claims `sealedPrefixContentVerified` without a verified archive chain. |
 | GET | `/checkpoints` | read | Signed checkpoint metadata, keyring status, and the explicit sealed-prefix limitation. |
 | GET | `/checkpoints/verify` | read | Checkpoint continuity + unsealed tail verification; tail bodies are counted, never returned. |
 | POST | `/checkpoints/run` | user, write (SuperAdmin) | Run a bounded checkpoint pass; optional `graceMs` (default 1h). |
+| GET | `/archives` | read | Global copy-on-write archive metadata; never tenant-filtered. |
+| POST | `/archives/run` | user, write (SuperAdmin) | Seal pending checkpoint windows; optional `maxPerPass` 1..96. |
+| GET | `/archives/:checkpointSeq/download` | read | Exact archive (`?artifact=archive`) or signed manifest (`?artifact=manifest`) bytes with safe attachment headers. |
+| GET | `/archives/:checkpointSeq/anchor` | read | Verified signed checkpoint/manifest anchor; never event bodies. |
 | POST | `/` | user, write (SuperAdmin) | Append an audit event (SuperAdmin). |
 
 ### Integrations (`/api/v1/integrations`)
@@ -296,19 +342,21 @@ App-level routes: `GET /api/v1/health` (no auth).
 | Auth (`/api/v1/auth`) | 10 |
 | Enrollment alias (`/api/v1/enroll`) | 3 |
 | Devices (`/api/v1/devices` + `/api/v1/agents`) | 10 |
-| Findings (`/api/v1/findings`) | 7 |
+| Findings (`/api/v1/findings`) | 10 |
 | Lifecycle (`/api/v1/lifecycle`) | 15 |
 | Remediation (`/api/v1/remediations`) | 19 |
 | Offline packages (`/api/v1/agent/offline-pkg`) | 1 |
 | Policies (`/api/v1/policies`) | 6 |
 | Scans (`/api/v1/scans`) | 3 |
-| Reports (`/api/v1/reports`) | 9 |
-| Audit (`/api/v1/audit`) | 6 |
-| Integrations (`/api/v1/integrations`) | 15 |
+| Reports (`/api/v1/reports`) | 13 |
+| Audit (`/api/v1/audit`) | 11 |
+| Integrations (`/api/v1/integrations`) | 20 |
 | Intel (`/api/v1/intel`) | 4 |
-| Agent (`/api/v1/agent`) | 24 |
+| Agent (`/api/v1/agent`) | 23 |
 | EST (`/api/v1/agent/est`) | 2 |
 | Posture (`/api/v1/posture`) | 10 |
 | Users (`/api/v1/users`) | 4 |
 | Settings (`/api/v1/settings`) | 16 |
-| **Total** | **158** |
+| **Total (domains listed here)** | **180** |
+
+The generated block above also counts `/api/v1/status`, `/metrics` and two app-level handlers, which are not domain modules in this prose table.

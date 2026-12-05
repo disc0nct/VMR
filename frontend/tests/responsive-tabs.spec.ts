@@ -1,104 +1,42 @@
 /**
- * P2 Task 5 - the status tab strips at tablet and mobile widths.
+ * The status tab strips at phone, tablet and desktop widths — collected, in a
+ * real browser.
  *
- * WHY THIS FILE IS DEFERRED, STATED UP FRONT
- * ------------------------------------------
- * `playwright.config.ts` sets `testMatch: 'e2e.spec.ts'`, so this spec is NOT
- * collected by `npx playwright test` and has never been executed. That is not
- * a stylistic note: `frontend/spec-collection.test.ts` exists because a spec
- * that is never collected is a file that reports as coverage while proving
- * nothing, and `frontend/tests/posture-actions.spec.ts` was merged that way.
- * `responsive-tabs.spec.ts` is registered in that guard's DEFERRED list with
- * this reason, and the reason is not "we got to it later":
+ * The expectations are DERIVED, not typed: the status ids come from
+ * `frontend/lib/finding-status.ts` (the same module the pages render from) and
+ * the labels from `components/format`. The retired plan example used
+ * "Cancelled" on a findings strip (a RemediationTask status) and a made-up
+ * `dev-a` id; neither exists here, and copying it would fail a correct page.
  *
- *   - it needs a LIVE stack: `run-windows.ps1` (console on :3000) plus a
- *     seeded `dev.db` with a login that answers, because every assertion is
- *     about LAYOUT - `scrollWidth` vs `clientWidth`, whether a tab scrolled
- *     out of a region is in the viewport - and there is no DOM in this
- *     workspace's vitest environment (no jsdom / happy-dom /
- *     @testing-library) to compute any of that against;
- *   - the machine this lane runs on has three sibling lanes, and AGENTS.md
- *     records that the Windows lifecycle contract suites need :3000/:3001
- *     EXCLUSIVELY. Booting the stack here would race them, and the task
- *     forbids touching the backend, dev.db or live services.
+ * Every case has a POSITIVE CONTROL first (`assertStripIsOnScreen`): the page
+ * heading, the named tablist and its "All" tab must be on screen before any
+ * reachability or overflow claim is made. An empty page cannot satisfy the
+ * test by rendering no strip.
  *
- * So: treat every claim in this file as UNVERIFIED until it has been run
- * against a live stack. What IS verified is that its expected tab set is
- * DERIVED from the same module the pages render from
- * (`frontend/lib/finding-status.ts` -> `backend/src/lib/statuses.ts`), so the
- * spec cannot quietly disagree with the console about which statuses exist -
- * which is the one failure mode that would otherwise make a passing run
- * meaningless.
- *
- * NOTE ON THE PLAN'S WORKED EXAMPLE, WHICH IS WRONG
- * ------------------------------------------------
- * The plan sketched `for (const status of ["All", "Open", "Verified fixed",
- * "Cancelled"])` against all three routes. "Cancelled" is a RemediationTASK
- * status and appears on no finding strip, and `dev-a` is not a device id this
- * system mints (the demo seed uses `dev_001`). Copying that example verbatim
- * produces a spec that fails against correct pages - the plan's examples are
- * illustrations, not fixtures. This spec derives its expectations instead.
- *
- * Run (with the stack up):
- *   npx playwright test --test-match=responsive-tabs.spec.ts
- * Requires `testMatch` to be widened, or the file to be renamed/registered -
- * see the DEFERRED entry in frontend/spec-collection.test.ts.
+ * Run: npx playwright test frontend/tests/responsive-tabs.spec.ts
  */
 import { test, expect, type Page } from "@playwright/test";
-// No inline NEXT_PUBLIC_API_URL re-derive: the central getter also honours the
-// /runtime-config.js override and trims trailing slashes.
-import { getApiBase } from "../components/api";
-// THE tab ids come from the ONE server vocabulary, and the human labels from
-// the ONE label map. A spec that typed its own list would be a fourth copy
-// that drifts exactly like the page lists this task removed.
 import { FINDING_STATUS_ALL, FINDING_STATUS_TABS } from "../lib/finding-status";
+import { REMEDIATION_STATUSES } from "../lib/remediations-query";
 import { humanStatus } from "../components/format";
+import { ensureConsoleFixture, signInBrowser, type ConsoleFixture } from "./support/console-fixture";
 
-const API = getApiBase();
-const FRONT = process.env.PLAYWRIGHT_BASE_URL || "http://localhost:3000";
-
-/** The widths the task names: phone, tablet, desktop. */
 const WIDTHS = [
   { label: "390px phone", width: 390, height: 844 },
   { label: "768px tablet", width: 768, height: 1024 },
   { label: "1440px desktop", width: 1440, height: 900 },
 ];
 
-/** The three strips, by the aria-label each one actually renders. */
-const ROUTES = [
-  { route: "/findings", listLabel: "Status", heading: /Findings/i },
-  { route: "/remediations", listLabel: "Status filter", heading: /Remediation/i },
-  // The device page is dynamic and needs a real id; resolved per run below.
-  { route: null as string | null, listLabel: "Status", heading: /Findings|Device/i },
-];
-
-let token = "";
-let deviceRoute: string | null = null;
+let fixture: ConsoleFixture;
 
 test.beforeAll(async ({ request }) => {
-  const login = await request.post(`${API}/auth/login`, {
-    data: { email: process.env.VMR_E2E_USER || "admin@vmr.local", password: process.env.VMR_E2E_PASS || "Admin123!" },
-  });
-  expect(login.status(), "the live stack did not accept the seeded login").toBe(200);
-  const body = await login.json();
-  token = String(body.token || "");
-  expect(token, "login returned no token, so every later page would be the auth gate").not.toBe("");
-
-  const devices = await request.get(`${API}/devices`, { headers: { Authorization: `Bearer ${token}` } });
-  if (devices.status() === 200) {
-    const list = (await devices.json())?.devices ?? [];
-    if (list.length) deviceRoute = `/devices/${encodeURIComponent(String(list[0].id))}`;
-  }
+  fixture = await ensureConsoleFixture(request);
+  expect(fixture.token, "the live stack did not accept the seeded login").not.toBe("");
 });
 
 /** Sign the browser in the way the console does: localStorage AND cookie. */
 async function signIn(page: Page): Promise<void> {
-  await page.goto(`${FRONT}/login`);
-  await page.evaluate((t) => {
-    localStorage.setItem("vmr_token", t);
-    localStorage.setItem("vmr_user", JSON.stringify({ email: "admin@vmr.local", role: "SuperAdmin" }));
-    document.cookie = `vmr_token=${t}; path=/`;
-  }, token);
+  await signInBrowser(page, fixture.token);
 }
 
 /**
@@ -108,25 +46,25 @@ async function signIn(page: Page): Promise<void> {
  * so nothing below may claim anything until this has established: the page
  * heading is on screen (we are not looking at the auth gate or a 404), the
  * tablist with this aria-label EXISTS, and it holds at least the "All" tab and
- * one real status tab. Every case calls this first.
+ * one real status tab.
  */
 async function assertStripIsOnScreen(page: Page, heading: RegExp, listLabel: string): Promise<void> {
-  await expect(page.getByRole("heading", { name: heading }).first(), "the page never rendered its own heading - auth gate, 404, or a blank render").toBeVisible({ timeout: 15000 });
+  await expect(
+    page.getByRole("heading", { name: heading }).first(),
+    "the page never rendered its own heading - auth gate, 404, or a blank render",
+  ).toBeVisible({ timeout: 20_000 });
 
   const list = page.getByRole("tablist", { name: listLabel });
-  await expect(list, `no tablist named "${listLabel}" is on screen`).toBeVisible({ timeout: 15000 });
+  await expect(list, `no tablist named "${listLabel}" is on screen`).toBeVisible({ timeout: 20_000 });
 
-  // The "All" tab is the one control every strip is guaranteed to have, and it
-  // is not a status - so it proves the strip rendered independently of any
-  // claim about which statuses appear.
   await expect(list.getByRole("tab").filter({ hasText: humanStatus(FINDING_STATUS_ALL) }).first()).toBeVisible();
   expect(await list.getByRole("tab").count(), "the strip is on screen but holds no tabs").toBeGreaterThan(1);
 }
 
-/** Every status the strip is derived to offer, as a visible-or-scrollable tab. */
-async function everyStatusIsReachable(page: Page, listLabel: string): Promise<void> {
+/** Every status the strip is derived to offer, as a focusable tab. */
+async function everyStatusIsReachable(page: Page, listLabel: string, statuses: readonly string[]): Promise<void> {
   const list = page.getByRole("tablist", { name: listLabel });
-  for (const id of FINDING_STATUS_TABS) {
+  for (const id of statuses) {
     const tab = list.getByRole("tab").filter({ hasText: humanStatus(id) });
     // Focus, do not scroll: focusing an off-screen tab is what makes a browser
     // scroll it into view, so a successful focus IS the reachability claim.
@@ -136,35 +74,56 @@ async function everyStatusIsReachable(page: Page, listLabel: string): Promise<vo
   }
 }
 
-for (const width of WIDTHS) {
-  for (const target of ROUTES) {
-    const name = target.route ?? "device page";
-    test(`${name} keeps every status reachable and does not overflow the body at ${width.label}`, async ({ page }) => {
-      test.skip(!target.route && !deviceRoute, "the stack has no device to open, so the device-page strip cannot be checked");
+const ROUTES = [
+  { name: "findings", route: () => "/findings", listLabel: "Status", heading: /^Findings$/i, statuses: FINDING_STATUS_TABS },
+  // The remediations strip offers REMEDIATION_STATUSES, not finding statuses:
+  // iterating FINDING_STATUS_TABS here waited forever for an "Open" tab that
+  // correctly does not exist on that page.
+  {
+    name: "remediations",
+    route: () => "/remediations",
+    listLabel: "Status filter",
+    heading: /^Remediations$/i,
+    statuses: REMEDIATION_STATUSES.filter((s) => s !== "All"),
+  },
+  {
+    name: "device detail",
+    route: () => `/devices/${fixture.deviceId}`,
+    listLabel: "Status",
+    heading: /^Device details$/i,
+    statuses: FINDING_STATUS_TABS,
+  },
+];
 
-      await page.setViewportSize({ width: width.width, height: width.height });
-      await signIn(page);
+test.describe("status strips stay reachable without widening the page", () => {
+  test.beforeEach(async ({ page }) => {
+    await signIn(page);
+  });
 
-      const route = target.route ?? deviceRoute!;
-      await page.goto(`${FRONT}${route}`);
+  for (const width of WIDTHS) {
+    for (const target of ROUTES) {
+      test(`${target.name} at ${width.label} keeps every status reachable and does not overflow`, async ({ page }) => {
+        await page.setViewportSize({ width: width.width, height: width.height });
+        await page.goto(target.route());
 
-      await assertStripIsOnScreen(page, target.heading, target.listLabel);
-      await everyStatusIsReachable(page, target.listLabel);
+        await assertStripIsOnScreen(page, target.heading, target.listLabel);
+        await everyStatusIsReachable(page, target.listLabel, target.statuses);
 
-      // No body-level horizontal overflow: a strip that pushes the document
-      // wider than the viewport makes the WHOLE page sideways-scrollable, which
-      // is the failure mode an inner scroll region exists to prevent.
-      const overflow = await page.evaluate(() => ({
-        doc: document.documentElement.scrollWidth,
-        win: window.innerWidth,
-      }));
-      expect(
-        overflow.doc,
-        `the document is ${overflow.doc}px wide in a ${overflow.win}px viewport - something is pushing the page sideways`,
-      ).toBeLessThanOrEqual(overflow.win);
-    });
+        // No body-level horizontal overflow: a strip that pushes the document
+        // wider than the viewport makes the WHOLE page sideways-scrollable,
+        // which is the failure mode an inner scroll region exists to prevent.
+        const overflow = await page.evaluate(() => ({
+          doc: document.documentElement.scrollWidth,
+          win: window.innerWidth,
+        }));
+        expect(
+          overflow.doc,
+          `the document is ${overflow.doc}px wide in a ${overflow.win}px viewport - something is pushing the page sideways`,
+        ).toBeLessThanOrEqual(overflow.win);
+      });
+    }
   }
-}
+});
 
 test("the tab strip scrolls horizontally rather than clipping its tail", async ({ page }) => {
   // The claim this whole task turns on: at 390px the strip is WIDER than its
@@ -173,8 +132,8 @@ test("the tab strip scrolls horizontally rather than clipping its tail", async (
   // the control is asserted alongside it.
   await page.setViewportSize({ width: 390, height: 844 });
   await signIn(page);
-  await page.goto(`${FRONT}/findings`);
-  await assertStripIsOnScreen(page, /Findings/i, "Status");
+  await page.goto("/findings");
+  await assertStripIsOnScreen(page, /^Findings$/i, "Status");
 
   const geometry = await page.evaluate(() => {
     const list = document.querySelector('[role="tablist"]');
@@ -186,5 +145,8 @@ test("the tab strip scrolls horizontally rather than clipping its tail", async (
   });
 
   expect(geometry, "no ancestor of the findings tablist scrolls horizontally at 390px").not.toBeNull();
-  expect(geometry!.scrollWidth, "the scroll region is not actually overflowing, so this test proves nothing").toBeGreaterThan(geometry!.clientWidth);
+  expect(
+    geometry!.scrollWidth,
+    "the scroll region is not actually overflowing, so this test proves nothing",
+  ).toBeGreaterThan(geometry!.clientWidth);
 });

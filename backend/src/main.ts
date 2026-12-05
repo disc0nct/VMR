@@ -22,6 +22,7 @@ import { estRouter } from './modules/agent/est.js';
 import { postureRouter } from './modules/posture/routes.js';
 import { usersRouter } from './modules/users/routes.js';
 import { settingsRouter } from './modules/settings/routes.js';
+import { metricsRouter, statusRouter } from './modules/status/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { shutdownWorkers } from './worker/worker-registry.js';
@@ -53,6 +54,7 @@ import './worker/scan-scheduler.js';
 import './worker/scan-watchdog.js';
 import './worker/abandoned-runs-sweep.js';
 import './worker/audit-checkpoint.js';
+import './worker/audit-archive.js';
 import './worker/report-scheduler.js';
 import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
@@ -206,6 +208,9 @@ app.get('/health', asyncHandler(async (_req, res) => {
   res.json({ status: 'ok', version: '0.1.0', mode: 'on-prem', cache: cacheKind(), denormalize: lastDenormalize, deploy: deploymentHealth(deployment) });
 }));
 app.get('/api/v1/health', (_req, res) => res.json({ status: 'ok' }));
+// Prometheus scrape credential is independent of console JWT auth. The router
+// fails closed when METRICS_TOKEN is unset and never reads a query-string token.
+app.use('/metrics', metricsRouter);
 
 // --- AUTH GUARD: all writes require JWT + RBAC; agent endpoints use device identity; GETs require a JWT unless VMR_PUBLIC_READ=true ---
 // Agent-facing paths (device identity via enroll token / device id, no user JWT):
@@ -772,6 +777,7 @@ app.use('/api/v1/posture', postureRouter);
 app.use('/api/v1/users', usersRouter);
 // Platform settings — all authenticated users can read, SuperAdmin only for writes
 app.use('/api/v1/settings', settingsRouter);
+app.use('/api/v1/status', statusRouter);
 
 // agent compatibility (legacy)
 app.use('/api/v1/agents', inventoryRouter);

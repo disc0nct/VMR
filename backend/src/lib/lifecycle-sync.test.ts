@@ -190,6 +190,21 @@ describe('EOL ingest hook', () => {
     expect(audit).toBeTruthy();
   });
 
+  it('EOL recompute preserves an existing deadline that is already earlier than the cap', async () => {
+    await createDevice('testos', '2099');
+    const vuln: any = await prisma.vulnerability.findUnique({ where: { cveId: CVE } });
+    const tenant = await prisma.tenant.findFirst({ where: { name: 'default' } });
+    const earlier = new Date(Date.now() + 86400000);
+    const pre = await prisma.finding.create({
+      data: { tenantId: tenant?.id || 't_default', deviceId: DEVICE_ID, vulnerabilityId: vuln.id, status: 'open', riskScore: 41, slaDue: earlier, evidenceJson: JSON.stringify({ test: 'earlier-than-eol-cap' }) } as any,
+    });
+    const res = await ingest(EOL_BODY);
+    expect(res.status).toBe(200);
+    const after = await prisma.finding.findUnique({ where: { id: pre.id } });
+    expect(after!.riskScore).toBe(100);
+    expect(after!.slaDue).toEqual(earlier);
+  });
+
   it('is idempotent: repeated EOL ingest keeps a single open detector and capped risk', async () => {
     await createDevice('testos', '2099');
     const r1 = await ingest(EOL_BODY);
@@ -304,6 +319,12 @@ describe('EOL ingest hook', () => {
   it('real agent Linux shape joins the seeded ubuntu/22.04 release row', async () => {
     const seeded: any = await prisma.lifecycleRelease.findUnique({ where: { product_cycle: { product: 'ubuntu', cycle: '22.04' } } });
     expect(seeded).toBeTruthy(); // seeded snapshot vocabulary, not a test fixture
+    // Keep the fixture outside the 180-day approaching-EOL window as the
+    // calendar advances; the snapshot's fixed date otherwise decays.
+    await prisma.lifecycleRelease.update({
+      where: { product_cycle: { product: 'ubuntu', cycle: '22.04' } },
+      data: { eolDate: new Date(Date.now() + 365 * 86400000) },
+    });
     await createDevice('Linux', 'Ubuntu 22.04.5 LTS (Jammy Jellyfish)');
     const res = await ingest({
       os: 'Linux',
@@ -314,7 +335,7 @@ describe('EOL ingest hook', () => {
     expect(res.status).toBe(200);
     const dev: any = await prisma.device.findUnique({ where: { id: DEVICE_ID } });
     expect(dev.osBuild).toBe('22.04 kernel 5.15.0-91-generic');
-    // ubuntu/22.04 seeds eolDate 2027-06-01 (> 180d out) → supported, joined:
+    // ubuntu/22.04 is kept > 180d out by the relative fixture above → supported, joined:
     // daysSinceEol is a NUMBER (0 pre-EOL), never the null of `unknown`.
     expect(dev.lifecycleState).toBe('supported');
     expect(dev.daysSinceEol).toBe(0);

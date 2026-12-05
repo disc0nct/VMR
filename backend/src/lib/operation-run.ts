@@ -859,8 +859,11 @@ export async function abandonedRuns(kind?: string, take = 50): Promise<string[]>
  * write, so a run whose owner heart-beat between the read and here is not
  * abandoned out from under itself.
  */
-export async function abandonExpiredRuns(now: Date = new Date()): Promise<number> {
-  const res = await prisma.operationRun.updateMany({
+export async function abandonExpiredRuns(
+  now: Date = new Date(),
+  db: Pick<typeof prisma, 'operationRun'> = prisma,
+): Promise<number> {
+  const res = await db.operationRun.updateMany({
     where: { state: 'running', leaseExpiresAt: { lt: now } } as any,
     data: { state: 'abandoned' } as any,
   });

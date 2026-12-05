@@ -10,7 +10,7 @@
  * Run: npx tsx scripts/round5-reconcile.ts [--dry]
  */
 import { PrismaClient } from '@prisma/client';
-import { findingRiskFor, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } from '../src/lib/finding-risk.js';
+import { findingRiskFor, nextSlaDue, isDetectorVuln, RISK_RECOMPUTABLE_STATUSES } from '../src/lib/finding-risk.js';
 
 const prisma = new PrismaClient();
 const DRY = process.argv.includes('--dry');
@@ -25,23 +25,26 @@ async function main() {
       deadDeleted++;
     } else console.log(`skip ${d.id}: ${n} findings reference it`);
   }
-  let scanned = 0, updated = 0;
-  for (let skip = 0; ; skip += 500) {
+  let scanned = 0, updated = 0, lastId = '';
+  for (;;) {
     const rows: any[] = await prisma.finding.findMany({
-      where: { status: { in: [...RISK_RECOMPUTABLE_STATUSES] } },
+      where: { status: { in: [...RISK_RECOMPUTABLE_STATUSES] }, ...(lastId ? { id: { gt: lastId } } : {}) },
       include: { vulnerability: true, device: true },
-      take: 500, skip,
+      take: 500,
       orderBy: { id: 'asc' },
     });
     if (!rows.length) break;
     for (const f of rows) {
+      lastId = String(f.id);
       scanned++;
       if (isDetectorVuln(f.vulnerability)) continue;
-      const { riskScore, slaDue } = findingRiskFor(f.vulnerability, f.device);
-      if (f.riskScore === riskScore) continue;
+      const { riskScore, slaDue: computedDue } = findingRiskFor(f.vulnerability, f.device);
+      const slaDue = nextSlaDue(f.slaDue, computedDue);
+      if (f.riskScore === riskScore && f.slaDue && new Date(f.slaDue).getTime() === slaDue.getTime()) continue;
       if (!DRY) await prisma.finding.update({ where: { id: f.id }, data: { riskScore, slaDue } });
       updated++;
     }
+    if (rows.length < 500) break;
   }
   console.log(JSON.stringify({ dryRun: DRY, deadFixtureRowsDeleted: deadDeleted, scanned, riskDriftCorrected: updated }));
   if (!DRY && updated) {

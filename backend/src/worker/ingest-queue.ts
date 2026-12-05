@@ -57,7 +57,8 @@ import {
   sweepOrphanLeases,
   type IngestLeaseRecord,
 } from './ingest-lease.js';
-import { registerWorker } from './worker-registry.js';
+import { registerWorker, runWorkerTick } from './worker-registry.js';
+import { ingestFailuresTotal } from '../lib/metrics.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
@@ -391,6 +392,8 @@ export function journalFilesOldestFirst(): string[] {
 // ONCE: this is the only O(files) operation the worker performs and it runs
 // every poll. `listPendingJobs` keeps its old contract on top of it.
 export interface QueueScan {
+  /** False when the queue directory could not be listed; never conflate that with an empty queue. */
+  available: boolean;
   /** Every readable job record, oldest first. */
   jobs: IngestJobRecord[];
   /** Processable now: pending with the retry backoff already elapsed. */
@@ -412,7 +415,7 @@ function scanQueue(now: number = Date.now()): QueueScan {
     // pre-declared-variable arms at `inventory/routes.ts:2613` and
     // `remediation/routes.ts:529`.
     console.warn(`[ingest-queue] queue scan SKIPPED - ${ingestQueueDir()} could not be listed: ${String((e as any)?.message || e).slice(0, 200)}`);
-    return { jobs: [], pending: [] };
+    return { available: false, jobs: [], pending: [] };
   }
   const jobs: IngestJobRecord[] = [];
   for (const f of files) {
@@ -425,7 +428,65 @@ function scanQueue(now: number = Date.now()): QueueScan {
   }
   jobs.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   const pending = jobs.filter((j) => j.status === 'pending' && !(j.nextRunAt && j.nextRunAt > now));
-  return { jobs, pending };
+  return { available: true, jobs, pending };
+}
+
+export interface IngestQueueSnapshot {
+  available: boolean;
+  /** Pending + processing; terminal dead files are reported separately. */
+  depth: number;
+  pending: number;
+  processing: number;
+  dead: number;
+  oldestPendingAgeSeconds: number | null;
+  oldestLeaseAgeSeconds: number | null;
+  /** Lease inspection is capped; the response never contains lease owners, hosts or job ids. */
+  inspectedLeases: number;
+  leasesTruncated: boolean;
+}
+
+const MAX_LEASE_SNAPSHOT_FILES = 1_000;
+
+/** Count-only operational snapshot. No payload, device, job, owner or host crosses this boundary. */
+export function snapshotIngestQueue(now: number = Date.now()): IngestQueueSnapshot {
+  const scan = scanQueue(now);
+  const pending = scan.jobs.filter((job) => job.status === 'pending').length;
+  const processing = scan.jobs.filter((job) => job.status === 'processing').length;
+  const dead = scan.jobs.filter((job) => job.status === 'dead').length;
+  const pendingTimes = scan.jobs
+    .filter((job) => job.status === 'pending')
+    .map((job) => Date.parse(job.createdAt))
+    .filter(Number.isFinite);
+  const oldestPendingMs = pendingTimes.length ? Math.min(...pendingTimes) : null;
+  let oldestLeaseAgeSeconds: number | null = null;
+  let inspectedLeases = 0;
+  let leasesTruncated = false;
+  try {
+    const leases = fs.readdirSync(ingestQueueDir()).filter((file) => file.endsWith('.lease')).sort();
+    leasesTruncated = leases.length > MAX_LEASE_SNAPSHOT_FILES;
+    for (const file of leases.slice(0, MAX_LEASE_SNAPSHOT_FILES)) {
+      inspectedLeases++;
+      const inspection = inspectIngestLease(file.slice(0, -'.lease'.length), ingestQueueDir(), now);
+      const ageMs = inspection.state === 'held' ? Math.max(0, now - inspection.record.acquiredAt) : inspection.state === 'unreadable' ? inspection.ageMs : null;
+      if (ageMs != null && Number.isFinite(ageMs)) oldestLeaseAgeSeconds = Math.max(oldestLeaseAgeSeconds ?? 0, ageMs / 1000);
+    }
+  } catch (error) {
+    // The queue scan already reports availability. A lease-list failure must not
+    // invent a zero age, and BE-068 requires the failure to be visible.
+    logger.warn({ err: String((error as any)?.message || error).slice(0, 200) }, '[ingest-queue] lease snapshot unreadable');
+    oldestLeaseAgeSeconds = null;
+  }
+  return {
+    available: scan.available,
+    depth: pending + processing,
+    pending,
+    processing,
+    dead,
+    oldestPendingAgeSeconds: oldestPendingMs == null ? null : Math.max(0, (now - oldestPendingMs) / 1000),
+    oldestLeaseAgeSeconds,
+    inspectedLeases,
+    leasesTruncated,
+  };
 }
 
 // Pending jobs oldest-first. On-disk files are the source of truth so a
@@ -632,6 +693,7 @@ async function processOneJob(job: IngestJobRecord, lease: IngestLeaseRecord | nu
       // Already removed, nothing to do.
     }
   } catch (err) {
+    ingestFailuresTotal.inc();
     if (heartbeat?.lost() || !stillOwnsJob(job, lease, dir)) {
       // A failure the new owner will account for in its own attempt counter.
       // Journalling ours would add a second terminal event for one job.
@@ -755,12 +817,14 @@ const EMPTY_TICK: IngestTickResult = { scanned: 0, pending: 0, claimed: 0, heldE
 // would let the sweep decide a lease has expired and then have the claim refuse
 // the very job the sweep just freed. Production always passes the real clock.
 export async function runIngestTick(opts: { now?: number } = {}): Promise<IngestTickResult> {
-  // P2 Task 24: the shutdown latch is checked HERE, before the concurrency
-  // gate and before the directory scan, so a tick that starts after
-  // `shutdownWorkers()` cannot claim anything. It is deliberately not checked
-  // deeper: claiming is the irreversible act.
-  if (ingestStopping) return { ...EMPTY_TICK };
-  const p = runIngestTickInner(opts);
+  const p = runWorkerTick('ingest-queue', async () => {
+    // P2 Task 24: the shutdown latch is checked HERE, before the concurrency
+    // gate and before the directory scan, so a tick that starts after
+    // `shutdownWorkers()` cannot claim anything. It is deliberately not checked
+    // deeper: claiming is the irreversible act.
+    if (ingestStopping) return { ...EMPTY_TICK };
+    return runIngestTickInner(opts);
+  });
   activeIngestTicks.add(p);
   try {
     return await p;
@@ -1011,6 +1075,7 @@ if (process.env.VMR_INGEST_WORKER !== 'off' && process.env.NODE_ENV !== 'test') 
   startIngestWorker({ pollMs: ms });
   registerWorker({
     name: 'ingest-queue',
+    intervalMs: ms,
     stop: stopIngestWorker,
     drain: () => drainIngestWorker().then((r) => {
       if (!r.drained) {

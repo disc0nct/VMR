@@ -127,3 +127,86 @@ backend contract validates the authoritative ring before listening.
 See [`docs/deployment.md`](deployment.md) for the surface area and
 [`backend/src/lib/deploy-contract.ts`](../backend/src/lib/deploy-contract.ts) for
 the exact checks.
+
+## Supply-chain gates and evidence
+
+The network-bound `.github/workflows/supply-chain.yml` workflow is separate from
+the application and deployment workflows. Its gates are deliberately different:
+
+| Surface | Fails when | Evidence retained |
+|---|---|---|
+| Production npm graph | Any CRITICAL advisory | Full `npm-audit.json`, including HIGH/MODERATE/LOW |
+| Go module | `govulncheck` reports a reachable vulnerability or errors | `govulncheck.txt` |
+| Trivy filesystem | A CRITICAL finding has a fixed version | `trivy-fs.json` + summary |
+| Backend/frontend images | A CRITICAL **OS-package** finding has a fixed version | Per-image Trivy JSON + CycloneDX |
+
+HIGH findings and unfixed CRITICAL findings remain visible in reports and CI
+artifacts. They are not silently filtered out of the evidence; the narrower gate
+is a stated risk decision, not a claim that those findings are safe.
+
+### Stage 1 dependency baseline (2026-11-29)
+
+Stage 1 adds the gates without changing dependencies. The read-only production
+audit before dependency remediation reports **2 critical, 7 high, 7 moderate and
+1 low** advisory (17 total):
+
+| Severity | Affected package(s) |
+|---|---|
+| Critical | `next`, `proxy-addr` |
+| High | `body-parser`, `brace-expansion`, `node-forge`, `sharp`, `source-map-js`, `undici`, `zod` |
+| Moderate | `archiver`/`archiver-utils`/`glob`/`minimatch`/`zip-stream`, `express`/`qs` |
+| Low | `fast-xml-parser` |
+
+The `archiver` chain currently offers a semver-major fix; `zod` offers v4.
+Those are not safe non-major updates. Zod v4 and Multer v2 are explicitly out of
+scope for the planned remediation. Stage 2 applies only compatible non-major
+updates and records the residual advisories rather than suppressing them.
+
+### Stage 2 dependency baseline (2026-12-05)
+
+`npm audit fix` (non-force) updated Next 16.3.4 → 16.5.0, undici 8.10.2 →
+8.14.1, node-forge 1.4.0 → 1.4.4, express 4.22.1 → 4.22.3, body-parser
+1.20.6 → 1.20.9, proxy-addr 2.0.7 → 2.0.8, sharp 0.35.4 → 0.35.6 and
+source-map-js 1.2.1 → 1.3.0. The lockfile was then refreshed with
+`npm update --package-lock-only` so the single tracked lockfile matches the
+resolved tree; that also picked up within-range updates to React 19.3.1,
+Playwright 1.65.2, HeroUI 3.2.8 and other transitive packages. No direct
+dependency range in `package.json` was changed, and no `--force`/semver-major
+upgrade was used. The remaining production graph is **0 critical,
+1 high, 5 moderate** (6 total); the full graph is **0 critical, 1 high, 14
+moderate** (15 total). The high advisory is `zod <4.6.6`; a v4 upgrade needs a
+separate Zod `z.record` migration and is deliberately not bundled here. The
+moderate advisories are the `archiver`/`glob`/`minimatch`/`zip-stream` chain.
+`npm run audit:security` passes because its gate is CRITICAL-only, and the full
+JSON artifact still lists every residual advisory.
+
+`npm run scan:fs` passes with **0 fixed CRITICAL** and 12 HIGH findings (10 in
+the pinned Multer 1.x line, 2 in the unrelated `docs/rapport-pfe/build/deck`
+lockfile). `npm run audit:go` passes. `npm run scan:images` cannot run on this
+Windows host because Docker is unavailable; the supply-chain workflow builds and
+scans both real images in CI, where any fixed CRITICAL OS-package finding fails
+the job. `artifacts/supply-chain/` holds the machine-readable evidence.
+
+### SBOM scope and limitations
+
+- `sbom-npm-cyclonedx.json` comes from npm's built-in `npm sbom
+  --sbom-format=cyclonedx`; stdout is redirected because npm 12 does not support
+  `--sbom-output`.
+- `sbom-trivy-fs-cyclonedx.json` is a separate Trivy filesystem inventory. It
+  covers package ecosystems Trivy recognizes in the checkout, not running
+  processes, host packages outside the scan target, or unscanned proprietary
+  dependencies.
+- Each application image has its own Trivy CycloneDX inventory. Image contents
+  can differ from a workstation checkout because the Dockerfiles install from
+  the root lockfile in a Node 22.23.5 Alpine build environment.
+- These inventories are **not merged or deduplicated**. A component appearing in
+  two files is two scoped observations, not proof of one reconciled inventory.
+- Reports reflect the vulnerability database at scan time. They are not a
+  signature, provenance attestation, or guarantee that a later registry change
+  is harmless. Keep the workflow artifacts with the commit/run that produced
+  them.
+
+Local commands, prerequisites and artifact locations are in
+[`docs/deployment.md`](deployment.md#supply-chain-verification). The decidable
+policy and its guards are in
+[`decisions/2026-11-29-supply-chain-gates.md`](decisions/2026-11-29-supply-chain-gates.md).

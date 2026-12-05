@@ -807,7 +807,7 @@ export function startMsrcRefresh() {
   registerWorker({
     name: 'msrc-refresh',
     stop: () => { shuttingDown = true; },
-    timers: scheduleWorkerTick('msrc-refresh', () => { void msrcRefreshTick(); }, {
+    timers: scheduleWorkerTick('msrc-refresh', () => msrcRefreshTick(), {
       firstDelayMs: 90_000,
       intervalMs: 10 * 60_000,
       unref: true,

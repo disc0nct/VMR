@@ -84,6 +84,40 @@ Written for Pester 3.4/4 `Should` syntax (Windows image ships it).
   `e2e-contract` job (fails on a skip).
 - All `.github/workflows/*.yml` files are re-derived by the same gate.
 
+## PostgreSQL parity contracts
+
+`npm run test:pg` is the no-skip local PostgreSQL gate. It uses
+`VMR_TEST_POSTGRES_URL` when supplied, otherwise starts a one-off Compose
+container with generated test-only credentials, enforces
+`VMR_REQUIRE_POSTGRES=1`, runs the native migration/wiring/provider files, and
+checks Vitest's JSON report for zero tests, skipped tests and missing files.
+See [`database.md`](database.md#postgresql-parity-gate) for Docker and
+external-server commands.
+
+## Supply-chain contracts
+
+The supply-chain workflow has its own network-bound job graph; it does not
+change the baseline order in `ci.yml` or `deployment-contract.yml`.
+
+```
+npm run test:supply-chain
+npx vitest run scripts/supply-chain.contract.test.mjs --fileParallelism false
+```
+
+`scripts/supply-chain.contract.test.mjs` exercises the shipped script functions
+with complete external-tool fixtures and real temporary artifact files. It
+proves the npm audit arguments/artifact, CycloneDX validation and separate
+inventories, fixed-versus-unfixed Trivy gates, OS-only image gating, Go-floor
+derivation and govulncheck invocation. It also parses `supply-chain.yml` as YAML
+and checks its triggers, Go floor, build steps and `always()` evidence uploads.
+It does not grep source text and does not require Docker.
+
+The real read-only checks are `npm run audit:security`, `npm run audit:go`,
+`npm run sbom`, `npm run scan:fs`, and—when Docker and both built images are
+available—`npm run scan:images`. Missing tools fail with actionable messages.
+Workflow YAML should also be run through `actionlint` when installed; the local
+contract suite remains the no-extra-tool parser/behavior gate.
+
 ## The defect classes these prevent
 
 1. **A test that cannot fail** — the campaign found a dozen; each is caught

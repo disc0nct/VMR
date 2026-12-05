@@ -8,7 +8,18 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 // When REDIS_URL is set AND reachable, the exports below are upgraded in place
 // to Redis-backed limiters (see ensureRedisLimiters) so counters are shared
 // across instances. Exported names, options and call sites never change.
-const memoryUserLimiter = new RateLimiterMemory({ points: 100, duration: 60, keyPrefix: 'user' });
+/** Per-user request budget per minute. The default (100) is the production
+ *  posture; the Playwright e2e job raises it explicitly
+ *  (VMR_USER_RATE_LIMIT_PER_MIN) because a 33-spec browser suite legitimately
+ *  makes more requests than one human operator, and a limiter shaped for
+ *  humans must not make the test stack flake on a timer. Invalid or
+ *  non-positive values fall back to the default. */
+export const USER_RATE_LIMIT_PER_MIN = ((): number => {
+  const parsed = Number.parseInt(String(process.env.VMR_USER_RATE_LIMIT_PER_MIN ?? ''), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 100;
+})();
+
+const memoryUserLimiter = new RateLimiterMemory({ points: USER_RATE_LIMIT_PER_MIN, duration: 60, keyPrefix: 'user' });
 const memoryIpLimiter = new RateLimiterMemory({ points: 1000, duration: 60, keyPrefix: 'ip' });
 
 export let userLimiter: RateLimiterMemory | RateLimiterRedis = memoryUserLimiter;
@@ -30,7 +41,7 @@ async function ensureRedisLimiters(): Promise<void> {
     if (redisLimitersActive && activeStoreClient === storeClient) return;
     userLimiter = new RateLimiterRedis({
       storeClient,
-      points: 100,
+      points: USER_RATE_LIMIT_PER_MIN,
       duration: 60,
       keyPrefix: 'user',
       insuranceLimiter: memoryUserLimiter,
@@ -105,7 +116,7 @@ export async function rateCheck(req: Request): Promise<{ retryAfterSeconds: numb
     try {
       await userLimiter.consume(userKey);
     } catch (rej: any) {
-      return { retryAfterSeconds: Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 60000) / 1000)), limit: 100 };
+      return { retryAfterSeconds: Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 60000) / 1000)), limit: USER_RATE_LIMIT_PER_MIN };
     }
   }
   return null;

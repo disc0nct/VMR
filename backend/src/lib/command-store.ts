@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { prisma as defaultPrisma } from "./prisma.js";
 import { isSqliteUrl } from "./db.js";
+import { dispatchLatencySeconds } from "./metrics.js";
 import { lockTaskRow, withTaskResultLock } from "./task-result-lock.js";
 import { normalizeResultProofBody, normalizeResultProofV2Body, verifyEnrollmentResultKeyProof, verifyResultProof, RESULT_PROOF_V2_VERSION } from "./result-proof.js";
 import {
@@ -514,9 +515,11 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
   if (persistedEnvelopeJson.includes(nonce)) fail("COMMAND_INPUT_INVALID", "persisted envelope must not contain the plaintext wire nonce", 400);
   const dryRunEvidenceJson = canonicalEvidenceJson(input.dryRunEvidenceJson, nonce);
   const db = databaseFor(options);
+  let taskCreatedAt: Date | null = null;
 
-  return transaction(db, async (tx) => {
+  const committed = await transaction(db, async (tx) => {
     const task = await loadTask(tx, taskId);
+    taskCreatedAt = task.createdAt instanceof Date ? task.createdAt : new Date(task.createdAt);
     assertTaskIdentity(task, { deviceId, tenantId: tenantId as string | null, action, dryRun: envelope.dryRun });
     if (!["pending_approval", "scheduled"].includes(String(task.status))) fail("COMMAND_TASK_CONFLICT", "task is not in a dispatchable state");
     const row = await tx.commandNonce.findUnique({ where: { nonceHash } });
@@ -555,6 +558,11 @@ export async function commitSignedEnvelope(input: CommitSignedEnvelopeInput, opt
     if (nonceUpdate.count !== 1) fail("COMMAND_RESERVATION_INVALID", "command reservation changed before commit");
     return tx.commandNonce.findUnique({ where: { id: row.id } });
   });
+  if (taskCreatedAt) {
+    const latencySeconds = (now.getTime() - new Date(taskCreatedAt).getTime()) / 1000;
+    if (Number.isFinite(latencySeconds) && latencySeconds >= 0) dispatchLatencySeconds.observe(latencySeconds);
+  }
+  return committed;
 }
 
 /**

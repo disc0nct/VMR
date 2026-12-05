@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import type { RequestHandler } from 'express';
 import crypto from 'node:crypto';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { withDb, parseJsonField, isSqliteUrl, hasConfiguredDatabase } from '../../lib/db.js';
@@ -25,6 +26,22 @@ import {
   verifyAuditCheckpointBytes,
 } from '../../lib/pki.js';
 import { runAuditCheckpointPass } from '../../worker/audit-checkpoint.js';
+import {
+  AuditArchiveError,
+  anchorAuditArchiveSegment,
+  downloadAuditArchiveSegment,
+  listAuditArchiveSegments,
+  verifyIncrementalAuditChain,
+} from '../../lib/audit-archive.js';
+import type {
+  AuditArchiveAnchor,
+  AuditArchiveArtifact,
+  AuditArchiveDownload,
+  AuditArchiveSegmentRecord,
+} from '../../lib/audit-archive.js';
+import type { AuditIncrementalVerification } from '../../lib/audit-archive-verify.js';
+import { AUDIT_ARCHIVE_MAX_PER_PASS, runAuditArchivePass } from '../../worker/audit-archive.js';
+import type { AuditArchiveRunOptions, AuditArchiveRunOutcome } from '../../worker/audit-archive.js';
 export {
   AUDIT_CHAIN_VERSION, CHAIN_VERIFY_BUDGET_MS,
   CHAIN_VERIFY_SERIALIZATIONS_PER_EVENT, CHAIN_VERIFY_SHA256_PER_EVENT,
@@ -647,8 +664,8 @@ if (process.env.NODE_ENV !== 'production' && chain.length === 0) {
 // BE-001 budget metadata (verifiedEvents, durationMs, budgetMs, withinBudget,
 // msPerEvent) — a verification that cannot say what it cost cannot be held to
 // a cost, and the pre-fix route had no number at all.
-auditRouter.get('/verify', asyncHandler(async (req, res) => {
-  const data = await withDb<any>(async () => {
+async function fullAuditVerification(req: any): Promise<any> {
+  return withDb<any>(async () => {
     // The hash chain is append-only and links across tenants, so validity is
     // a GLOBAL structural property (a per-tenant slice cannot be verified
     // honestly). Bodies never leave this endpoint - only the verdict plus a
@@ -721,7 +738,88 @@ auditRouter.get('/verify', asyncHandler(async (req, res) => {
       durability: auditDegradedState(),
     };
   });
-  res.json(data);
+}
+
+export interface AuditVerifyRouteDependencies {
+  /** A configured primary that can be asked; demo mode answers false here. */
+  databaseAvailable(): Promise<boolean>;
+  scopedEventCount(req: any): Promise<number>;
+  verifyIncremental(req: any): Promise<AuditIncrementalVerification>;
+}
+
+/**
+ * `GET /audit/verify` dispatch.
+ *
+ * Default (no `mode`, or `mode=full`) is the unchanged full-chain contract.
+ * `mode=incremental` reads the archive-anchored checkpoint prefix and the
+ * unsealed tail only. It reports `sealedPrefixContentVerified: true` only when
+ * the archive verifier actually returned success AND named no fallback; a
+ * missing/invalid/tampered archive is a non-success result, never a silent full
+ * scan and never a false content claim.
+ */
+export function createAuditVerifyHandler(deps: AuditVerifyRouteDependencies): RequestHandler {
+  return asyncHandler(async (req, res) => {
+    const rawMode = req.query?.mode;
+    const mode = rawMode === undefined || rawMode === '' ? 'full' : String(rawMode);
+    if (mode !== 'full' && mode !== 'incremental') {
+      return res.status(400).json({ error: 'mode must be full or incremental', code: 'VALIDATION' });
+    }
+    if (mode === 'full') {
+      return res.json(await fullAuditVerification(req));
+    }
+    if (!(await deps.databaseAvailable())) {
+      return res.status(503).json({ error: 'Incremental audit verification requires the database', code: 'DB_UNAVAILABLE' });
+    }
+    let scoped = -1;
+    try { scoped = await deps.scopedEventCount(req); } catch { scoped = -1; }
+    let result: AuditIncrementalVerification;
+    try {
+      result = await deps.verifyIncremental(req);
+    } catch (error) {
+      if (error instanceof AuditArchiveError && error.statusCode === 503) {
+        return res.status(503).json({ error: error.message, code: 'DB_UNAVAILABLE' });
+      }
+      throw error;
+    }
+    const tailEvents = Array.isArray(result.tailEvents) ? result.tailEvents.length : 0;
+    const sealedPrefixContentVerified = result.valid === true
+      && result.sealedPrefixContentVerified === true
+      && result.fallback === null;
+    res.json({
+      mode: 'incremental',
+      chainValid: result.valid,
+      valid: result.valid,
+      checkpointValid: result.checkpointValid,
+      sealedPrefixContentVerified,
+      verificationScope: result.verificationScope,
+      archiveSegmentsVerified: result.archiveSegmentsVerified,
+      attestedEvents: result.attestedEvents,
+      verifiedEvents: result.attestedEvents,
+      events: scoped >= 0 ? scoped : result.attestedEvents + tailEvents,
+      tailEvents,
+      newestCheckpointSeq: result.newest?.seq ?? null,
+      chainVersion: AUDIT_CHAIN_VERSION,
+      chainScope: 'db',
+      failures: result.failures,
+      limitations: result.limitations,
+      fallback: result.fallback,
+      checkedAt: new Date().toISOString(),
+      durability: auditDegradedState(),
+    });
+  });
+}
+
+auditRouter.get('/verify', createAuditVerifyHandler({
+  databaseAvailable: () => isDbAvailable(),
+  scopedEventCount: async (req) => {
+    try {
+      const scope = await auditScope(req);
+      return await prisma.auditEvent.count({ where: scope.where });
+    } catch {
+      return -1;
+    }
+  },
+  verifyIncremental: () => verifyIncrementalAuditChain(),
 }));
 
 /* ------------------------------------------------------------------ *
@@ -786,6 +884,144 @@ auditRouter.post('/checkpoints/run', requireRole('SuperAdmin'), asyncHandler(asy
   }
   res.json({ ok: true, ...outcome });
 }));
+
+/* ------------------------------------------------------------------ *
+ * F-10 copy-on-write audit archives
+ *
+ * These routes list, seal, download and anchor the global archive stream. The
+ * audit chain crosses tenants, so the archive stream is NOT tenant-filtered.
+ * Downloading returns the exact signed bytes; the anchor carries no event
+ * bodies. Nothing here deletes or rewrites an AuditEvent row.
+ * ------------------------------------------------------------------ */
+export interface AuditArchiveRouteDependencies {
+  databaseAvailable(): Promise<boolean>;
+  list(): Promise<AuditArchiveSegmentRecord[]>;
+  run(options?: AuditArchiveRunOptions): Promise<AuditArchiveRunOutcome>;
+  download(checkpointSeq: number, artifact: AuditArchiveArtifact): Promise<AuditArchiveDownload>;
+  anchor(checkpointSeq: number): Promise<AuditArchiveAnchor>;
+}
+
+function archiveSeq(raw: unknown): number | null {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!/^[1-9]\d{0,15}$/.test(value)) return null;
+  const seq = Number(value);
+  return Number.isSafeInteger(seq) ? seq : null;
+}
+
+/** Map a service refusal without inventing a verdict; unexpected throws funnel. */
+function archiveFailure(res: any, error: unknown): boolean {
+  if (error instanceof AuditArchiveError) {
+    res.status(error.statusCode).json({ error: error.message, code: error.code });
+    return true;
+  }
+  return false;
+}
+
+export function registerAuditArchiveRoutes(router: Router, deps: AuditArchiveRouteDependencies): void {
+  router.get('/archives', asyncHandler(async (_req, res) => {
+    if (!(await deps.databaseAvailable())) {
+      return res.status(503).json({ error: 'Audit archives require the database', code: 'DB_UNAVAILABLE' });
+    }
+    const archives = await deps.list();
+    res.json({
+      archives,
+      chainScope: 'global',
+      copyOnWrite: true,
+      verificationScope: 'ARCHIVED_PREFIX_AND_UNSEALED_TAIL_CONTENT',
+      externalWormRetention: 'operator-responsibility',
+    });
+  }));
+
+  router.post('/archives/run', requireRole('SuperAdmin'), asyncHandler(async (req, res) => {
+    // Explicit manual work is bounded at the same ceiling as the worker. A
+    // scheduled pass has its own default; this route never accepts "all".
+    const raw = req.body?.maxPerPass ?? req.query?.maxPerPass;
+    let maxPerPass: number | undefined;
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > AUDIT_ARCHIVE_MAX_PER_PASS) {
+        return res.status(400).json({
+          error: `maxPerPass must be an integer between 1 and ${AUDIT_ARCHIVE_MAX_PER_PASS}`,
+          code: 'VALIDATION',
+        });
+      }
+      maxPerPass = parsed;
+    }
+    if (!(await deps.databaseAvailable())) {
+      return res.status(503).json({ error: 'Audit archives require the database', code: 'DB_UNAVAILABLE' });
+    }
+    const outcome = await deps.run(maxPerPass === undefined ? undefined : { maxPerPass });
+    if (!outcome.ran) {
+      const status = outcome.declined === 'database-unavailable' ? 503 : 409;
+      return res.status(status).json({ ok: false, ...outcome });
+    }
+    res.json({ ok: true, ...outcome });
+  }));
+
+  router.get('/archives/:checkpointSeq/download', asyncHandler(async (req, res) => {
+    const seq = archiveSeq(req.params.checkpointSeq);
+    if (seq === null) return res.status(400).json({ error: 'checkpointSeq must be a positive integer', code: 'VALIDATION' });
+    const artifact = String(req.query?.artifact ?? 'archive');
+    if (artifact !== 'archive' && artifact !== 'manifest') {
+      return res.status(400).json({ error: 'artifact must be archive or manifest', code: 'VALIDATION' });
+    }
+    if (!(await deps.databaseAvailable())) {
+      return res.status(503).json({ error: 'Audit archives require the database', code: 'DB_UNAVAILABLE' });
+    }
+    let result: AuditArchiveDownload;
+    try {
+      result = await deps.download(seq, artifact);
+    } catch (error) {
+      if (archiveFailure(res, error)) return;
+      throw error;
+    }
+    const padded = String(seq).padStart(20, '0');
+    const filename = artifact === 'manifest'
+      ? `vmr-audit-archive-${padded}.manifest.json`
+      : `vmr-audit-archive-${padded}.jsonl`;
+    res.setHeader('Content-Type', artifact === 'manifest' ? 'application/json; charset=utf-8' : 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', String(result.bytes.byteLength));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-VMR-Checkpoint-Seq', String(seq));
+    res.setHeader('X-VMR-Archive-Sha256', result.record.archiveSha256);
+    res.setHeader('X-VMR-Manifest-Sha256', result.record.manifestSha256);
+    res.status(200).end(result.bytes);
+  }));
+
+  router.get('/archives/:checkpointSeq/anchor', asyncHandler(async (req, res) => {
+    const seq = archiveSeq(req.params.checkpointSeq);
+    if (seq === null) return res.status(400).json({ error: 'checkpointSeq must be a positive integer', code: 'VALIDATION' });
+    if (!(await deps.databaseAvailable())) {
+      return res.status(503).json({ error: 'Audit archives require the database', code: 'DB_UNAVAILABLE' });
+    }
+    let anchor: AuditArchiveAnchor;
+    try {
+      anchor = await deps.anchor(seq);
+    } catch (error) {
+      if (archiveFailure(res, error)) return;
+      throw error;
+    }
+    // Event bodies stay out of this read-role response. The signed checkpoint,
+    // signed manifest and archive metadata are the anchor.
+    res.json({
+      valid: anchor.valid,
+      checkpoint: anchor.checkpoint,
+      archive: anchor.archive,
+      manifest: anchor.manifest,
+      verification: anchor.verification,
+    });
+  }));
+}
+
+registerAuditArchiveRoutes(auditRouter, {
+  databaseAvailable: () => isDbAvailable(),
+  list: () => listAuditArchiveSegments(),
+  run: (options) => runAuditArchivePass(options),
+  download: (checkpointSeq, artifact) => downloadAuditArchiveSegment(checkpointSeq, artifact),
+  anchor: (checkpointSeq) => anchorAuditArchiveSegment(checkpointSeq),
+});
 
 /* ------------------------------------------------------------------ *
  * GET /api/v1/audit - the page/filter contract

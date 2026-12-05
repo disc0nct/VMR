@@ -145,6 +145,14 @@ const PERM_MAP: Record<string, string[]> = {
   verify_remediation: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   retry_remediation: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   delete_device: ["Operator", "TenantAdmin", "SuperAdmin"],
+  // Editing a device's recorded context (criticality/group/owner/environment/
+  // internet-facing) is a WRITE to PUT /devices/:id, which main.ts's global
+  // WRITE_ROLES gate covers with no narrower in-route check. It used to ask
+  // `can("approve")` - coincidentally the same Analyst+ set today, but wired
+  // to remediation approval semantics: a change to who may APPROVE would
+  // silently change who may edit owner/criticality. This row names the
+  // action the route actually is; nav-backend-contract.test.ts mirrors it.
+  edit_device_context: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   view_audit: ["Auditor", "Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
   // Mirrors backend report routes: requireRole('SuperAdmin','TenantAdmin',
   // 'Analyst','Operator') on GET /reports/export/csv. Auditor/Viewer are
@@ -214,6 +222,9 @@ const PERM_MAP: Record<string, string[]> = {
   // data. They are NARROWER, so showing the page to an Analyst is not a hole;
   // nav-backend-contract.test.ts asserts that direction and names them.
   view_lifecycle: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  // Mirrors backend/src/modules/status/routes.ts: platform-wide operational
+  // telemetry is available to the same write roles as the API, never read-only.
+  view_status: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
 
   // The three rows below are CONSOLE POLICY, not mirrors, and they are
   // DELIBERATELY NARROWER than the server. Verified: none of the three reads
@@ -330,7 +341,9 @@ export const ACTION_LABEL: Record<string, string> = {
   verify_remediation: "Verify a remediation",
   retry_remediation: "Retry a failed remediation",
   delete_device: "Delete device",
+  edit_device_context: "Edit device details",
   view_audit: "View the audit trail",
+  view_status: "View platform status",
   export_reports: "Export reports",
   bundle_evidence_all_tenants: "Export every tenant's evidence bundle",
   manage_settings: "Change platform settings",
@@ -370,7 +383,9 @@ export const ACTION_DOES: Record<string, string> = {
   verify_remediation: "re-checks the host against the finding and records the evidence that it is fixed",
   retry_remediation: "clones the failed task into a fresh one that can be approved and dispatched again",
   delete_device: "removes the device and every finding recorded against it",
+  edit_device_context: "changes this host's recorded context (criticality, group, owner, environment and internet-facing flag), which feeds its risk score and SLA",
   view_audit: "reads the audit trail, which every role may already do",
+  view_status: "reads live process, worker, queue and scan telemetry without changing anything",
   export_reports: "writes a findings CSV to your download folder",
   bundle_evidence_all_tenants: "writes an evidence bundle containing EVERY tenant's hosts and findings to one file",
   manage_settings: "rewrites the platform settings this console owns, fleet-wide",

@@ -14,7 +14,7 @@
 // renaming a variable or reformatting a struct literal cannot break or fake
 // this file. The SERVER side is read out of the TypeScript SOURCE, because
 // `MANAGER_CAPABILITY_VOCABULARY` in
-// backend/src/modules/remediation/routes.ts is a declared literal with no
+// backend/src/modules/remediation/package-gates.ts is a declared literal with no
 // artifact; the extractor below is therefore strict and error-returning, and it
 // has its own self-test, so a table that became computed or empty fails LOUDLY
 // instead of comparing nothing.
@@ -59,7 +59,7 @@ import (
 	"testing"
 )
 
-const serverRemediationRoutes = "backend/src/modules/remediation/routes.ts"
+const serverPackageGates = "backend/src/modules/remediation/package-gates.ts"
 
 // managerCapabilityRow is ONE parsed row of the server's declared table.
 type managerCapabilityRow struct {
@@ -126,7 +126,7 @@ func parseManagerCapabilityVocabulary(src string) ([]managerCapabilityRow, error
 		return nil, fmt.Errorf("%s no longer declares MANAGER_CAPABILITY_VOCABULARY as a literal "+
 			"array of ManagerCapability rows (expected %q). The agent/server capability contract "+
 			"cannot be pinned against a computed table - restore the literal, one row per line.",
-			serverRemediationRoutes, anchor)
+			serverPackageGates, anchor)
 	}
 	body := src[i+len(anchor):]
 	end := strings.Index(body, "\n];")
@@ -198,7 +198,7 @@ func parseManagerCapabilityVocabulary(src string) ([]managerCapabilityRow, error
 
 func mustParseServerVocabulary(t *testing.T) []managerCapabilityRow {
 	t.Helper()
-	rows, err := parseManagerCapabilityVocabulary(readRepoFile(t, serverRemediationRoutes))
+	rows, err := parseManagerCapabilityVocabulary(readRepoFile(t, serverPackageGates))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +400,7 @@ func TestManagerCapabilityContractEveryGateKeyIsPublishedByTheAgent(t *testing.T
 					"%s. Do NOT widen the comparison to forbid keys the agent publishes and the gate "+
 					"does not use: that direction is a fact, not a defect, and the contract is "+
 					"deliberately one-directional.",
-					p, missing, eco, serverRemediationRoutes)
+					p, missing, eco, serverPackageGates)
 			}
 		}
 	}
@@ -461,7 +461,7 @@ func TestManagerCapabilityContractRefusalReasonsAreReachable(t *testing.T) {
 				"(agent/supervisor/collectors.go), or delete the row and its reason from "+
 				"%s - a reason for a refusal that cannot happen is a comment beside a list, which is "+
 				"the second thing that can disagree with it.",
-				unreachable, p, serverRemediationRoutes)
+				unreachable, p, serverPackageGates)
 		}
 	}
 	// A table with no excluded rows would make the test above vacuous.

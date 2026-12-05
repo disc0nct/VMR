@@ -214,10 +214,15 @@ describe('fix18 bulk-create allow check', () => {
 // ---------------------------------------------------------------------------
 describe('fix19 resolvers paginated', () => {
   it('inventory resolvers page (no take:6000)', () => {
-    // F-18 stage 6: the resolver pages live in the extracted ingest pipeline.
-    const t = src('../modules/inventory/ingest.ts');
-    expect(t).not.toMatch(/take:\s*6000/);
-    expect(t).toMatch(/take:\s*1000/);
+    // F-18 stage 6: the resolver pages live in the extracted ingest stages.
+    // backend-splits moved the scanner-absence walk to ingest-trivy.ts and the
+    // version-compare walk to ingest-correlation.ts, so both are checked.
+    const trivy = src('../modules/inventory/ingest-trivy.ts');
+    const correlation = src('../modules/inventory/ingest-correlation.ts');
+    expect(trivy).not.toMatch(/take:\s*6000/);
+    expect(correlation).not.toMatch(/take:\s*6000/);
+    expect(trivy).toMatch(/take:\s*1000/);
+    expect(correlation).toMatch(/take:\s*1000/);
   });
 });
 
@@ -263,7 +268,9 @@ describe('fix19 resolvers paginated', () => {
 // ---------------------------------------------------------------------------
 describe('fix20/21 preview canonical', () => {
   it('vuln preview uses findingRiskFor; remediation preview uses deriveFindingPackage', () => {
-    expect(src('../modules/vuln/routes.ts')).toMatch(/findingRiskFor/);
+    // backend-splits: POST /findings/correlate's body lives in catalog.ts now;
+    // routes.ts keeps the registration and re-exports.
+    expect(src('../modules/vuln/catalog.ts')).toMatch(/findingRiskFor/);
     expect(src('../modules/remediation/routes.ts')).toMatch(/deriveFindingPackage\(p/);
   });
 });
@@ -372,7 +379,9 @@ describe('fix33 mutex both modes', () => {
 describe('fix40/41 seed + triage index', () => {
   it('seed spreads findingIndexFields; triage skips verbatim evidence rewrite', () => {
     expect(src('../seed.ts')).toMatch(/findingIndexFields/);
-    const t = src('../modules/vuln/routes.ts');
+    // backend-splits: the triage transition and its evidence comment moved to
+    // triage.ts; routes.ts only registers the route.
+    const t = src('../modules/vuln/triage.ts');
     expect(t).toMatch(/Evidence unchanged here/);
   });
 });

@@ -155,6 +155,19 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DATABASE_URL: file:./e2e.db
+      # The specs' HTTP fixture is the only writer of e2e data. It is opt-in so
+      # a developer's manual `npx playwright test` cannot create hosts on a
+      # stack they did not mean to touch.
+      VMR_E2E_FIXTURES: "1"
+      # The browser suite legitimately exceeds the human-shaped per-user
+      # limiter (100/min); raise it for the test stack only (see
+      # backend/src/middleware/rateLimit.ts). Production default is unchanged.
+      VMR_USER_RATE_LIMIT_PER_MIN: "10000"
+      # Baked into the console at BUILD time. The value includes /api/v1
+      # because the client appends resource paths (`${API}/auth/login`); the
+      # bare origin makes every console request 404 and the smoke fail on
+      # login. It also sets the console's CSP connect-src.
+      NEXT_PUBLIC_API_URL: http://localhost:3001/api/v1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -173,6 +186,12 @@ jobs:
         run: npm run build
       - working-directory: backend
         run: npm run seed
+      # The e2e fixture creates an EOL Ubuntu host and the lifecycle page is one
+      # of the surfaces under test; `seed` does not load the release catalog, so
+      # without this the host classifies as `unknown` and is outside the page's
+      # default at-risk scope. Snapshot-backed: no network.
+      - working-directory: backend
+        run: npm run seed:lifecycle
       - working-directory: frontend
         run: npx next build
       - run: npx playwright install --with-deps chromium
@@ -187,6 +206,14 @@ jobs:
       - name: dump server logs on failure
         if: failure()
         run: tail -n 200 /tmp/vmr-backend.log /tmp/vmr-frontend.log
+      - name: upload playwright results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: test-results/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: stop stack
         if: always()
         run: kill $(cat /tmp/vmr-backend.pid) $(cat /tmp/vmr-frontend.pid) || true

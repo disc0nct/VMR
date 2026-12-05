@@ -46,9 +46,11 @@ are set — the same port serves both), console `:3000`.
 **Health checks** — backend `/health` (served over the TLS scheme when
 TLS is configured); the console's honest readiness probe is `GET /login`.
 
-**Node floor** — `>=22.19.0` (root `engines`; images `node:22.19-alpine`),
+**Node floor** — `>=22.19.0` (root `engines`; images `node:22.23.5-alpine`),
 because `undici` 8 declares `engines.node >= 22.19.0` and the backend imports
-it at runtime. `run-windows.ps1` refuses older runtimes before installing.
+it at runtime. The images are pinned newer on the same Node 22 line for the
+supply-chain image gate. `run-windows.ps1` refuses older runtimes before
+installing.
 
 ## Docker — `docker-compose.yml`
 
@@ -70,6 +72,67 @@ Boot order: `postgres(healthy) → migrate(exit 0) → backend(healthy) → fron
 `--profile tls` adds the console TLS terminator (required in production).
 `--profile awx` adds the AWX orchestrator. The lab network is `lab/docker-compose.lab.yml` with
 `--profile lab-full`.
+
+### Disposable PostgreSQL parity runs
+
+`npm run test:pg` never migrates the deployed database. Without an explicit
+`VMR_TEST_POSTGRES_URL`, it starts a one-off container from the existing
+`postgres` service under a unique `vmr-pg-test-<uuid>` Compose project, with a
+generated password, `vmr_test` user/database, and a free loopback host port. The
+runner waits for `pg_isready`, sets `VMR_REQUIRE_POSTGRES=1`, runs the focused
+migration parity files, and removes only its named container and project volume
+in a `finally` path. The normal stack, its `pgdata` volume, and port 5432 remain
+untouched.
+
+On a host without Docker, supply a disposable PostgreSQL 16+ URL instead
+(PowerShell example; the role needs `CREATEDB`):
+
+```powershell
+$env:VMR_TEST_POSTGRES_URL = "postgresql://vmr_test:<test-password>@127.0.0.1:55432/vmr_test"
+npm run test:pg
+Remove-Item Env:VMR_TEST_POSTGRES_URL
+```
+
+The external server is left running. Missing Docker/URL, an unreachable server,
+zero discovered tests, or any skipped PostgreSQL test is a failure, not a green
+run. See [`docs/database.md`](database.md#postgresql-parity-gate) for the exact
+CI-equivalent full-suite command.
+
+### Supply-chain verification
+
+The separate `.github/workflows/supply-chain.yml` workflow runs on pushes,
+pull requests, a nightly schedule, and manual dispatch. It is **network-bound**:
+npm audit, the Go vulnerability database, Trivy's database and container base
+images all require registry access. It does not replace `ci.yml` or
+`deployment-contract.yml`.
+
+| Command | Scope and gate |
+|---|---|
+| `npm run audit:security` | Production dependency graph only; runs `npm audit --omit=dev --audit-level=critical --package-lock-only --json`, fails on critical advisories, preserves every severity in `artifacts/supply-chain/npm-audit.json` |
+| `npm run audit:go` | Reads the Go floor from `agent/supervisor/go.mod` and runs `govulncheck` from the Go module |
+| `npm run sbom` | Generates separate npm and Trivy-filesystem CycloneDX JSON inventories |
+| `npm run scan:fs` | Trivy filesystem HIGH/CRITICAL report; fails on fixed CRITICAL findings |
+| `npm run scan:images` | Requires two built local images; generates per-image JSON + CycloneDX and fails on fixed CRITICAL **OS** findings |
+| `npm run test:supply-chain` | Behavioral script/workflow contracts; no Docker or database required |
+
+Prerequisites are explicit: Node/npm for audit and npm SBOM, the Go version in
+`go.mod` for `audit:go`, Trivy for filesystem/SBOM/image scans, and Docker plus
+built images for `scan:images`. A missing prerequisite is a failure with an
+install/build action, never a silent skip. For non-default local image names,
+set `VMR_BACKEND_IMAGE` and `VMR_FRONTEND_IMAGE`, or pass both references to
+`node scripts/scan-images.mjs`.
+
+Build the image-gate inputs locally with:
+
+```powershell
+docker build --file backend/Dockerfile --tag vmr-backend:scan .
+docker build --file frontend/Dockerfile --tag vmr-frontend:scan .
+npm run scan:images
+```
+
+Generated evidence stays under `artifacts/supply-chain/` (gitignored). Set
+`VMR_SUPPLY_CHAIN_ARTIFACT_DIR` to redirect it. CI uploads the audit, Go output,
+filesystem reports/SBOMs and image reports/SBOMs even when a gate fails.
 
 **The deployment contract (P1 Task 33)** — every public URL comes from ONE
 operator input set: `VMR_DEPLOY_MODE` (maps straight to `NODE_ENV`),

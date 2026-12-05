@@ -222,6 +222,7 @@ const PAGE_READS: Record<string, Ref[] | null> = {
   "/posture": [R("modules/posture/routes.ts", "postureRouter", "/findings"), R("modules/posture/routes.ts", "postureRouter", "/remediations")],
   "/devices": [R("modules/inventory/routes.ts", "inventoryRouter", "/")],
   "/scans": [R("modules/scan/routes.ts", "scanRouter", "/"), R("modules/inventory/routes.ts", "inventoryRouter", "/")],
+  "/status": [R("modules/status/routes.ts", "statusRouter", "/")],
   "/eol": LIFECYCLE,
   "/policies": POLICY,
   "/audit": AUDIT,
@@ -364,7 +365,7 @@ describe("the console is never WIDER than the backend on any page", () => {
     }
   });
 
-  it("and it is not vacuous: five pages are withheld from a role the backend admits", () => {
+  it("and it is not vacuous: pages are withheld from a role the backend admits", () => {
     // If narrowing ever stopped being the policy, this would go red and the
     // check above would have quietly become an equality test.
     const withheld: string[] = [];
@@ -379,6 +380,7 @@ describe("the console is never WIDER than the backend on any page", () => {
       "/audit/Viewer", "/integrations/Auditor", "/integrations/Viewer",
       "/policies/Auditor", "/policies/Viewer",
       "/settings/Auditor", "/settings/Viewer",
+      "/status/Auditor", "/status/Viewer",
     ]);
   });
 });
@@ -484,6 +486,22 @@ describe("posture_remediate mirrors the gate the posture POSTs actually sit behi
     const src = readSource("main.ts");
     expect(src).toMatch(/if \(req\.method === 'GET'\) return next\(\)/);
     expect(src).toMatch(/requireRole\(\.\.\.WRITE_ROLES\)\(req, res, next\)/);
+  });
+});
+
+describe("edit_device_context mirrors PUT /devices/:id behind the global write gate", () => {
+  const PUT_DEV: Ref = R("modules/inventory/device-management.ts", "deviceManagementRouter", "/:id");
+
+  it("the PUT carries no route-level gate, so the global write gate decides", () => {
+    expect(routeGate(PUT_DEV.rel, PUT_DEV.router, "put", PUT_DEV.path), "PUT /devices/:id grew a route-level gate; the row must be re-derived").toBeNull();
+  });
+
+  it("the row is set-equal to main.ts's WRITE_ROLES, in both directions", () => {
+    const writeRoles = constRoleList(readSource("main.ts"), "WRITE_ROLES");
+    expect(writeRoles.length, "WRITE_ROLES parsed empty, which would make the comparison vacuous").toBeGreaterThan(0);
+    for (const role of ALL_ROLES) {
+      expect(canViewPage(role, "edit_device_context"), `${role} / WRITE_ROLES`).toBe(writeRoles.includes(role));
+    }
   });
 });
 

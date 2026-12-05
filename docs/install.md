@@ -117,11 +117,26 @@ VAULT_MASTER_KEY=<openssl rand -hex 32>
 LOG_LEVEL=info
 ```
 
-**Migrations prod (postgres):**
+**Migrations prod (postgres) — depuis `backend/` :**
 ```bash
-npx prisma migrate deploy
+# 1. Le client doit être généré depuis le schéma PostgreSQL : `migrate deploy`
+#    seul lit `prisma/migrations`, qui est verrouillé sqlite.
+npx prisma generate --schema=prisma/schema.prisma
+
+# 2. Le runner natif applique `prisma/postgres-migrations` (baseline + incréments)
+#    et tient sa propre table d'historique/checksums.
+npx tsx scripts/migrate-postgres.ts \
+  --database-url "$DATABASE_URL" \
+  --dir prisma/postgres-migrations \
+  --baseline prisma/postgres-migrations/20260924000000_baseline/migration.sql
+
+# 3. Seed APRÈS la migration complète.
 npx tsx src/seed.ts
 ```
+
+`npx prisma migrate deploy` sans `--schema` est **faux** pour PostgreSQL : il lit
+`prisma/migrations` (provider sqlite) et échoue ou applique le mauvais dialecte.
+Le chemin Docker fait la même séquence dans son conteneur de bootstrap.
 
 **TLS (`setup-onprem.sh`, obligatoire en production) :**
 - `sudo VMR_PUBLIC_HOST=vmr.example.com bash setup-onprem.sh` provisionne un certificat auto-signé dans `./tls/vmr.crt` + `./tls/vmr.key` dont le **subjectAltName contient l'hôte de l'opérateur** (plus `localhost`/`127.0.0.1`). `VMR_TLS_CN` peut surcharger le CN ; un SAN absent = hôte non couvert = le navigateur et les agents refusent le déploiement. Un certificat existant valide est réutilisé tel quel ; un certificat expiré est réémis (sauvegardes `tls/*.bak.<timestamp>`).
@@ -190,6 +205,34 @@ npm run build
 ```
 
 Note: lancer vitest avec `--fileParallelism false` (vitest flag, not jest `--runInBand`) (séquentiel) — les workers parallèles partagent `backend/prisma/test.db` et polluent la hash-chain d'audit.
+
+### Parité PostgreSQL — `npm run test:pg`
+
+Porte ciblée sur `migration-provider`, le câblage de migration PostgreSQL et le
+runner natif. `VMR_REQUIRE_POSTGRES=1` est imposé : serveur absent, tests vides,
+tests ignorés ou rapport Vitest invalide = échec.
+
+```bash
+# Docker : instance jetable du service postgres existant, projet Compose isolé
+npm ci
+npm run test:pg
+```
+
+```powershell
+# Windows / PostgreSQL externe jetable (rôle avec CREATEDB)
+npm ci
+$env:VMR_TEST_POSTGRES_URL = "postgresql://vmr_test:<test-password>@127.0.0.1:55432/vmr_test"
+npm run test:pg
+Remove-Item Env:VMR_TEST_POSTGRES_URL
+```
+
+Le mode Docker génère ses identifiants, choisit un port loopback libre, attend
+`pg_isready`, puis supprime uniquement son conteneur et son volume après succès
+ou échec. Le mode externe ne démarre/arrête rien et ne supprime pas la base de
+l'URL. Ne jamais utiliser la production : les tests créent/suppriment leurs
+propres bases. `DATABASE_URL`, `POSTGRES_PASSWORD` et `dev.db` ne servent jamais
+de repli. La commande CI complète équivalente est documentée dans
+[`docs/database.md`](database.md#postgresql-parity-gate).
 
 **Matrice T01–T10 (§23) implémentée dans `backend/tests/e2e/t01-t10.e2e.test.ts` unique:**
 

@@ -1,0 +1,120 @@
+name: supply-chain
+
+# Network-bound by design: npm audit, the Go vulnerability database, Trivy's
+# vulnerability DB and container base images all require registry access.
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npm-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      # package-lock-only: no install, no lockfile mutation, production graph only.
+      - name: production dependency audit (critical gate)
+        run: npm run audit:security
+      - name: upload full audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-npm-audit
+          path: |
+            artifacts/supply-chain/npm-audit.json
+            artifacts/supply-chain/npm-audit.stderr.txt
+          if-no-files-found: error
+
+  go-vulnerabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/supervisor/go.mod
+          cache-dependency-path: agent/supervisor/go.sum
+      - name: reachable Go vulnerabilities
+        run: npm run audit:go
+      - name: upload govulncheck evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-govulncheck
+          path: |
+            artifacts/supply-chain/govulncheck.txt
+            artifacts/supply-chain/govulncheck.txt.stderr.txt
+          if-no-files-found: error
+
+  filesystem:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.76.2
+          cache: true
+      # npm and Trivy produce separate CycloneDX inventories; neither is a
+      # merged claim about the other's scope.
+      - name: source CycloneDX SBOMs
+        run: npm run sbom
+      - name: filesystem vulnerability scan (fixed critical gate)
+        run: npm run scan:fs
+      - name: upload source SBOMs and filesystem scan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-filesystem
+          path: |
+            artifacts/supply-chain/sbom-npm-cyclonedx.json
+            artifacts/supply-chain/sbom-trivy-fs-cyclonedx.json
+            artifacts/supply-chain/trivy-fs.json
+            artifacts/supply-chain/trivy-fs-summary.json
+          if-no-files-found: error
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.76.2
+          cache: true
+      - name: build backend image
+        run: docker build --file backend/Dockerfile --tag vmr-backend:scan .
+      - name: build frontend image
+        run: docker build --file frontend/Dockerfile --tag vmr-frontend:scan .
+      - name: image vulnerability scans and CycloneDX SBOMs (fixed critical OS gate)
+        run: npm run scan:images
+      - name: upload image scans and SBOMs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: supply-chain-images
+          path: |
+            artifacts/supply-chain/trivy-backend-image.json
+            artifacts/supply-chain/trivy-frontend-image.json
+            artifacts/supply-chain/sbom-backend-image-cyclonedx.json
+            artifacts/supply-chain/sbom-frontend-image-cyclonedx.json
+            artifacts/supply-chain/image-scan-summary.json
+          if-no-files-found: error

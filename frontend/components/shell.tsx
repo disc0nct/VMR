@@ -37,8 +37,8 @@ import { AccountModal } from "./account-modal";
 //   TenantAdmin  Users
 //   Analyst      Users
 //   Operator     Users
-//   Auditor      Users, Lifecycle, Policies, Integrations, Settings
-//   Viewer       Audit, Lifecycle, Policies, Integrations, Settings, Users
+//   Auditor      Status, Users, Lifecycle, Policies, Integrations, Settings
+//   Viewer       Status, Audit, Lifecycle, Policies, Integrations, Settings, Users
 //
 // Of the six rows above, only two are backend read gates: Users (main.ts
 // mounts it `requireRole('SuperAdmin')`) and Lifecycle (every lifecycle-DATA
@@ -75,6 +75,7 @@ export const NAV: NavItem[] = [
   { href: "/posture", label: "Posture", icon: "M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z", count: null, action: null },
   { href: "/devices", label: "Devices", icon: "M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m-2 6h2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9z", count: null, action: null },
   { href: "/scans", label: "Scans", icon: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z", count: null, action: null },
+  { href: "/status", label: "Status", icon: "M3 12h4l3-8 4 16 3-8h4", count: null, action: "view_status" },
   { href: "/eol", label: "Lifecycle", icon: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z", count: null, action: "view_lifecycle" },
   { href: "/policies", label: "Policies", icon: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z", count: null, action: "view_policies" },
   { href: "/users", label: "Users", icon: "M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z", count: null, action: "create_user" },
@@ -109,17 +110,17 @@ function UserChip({ signingOut }: { signingOut: boolean }) {
           <button
             type="button"
             onClick={() => setAccountOpen(true)}
-            aria-label="Account security"
             title="Account security — MFA"
             className="flex items-center gap-3 rounded-full px-2 py-1 text-left hover:bg-[var(--bg-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             <span className="text-right hidden sm:block">
-              <Typography type="body-xs" weight="medium" className="text-text-primary">{user.email}</Typography>
+              <Typography type="body-xs" weight="medium" className="text-text-primary">{user.email}</Typography>{" "}
               <Typography type="code" className="text-accent text-2xs">{user.role}</Typography>
             </span>
             <span className="w-7 h-7 rounded-full bg-accent/20 border border-accent/40 flex items-center justify-center">
               <span className="text-xs font-bold text-accent">{user.email[0].toUpperCase()}</span>
             </span>
+            <span className="sr-only">account security</span>
           </button>
           <AccountModal open={accountOpen} onClose={() => setAccountOpen(false)} />
         </div>
@@ -232,7 +233,7 @@ export function Shell({ children, active }: { children: React.ReactNode; active:
         <div className="brand-row h-14 flex items-center gap-2.5 px-4 shrink-0">
           <Image src={logo} alt="VMR" width={28} height={25} className="rounded-md shrink-0" priority />
           <span className="sidebar-brand-text display font-bold text-[15px] text-[var(--text-sidebar-active)] tracking-tight">VMR</span>
-          <span className="sidebar-brand-text mono text-2xs text-accent mt-0.5">v0.1</span>
+          <span className="sidebar-brand-text mono text-2xs mt-0.5 text-[var(--text-sidebar)]">v0.1</span>
         </div>
 
         {/* Nav — HeroUI ListBox (single-select mirrors the active route;

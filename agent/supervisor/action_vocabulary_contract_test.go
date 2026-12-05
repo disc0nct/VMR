@@ -42,7 +42,7 @@ import (
 // WHAT IT DOES NOT COVER, stated here because an undeclared blind spot is the defect this
 // repository keeps paying for. It covers three producers of an action name: the canonical
 // union in `shared/types.ts`, the /remediations admission enum, and - since the posture
-// extension below - the signed command envelopes in `modules/posture/routes.ts`. It does NOT
+// extension below - the signed command envelopes in the posture module. It does NOT
 // cover the FRONTEND, and the reason is measured rather than assumed: the frontend's
 // occurrences of action names are test fixtures and operator-authored policy config
 // (`policies/page.tsx` shows `allowActions: ["pkg_update"]` as an example payload), not a
@@ -120,7 +120,7 @@ func unexecutableUnionNames(union, gate map[string]bool, declared map[string]str
 // reports a name when there is one, using the live vocabulary plus one invented action, so the live
 // assertion cannot be passing because the comparison is blind.
 func TestActionVocabularyUnionNamesAreAllExecutable(t *testing.T) {
-	shared := setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1])
+	shared := mustActionSet(t, sharedUnionRe, "shared/types.ts", "shared action union")
 	if len(shared) < 15 {
 		t.Fatalf("extracted only %d action(s) from the canonical union - the comparison below would "+
 			"prove nothing", len(shared))
@@ -219,12 +219,38 @@ var sharedOnlyActions = map[string]string{
 var (
 	sharedUnionRe = regexp.MustCompile(`(?s)action:\s*\n((?:\s*\|[^;]+;)+)`)
 	serverEnumRe  = regexp.MustCompile(`action:\s*z\.enum\(\[([^\]]*)\]\)`)
+	// createSchema moved with the F-18 remediation split. It lives in
+	// task-helpers.ts (imported by task-routes.ts), and the path here used to
+	// point at routes.ts, where the regex matched NOTHING and the test indexed a
+	// nil match. mustActionSet below makes a zero match a named failure.
+	serverCreateSchemaFile = "backend/src/modules/remediation/task-helpers.ts"
 	// `[a-z0-9_]`, not `[a-z_]`: an action name containing a digit must still be seen.
 	quotedRe = regexp.MustCompile(`["']([a-z0-9_]+)["']`)
 	// An action name written into a signed posture command. Both quote styles, because a
 	// single-quote-only pattern goes to zero on a reformatted line and zero is a vacuous pass.
 	postureActionRe = regexp.MustCompile(`action:\s*["']([a-z0-9_]+)["']`)
 )
+
+// mustActionSet extracts one regex capture group and treats a zero match as a
+// failure. The previous call sites did `re.FindStringSubmatch(src)[1]`, which
+// PANICS on a nil match; a path rename therefore produced an unhelpful index
+// panic instead of "this extractor no longer sees the file". It also refuses an
+// empty capture, because a vocabulary comparison against zero names passes
+// every assertion below vacuously.
+func mustActionSet(t *testing.T, re *regexp.Regexp, rel, what string) map[string]bool {
+	t.Helper()
+	src := readRepoFile(t, rel)
+	m := re.FindStringSubmatch(src)
+	if m == nil {
+		t.Fatalf("%s: %s did not match in %s.\n  Either the file moved or the pattern is stale; a regex-scan that "+
+			"finds nothing certifies whatever it was not shown.", what, re.String(), rel)
+	}
+	set := setOf(m[1])
+	if len(set) == 0 {
+		t.Fatalf("%s: %s matched in %s but captured no action names", what, re.String(), rel)
+	}
+	return set
+}
 
 // repoRoot walks up from the package directory to the repository root, matching how
 // rpmCasesPath in rpm_dialect_contract_test.go does it. `go test` runs with the working
@@ -286,8 +312,8 @@ func TestActionVocabularyIsConsistentAcrossLanguages(t *testing.T) {
 			"prove nothing", len(agent))
 	}
 
-	shared := setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1])
-	server := setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/routes.ts"))[1])
+	shared := mustActionSet(t, sharedUnionRe, "shared/types.ts", "shared action union")
+	server := mustActionSet(t, serverEnumRe, serverCreateSchemaFile, "server createSchema enum")
 	if len(shared) < 15 || len(server) < 15 {
 		t.Fatalf("extracted shared=%d server=%d - too few to compare", len(shared), len(server))
 	}
@@ -334,27 +360,25 @@ func TestActionVocabularyIsConsistentAcrossLanguages(t *testing.T) {
 	// be: the file claimed to compare "the canonical union" against the gate, so a reader would
 	// reasonably take it as covering every place the vocabulary is written down. It does not.
 	//
-	// backend/src/modules/posture/routes.ts signs its OWN command envelopes
-	// (issuePostureCommand({... action: 'posture_audit' ...})), so it writes an action name
-	// onto the wire exactly as /remediations does - by a different route, past a different
-	// validator, toward a host that would refuse an ungated name. AG-015 names "posture" as one
-	// of the loci that restate the vocabulary, so leaving it out made this file a partial guard
-	// wearing a total one's name.
-	//
-	// The pattern accepts BOTH quote styles. It was MEASURED before the guard was written: the
-	// file holds exactly two occurrences today, both posture_audit, neither inside a comment. A
-	// single-quote-only pattern would have dropped to zero the first time somebody reformatted
-	// to double quotes, and zero is a silent vacuous pass rather than a failure - which is why
-	// the non-empty assertion below exists.
+	// The posture module signs its OWN command envelopes. It was split (F-18),
+	// so the literals now live in the focused modules, not routes.ts: reading
+	// only routes.ts found zero and the guard below now fails loudly instead of
+	// passing over a vocabulary it never saw. Both producers are read.
+	postureFiles := []string{
+		"backend/src/modules/posture/audit-request.ts",
+		"backend/src/modules/posture/commands.ts",
+	}
 	posture := map[string]bool{}
-	for _, m := range postureActionRe.FindAllStringSubmatch(readRepoFile(t, "backend/src/modules/posture/routes.ts"), -1) {
-		posture[m[1]] = true
+	for _, rel := range postureFiles {
+		for _, m := range postureActionRe.FindAllStringSubmatch(readRepoFile(t, rel), -1) {
+			posture[m[1]] = true
+		}
 	}
 	// POSITIVE CONTROL: an extraction that found nothing would make the loop below vacuous.
 	if len(posture) == 0 {
-		t.Fatalf("no action literal found in backend/src/modules/posture/routes.ts - either the " +
-			"module stopped dispatching signed commands, or postureActionRe no longer matches its " +
-			"source. Either way the check below would prove nothing.")
+		t.Fatalf("no action literal found in %v - either the posture module stopped "+
+			"dispatching signed commands, or postureActionRe no longer matches its source. "+
+			"Either way the check below would prove nothing.", postureFiles)
 	}
 	var ungatedPosture, undeclaredPosture []string
 	for a := range posture {
@@ -407,8 +431,8 @@ func TestActionVocabularyIsConsistentAcrossLanguages(t *testing.T) {
 // - the derivation above is the assertion, and a hardcoded count here would be a second answer.
 func TestActionVocabularyCountsAreReported(t *testing.T) {
 	agent := len(commandAllowedActions)
-	shared := len(setOf(sharedUnionRe.FindStringSubmatch(readRepoFile(t, "shared/types.ts"))[1]))
-	server := len(setOf(serverEnumRe.FindStringSubmatch(readRepoFile(t, "backend/src/modules/remediation/routes.ts"))[1]))
+	shared := len(mustActionSet(t, sharedUnionRe, "shared/types.ts", "shared action union"))
+	server := len(mustActionSet(t, serverEnumRe, serverCreateSchemaFile, "server createSchema enum"))
 	t.Logf("action vocabulary: shared=%d server createSchema=%d agent gate=%d", shared, server, agent)
 	if agent == 0 {
 		t.Fatal("the agent gate is empty, which would make every comparison above vacuous")

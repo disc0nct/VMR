@@ -13,6 +13,12 @@
     "test": "npm run test:sqlite -- --coverage",
     "test:sqlite": "npm run prisma:generate:sqlite && vitest run",
     "test:e2e": "npm run prisma:generate:sqlite && vitest run tests/e2e",
+    "test:supply-chain": "npm --prefix .. run test:supply-chain",
+    "audit:security": "npm --prefix .. run audit:security",
+    "audit:go": "npm --prefix .. run audit:go",
+    "sbom": "npm --prefix .. run sbom",
+    "scan:fs": "npm --prefix .. run scan:fs",
+    "scan:images": "npm --prefix .. run scan:images",
     "test:provision": "node tests/provision-isolated-db.mjs",
     "prisma:generate": "prisma generate --schema=prisma/schema.sqlite.prisma",
     "prisma:generate:sqlite": "prisma generate --schema=prisma/schema.sqlite.prisma",
@@ -33,7 +39,9 @@
     "seed": "tsx src/seed.ts",
     "seed:lifecycle": "tsx scripts/seed-lifecycle.ts",
     "seed:test": "node tests/seed-isolated-db.mjs",
-    "intel:windows": "tsx scripts/sync-windows-cves.ts"
+    "intel:windows": "tsx scripts/sync-windows-cves.ts",
+    "openapi:generate": "tsx scripts/openapi.ts --write",
+    "openapi:check": "tsx scripts/openapi.ts --check"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1120.0",

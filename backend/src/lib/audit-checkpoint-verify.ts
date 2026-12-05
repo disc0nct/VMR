@@ -118,6 +118,8 @@ export interface AuditCheckpointVerification {
   tailEvents: AuditCheckpointTailEvent[];
   /** Cumulative total of the newest fully valid checkpoint; a trusted prefix remains meaningful after a later failure. */
   attestedEvents: number;
+  /** Newest fully valid checkpoint, which may precede `newest` after a later failure. */
+  anchor: AuditCheckpointRecord | null;
   newest: AuditCheckpointRecord | null;
 }
 
@@ -187,6 +189,7 @@ export async function verifyAuditCheckpoints(
       failures: [failure('READER_ERROR', `unable to read checkpoints: ${String(error)}`)],
       tailEvents: [],
       attestedEvents: 0,
+      anchor: null,
       newest: null,
     };
   }
@@ -348,6 +351,7 @@ export async function verifyAuditCheckpoints(
     failures,
     tailEvents,
     attestedEvents,
+    anchor: trustedPrevious ? records.find((record) => record.seq === trustedPrevious.seq) ?? null : null,
     newest,
   };
 }

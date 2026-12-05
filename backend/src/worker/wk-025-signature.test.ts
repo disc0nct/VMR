@@ -51,16 +51,18 @@ import { createHash, createPrivateKey, sign, X509Certificate } from 'node:crypto
 import {
   syncTrivyMirror,
   __resetTrivySyncState,
+  trivySignatureCounts,
+} from './trivy-release.js';
+import {
   resolveSignatureTrust,
   decideSignature,
   signatureStatePermitsInstall,
-  trivySignatureCounts,
   TRIVY_SIGNATURE_STATES,
   dssePreAuthEncoding,
-  type TrivySyncEnv,
   type TrivySignatureTrust,
   type TrivySignatureState,
-} from './trivy-release.js';
+} from '../lib/trivy/signature.js';
+import type { TrivySyncEnv } from '../lib/trivy/contracts.js';
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'wk-025-sigstore');
 const readPem = (n: string) => fs.readFileSync(path.join(FIXTURES, n), 'utf8');

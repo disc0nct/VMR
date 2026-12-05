@@ -6,6 +6,14 @@ mirrors in `agent/supervisor/`, and the server mirrors in `backend/src/lib/`.
 Contract tests in both languages set-compare the mirrors against the shared
 declaration so drift fails the build instead of shipping.
 
+The HTTP surface has its own generated contract: `docs/api/openapi.json` is
+built from the live Express tree (`npm --prefix backend run openapi:generate`,
+drift-checked by `openapi:check`), with mount identity checks, per-operation
+auth metadata, and cross-language path/action parity tests in
+`backend/tests/openapi.contract.test.ts`, `frontend/lib/openapi-paths.contract.test.ts`,
+`backend/tests/vmrctl-openapi.contract.test.ts`, and
+`agent/supervisor/openapi_contract_test.go`.
+
 ## 1. Shared contracts (`shared/`)
 
 ### `shared/command-envelope.ts` — AG-001 (command wire contract)

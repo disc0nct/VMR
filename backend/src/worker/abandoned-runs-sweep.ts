@@ -308,6 +308,12 @@ function blankOut(status: AbandonedRunsSweepStatus, error?: string): SweepAbando
 
 export type AbandonedRunsSweepOptions = {
   /**
+   * Operation-run store for this pass. Production defaults to the module client;
+   * the PostgreSQL parity test supplies a separately generated client so no
+   * global Prisma singleton or DATABASE_URL is swapped.
+   */
+  db?: Pick<typeof prisma, 'operationRun'>;
+  /**
    * Wall-clock budget for the audit half of this pass. `0` means "name nothing",
    * which is a legitimate extreme and is how the suite drives the bound without
    * sleeping. Injectable for the same reason `auditSample` is: a cap whose
@@ -407,7 +413,8 @@ async function runAbandonedRunsPass(
   };
 
   try {
-    if (!(await isDbAvailable())) return settle('unavailable');
+    if (!opts.db && !(await isDbAvailable())) return settle('unavailable');
+    const db = opts.db ?? prisma;
 
     // Re-checked per statement, not once at the top: a pass that began before
     // `prisma.$disconnect()` and wrote nothing would otherwise return the zero
@@ -421,7 +428,7 @@ async function runAbandonedRunsPass(
     const clock = opts.clock ?? Date.now;
     const auditBudgetMs = Math.max(0, opts.auditBudgetMs ?? ABANDONED_RUN_AUDIT_BUDGET_MS);
     const auditDeadline = clock() + auditBudgetMs;
-    const sample: any[] = await prisma.operationRun.findMany({
+    const sample: any[] = await db.operationRun.findMany({
       // The SAME predicate `abandonExpiredRuns` will use, with the grace
       // folded into its bound. This read exists to NAME rows, never to decide
       // which rows to flip - the decision stays inside the primitive's
@@ -437,7 +444,7 @@ async function runAbandonedRunsPass(
 
     // THE RECLAIM. One indexed statement, predicate inside, so a holder that
     // renewed between the read above and here is not matched.
-    reclaimed = await abandonExpiredRuns(cutoff);
+    reclaimed = await abandonExpiredRuns(cutoff, db);
 
     if (shuttingDown) return settle('skipped-shutdown');
 
@@ -451,10 +458,10 @@ async function runAbandonedRunsPass(
     // with `lt` here it landed in NEITHER counter for that pass - a row no
     // reader of this outcome could account for.
     const [deferredInGrace, leaseMissing] = await Promise.all([
-      prisma.operationRun.count({
+      db.operationRun.count({
         where: { state: 'running', leaseExpiresAt: { gte: cutoff, lte: new Date(now) } } as any,
       }),
-      prisma.operationRun.count({ where: { state: 'running', leaseExpiresAt: null } as any }),
+      db.operationRun.count({ where: { state: 'running', leaseExpiresAt: null } as any }),
     ]);
 
     // Re-read to CONFIRM before writing an audit record per row. A flip is not
@@ -463,7 +470,7 @@ async function runAbandonedRunsPass(
     // strength of a read, which is the one thing an audit row must never be.
     const ids = sample.map((r: any) => String(r.id));
     const confirmed: any[] = ids.length
-      ? await prisma.operationRun.findMany({
+      ? await db.operationRun.findMany({
           where: { id: { in: ids }, state: 'abandoned' } as any,
           select: { id: true },
         })

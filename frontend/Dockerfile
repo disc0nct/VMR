@@ -1,7 +1,8 @@
-FROM node:22.19-alpine
-# OP-011: pinned to the same floor the root engines field names, which is the
-# direct-dependency floor (see backend/Dockerfile and the documentation contract
-# that re-derives it from package-lock.json).
+FROM node:22.23.5-alpine
+# OP-011: pinned newer on the same Node 22 line for the supply-chain image gate.
+# The root engines field remains the direct-dependency floor (see
+# backend/Dockerfile and the documentation contract that re-derives it from
+# package-lock.json).
 WORKDIR /app
 # OP-010: the BUILD CONTEXT is the repository root (docker-compose.yml:
 # `build: { context: ., dockerfile: frontend/Dockerfile }`) because the one

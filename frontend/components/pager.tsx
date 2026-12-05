@@ -61,7 +61,7 @@ export function Pager({ page, totalPages, pageSize, pageSizes = [10, 15, 25, 50,
       </Pagination.Summary>
       <Pagination.Content>
         <Pagination.Item>
-          <Pagination.Previous isDisabled={safePage <= 1} onPress={() => onPage(safePage - 1)} aria-label="Previous page">
+          <Pagination.Previous isDisabled={safePage <= 1} onPress={() => onPage(safePage - 1)} aria-label="Prev page">
             <Pagination.PreviousIcon />
             Prev
           </Pagination.Previous>
