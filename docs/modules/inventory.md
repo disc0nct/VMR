@@ -10,7 +10,7 @@
 | GET | / | Device list; tenant-scoped; `q`/`group` filters; adds `hostId`, `online`, `lifecycle`, `pendingReboot`, `hotfixCoverage`, `provisionHealth` | any authenticated role |
 | GET | /:id | Device detail (software, `scannerPatchedNames`, `selfUpdate` status, ports/services snapshots) | any authenticated role |
 | POST | / | Create device (tenant resolution + transaction with `device.created` audit) | write roles |
-| PUT | /:id | Update hostname/os/osVersion/arch/group/criticality (DurableWrite + `device.updated`) | write roles |
+| PUT | /:id | Update hostname/os/osVersion/arch/group/criticality and operator device context (`owner`, lowercase-slug `environment`, tri-state `internetFacing`); context changes recompute open-finding risk in a bounded keyset pass under `RISK_MODEL_V2` (DurableWrite + `device.updated`) | write roles |
 | DELETE | /:id | Delete device: online → signed `uninstall_agent` command (202); offline → delete + cert revocation; `?force=true` | write roles |
 | POST | /:id/inventory | Agent ingest (202 + jobId via `worker/ingest-queue.ts`; sync under `VMR_SYNC_INGEST=1`/test) | any authenticated role (device identity) |
 | GET | /ingest/:jobId | Ingest job status (`status`/`attempts`/`lastError`, never the payload) | any authenticated role |

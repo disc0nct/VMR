@@ -22,7 +22,7 @@ powershell -ExecutionPolicy Bypass -File .\run-windows.ps1
 1. `[1/5]` Vérifie **Node** (`node --version`)
 2. `[2/5]` `npm install` (root + backend + frontend)
 3. `[3/5]` SQLite via `prisma/schema.sqlite.prisma`: `prisma generate` + `prisma migrate deploy` (drift → message `migrate dev` manuel, jamais auto-créé) + `generate` (final) + `npx tsx src/seed.ts` (tenant `default`, 5 users RBAC, policies — **0 CVEs seedés** : le catalogue vient exclusivement des scans; findings démo si `DEMO_SEED=1`). Sauvegarde pré-migration de `dev.db` vers `backend/backups/` (7 conservées, non-bloquante)
-4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 15 routes) + binaires agent (`go build` ×3 vers `agent/dist` si Go présent, sinon ignoré)
+4. `[4/5]` Build: `npx tsc -p tsconfig.json` (backend) + `next build` (frontend, 16 routes) + binaires agent (`go build` ×3 vers `agent/dist` si Go présent, sinon ignoré)
 5. `[5/5]` Lance **backend** `http://localhost:3001/health` et **frontend** `http://localhost:3000` dans 2 fenêtres CMD, avec les **builds de production** (`npm run start` → `node dist/main.js` + `next start`) mais en **mode développement** : `NODE_ENV` n'est **pas** `production`, les secrets peuvent être ceux par défaut et le trafic peut être en HTTP clair. Ce n'est **pas une frontière de sécurité**. Pour un déploiement réellement exposé, utilisez `.\run-windows.ps1 -Production`, qui **refuse de démarrer** sans une origine publique `https`, `JWT_SECRET` + `ENROLL_TOKEN_SECRET` (non-défauts, ≥ 16 caractères), `TLS_KEY_PATH` + `TLS_CERT_PATH` existants et le matériau de confiance `ca.crt` / `ca.key` / `commands.ed25519.json` — le tableau des prérequis est dans `README.md` (§ « Development vs production boot modes »).
 
 **Vérifier (nouveau PowerShell) — les lectures sont authentifiées par défaut.**
@@ -197,8 +197,8 @@ npx vitest run --reporter=verbose
 npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts --reporter=verbose
 npm --prefix backend run test:e2e
 
-# Frontend smoke (Playwright)
-npx playwright test frontend/tests/e2e.spec.ts
+# Frontend smoke + UI proof (Playwright, six specs / 33 tests — needs the stack up)
+VMR_E2E_FIXTURES=1 npx playwright test --config playwright.config.ts
 
 # Build
 npm run build

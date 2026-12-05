@@ -38,9 +38,15 @@ npx next build
   callbacks, effects, dep rules, cleanups) and hands back the real element
   tree, so `expect(renderedText).toContain(...)` IS a behavioural assertion.
   Source-text assertions are rejected as evidence.
-- Playwright specs (`npx playwright test`, `testMatch: 'e2e.spec.ts'`) live in
-  `frontend/tests/` and are excluded from vitest; `spec-collection.test.ts`
-  fails the build on any spec nobody runs.
+- Playwright specs run through `playwright.config.ts`, which collects six
+  specs by explicit list (33 tests, `workers: 1`, `retries: 0`):
+  `e2e`, `audit-paging`, `accessibility-actions`, `console-a11y` (axe WCAG
+  2 A/AA over six surfaces, with a planted-violation control),
+  `posture-actions`, `responsive-tabs`. Specs live in `frontend/tests/` and
+  are excluded from vitest; `spec-collection.test.ts` fails the build on any
+  spec nobody runs (its `DEFERRED` allowlist is empty). Fixture writes are
+  gated by `VMR_E2E_FIXTURES=1`, and the e2e job raises the per-user limiter
+  for the test stack only (`VMR_USER_RATE_LIMIT_PER_MIN`).
 - Known liability: `components/review-fixes.test.tsx` greps source text and
   must not grow new source-text assertions.
 
@@ -83,6 +89,14 @@ Written for Pester 3.4/4 `Should` syntax (Windows image ships it).
   `vmrctl` behind every documented command; Windows half runs in the
   `e2e-contract` job (fails on a skip).
 - All `.github/workflows/*.yml` files are re-derived by the same gate.
+- **API contract drift** — `npm --prefix backend run openapi:check`
+  regenerates the spec from the live Express tree and fails if
+  `docs/api/openapi.json` or the route-count block in `docs/api/README.md`
+  is stale (194 operations). Client parity is pinned by
+  `backend/tests/openapi.contract.test.ts`,
+  `backend/tests/vmrctl-openapi.contract.test.ts`,
+  `frontend/lib/openapi-paths.contract.test.ts`, and
+  `agent/supervisor/openapi_contract_test.go`.
 
 ## PostgreSQL parity contracts
 

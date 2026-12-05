@@ -71,6 +71,15 @@ recomputed or updated, so history stays tamper-evident. Sets the
   rows (`chainScope: 'db'|'fallback'|'fallback-truncated'`), or the in-memory chain
   when `hasConfiguredDatabase()` is false.
 - `scripts/chain-check.ts` — CLI verify consumer (prints per-event mismatches).
+- Checkpoints and archives layer on top without replacing the full-chain
+  verdict: `worker/audit-checkpoint.ts` signs contiguous UTC windows, and
+  `worker/audit-archive.ts` seals them into copy-on-write signed JSONL
+  (`lib/audit-archive.ts`). `GET /audit/verify?mode=incremental` verifies
+  the fully archived prefix plus the unsealed tail and only claims
+  `sealedPrefixContentVerified: true` when every archive through the anchor
+  verified; otherwise it falls back to `FULL_CHAIN_VERIFICATION_REQUIRED`.
+  No audit rows are deleted. See
+  [`../decisions/2026-11-29-audit-archive.md`](../decisions/2026-11-29-audit-archive.md).
 - The audit LIST route (`GET /api/v1/audit`) computes a **page verdict**:
   `verifyChainWindow(page)` when unfiltered, `chainValidOf: 'page'` with
   `chainAnchor {rowId, prevHash}` (the oldest row's stored link to the outside).

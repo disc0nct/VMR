@@ -114,7 +114,7 @@ Three credentials, one gate:
 
 ### Data model
 
-31 Prisma models, grouped by role:
+36 Prisma models, grouped by role:
 
 | Group | Models |
 |---|---|
@@ -123,7 +123,7 @@ Three credentials, one gate:
 | Remediation | `RemediationTask`, `CommandNonce`, `CommandResultReceipt`, `OperationRun`, `OperationOutbox` |
 | Scans & posture | `Scan`, `PostureAudit`, `PostureFinding`, `PostureAuditRequest`, `PostureRemediation` |
 | Policy & reporting | `Policy`, `MaintenanceBlackout`, `ComplianceReport` |
-| Integrity | `AuditEvent`, `IdempotencyKey`, `SchemaRepairAudit` |
+| Integrity & archives | `AuditEvent`, `AuditCheckpoint`, `AuditArchiveSegment`, `TicketLink`, `TicketLinkEvent`, `ReportSchedule`, `IdempotencyKey`, `SchemaRepairAudit` |
 
 Device context is operator-owned and additive: `owner`, lowercase-slug
 `environment`, nullable tri-state `internetFacing` (null=unknown), and `portsAt`.
@@ -213,7 +213,7 @@ Frontend feature docs (routes, API client, UI system) live in [`docs/frontend/`]
 
 **UI system**: HeroUI v3 compound components (`Card.Header`, `Table.Content`, …) over Tailwind v4 tokens (`--surface`, `--text-muted`, `--accent`, …). Pages use those components directly; `components/ui.tsx` adds the shared primitives (`Button`, `Card`, `Stat`, `Meter`, `EmptyState`, `ErrorState`, `RefreshButton`, `Badge`, `Segments`, `Skeleton`, `CopyButton`, `SectionLabel`, and the `riskColor` helper). Resizable tables use `Table.ResizableContainer` + `Table.ColumnResizer` with widths persisted per page. Long tables clamp text with explicit `-webkit-box` mechanics when a `block` utility would otherwise win the cascade.
 
-**Tests run in `node` — there is no jsdom and no @testing-library.** `lib/hook-host.ts` mounts the real component (state, refs, effects, cleanups) and returns the real element tree, so `expect(renderedText).toContain(...)` is a behavioural assertion. Source-text assertions are explicitly rejected as evidence. A Playwright spec runs only if it is listed in `playwright.config.ts`'s `testMatch` (currently `e2e.spec.ts` and `audit-paging.spec.ts`); `spec-collection.test.ts` fails the build on any spec that is neither listed nor `DEFERRED`.
+**Tests run in `node` — there is no jsdom and no @testing-library.** `lib/hook-host.ts` mounts the real component (state, refs, effects, cleanups) and returns the real element tree, so `expect(renderedText).toContain(...)` is a behavioural assertion. Source-text assertions are explicitly rejected as evidence. A Playwright spec runs only if it is listed in `playwright.config.ts`'s `testMatch` (currently six specs — `e2e`, `audit-paging`, `accessibility-actions`, `console-a11y`, `posture-actions`, `responsive-tabs` — 33 tests, one worker); `spec-collection.test.ts` fails the build on any spec that is not collected (its `DEFERRED` allowlist is empty).
 
 ## Agent (`agent/supervisor/`)
 
@@ -285,11 +285,13 @@ Docker is the Linux path: Postgres + `migrate` + backend + frontend, with `full`
 The test layout is part of the architecture because several rules exist to stop a green run from lying:
 
 - **Backend** — `vitest` with `fileParallelism: false`. Parallel workers fork the audit hash-chain and flake on SQLite. Test databases are **provisioned from migrations** into a per-run file, never copied from `dev.db`; `dev.db` is hashed before and after and the run aborts if it changed.
-- **Frontend** — `vitest` in `node` via `hook-host.ts`, `tsc --noEmit`, `eslint`, then `next build`. Playwright is a separate runner; its `testMatch` lists `e2e.spec.ts` and `audit-paging.spec.ts`.
+- **Frontend** — `vitest` in `node` via `hook-host.ts`, `tsc --noEmit`, `eslint`, then `next build`. Playwright is a separate runner; its `testMatch` lists six specs (33 tests, `workers: 1`, fixtures gated by `VMR_E2E_FIXTURES=1`).
 - **Agent** — `go vet`, `go test -count=1`, and cross-compiles for Linux/Windows so a platform-specific break is caught before release.
 - **Live smoke** — `backend/e2e-test.ps1` boots the real `dist/main.js`, enrolls a device, and reports exit 0 only when failures, unclaimed errors, and missing steps are all zero. Its result is the **process exit code** plus a machine-readable `E2E_EXIT_STATUS` line, not a printed sentence.
 - **PowerShell contract suites** — five suites in CI (`e2e-test`, backup/restore, agent build, trivy sync, Windows lifecycle). They run on Windows because they exercise real scripts and real ports; each asserts a non-zero test count and zero skips, so a preflight abort cannot read as green.
 - **Documentation contract** — `scripts/documentation-contract.test.mjs` executes the launcher, parses real parameter blocks, and dispatches the real `vmrctl` behind every documented command.
+- **API contract** — `docs/api/openapi.json` is generated from the live Express tree (`npm --prefix backend run openapi:generate`); `openapi:check` fails on drift, and backend/frontend/Go contract tests pin the clients to the spec.
+- **Supply chain** — the separate `supply-chain.yml` workflow gates production npm advisories at CRITICAL, the Go module via `govulncheck`, and Trivy filesystem/image findings at fixed-CRITICAL (OS packages for images), retaining full evidence artifacts; see [`security.md`](security.md#supply-chain-gates-and-evidence).
 
 Two rules follow from the failure modes this repository has actually hit. **A test that cannot fail is worse than no test**: every new test is proved against a revert, and a negative claim needs a positive control in the same test ("no poller ran" passes if the poller never started). **A skipped destructive test is a lost wipe**: destructive suites go through one gate that *refuses* rather than skips, and assert that every declared destructive case actually executed.
 

@@ -71,8 +71,9 @@ The machine-readable contract is [`openapi.json`](./openapi.json), generated fro
 | `postureRouter` | `/api/v1/posture` |
 | `usersRouter` | `/api/v1/users` |
 | `settingsRouter` | `/api/v1/settings` |
+| `statusRouter` | `/api/v1/status` |
 
-App-level routes: `GET /api/v1/health` (no auth).
+App-level routes: `GET /api/v1/health` (no auth); `GET /metrics` (outside `/api/v1`, fail-closed `METRICS_TOKEN` bearer — query-string credentials are never accepted).
 
 ## Route map by domain
 
@@ -359,4 +360,4 @@ App-level routes: `GET /api/v1/health` (no auth).
 | Settings (`/api/v1/settings`) | 16 |
 | **Total (domains listed here)** | **180** |
 
-The generated block above also counts `/api/v1/status`, `/metrics` and two app-level handlers, which are not domain modules in this prose table.
+The generated block above counts operations per mount (194 total): it lists the `/api/v1/agents` alias mount separately from `/api/v1/devices` (+10), and also counts `/api/v1/status`, `/metrics` and two app-level handlers (+4), which are not domain modules in this prose table (180 + 10 + 4 = 194).

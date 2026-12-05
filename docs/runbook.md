@@ -16,7 +16,7 @@
 - `Auditor`/`Viewer` = read-only: `app.use` `WRITE_ROLES = ['SuperAdmin','TenantAdmin','Analyst','Operator']` + `requireRole` sur `users`/`policies`/`remediations` writes. Les `GET` requièrent un JWT sauf si `VMR_PUBLIC_READ=true` exactement (opt-in développement) ; `Auditor`/`Viewer` restent read-only.
 - `Analyst` peut `triaged` mais pas `dismissed` (Operator+). Testé dans `vuln/routes.test.ts`.
 - `mTLS` : `main.ts` vérifie `X-VMR-Cert-Fingerprint` vs `Device.certFingerprint` si présent (fail-closed only if exists), agent `verifyPin` (`sha256(leaf.Raw) === pin`).
-- **Rate-limit:** `rateLimit.ts` 100/user + 1000/ip ( §7 spec, `RateLimiterMemory` ou Redis si `REDIS_URL`).
+- **Rate-limit:** `rateLimit.ts` 100/user + 1000/ip ( §7 spec, `RateLimiterMemory` ou Redis si `REDIS_URL`). Le budget par utilisateur est relevable par `VMR_USER_RATE_LIMIT_PER_MIN` (défaut 100, valeurs invalides ignorées) — réservé aux piles de test (le job e2e Playwright le monte à 10000) ; ne l'augmentez pas en production pour masquer une boucle cliente.
 
 ## 2. Flux nominal (gated remediation)
 
@@ -192,7 +192,7 @@ references are missing. Build `vmr-backend:scan` and `vmr-frontend:scan`, or set
 ## 7. Support & Validation
 
 - **Validation:** `python scripts/office/validate.py docs/rapport-pfe/*.docx` (XSD si docx) + `npx vitest run backend/tests/e2e/t01-t10.e2e.test.ts` (10/10) + `pandoc` pdf.
-- **Bureautique:** `npm run build` doit compiler (15 routes + proxy intact).
+- **Bureautique:** `npm run build` doit compiler (16 routes + proxy intact).
 
 ## 8. Round-3 hardening - operational deltas (2026-09-14)
 

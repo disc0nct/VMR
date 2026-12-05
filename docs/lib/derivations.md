@@ -74,7 +74,13 @@ SLA boundaries).
   recomputed by background jobs (idempotence + pinned-95 contract).
 - `findingRiskFor(vuln, device)` — `{riskScore, slaDue}`; uses
   `computeRiskScore` defaults for unspecified exposure/internetFacing,
-  EOL uplift + SLA cap.
+  EOL uplift + SLA cap. With `RISK_MODEL_V2` enabled it instead derives
+  exposure from fresh (≤7 days) non-loopback TCP listeners
+  (`lib/asset-exposure.ts`) and the operator-asserted tri-state
+  `internetFacing` (`lib/device-context.ts`); see
+  [`../decisions/2026-11-29-risk-model-v2.md`](../decisions/2026-11-29-risk-model-v2.md).
+  `risk-recompute.ts` re-scores a device's open findings after a context
+  save via a bounded keyset pass (5,000-row cap, one-row probe past the cap);
 - `RISK_RECOMPUTABLE_STATUSES` — open/triaged/remediation_approved/
   in_progress/failed (never pinned detectors or resolved rows);
   `RISK_PROTECTED_STATUSES` — verified_fixed/verified + operator-closed.
