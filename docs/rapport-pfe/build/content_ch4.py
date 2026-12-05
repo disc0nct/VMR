@@ -18,16 +18,18 @@ BLOCKS = [
           "mocking: the backend suites run against a provisioned SQLite database rather than an in-memory "
           "fake, because most of the defects this project actually produced were database-shaped. And the "
           "top is not a browser suite: the acceptance gate drives the real API and the real database, "
-          "while browser behaviour is covered by two Playwright specifications and by manual review."),
+          "while browser behaviour is covered by seven Playwright specifications (including axe "
+          "accessibility checks and a guarded-fixture Ask AI panel smoke) and by manual review."),
 
     ("h2", "4.3 Inventory and tooling"),
     ("tab", "Test inventory.",
      ["Suite", "Size", "Runner", "What it covers"],
      [
-         ["Backend unit and integration", "357 files", "Vitest 4.1.11 (Node)", "Domain modules, routes, workers, libraries, database behaviour"],
-         ["Frontend behavioural", "69 files", "Vitest with a React hook host (no DOM)", "Components, hooks, state machines, rendering output"],
-         ["Agent", "71 files", "go test", "Collectors, executor, redaction, dispatch table, wire format"],
+         ["Backend unit and integration", "460 files", "Vitest 4.1.11 (Node)", "Domain modules, routes, workers, libraries, database behaviour"],
+         ["Frontend behavioural", "109 files", "Vitest with a React hook host (no DOM)", "Components, hooks, state machines, rendering output"],
+         ["Agent", "84 files", "go test", "Collectors, executor, redaction, dispatch table, wire format, OpenAPI contract"],
          ["End-to-end acceptance", "10 scenarios", "Vitest", "T01 to T10 against a provisioned database"],
+         ["Browser", "7 specifications", "Playwright", "Console smoke, audit paging, posture and responsive actions, axe WCAG checks, Ask AI panel"],
          ["Live smoke", "1 script", "PowerShell", "A booted backend on port 3001, real HTTP, real devices"],
          ["Contract suites", "5 scripts", "Pester 4.10.1", "Backup/restore, agent build, Trivy sync, lifecycle, smoke contract"],
          ["Deployment contracts", "4 files", "Vitest and node --test", "Compose healthchecks, migration drift, chain check, documentation"],
@@ -66,13 +68,21 @@ BLOCKS = [
           "wait a duration."),
 
     ("h3", "4.4.2 Browser smoke"),
-    ("p", "Two Playwright specifications are collected. The first is the shallow smoke: load the console, "
+    ("p", "Seven Playwright specifications are collected, named in an explicit list in the Playwright "
+          "configuration rather than by glob, and a meta-test fails the frontend suite if a specification "
+          "exists that the list does not name: the deferred list is empty, so no authored specification is "
+          "allowed to exist without a runner. The first is the shallow smoke: load the console, "
           "authenticate, reach the findings queue, open a finding, and end with a valid audit chain. Its "
           "purpose is the class of defect no Node test can catch: a bundling error, a cookie attribute, a "
           "redirect loop. The second is the audit page's paging contract, which asserts that the total on "
-          "screen is the server's own total rather than a count of what arrived. A meta-test enforces that "
-          "a specification is collected; the honest boundary is that two specifications are not a browser "
-          "suite, and three further ones are authored and deferred rather than counted as coverage."),
+          "screen is the server's own total rather than a count of what arrived. The remaining four drive "
+          "posture actions through the real console, exercise the responsive tabs, and run axe accessibility "
+          "checks over the finding actions and the console shell. The seventh is the Ask AI panel smoke: it "
+          "drives the assistant against the guarded fixture transport, so the panel, its context preview and "
+          "its action chips are exercised end to end without contacting a provider. The run is serial with no retries, "
+          "because a retry would hide a deterministic selector defect behind a flaky label; the honest "
+          "boundary is that seven specifications are still not a visual-regression "
+          "suite — there are no screenshot baselines, only failure diagnostics."),
 
     ("h2", "4.5 The T01 to T10 acceptance gate"),
     ("p", "The acceptance gate is ten end-to-end scenarios that exercise the platform's promise from "
@@ -124,6 +134,19 @@ BLOCKS = [
           "rules the documentation claims, executes the shipped production launcher in a temporary root to "
           "prove the refusal happens before any install, parses the PowerShell parameter blocks behind "
           "every documented flag, and exercises the real CLI dispatch behind every documented command."),
+    ("p", "A separate workflow covers the dependencies themselves, because an advisory feed is not the "
+          "application and an outage there must not look like a regression. Production `npm audit` blocks "
+          "only on critical advisories and always uploads the complete JSON, `govulncheck` runs against the "
+          "Go floor declared in `go.mod`, and the SBOMs stay separate scoped inventories: npm's CycloneDX "
+          "output, the Trivy filesystem report and each image report are not merged into one fleet claim. "
+          "The image gate fails only on a critical OS finding that has a fixed version, because an unfixed "
+          "critical finding is reported and triaged, not hidden behind a red build."),
+    ("p", "Two further contracts are generated rather than written by hand. The HTTP surface is published "
+          "as a generated OpenAPI document produced from the mounted routes, a check gate fails the build "
+          "when the document drifts from the routes, and the agent carries a contract test against the same "
+          "document — so the wire format has one machine-readable source instead of three restatements. And "
+          "because the second database dialect otherwise rests on static parity tests, a local PostgreSQL "
+          "harness applies the migration history to a real server and exercises it end to end."),
 
     ("h2", "4.7 Isolation and the destructive gate"),
     ("p", "Three mechanisms keep the suite honest about what it is touching. **Per-run databases are "
@@ -194,8 +217,9 @@ BLOCKS = [
         "**Fixture and environment bias.** The end-to-end scenarios use synthetic CVEs, and the primary "
         "environment is Windows with SQLite: PostgreSQL is exercised by migration and parity tests, not by "
         "a full end-to-end run.",
-        "**Browser and field coverage.** Two Playwright specifications are not a browser suite, and the "
-        "fleet rounds cover tens of hosts, not thousands or an adversary evading the agent.",
+        "**Browser and field coverage.** Seven Playwright specifications are not a "
+        "visual-regression suite, and the fleet rounds cover tens of hosts, not thousands or an adversary "
+        "evading the agent.",
         "**Tests that cannot fail.** The countermeasures in section 4.8 reduce this class but do not "
         "eliminate it; the only reliable detection is the revert proof, applied honestly.",
     ]),

@@ -4,21 +4,26 @@
 //   node build.js general    -> VMR-Defense-General.pptx
 //   node build.js jury       -> VMR-Defense-Jury.pptx
 //
-// Needs NODE_PATH pointing at this folder's node_modules (apply_theme.js lives in the
-// pptx skill and resolves pptxgenjs through NODE_PATH) and PPTX_SKILL pointing at the
-// skill directory:
-//
-//   $env:PPTX_SKILL="$env:TEMP\anthropic-skills\skills\pptx"
-//   $env:NODE_PATH="$PWD\node_modules"
-//
 // The skill's order is: write with pptxgenjs, then applyTheme (pptxgenjs hard-codes
 // Office's palette), then validate.py and the text/visual QA.
 //
-// validate.py lives at $env:PPTX_SKILL\scripts\office\validate.py — NOT scripts\validate.py,
-// which does not exist and fails with a bare "can't open file".
+// apply_theme.js is resolved from $PPTX_SKILL when that skill directory is installed, and
+// otherwise from ./tools/apply_theme.js, the vendored copy of the same file. The vendored
+// copy exists because the skill lives in a temp directory that does not survive cleanup.
+//
+// validate.py is the skill's scripts/office/validate.py (the docx skill ships the same
+// validator); it is not needed to build, only to check the written deck.
 const path = require("path");
+const fs = require("fs");
 const { createDeck, THEME } = require("./theme");
-const { applyTheme } = require(path.join(process.env.PPTX_SKILL, "scripts", "apply_theme.js"));
+
+const themed = process.env.PPTX_SKILL
+  ? path.join(process.env.PPTX_SKILL, "scripts", "apply_theme.js")
+  : null;
+const themeScript = themed && fs.existsSync(themed)
+  ? themed
+  : path.join(__dirname, "tools", "apply_theme.js");
+const { applyTheme } = require(themeScript);
 
 const ROOT = path.join(__dirname, "..", "..");
 

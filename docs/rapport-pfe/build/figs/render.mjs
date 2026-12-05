@@ -14,8 +14,9 @@ const all = {
   policy: f2.policy,
 };
 
-const EXE = "C:/Users/disc0nect/AppData/Local/ms-playwright/chromium-1247/chrome-win64/chrome.exe";
-const browser = await chromium.launch({ executablePath: EXE });
+// No pinned executable: Playwright resolves the browser that matches its own
+// version. A hardcoded revision (chromium-1247) goes stale on the next upgrade.
+const browser = await chromium.launch();
 const ctx = await browser.newContext({
   viewport: { width: 1000, height: 900 },
   deviceScaleFactor: 2,

@@ -54,9 +54,10 @@ BLOCKS = [
           "roll back."),
 
     ("h3", "3.3.2 Entities and two dialects"),
-    ("p", "The schema holds thirty-one models, of which nine carry the domain and the rest are supporting "
-          "records: nonces, receipts, idempotency keys and settings. The endpoint reference is in "
-          "Appendix A."),
+    ("p", "The schema holds forty-two models. Eight carry the domain (tenant, device, software, "
+          "vulnerability, finding, remediation task, policy and audit event); the rest are the supporting "
+          "records that make each guarantee enforceable: nonces, receipts, idempotency keys, checkpoints "
+          "and settings. The endpoint reference is in Appendix A."),
     ("fig", "erd", "Core entities and their relationships: tenant, user, device, software, vulnerability, finding, remediation task, policy and audit event.", 4.0),
     ("p", "Two Prisma schemas describe the same domain. PostgreSQL uses native `Json`; SQLite stores the "
           "same fields as `String`, because it has no JSON type Prisma can query. Every writer goes through "
@@ -168,12 +169,17 @@ BLOCKS = [
           "operator-closed finding, because those are human decisions and a scanner that overturns them "
           "destroys trust in the queue. The status vocabulary lives in one module with the reopenable and "
           "terminal sets as exported constants."),
+    ("p", "A finding may also be `mitigated` without being fixed. A compensating control (a WAF rule, a "
+          "disabled service, a network restriction, a configuration change) is recorded with a reference "
+          "and an optional expiry. The state is deliberately not settled: the finding still counts as open "
+          "in SLA and overdue arithmetic, automation may not overwrite the operator's decision, and expiry "
+          "reopens it and clears the evidence in one audited transition."),
 
     ("h2", "3.7 Risk-based prioritisation"),
     ("lead", "A vulnerability queue is only useful if its first row is the right row. The score must be "
              "explainable: a score that cannot be explained is a score an operator will eventually ignore."),
     ("p", "Every finding carries a stored risk score between 0 and 100, computed by one function, "
-          "`computeRiskScore()`, from five scored inputs and one optional modifier:"),
+          "`computeRiskScore()`, from six scored terms and one optional modifier:"),
     ("code", "risk = min(100,\n"
              "           cvss        * 4.0            # defect severity, 0-10\n"
              "         + (kev ? 20.0 : 0.0)          # CISA KEV membership\n"
@@ -188,11 +194,10 @@ BLOCKS = [
           "criticality is deliberately not linear, because the distance between a kiosk and a domain "
           "controller is not a factor of four, and it is the only input that describes the organisation "
           "rather than the defect."),
-    ("p", "The canonical writer is `findingRiskFor()`. It passes CVSS, KEV membership, criticality and "
-          "exploit maturity, and leaves exposure at the default for an internal host. Per-device exposure "
-          "and the internet-facing bonus are implemented and tested, but not wired into the stored score: "
-          "the device records an exposure value and the score does not read it, so the exposure term is a "
-          "constant 0.4."),
+    ("p", "The canonical writer is `findingRiskFor()`, and it is the only writer. Until recently it passed "
+          "CVSS, KEV membership, criticality and exploit maturity, and left exposure at the internal "
+          "default, so the exposure term was a constant 0.4. The exposure-aware model is now implemented "
+          "as an opt-in second version, described in section 3.7.2."),
 
     ("h3", "3.7.1 Worked example and SLA"),
     ("p", "The T03 fixture is the case where a CVSS-only queue and a risk-based queue disagree most "
@@ -210,9 +215,11 @@ BLOCKS = [
      ], [30, 26, 18, 26], (1, 3)),
     ("p", "Ninety-two is the value the end-to-end test asserts is at least 90, and the consequence is "
           "visible in the SLA: because the CVE is in KEV and the score clears 90, the due date is one day "
-          "from detection. The SLA is derived, not entered, and its bands are on the risk score rather than "
-          "on CVSS severity. An end-of-life operating system caps the derived window at 15 days and adds 15 "
-          "points, because an unpatched EOL host will not receive the fix the SLA is counting on."),
+          "from detection. A finding is due at the earlier of that SLA and its CISA KEV deadline, so a "
+          "generous local policy cannot outrun the mandate. The SLA is derived, not entered, and its bands "
+          "are on the risk score rather than on CVSS severity. An end-of-life operating system caps the "
+          "derived window at 15 days and adds 15 points, because an unpatched EOL host will not receive the "
+          "fix the SLA is counting on."),
     ("tab", "SLA policy.",
      ["Condition", "Window", "Escalation"],
      [
@@ -233,6 +240,19 @@ BLOCKS = [
           "reclassified, the stored score goes stale. Intelligence refreshes recompute affected findings, a "
           "reconciliation script re-derives every row and reports differences rather than overwriting them, "
           "and the risk module is the only writer. The model is a weighted sum, not a prediction."),
+    ("p", "The second version, enabled by `RISK_MODEL_V2`, reads operator context and fresh observed "
+          "listeners. `internetFacing` is nullable and tri-state: null means unknown and is never coerced "
+          "to false; only an explicit true adds the exposure-8 assertion and the +5 anchor. Observed "
+          "exposure comes from a ports snapshot no more than seven days old: a valid TCP listener bound to "
+          "a non-loopback address counts, UDP, established and loopback-only rows do not, and one or two "
+          "listeners score 3, three to five score 4, six or more score 5, with one bonus point for "
+          "80/443/22/3389 and a cap of 6. A listener is not evidence of public reachability, so no observed "
+          "path ever sets `internetFacing`."),
+    ("p", "Two rules keep the change safe to enable. Every existing-row recompute uses `nextSlaDue`, the "
+          "earlier of the stored deadline and the computed one, so a model or context change can tighten "
+          "urgency but never postpone it. And a read-only diff (`scripts/risk-model-diff.ts`) forces both "
+          "models with one clock and reports every movement across the 70 and 90 boundaries before an "
+          "operator enables the flag."),
 
     ("h2", "3.8 The remediation engine"),
     ("lead", "Remediation is where the platform stops describing the estate and starts changing it. The "
@@ -288,6 +308,12 @@ BLOCKS = [
           "canary, and each later group needs a verified success for the same CVE in its predecessor. The "
           "gate lives in the inventory pipeline because its job is to decide whether to create the task. A "
           "refusal is distinct from a failure: the console shows which gate refused and when it opens."),
+    ("p", "Automatic remediation has a trust boundary of its own. A finding produced by correlation is a "
+          "hypothesis: its package identity is an alias match, and the console labels it weak. "
+          "Correlation-only findings are therefore never auto-remediated; an analyst must confirm them, "
+          "and the suppression is audited with its window. A later scanner result that corroborates the "
+          "row promotes it to scanner evidence and returns it to the automatic path, while a row an "
+          "operator has closed is never touched."),
 
     ("h3", "3.8.4 Execution, verification and rollback"),
     ("p", "The dispatcher claims the task with a conditional update that acts as a lease: the row moves to "
@@ -300,6 +326,12 @@ BLOCKS = [
           "version, and whether another package operation is running. Scenario T08 is exactly this: the "
           "inventory reports ten megabytes of free disk, the pre-check refuses, the API answers 423 and the "
           "trail contains `precheck.failed`. The refusal is the feature."),
+    ("p", "For package work the pre-check is also a server decision. The agent reports the distribution's "
+          "candidate version (`apt-cache policy`) as a structured fact, and the backend refuses dispatch "
+          "with 409 `CANDIDATE_BELOW_TARGET` when the candidate is below the target while the installed "
+          "version already equals the candidate, because such an upgrade is a no-op that looks like a fix. The fact is "
+          "bound into result proof v2 by a SHA-256 hash, so an operator-typed or simulated claim cannot "
+          "supply it."),
     ("p", "An exit code of zero means the command believed it succeeded. It does not mean the package "
           "version changed, the KB is present, or the service came back. Verification is therefore a "
           "separate step with its own reader: the agent re-inventories the target or reads the fact the "
@@ -366,6 +398,12 @@ BLOCKS = [
           "exported PDF and its JSON cannot disagree about which days they cover. MTTR runs from detection "
           "to the `verified_fixed` transition, and SLA attainment is computed against `slaDue` at closure, "
           "not against the current policy."),
+    ("p", "Delivery is scheduled per tenant and anchored in UTC. A schedule is one row per tenant, daily or "
+          "weekly at a chosen hour, and the next occurrence is computed from `lastRunAt`, which is written "
+          "on enable and after every attempt, so a restart can neither double-send nor skip a window. A "
+          "report is marked delivered only when the relay accepted the message body; a failure records its "
+          "classified code and advances the anchor to the next cadence instead of retrying every five "
+          "minutes. The relay is an integration credential read through the vault."),
     ("fig", "reports-compliance.jpg", "The compliance report view: the server-resolved period, ten compliance KPIs and the four-week risk burndown. The flat burndown is the honest result of a window in which no finding was closed.", 5.2),
 
     ("h2", "3.11 The audit trail"),
@@ -397,14 +435,26 @@ BLOCKS = [
           "about 150 ms, a benchmark ledger of a hundred and six thousand events in about 3.4 seconds, and "
           "the ceiling is 15 seconds. Because a duration moves with machine load, the suite also asserts a "
           "deterministic budget: one serialisation, one SHA-256 digest and one timestamp parse per event."),
-    ("fig", "audit-chain-valid.jpg", "The audit trail in the captured session. The badge is scoped to the visible page of twenty events; the full-chain check beside it re-verified all 107,872 events in the ledger.", 5.2),
+    ("fig", "audit-chain-valid.jpg", "The audit trail, captured on 31 October 2026. The badge is scoped to the visible page of twenty events; the full-chain check beside it re-verified all 107,872 events in the ledger.", 5.2),
     ("p", "There are no database triggers on the audit table, and this report does not claim one. The "
           "application has no update or delete path on an audit row, and a guard on the Prisma client "
           "refuses `delete` and `deleteMany` on that model in a test process, so a suite cannot commit a "
-          "mid-chain deletion as cleanup. Three limits are stated plainly: the chain proves the recorded "
-          "sequence has not been altered since it was written, but not that the events describe everything "
-          "that happened on the host; it does not resist an attacker who controls the server at write "
-          "time; and it is not anchored to an external timestamp authority."),
+          "mid-chain deletion as cleanup. A checkpoint worker now signs contiguous UTC windows of the "
+          "global chain with a dedicated Ed25519 keyring: each statement names the window, the previous and "
+          "new heads, the sealed sequence range and the cumulative total, and the verifier checks the "
+          "signature, the canonical bytes, the sequence and window continuity and the unsealed tail. It is "
+          "supplemental, not a replacement for the full-chain check: the sealed prefix is checked by count "
+          "and boundary, not re-hashed, so an in-place edit that preserves those is outside its scope. A "
+          "companion archive worker closes part of that gap: each sealed window is also copied, "
+          "copy-on-write, into an immutable JSONL segment whose manifest — window, heads, sequence range "
+          "and the segment's own SHA-256 — is signed with the same checkpoint keyring, and segment "
+          "verification is incremental against its checkpoint rather than a walk of the whole chain. The "
+          "database rows are never deleted or rewritten by the archiver, so an in-place edit to a live row "
+          "diverges from its signed segment and is detectable by comparison. "
+          "Three limits therefore remain: the chain proves the recorded sequence has not been altered "
+          "since it was written, but not that the events describe everything that happened on the host; it "
+          "does not resist an attacker who controls the server at write time; and the checkpoint key lives "
+          "on the same host, so it is attestation, not an external timestamp authority."),
 
     ("h2", "3.12 The console"),
     ("p", "The console is where governance becomes visible. Its job is not to show every field; it is to "
@@ -415,33 +465,94 @@ BLOCKS = [
 
     ("h3", "3.12.1 Dashboard and findings queue"),
     ("p", "The dashboard answers three questions in one screen: how exposed the estate is, what changed, "
-          "and what needs a decision today. In the captured session it reports a risk score of 64, 3,770 "
-          "open findings of which 184 are in KEV, and three enrolled hosts, all offline — the honest state "
-          "of a laboratory fleet after the field rounds."),
-    ("fig", "dashboard-overview.jpg", "The operations dashboard of the captured session: risk score 64, 3,770 open findings (184 KEV, 3 critical), three enrolled hosts and the highest-risk findings with their packages and hosts.", 5.2),
+          "and what needs a decision today. In the session captured on 31 October 2026 it reports a risk "
+          "score of 64, 3,770 open findings of which 184 are in KEV, and three enrolled hosts, all offline "
+          "— the honest state of a laboratory fleet after the field rounds. The figures in this section are "
+          "that snapshot, not a live claim; the platform has been used since."),
+    ("fig", "dashboard-overview.jpg", "The operations dashboard, captured on 31 October 2026: risk score 64, 3,770 open findings (184 KEV, 3 critical), three enrolled hosts and the highest-risk findings with their packages and hosts.", 5.2),
     ("p", "The findings queue is the primary workspace. It filters by severity, status, device group, KEV "
           "membership and SLA state, sorts deterministically, and keeps filter state in the URL so that a "
           "link to \"critical KEV findings on servers, overdue\" is a link a colleague can open. The row "
           "expands into evidence, the affected package, the fixed version, the risk breakdown and the "
           "actions the current role may take."),
-    ("fig", "findings-queue.jpg", "The findings queue in flat view: 3,770 findings, 184 KEV and 3,353 overdue, ordered by risk with the SLA due date on every row. The Windows 7 host contributes the highest-scoring entries. The overdue chip comes from the findings endpoint and the dashboard KPI from the posture summary, so the two figures differ.", 5.2),
+    ("fig", "findings-queue.jpg", "The findings queue in flat view, captured on 31 October 2026: 3,770 findings, 184 KEV and 3,353 overdue, ordered by risk with the SLA due date on every row. The Windows 7 host contributes the highest-scoring entries. The overdue chip comes from the findings endpoint and the dashboard KPI from the posture summary, so the two figures differ.", 5.2),
 
     ("h3", "3.12.2 Board, fleet and device detail"),
     ("p", "The remediation board is organised by state rather than by device, because the operator's "
           "question is what is waiting, what is running and what needs attention. Each row carries the gate "
           "preview: whether the window is open, whether a freeze applies, whether the ring has been proven. "
-          "In the captured session the board holds 102 tasks, of which 73 are verified, 17 failed, 7 "
-          "verify-failed and 3 rejected, a distribution that is itself evidence that verification is not "
-          "a formality."),
-    ("fig", "remediations-queue.jpg", "The remediation board filtered to verified tasks: 73 verified against 17 failed and 7 verify-failed in the state bar, with the action, target package, CVE and device for each row.", 5.2),
+          "In the session captured on 31 October 2026 the board holds 102 tasks, of which 73 are verified, "
+          "17 failed, 7 verify-failed and 3 rejected, a distribution that is itself evidence that "
+          "verification is not a formality."),
+    ("fig", "remediations-queue.jpg", "The remediation board filtered to verified tasks, captured on 31 October 2026: 73 verified against 17 failed and 7 verify-failed in the state bar, with the action, target package, CVE and device for each row.", 5.2),
     ("p", "The fleet list shows every managed device with enrolment state, operating system, group, tier "
           "and last check-in. A device that has stopped reporting is visible as a stale last-seen time "
           "rather than as a device with no findings, which is the distinction that matters when a host has "
-          "been switched off rather than fixed. The detail view starts from identity: the hostname, the "
-          "certificate fingerprint that pins the device to its enrolment, and the tier and group the policy "
-          "engine reads."),
-    ("fig", "devices.jpg", "The fleet view: enrolment state, host identity, operating system, group, tier and last check-in for the three managed devices.", 5.2),
-    ("fig", "device-detail.jpg", "Device detail for the end-of-life Windows 7 host: host identity, tier, group, stale check-in, vendor support status and the 2,303 findings detected on it.", 5.2),
+          "been switched off rather than fixed. The detail view starts from identity: a stable, "
+          "human-readable host ID (`HOST-<slug>-<8 characters>`) that survives agent restarts, the "
+          "hostname, the certificate fingerprint that pins the device to its enrolment, and the tier and "
+          "group the policy engine reads. It also carries the operator-owned context the second risk model "
+          "reads: owner, environment and a tri-state internet-facing assertion whose unknown value is "
+          "rendered as unknown, never as no."),
+    ("fig", "devices.jpg", "The fleet view, captured on 31 October 2026: enrolment state, host identity, operating system, group, tier and last check-in for the three managed devices.", 5.2),
+    ("fig", "device-detail.jpg", "Device detail for the end-of-life Windows 7 host, captured on 31 October 2026: host identity, tier, group, stale check-in, vendor support status and the 2,303 findings detected on it.", 5.2),
+
+    ("h3", "3.12.3 Ask AI: a read-only assistant over a record pointer"),
+    ("p", "The console shell carries a floating Ask AI assistant, available to Analyst and above only: "
+          "Viewer and Auditor receive `403 AI_FORBIDDEN` even when public reads are enabled, because a "
+          "public-read deployment must not become a public question box. The browser never sends a record. "
+          "It sends a bounded message, at most twenty history turns, an allowlisted page path and a "
+          "pointer — `{type, id}` naming the selected finding or device — and the server re-resolves that "
+          "pointer under the caller's tenant before anything else happens, so a foreign or unknown id is "
+          "`404 AI_CONTEXT_NOT_FOUND` rather than a null context. The resolved record is then projected "
+          "under a tenant policy: `off` sends zero record bytes; `metadata_only` (the default) sends CVE, "
+          "package and versions, CVSS, KEV/EPSS and status; `full`, an explicit TenantAdmin/SuperAdmin "
+          "opt-in, adds hostname and OS, a bounded description, curated evidence fields and linked-task "
+          "summaries. Raw evidence JSON, command output, secrets and host IP addresses are excluded under "
+          "every policy, and the envelope is capped at 8,000 or 24,000 serialized code units with the "
+          "reduction reported on the per-turn manifest."),
+    ("p", "The assistant is advisory and structurally write-free: no AI route or service path can create "
+          "or change a finding, task, policy, scan or agent command. Answers stream as normalized SSE "
+          "(`meta`, `delta`, `done`, `error`, with a fifteen-second heartbeat) from either an "
+          "OpenAI-compatible profile or the Anthropic profile, and the `meta` frame carries that turn's "
+          "context-preview manifest — the pointer, the effective policy, the included field names and up "
+          "to five grounding links built by the server from the resolved row. Model text is never parsed "
+          "for links, so a citation cannot point anywhere the server did not resolve; the pre-send "
+          "preview route returns the same field names and links with no values, makes no provider call "
+          "and writes no audit row. The action chips beside the panel are not model output either: the "
+          "findings and device pages register deterministic handlers (triage, remediate, evidence, open "
+          "device) behind the same capability gates as the buttons they mirror, and answers render as "
+          "Markdown with raw HTML escaped and remote images refused."),
+    ("p", "Providers are operator- or tenant-configured, never browser-configured. The catalog presets "
+          "OpenAI and Anthropic, OpenAI-compatible cloud endpoints (Gemini, OpenRouter, the hosted "
+          "NVIDIA NIM endpoint and the opencode presets), local runtimes (Ollama, vLLM, LM Studio) and a "
+          "tenant-admin custom endpoint. Resolution is one unit — enabled personal credential, then "
+          "enabled team credential, then the optional `VMR_AI_*` environment fallback — and an unreadable "
+          "stored row fails closed instead of falling through to a weaker source. Keys are secret-box v2 "
+          "envelopes bound by AAD to tenant, scope and provider, are never returned, logged or audited, "
+          "and a personal row cannot carry an endpoint of its own: it inherits an enabled matching team "
+          "endpoint. Every provider request goes through a pinned egress guard — HTTPS for public hosts, "
+          "call-time DNS resolution with IP pinning and peer re-check, no redirects, timeout and byte "
+          "caps — and a local endpoint additionally requires the exact operator opt-in "
+          "(`VMR_AI_ALLOW_LOCAL_EGRESS=1` plus an exact-origin allowlist). The console's CSP never "
+          "includes a provider origin."),
+    ("p", "Five tenant flags are enforced by the backend — `assistantEnabled`, `contextEnabled`, "
+          "`navigationHelpEnabled`, `remediationGuidanceEnabled` and `historyEnabled` — and "
+          "`VMR_AI_DISABLED=1` is an operator kill switch that wins over all of them and takes a restart "
+          "to change. Conversation history is off by default twice over: the tenant flag starts false, "
+          "and even when enabled a conversation stays memory-only until the user opts in per "
+          "conversation. Saved threads are encrypted owner-scoped rows (secret-box AAD per tenant, user "
+          "and thread), capped at 500 messages with a leased placeholder reserved before the provider is "
+          "called, and swept after thirty days by the `ai-thread-retention` worker, which also reaps "
+          "expired reservations at startup and hourly. There is no admin-browsable transcript and no "
+          "tenant-wide thread listing. Usage is aggregate-only and priced by the tenant administrator in "
+          "micro-USD per million tokens (BigInt products, rounded once); a model with no rate reports "
+          "a null cost and an unpriced count rather than a silent zero. Chat is limited to ten requests "
+          "per user per minute and sixty per tenant, model discovery and preview share a ten-per-minute "
+          "bucket, and the test transport is a guarded in-process fixture refused in production, so the "
+          "suite never contacts a provider. Frontend and backend ship together: the stream validator "
+          "requires the preview manifest on every `meta` frame, so a split rollout fails closed with "
+          "`AI_INVALID_STREAM` instead of answering without provenance."),
 
     ("h2", "3.13 Integrations and air-gapped operation"),
     ("p", "The design rule for integrations is that they are adapters: they extend reach, never become a "
@@ -450,6 +561,13 @@ BLOCKS = [
           "computer records into devices; GLPI creates tickets; Wazuh receives audit events in CEF; SMTP "
           "notifies. An inbound adapter can only add data. An outbound one can create a side effect, so "
           "every outbound call is bounded by a timeout, retried with backoff and recorded."),
+    ("p", "Ticketing is the one integration that writes back. A finding can be linked to a Jira issue or a "
+          "ServiceNow incident, and the link is created only after the provider returns a real ticket key; "
+          "a retry returns the existing link, and a second key for the same finding and provider is a "
+          "conflict rather than a silent replacement. Inbound webhooks are authenticated with HMAC-SHA256 "
+          "over the exact raw body and are idempotent by delivery id. Their effect is deliberately "
+          "limited: an external close updates the link, never the finding. A closed ticket is a statement "
+          "about work elsewhere, not proof that the vulnerability was remediated and verified on the host."),
     ("p", "An air-gapped deployment cannot fetch a feed, so the platform accepts an offline intelligence "
           "bundle: a JSON document of advisory records, optionally gzipped, uploaded with a detached Ed25519 "
           "signature over its exact bytes. Import verifies the signature before writing, and is explicit "
@@ -458,10 +576,11 @@ BLOCKS = [
           "`bad-signature-length`, and the import is refused in every one of those states."),
     ("p", "The upload is capped at 100 MB and streamed to disk rather than buffered. Four mirrors make the "
           "air-gapped claim real: the Trivy database, the Microsoft patch catalogue, the posture tooling and "
-          "the agent binaries, each with a synchronisation script and a checksum manifest. Two omissions are "
-          "stated rather than hidden: the Compose stack defines a NATS service the application does not use; "
-          "and Redis is optional, backing a pub/sub fan-out, the token blacklist and the rate-limit "
-          "counters, so without it those paths degrade rather than fail."),
+          "the agent binaries, each with a synchronisation script and a checksum manifest. Redis is "
+          "optional: it backs the realtime fan-out, the shared cache, the vault cache and the shared "
+          "rate-limit and token-blacklist state, so without it a single instance degrades to in-process "
+          "behaviour rather than failing. There is no message broker, because command delivery is the "
+          "agent's long poll; Redis can only wake a waiter on another API instance."),
 
     ("h2", "3.14 Security model"),
     ("p", "Four adversaries are considered: a compromised managed host, a limited insider, a stolen backup, "
@@ -473,13 +592,28 @@ BLOCKS = [
          ["Rogue device enrolment", "Single-use 15-minute token, CSR signed by the CA, pinned fingerprint", "A stolen token can enrol one device before it expires"],
          ["Command tampering in transit", "Ed25519 signature over the payload hash, nonce replay protection", "A compromised server can sign a malicious command"],
          ["Unauthorised remediation", "Role gate plus approval, window, freeze and ring", "Two colluding approvers can still cause harm"],
-         ["Audit tampering", "Hash chain, no update or delete path, test guard, independent verifier", "Control of the server at write time can produce a valid alternate history"],
+         ["Audit tampering", "Hash chain, signed checkpoints, no update or delete path, test guard, independent verifier", "Control of the server at write time can produce a valid alternate history; sealed bodies are attested by summary, not re-hashed"],
      ], [24, 46, 30]),
     ("p", "Every route validates its body against a schema before it reaches the domain layer, and database "
           "access goes through parameterised queries, so the classic injection surface does not exist by "
           "construction. Three residual risks are accepted: the platform trusts the server it runs on; the "
           "agent trusts the package manager, which is why the mirror is checksummed; and the approval model "
           "trusts people, since two colluding approvers can authorise a harmful change."),
+    ("p", "Secrets at rest use a versioned key ring rather than one master key: every secret gets a fresh "
+          "AES-256-GCM data key, wrapped under the active key-encryption key, with the vault row name and "
+          "the key id authenticated as associated data. Rotation rewraps every row under a new active key "
+          "with compare-and-set, so a concurrent write wins and the loser is counted as a conflict; a "
+          "configured database or cache that is unavailable fails closed instead of returning an "
+          "environment substitute. Integration credentials are read through the same vault, with the "
+          "documented environment variable only as a fallback when no row exists."),
+    ("p", "The build has its own supply-chain gates, because the platform's dependencies are part of its "
+          "attack surface: a production `npm audit` that blocks on critical advisories, `govulncheck` "
+          "against the Go floor declared in `go.mod`, separate CycloneDX and Trivy inventories that are "
+          "reported rather than merged, and image scans that fail on a critical OS vulnerability with a known "
+          "fix. The Trivy release assets themselves are signature-verified before installation — certificate "
+          "chain and asset digest checked against the signed bundle — and only a verified outcome, or an "
+          "explicit operator opt-out, permits an install. The application images pin `node:22.23.5-alpine`, above the `>=22.19.0` runtime floor that "
+          "`undici` requires."),
 
     ("h2", "3.15 Reliability, operations and limitations"),
     ("p", "A platform that is correct when everything works is half a platform. When the database is "
@@ -488,6 +622,10 @@ BLOCKS = [
           "integrity incident, not a logging issue."),    ("p", "The SQLite deployment backs up the database before every migration and keeps the last seven "
           "copies. Restores go into a staging location, the chain is verified there, and only then is the "
           "live database replaced; a restore that cannot verify its chain aborts."),
+    ("p", "The operations surface is deliberately boring: `/api/v1/status` reports cache kind, "
+          "denormalisation state and deployment health to authorised roles, and `/metrics` serves "
+          "Prometheus text only when `METRICS_TOKEN` is set — unset, it answers 503 rather than serving "
+          "metrics unauthenticated, and it never accepts a query-string token."),
 
     ("h3", "3.15.1 Limitations of the implementation"),
     ("ul", [
@@ -496,10 +634,19 @@ BLOCKS = [
         "**One process, one database.** This fits thousands of hosts, not millions, and SQLite is "
         "single-writer, so the Windows-native deployment serialises writes.",
         "**Air-gapped intelligence is only as fresh as the last bundle.** A zero-day disclosed after the "
-        "bundle was cut is invisible until the next import.",        "**The audit chain is not externally anchored**, so it proves a stored history is unaltered, not "
-        "that it is the only one that ever existed.",
-        "**Accepted debts**: Windows 7 depends on a legacy Go toolchain, the stored risk score ignores "
-        "per-device exposure, and the frontend unit suite has no DOM.",
+        "bundle was cut is invisible until the next import.",
+        "**Audit checkpoints attest continuity; archives bind content.** The checkpoint verifier checks "
+        "count and boundary, while the segment archive hashes the canonical bytes of each sealed window, "
+        "so an in-place edit to a live row diverges from its signed segment. The key still lives on the "
+        "same host, so this is attestation, not an external timestamp authority.",
+        "**AI answers are advisory and leave the building.** A cloud provider receives the user's "
+        "question and, under metadata_only or full, a bounded projection of one record; a local provider "
+        "avoids that egress only behind an exact-origin allowlist. Quoted costs are estimates from "
+        "administrator-entered rates, and the assistant cannot act: every mutation still goes through "
+        "the governed pipeline.",
+        "**Accepted debts**: Windows 7 depends on a legacy Go toolchain, the second risk model is opt-in, "
+        "the checkpoint proof over live rows is still a count-and-boundary check rather than a Merkle "
+        "inclusion proof, and the frontend unit suite has no DOM.",
     ]),
 
     ("h2", "3.16 Conclusion"),

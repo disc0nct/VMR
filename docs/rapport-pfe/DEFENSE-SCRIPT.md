@@ -22,14 +22,14 @@ Every slide answers one of those three questions.
 | 3 | Plan | 0:20 | 48 | 0:19 |
 | 4 | The problem | 0:55 | 135 | 0:54 |
 | 5 | Design | 0:50 | 106 | 0:42 |
-| 6 | The pipeline | 1:30 | 215 | 1:26 |
+| 6 | The pipeline | 1:30 | 224 | 1:30 |
 | 7 | Features and values | 1:05 | 154 | 1:02 |
-| 8 | Running live | 1:40 | 168 | 1:07 |
+| 8 | Running live | 1:40 | 173 | 1:09 |
 | 9 | Architecture | 0:50 | 106 | 0:42 |
 | 10 | Evidence | 0:30 | 89 | 0:36 |
-| 11 | Impact and roadmap | 0:35 | 96 | 0:38 |
+| 11 | Impact and roadmap | 0:35 | 97 | 0:39 |
 | 12 | Conclusion | 0:25 | 73 | 0:29 |
-| | **Total** | **10:00** | **1,371** | **9:08** |
+| | **Total** | **10:00** | **1,386** | **9:14** |
 
 Speech fills about nine minutes of the ten; the rest is clicks, pauses and the hand-over.
 If you are running late on stage, the only safe cut is the second screenshot in the demo —
@@ -165,7 +165,7 @@ rationale underneath. No architecture yet.
 
 **Script**
 > So we built the part after the scan. Four decisions rather than four features. First,
-> prioritise by risk, not by CVSS alone: severity is one input of four, because a
+> prioritise by risk, not by CVSS alone: severity is one input of six, because a
 > known-exploited defect on a payment server outranks a severe one on a lab machine. Second,
 > govern every change server-side — approval, maintenance window, change freeze, one package
 > operation per host — and enforce it on the automated path too, not only on the manual one.
@@ -183,7 +183,7 @@ if they forget a clause.
 **On screen**
 - Four steps, end to end
 - Discover — Go agent · inventory of packages, patches, services
-- Rank — 0–100 · severity, exploitation, criticality, exposure
+- Rank — 0–100 · severity, KEV, maturity, criticality, exposure, internet
 - Fix — approval · window · freeze · one per host · signed
 - Prove — before and after + hash chain
 - Every refusal carries a code, a reason, and an audit entry
@@ -195,8 +195,9 @@ micro-caption under each. No architecture detail — that is slide 9.
 > Four steps. First, discover: a single small program on each machine reads what is installed
 > — packages, patches, running services. Nothing to install, no internet needed, and it runs
 > on old Windows machines too. Second, rank: every weakness gets a score from zero to one
-> hundred, built from four things — severity, whether it is being exploited in the wild, how
-> critical the machine is, and how exposed it is. The score is arithmetic, and the console
+> hundred, built from six things — severity, whether it is on the known-exploited list,
+> how mature the exploit is, how critical the machine is, how exposed it is, and whether
+> it faces the internet. The score is arithmetic, and the console
 > shows every term, so an operator can recompute it by hand and disagree with it. Third, fix
 > — and this is where we differ from a scanner. Fixing is not a button that fires. The task
 > needs an approval; it must fall inside a maintenance window; no change freeze may be
@@ -255,7 +256,8 @@ scale, never an inflated claim.
 > Let me show you. This is the estate at a glance: three machines, all offline, an overall
 > risk of sixty-four. Now the queue, ordered by risk, not by date. Three thousand seven
 > hundred findings; a hundred and eighty-four are known to be exploited in the wild. Open the first row: here is the score, and here is every term that produced it —
-> severity, exploitation, how critical the machine is, exposure. Add them and you get the
+> severity, KEV membership, exploit maturity, how critical the machine is, exposure, and
+> internet-facing. Add them and you get the
 > number on the row. Nothing is hidden behind a vendor formula. Now try to dispatch this task.
 > It refuses: we are outside the maintenance window, and it tells us which gate refused and
 > why. That is the product working: the refusal has a code, a reason, and an entry in the
@@ -275,7 +277,7 @@ wait.
 - Four pieces, one process
 - Agent → Server → Console, with the ledger beneath
 - Go agent · TypeScript service · Next.js console · hash-chained ledger
-- 13 background workers · SQLite or PostgreSQL · Redis pub/sub for realtime
+- 18 background workers · SQLite or PostgreSQL · Redis pub/sub for realtime
 
 **Visual:** a left-to-right flow — agent, server, console — with the ledger as a bar beneath
 them. Technology in small type under each role, subordinate to the job it does.
@@ -320,8 +322,8 @@ test red after the guard was added. Red and green only, no text inside the boxes
 
 **On screen**
 - What works, and what does not
-- Today: 10/10 acceptance scenarios · 73 verified / 17 failed · 357 backend test files
-- Next: external timestamp · separate the workers · network and container scanning
+- Today: 10/10 acceptance scenarios · 73 verified / 17 failed · 460 backend test files
+- Next: external timestamp on the checkpoints · separate the workers · network and container scanning
 
 **Visual:** a two-column split — "today" with three ticked lines, "next" with three arrows.
 No progress bars.
@@ -331,7 +333,7 @@ No progress bars.
 > end-to-end acceptance scenarios, with seventy-three tasks verified against seventeen failed
 > in the remediation board — verification is not a formality. We are honest about scale: our
 > field rounds covered a handful of machines, not a data centre. Next, in order of value:
-> anchor the ledger to an external timestamp so the proof does not depend on our server,
+> anchor the signed checkpoints to an external timestamp so the proof does not depend on our server,
 > separate the background workers so the platform can scale past one host, and add network and
 > container scanning under the same governance.
 
@@ -383,6 +385,6 @@ them in small type. Nothing else.
 ## Backup slide (only if asked)
 
 The worked score: CVSS 8.8 → 35.2, known-exploited +20, exploitation 9/10 → 2.7, tier-3
-weight 7 → 21, exposure 7/10 → 1.4, internet-facing +5, total 85.3, stored as 85. It sits on
+weight 7 → 21, exposure 6/10 → 1.2, internet-facing +5, total 85.1, stored as 85. It sits on
 slide 13, which is **hidden**: it never appears in the slide show, and answers "show me the
 maths" in ten seconds. Reach it with the slide-number box, not the arrow keys.

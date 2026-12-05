@@ -27,6 +27,7 @@ import content_ch2
 import content_ch3
 import content_ch4
 import content_end
+import cover_short
 
 FIGS = HERE / "figs" / "out"
 SHOTS = ROOT / "docs" / "rapport-pfe" / "screenshots"
@@ -117,101 +118,6 @@ def render(blocks, b: Builder):
             raise ValueError(f"unknown block {kind!r}")
 
 
-# --------------------------------------------------------------- cover
-def cover(doc):
-    sec = doc.sections[0]
-    par = doc.add_paragraph()
-    par.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    par.paragraph_format.space_before = Pt(60)
-    par.paragraph_format.space_after = Pt(2)
-    r = par.add_run("ACADEMIC INTERNSHIP REPORT")
-    r.bold = True
-    r.font.size = Pt(10)
-    r.font.color.rgb = ACCENT
-    r.font.name = "Calibri"
-    # letter spacing
-    rPr = r._element.get_or_add_rPr()
-    rPr.append(_el("w:spacing", **{"w:val": 60}))
-
-    par = doc.add_paragraph()
-    par.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    par.paragraph_format.space_after = Pt(22)
-    r = par.add_run("\u2014" * 8)
-    r.font.size = Pt(9)
-    r.font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
-
-    par = doc.add_paragraph()
-    par.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    par.paragraph_format.space_after = Pt(10)
-    par.add_run().add_picture(str(ROOT / "frontend" / "components" / "logo.png"), width=Cm(3.1))
-
-    t = doc.add_paragraph()
-    t.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    t.paragraph_format.space_before = Pt(4)
-    t.paragraph_format.space_after = Pt(0)
-    r = t.add_run("VMR")
-    r.bold = True
-    r.font.size = Pt(46)
-    r.font.color.rgb = INK
-
-    s = doc.add_paragraph()
-    s.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    s.paragraph_format.space_before = Pt(2)
-    s.paragraph_format.space_after = Pt(18)
-    r = s.add_run("Vulnerability Management & Remediation")
-    r.bold = True
-    r.font.size = Pt(21)
-    r.font.color.rgb = RGBColor(0x11, 0x5E, 0x59)
-
-    d = doc.add_paragraph()
-    d.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    d.paragraph_format.left_indent = Cm(2.2)
-    d.paragraph_format.right_indent = Cm(2.2)
-    d.paragraph_format.space_after = Pt(26)
-    rich(d, "Design and implementation of an on-premise, air-gapped platform for vulnerability "
-            "detection, risk-based prioritisation, governed automated remediation and provable audit",
-         size=11.5, color=MUTED)
-
-    # meta block
-    meta = [
-        ("Presented by", "[Author Full Name]"),
-        ("Academic supervisor", "[Academic Supervisor]"),
-        ("Industrial supervisor", "[Industrial Supervisor]"),
-        ("Host organisation", "[Host Company]"),
-        ("University", "[University Name]"),
-        ("Academic year", "[2025 / 2026]"),
-    ]
-    tbl = doc.add_table(rows=0, cols=2)
-    tbl.alignment = 1  # center
-    for k, v in meta:
-        row = tbl.add_row()
-        c0, c1 = row.cells
-        c0.width = Cm(4.6)
-        c1.width = Cm(7.4)
-        p0 = c0.paragraphs[0]
-        p0.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        p0.paragraph_format.space_after = Pt(3)
-        r = p0.add_run(k)
-        r.font.size = Pt(9.5)
-        r.font.color.rgb = MUTED
-        p1 = c1.paragraphs[0]
-        p1.paragraph_format.space_after = Pt(3)
-        p1.paragraph_format.left_indent = Cm(0.4)
-        r = p1.add_run(v)
-        r.font.size = Pt(10.5)
-        r.font.color.rgb = INK
-        r.bold = True
-
-    doc.add_paragraph().paragraph_format.space_after = Pt(72)
-
-    f = doc.add_paragraph()
-    f.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    f.paragraph_format.space_after = Pt(0)
-    r = f.add_run("Platform version 0.1.0  \u00b7  Report revision 1.0")
-    r.font.size = Pt(9)
-    r.font.color.rgb = MUTED
-
-
 def new_section(doc, fmt, start):
     sec = doc.add_section(WD_SECTION.NEW_PAGE)
     sectPr = sec._sectPr
@@ -225,16 +131,16 @@ def new_section(doc, fmt, start):
 
 def main():
     doc = new_document()
-    cover(doc)
+    cover_short.cover(doc)
 
     # ---------------- front matter (roman numerals)
     new_section(doc, "lowerRoman", 1)
     b = Builder(doc)
 
     b.h1("Declaration of Originality")
-    b.p("I, [Author Full Name], declare that this report and the work it describes are my own. "
-        "Every external source, library, standard and dataset that informed the design is cited in the "
-        "text or listed in the references. The platform described here was specified, implemented, "
+    b.p("We, Silini Montassar and Selmi Ayser, declare that this report and the work it describes are "
+        "our own. Every external source, library, standard and dataset that informed the design is cited "
+        "in the text or listed in the references. The platform described here was specified, implemented, "
         "tested and documented during the internship period stated on the cover page, inside the "
         "repository whose structure this report documents.")
     b.p("Where the report describes a limitation, it does so because the limitation was observed "
@@ -247,17 +153,17 @@ def main():
 
     b.h1("Acknowledgments")
     b.p("A platform of this size is never the work of one pair of hands, even when one pair of hands "
-        "writes most of the code. I want to thank the people who made the difference between a "
+        "writes most of the code. We want to thank the people who made the difference between a "
         "prototype that demos and a system that can be handed over.")
-    b.p("My academic supervisor, [Academic Supervisor], for insisting that a claim without a test is a "
-        "rumour, and for reading drafts that were longer than they needed to be. My industrial "
-        "supervisor at [Host Company], for opening the door to real hosts, real package managers and "
-        "the untidy edge cases that a laboratory never produces.")
-    b.p("The operations team who let me break their test fleet, and then patiently rebuilt it; the "
+    b.p("Our academic supervisor, Mr. Mohamed Helmi Messaoudi, for insisting that a claim without a test "
+        "is a rumour, and for reading drafts that were longer than they needed to be. Our industrial "
+        "supervisor at STB (Soci\u00e9t\u00e9 Tunisienne de Banque), for opening the door to real hosts, real "
+        "package managers and the untidy edge cases that a laboratory never produces.")
+    b.p("The operations team who let us break their test fleet, and then patiently rebuilt it; the "
         "reviewers who found the defects that the test suite could not see; and the open-source "
         "maintainers of Trivy, osquery, Prisma, Next.js, HeroUI, Express, Ansible and Go, whose work "
         "is the floor this platform stands on.")
-    b.p("Finally, my family, for the months of evenings this project took, and for never once asking "
+    b.p("Finally, our families, for the months of evenings this project took, and for never once asking "
         "whether the audit chain was really append-only.")
 
     # ---------------- abstract
@@ -271,9 +177,12 @@ def main():
         "public-sector estates and air-gapped segments. VMR discovers hosts with a single "
         "zero-dependency Go agent, inventories their software, detects vulnerabilities against a local "
         "Trivy database, prioritises findings with a composite risk model that combines CVSS with "
-        "CISA KEV membership, exploit maturity, asset criticality and exposure, and then remediates "
+        "CISA KEV membership, exploit maturity, asset criticality, exposure and an internet-facing "
+        "anchor, and then remediates "
         "them through a governed pipeline: approval, maintenance window, change freeze, rollout ring, "
-        "signed command, pre-check, execution, post-check, verification and rollback.")
+        "signed command, pre-check, execution, post-check, verification and rollback. A read-only "
+        "Ask AI assistant answers operator questions over a server-resolved pointer to the selected "
+        "finding or device, under the same tenant boundary and with no write path of its own.")
     b.p("The platform is a TypeScript monorepo (Express 4 and Prisma 5 on the server, Next.js 16 and "
         "React 19 on the console) with a Go agent, a dual SQLite/PostgreSQL persistence strategy and "
         "an append-only, hash-chained audit trail in which every state transition is linked to its "
@@ -288,37 +197,7 @@ def main():
     b.spacer(6)
     b.p("**Keywords:** vulnerability management, automated remediation, air-gapped, on-premise, risk "
         "prioritisation, CISA KEV, EPSS, RBAC, hash-chained audit, Go agent, Trivy, Ansible, Prisma, "
-        "Next.js.")
-
-    b.h1("Résumé")
-    b.p("La gestion des vulnérabilités est souvent présentée comme un problème de scan. En réalité, "
-        "c'est un problème de décision enveloppé dans un problème de preuve : il faut choisir, parmi "
-        "des milliers de constats, celui qui mérite une action aujourd'hui, prouver que l'action a eu "
-        "lieu, puis le prouver de nouveau des mois plus tard à un auditeur qui n'était pas là.")
-    b.p("Ce rapport présente VMR, une plateforme de gestion et de remédiation des vulnérabilités "
-        "conçue pour des environnements qui ne peuvent pas exporter leur télémétrie vers le cloud : "
-        "réseaux industriels, secteurs publics et segments isolés. VMR découvre les hôtes au moyen "
-        "d'un agent Go unique sans dépendance, inventorie leurs logiciels, détecte les vulnérabilités "
-        "à partir d'une base Trivy locale, hiérarchise les constats selon un modèle de risque "
-        "composite (CVSS, appartenance à la liste KEV de la CISA, maturité de l'exploit, criticité de "
-        "l'actif et exposition), puis y remédie selon un pipeline gouverné : approbation, fenêtre "
-        "de maintenance, gel des changements, anneaux de déploiement, commande signée, pré-contrôle, "
-        "exécution, post-contrôle, vérification et retour arrière.")
-    b.p("La plateforme est un monorepo TypeScript (Express 4 et Prisma 5 côté serveur, Next.js 16 et "
-        "React 19 côté console) avec un agent Go, une double stratégie de persistance SQLite et "
-        "PostgreSQL, et une piste d'audit chaînée par hachage, en mode ajout seul, où chaque transition "
-        "d'état est liée à la précédente. Le rapport documente l'architecture, le modèle de données, "
-        "le modèle de sécurité, la machine à états de remédiation et la stratégie de vérification, "
-        "y compris les dix scénarios de bout en bout qui constituent le critère d'acceptation.")
-    b.p("La contribution n'est pas un nouveau scanner. C'est la démonstration que les parties ingrates "
-        "de la gestion des vulnérabilités, à savoir la priorisation, la gouvernance, la preuve et "
-        "l'audit, peuvent être construites selon des standards de production à partir de composants "
-        "libres, sur un déploiement natif Windows ou Docker, sans dépendance sortante et sans mode "
-        "de défaillance silencieux.")
-    b.spacer(6)
-    b.p("**Mots-clés :** gestion des vulnérabilités, remédiation automatisée, réseau isolé (air-gapped), sur site, "
-        "priorisation du risque, CISA KEV, EPSS, RBAC, audit chaîné, agent Go, Trivy, Ansible, Prisma, "
-        "Next.js.")
+        "Next.js, read-only AI assistant.")
 
     # ---------------- TOC
     b.h1("Table of Contents")

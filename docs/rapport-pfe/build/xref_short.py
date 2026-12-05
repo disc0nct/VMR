@@ -14,14 +14,16 @@ from pathlib import Path
 
 from docx import Document
 
+from docxtext import text_of
+
 DOCX = Path(__file__).resolve().parents[1] / "VMR-PFE-Report-Short.docx"
 
 
 def main() -> int:
     d = Document(DOCX)
-    paras = [p.text for p in d.paragraphs]
-    caps = [p.text for p in d.paragraphs if p.style.name == "Caption"]
-    heads = [p.text.strip() for p in d.paragraphs if p.style.name.startswith("Heading")]
+    paras = [text_of(p) for p in d.paragraphs]
+    caps = [text_of(p) for p in d.paragraphs if p.style.name == "Caption"]
+    heads = [text_of(p).strip() for p in d.paragraphs if p.style.name.startswith("Heading")]
 
     body = "\n".join(paras)
     fig_caps = sorted({int(m.group(1)) for c in caps

@@ -417,9 +417,9 @@ export const pyra = `
     </div>
 
     <div style="flex:1;display:flex;flex-direction:column;gap:8px">
-      <div class="card"><div class="kpi">357</div><p>backend test files — every domain module ships its suite next to the code it guards.</p></div>
-      <div class="card"><div class="kpi">69</div><p>frontend test files, run in Node through a React hook host rather than a browser DOM.</p></div>
-      <div class="card"><div class="kpi">71</div><p>Go test files for the agent, including contract tests that read the compiled regexes and the dispatch table.</p></div>
+      <div class="card"><div class="kpi">460</div><p>backend test files - every domain module ships its suite next to the code it guards.</p></div>
+      <div class="card"><div class="kpi">109</div><p>frontend test files, run in Node through a React hook host rather than a browser DOM.</p></div>
+      <div class="card"><div class="kpi">84</div><p>Go test files for the agent, including contract tests that read the compiled regexes and the dispatch table.</p></div>
       <div class="card" style="background:var(--slate50)"><h4 style="margin-bottom:3px">The rule that shapes the suite</h4>
       <p>A test that cannot fail is worse than no test: every new assertion is proved by reverting the fix and watching it go red.</p></div>
     </div>

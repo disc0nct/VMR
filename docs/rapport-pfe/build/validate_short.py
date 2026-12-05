@@ -8,6 +8,8 @@ from pathlib import Path
 
 from docx import Document
 
+from docxtext import text_of
+
 DOCX = Path(__file__).resolve().parents[1] / "VMR-PFE-Report-Short.docx"
 
 
@@ -32,18 +34,18 @@ def main() -> int:
 
     stray = []
     for par in d.paragraphs:
-        if "**" in par.text or "`" in par.text:
-            stray.append(par.text)
+        if "**" in text_of(par) or "`" in text_of(par):
+            stray.append(text_of(par))
     print("stray markup paragraphs:", len(stray))
     for t in stray[:8]:
         print("   !", t[:140])
 
-    caps = [p.text for p in d.paragraphs if p.style.name == "Caption"]
+    caps = [text_of(p) for p in d.paragraphs if p.style.name == "Caption"]
     print("captions:", len(caps))
     for c in caps[:3] + caps[-3:]:
         print("   ", c[:110])
 
-    heads = [(p.style.name, p.text) for p in d.paragraphs
+    heads = [(p.style.name, text_of(p)) for p in d.paragraphs
              if p.style.name.startswith("Heading")]
     print("headings:", len(heads))
     levels = {}
@@ -69,7 +71,7 @@ def main() -> int:
         # that quotes the JavaScript stringification defect by name.
         "[criticality]", '["2026-12-24", "2026-12-31"]', "[object Object]",
     }
-    text = "\n".join(p.text for p in d.paragraphs)
+    text = "\n".join(text_of(p) for p in d.paragraphs)
     for table in d.tables:
         for row in table.rows:
             for cell in row.cells:

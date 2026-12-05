@@ -22,7 +22,7 @@ one question — what happens after the scan? Every slide is one step in that an
 | 2 | Introduction | 0:50 | 117 | 0:47 |
 | 3 | Plan | 0:20 | 53 | 0:21 |
 | 4 | The problem | 0:55 | 101 | 0:40 |
-| 5 | What we built | 0:55 | 112 | 0:45 |
+| 5 | What we built | 0:55 | 123 | 0:49 |
 | 6 | How it works | 1:30 | 199 | 1:20 |
 | 7 | What you get | 1:05 | 133 | 0:53 |
 | 8 | Live demo | 1:40 | 146 | 0:58 |
@@ -30,7 +30,7 @@ one question — what happens after the scan? Every slide is one step in that an
 | 10 | The hard part | 0:30 | 76 | 0:30 |
 | 11 | Where it stands | 0:35 | 89 | 0:36 |
 | 12 | Conclusion | 0:25 | 64 | 0:26 |
-| | **Total** | **10:00** | **1,275** | **8:30** |
+| | **Total** | **10:00** | **1,286** | **8:34** |
 
 Speech fills about nine minutes of the ten; the rest is the demo's clicks and the pause
 before questions. If you are behind on stage, cut the second demo click, never the
@@ -174,9 +174,10 @@ and one sentence. A rule under them with the three constraints.
 **Script**
 > So we built the part that comes after the scan. One platform, four jobs, in this order.
 > Find: a small helper on every machine lists what is installed — nothing to install, no
-> internet needed. Rank: every weakness gets a score out of a hundred, built from four
-> facts: how bad the flaw is, whether it is already being exploited, how important the
-> machine is, and how exposed it is. Fix: only with approval, only inside agreed hours,
+> internet needed. Rank: every weakness gets a score out of a hundred, built from six
+> facts: how bad the flaw is, whether it is on the known-exploited list, how mature the
+> exploit is, how important the machine is, how exposed it is, and whether it faces the
+> internet. Fix: only with approval, only inside agreed hours,
 > never during a freeze, one operation at a time. Prove: the machine reports its state
 > before and after, and the platform seals that into a logbook. Four jobs, one system, on
 > your own machines.

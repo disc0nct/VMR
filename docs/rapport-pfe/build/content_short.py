@@ -152,19 +152,19 @@ CH2 = [
           "store, and the second appends the audit entry inside the same transaction, so either both "
           "commit or the mutation rolls back."),
 
-    ("p", "Workers are not a separate service. Thirteen of them are started by the entry point and "
-          "share its database client: the SLA checker, the ingest queue, the task timeout sweep, "
-          "auto-dispatch, the abandoned-run sweep, the scan scheduler and its watchdog, the command "
-          "bus, the EPSS and MSRC refreshers, the posture sweep, the offline-bundle collector and the "
-          "Trivy release watcher. A fourteenth, the lifecycle feed, is started by the lifecycle "
-          "router. That decision keeps the audit chain single-writer and makes the Windows deployment "
-          "a single process, at the cost of horizontal scalability, which the platform does not "
-          "claim."),
+    ("p", "Workers are not a separate service. Eighteen run inside the API process and share its "
+          "database client: the SLA and exception sweeps, the ingest queue, the task timeout sweep, "
+          "auto-dispatch, the abandoned-run sweep, the scan scheduler and its watchdog, the EPSS and "
+          "MSRC refreshers, the posture sweep, the offline-bundle collector, the audit checkpoint, archive "
+          "and report schedulers, the AI thread-retention sweep, and the Trivy release watcher. Sixteen register at import, the Trivy "
+          "watcher is started explicitly, and the lifecycle feed registers from its router. That "
+          "decision keeps the audit chain single-writer and makes the Windows deployment a single "
+          "process, at the cost of horizontal scalability, which the platform does not claim."),
 
     ("h2", "2.3 Data model"),
-    ("p", "The schema holds thirty-one models. Nine carry the domain, and the rest are supporting "
-          "tables: sessions, policies, evidence pointers, integration mappings. The core is small "
-          "enough to hold in one diagram."),
+    ("p", "The schema holds forty-two models. Eight carry the domain, and the rest are the supporting "
+          "tables that make each guarantee enforceable: sessions, policies, evidence pointers, "
+          "integration mappings, checkpoints. The core is small enough to hold in one diagram."),
     ("fig", "erd", "Core entities and their relationships: tenant, user, device, software, vulnerability, finding, remediation task, policy and audit event.", 4.2),
     ("p", "A **finding** is the intersection of one vulnerability and one device. It carries status, "
           "risk score, SLA due date and three denormalised index columns (evidence kind, package and "
@@ -205,6 +205,10 @@ CH2 = [
           "material. CORS is an allow-list, and a disallowed origin receives a clean 403. Every route "
           "validates its body before it reaches the domain layer, and database access is "
           "parameterised, so the classic injection surface does not exist by construction."),
+    ("p", "Secrets at rest use a versioned key ring: each secret gets a fresh AES-256-GCM data key "
+          "wrapped under the active key-encryption key, rotation rewraps every row with compare-and-set, "
+          "and a configured database or cache that is unavailable fails closed rather than returning an "
+          "environment substitute. Integration credentials are read through the same vault."),
 ]
 
 
@@ -260,7 +264,7 @@ CH3 = [
     ("h2", "3.4 The risk model"),
     ("p", "A vulnerability queue is only useful if its first row is the right row, and a score that "
           "cannot be explained is a score an operator will eventually ignore. Every finding therefore "
-          "carries a stored score between 0 and 100, computed by one function from five scored inputs "
+          "carries a stored score between 0 and 100, computed by one function from six scored terms "
           "and one optional modifier."),
     ("code", "risk = min(100,\n"
              "           cvss         * 4.0           # defect severity, 0-10\n"
@@ -286,20 +290,28 @@ CH3 = [
          ["CISA KEV", "yes", "+ 20.0", "20.0"],
          ["Exploit maturity", "9 / 10", "x 0.3", "2.7"],
          ["Asset criticality", "tier 3", "weight 7, x 3.0", "21.0"],
-         ["Exposure", "7 / 10", "x 0.2", "1.4"],
+         ["Exposure", "6 / 10 (observed cap)", "x 0.2", "1.2"],
          ["Internet facing", "yes", "+ 5.0", "5.0"],
          ["Business modifier", "none", "+ 0.0", "0.0"],
      ], [34, 22, 22, 22], (3,)),
-    ("p", "The total is 85.3, stored as 85. The number is deliberately recomputable by hand from the "
+    ("p", "The total is 85.1, stored as 85. The number is deliberately recomputable by hand from the "
           "row, and recomputing it produces the same answer, which is what the console's breakdown "
           "panel shows. Two comparisons fix the scale: a 9.8 CVSS defect on an isolated tier-1 "
-          "workstation scores 42, and 73 is the highest score a KEV finding can reach on a tier-1 "
+          "workstation scores 43, and 73 is the highest score a KEV finding can reach on a tier-1 "
           "server."),
     ("p", "SLA is derived from the same inputs rather than from severity alone: one day when the "
           "finding is in KEV or scores CVSS 9 or above and its risk is 90 or more; seven days for the "
           "same set below that risk; fourteen days at risk 70; thirty at risk 40; and sixty otherwise. "
-          "The due date is stamped when the finding is created and never recomputed from the current "
-          "policy, so an SLA breach cannot be made to disappear by editing a policy."),
+          "A finding is due at the earlier of that SLA and its CISA KEV deadline, and the SLA is "
+          "stamped when the finding is created rather than recomputed from the current policy, so an "
+          "SLA breach cannot be made to disappear by editing a policy."),
+    ("p", "An optional second model, enabled by `RISK_MODEL_V2`, replaces the internal exposure "
+          "constant with operator context and fresh observed listeners. Internet-facing is tri-state, "
+          "so unknown is never silently treated as no; only explicit yes adds the eight-point assertion "
+          "and the five-point anchor. Observed exposure counts non-loopback TCP listeners from a "
+          "snapshot no more than seven days old, ignores UDP and established rows, and never claims "
+          "public reachability from a listener. Every recompute takes the earlier of the stored and the "
+          "computed deadline, so enabling the model can tighten urgency but never postpone it."),
 
     ("h2", "3.5 The queue"),
     ("p", "The findings queue is the primary workspace. It filters by severity, status, device group, "
@@ -307,12 +319,14 @@ CH3 = [
           "URL, so a link to \"critical KEV findings on servers, overdue\" is a link a colleague can "
           "open. Each row expands into evidence, the affected package, the fixed version, the risk "
           "breakdown and the actions the current role may take."),
-    ("fig", "findings-queue.jpg", "The findings queue in flat view: 3,770 findings, 184 KEV and 3,353 overdue, ordered by risk with the SLA due date on every row. The dashboard reports 3,192 overdue because its fleet summary excludes findings already closed, while the queue header counts every finding past its due date.", 4.9),
+    ("fig", "findings-queue.jpg", "The findings queue in flat view, captured on 31 October 2026: 3,770 findings, 184 KEV and 3,353 overdue, ordered by risk with the SLA due date on every row. The dashboard reports 3,192 overdue because its fleet summary excludes findings already closed, while the queue header counts every finding past its due date.", 4.9),
     ("p", "The dashboard above it answers three questions in one screen: how exposed the estate is, "
-          "what changed, and what needs a decision today. In the captured session it reports a risk "
-          "score of 64, 3,770 findings in the catalogue of which 184 are in KEV, and three enrolled "
-          "hosts, all offline, which is the honest state of a laboratory fleet after the field rounds."),
-    ("fig", "dashboard-overview.jpg", "The operations dashboard of the captured session: risk score 64, 3,770 findings (184 KEV, 3 at risk 90 or above), three enrolled hosts and the highest-risk findings.", 4.9),
+          "what changed, and what needs a decision today. In the session captured on 31 October 2026 it "
+          "reports a risk score of 64, 3,770 findings in the catalogue of which 184 are in KEV, and "
+          "three enrolled hosts, all offline, which is the honest state of a laboratory fleet after the "
+          "field rounds. The figures are that snapshot, not a live claim; the platform has been used "
+          "since."),
+    ("fig", "dashboard-overview.jpg", "The operations dashboard, captured on 31 October 2026: risk score 64, 3,770 findings (184 KEV, 3 at risk 90 or above), three enrolled hosts and the highest-risk findings.", 4.9),
 ]
 
 
@@ -349,6 +363,12 @@ CH4 = [
           "the free space the agent reported, compares it with the minimum the action declares, and "
           "fails the task before any state change rather than after a half-applied update. A scenario "
           "in the acceptance suite exercises exactly that path with ten megabytes of free disk."),
+    ("p", "Two newer refusals close gaps that the original five could not see. A package task whose "
+          "distribution candidate is below the target, with the installed version already equal to the "
+          "candidate, is refused with `CANDIDATE_BELOW_TARGET`, because upgrading would be a no-op that "
+          "looks like a fix. And a finding whose evidence is correlation only, an alias match rather "
+          "than a scanner result, is never auto-remediated: an analyst must confirm it, and a later "
+          "scanner result that corroborates it returns it to the automatic path."),
 
     ("h2", "4.3 Approval and separation of duties"),
     ("p", "Approval is a policy-driven gate whose two triggers have deliberately different defaults. "
@@ -384,7 +404,7 @@ CH4 = [
           "and holds no transaction open across that work, so its audit entries are written around the "
           "mutation rather than inside it. There is no separate sequence column: chain order is the "
           "creation timestamp ascending with the row identifier as a tie-break."),
-    ("fig", "audit-chain-valid.jpg", "The audit trail in the captured session. The badge is scoped to the visible page of twenty events; the full-chain check beside it re-verified all 107,872 events in the ledger.", 4.9),
+    ("fig", "audit-chain-valid.jpg", "The audit trail, captured on 31 October 2026. The badge is scoped to the visible page of twenty events; the full-chain check beside it re-verified all 107,872 events in the ledger.", 4.9),
     ("p", "The verifier is a dependency-free module imported by both the API route and a standalone "
           "operator script, because a script that verifies something subtly different from the server "
           "produces a green check that means nothing. It recomputes each row's hash and compares the "
@@ -392,30 +412,49 @@ CH4 = [
           "accept a rewritten link column. Verification reports a budget as well as a result: a "
           "fifty-thousand-event ledger verifies in about 150 ms against a ceiling of fifteen seconds."),
 
-    ("p", "Three limits are stated plainly. The chain proves the recorded sequence has not been "
-          "altered since it was written, but not that the events describe everything that happened on "
-          "the host. It does not resist an attacker who controls the server at write time, and it is "
-          "not anchored to an external timestamp authority, so it proves a stored history is "
-          "unaltered, not that it is the only one that ever existed."),
+    ("p", "A checkpoint worker now signs contiguous UTC windows of the global chain with a dedicated "
+          "Ed25519 keyring, so a prefix can be attested without re-hashing every sealed row. The "
+          "verifier checks the signature, the canonical statement, the window and sequence continuity "
+          "and the unsealed tail; it is supplemental to the full-chain check, and it does not re-hash "
+          "sealed bodies. Each sealed window is also copied into an immutable segment archive whose "
+          "manifest is signed with the same keyring, so the canonical bytes of sealed events are "
+          "hash-checked against their segment even though the checkpoint itself checks only count and "
+          "boundary. Three limits therefore remain. The chain proves the recorded sequence has "
+          "not been altered since it was written, but not that the events describe everything that "
+          "happened on the host. It does not resist an attacker who controls the server at write time. "
+          "And the checkpoint key lives on the same host, so this is attestation, not an external "
+          "timestamp authority."),
 
     ("h2", "4.5 The console"),
     ("p", "The console is where governance becomes visible: its job is to make the next correct action "
           "obvious and an incorrect one difficult to take by accident. The shell derives its navigation "
           "from the signed-in user's role, and the API's write gate reads the same predicate, so a page "
           "cannot appear in the menu and then refuse to load."),
+    ("p", "Ask AI is a read-only assistant in the console shell. The browser sends only a pointer to "
+          "the selected finding or device; the server re-resolves it under the caller's tenant and "
+          "projects it under a tenant policy — off, metadata_only (the default: CVE, versions, CVSS, "
+          "KEV, status) or full, an explicit administrator opt-in that still excludes raw evidence, "
+          "command output and host addresses. The assistant can explain and cite, with links built by "
+          "the server rather than parsed from model text; it cannot create or change anything, and the "
+          "action chips it offers are the page's own handlers under the same role gates. Provider keys "
+          "are encrypted per tenant and user, egress is IP-pinned with no redirects, and conversation "
+          "history is off by default and encrypted per owner when a tenant enables it."),
     ("p", "The remediation board is organised by state rather than by device, because the operator's "
           "question is what is waiting, what is running and what needs attention. Each row carries the "
           "gate preview: whether the window is open, whether a freeze applies, whether the ring has "
-          "been proven. In the captured session the board holds 102 tasks: 73 verified, 17 failed, 7 "
-          "verify-failed and 3 rejected, with the remaining two still in earlier states. That "
-          "distribution is itself evidence that verification is not a formality."),
-    ("fig", "remediations-queue.jpg", "The remediation board: 73 verified against 17 failed and 7 verify-failed in the state bar, with the action, target package, CVE and device for each row.", 4.9),
+          "been proven. In the session captured on 31 October 2026 the board holds 102 tasks: 73 "
+          "verified, 17 failed, 7 verify-failed and 3 rejected, with the remaining two still in earlier "
+          "states. That distribution is itself evidence that verification is not a formality."),
+    ("fig", "remediations-queue.jpg", "The remediation board, captured on 31 October 2026: 73 verified against 17 failed and 7 verify-failed in the state bar, with the action, target package, CVE and device for each row.", 4.9),
     ("p", "The fleet view shows every managed device with enrolment state, operating system, group, "
           "tier and last check-in. A device that has stopped reporting is visible as a stale last-seen "
           "time rather than as a device with no findings, which is the distinction that matters when a "
           "host has been switched off rather than fixed. The reporting view resolves its period on the "
           "server, so two clients asking for the last quarter cannot disagree about which days that "
-          "means."),
+          "means. A report can be scheduled per tenant, daily or weekly, and is marked delivered only "
+          "when the relay accepted the body; a failure advances the schedule to the next cadence rather "
+          "than retrying every five minutes. A finding can also be linked to a Jira or ServiceNow "
+          "ticket, but an inbound close updates the link, never the finding."),
 ]
 
 
@@ -436,6 +475,12 @@ CH5 = [
           "file. And the contract suites execute the operational scripts against disposable fixtures "
           "instead of reading them, because a backup script that prints \"complete\" without writing a "
           "file passes every static check."),
+    ("p", "A separate workflow covers the platform's own dependencies, because an advisory feed is not "
+          "the application: production `npm audit` blocks only on critical advisories and uploads the "
+          "full report, `govulncheck` runs against the Go floor in `go.mod`, and the SBOMs stay separate "
+          "scoped inventories rather than one merged claim. The HTTP contract is likewise generated from "
+          "the mounted routes and checked for drift, and a local PostgreSQL harness exercises the second "
+          "database dialect end to end."),
 
     ("h2", "5.2 The acceptance gate"),
     ("p", "Ten end-to-end scenarios exercise the platform's promise from detection to rollback. They "
@@ -496,8 +541,8 @@ CH5 = [
           "the design intended, so a misunderstood domain would be confirmed rather than exposed. The "
           "end-to-end scenarios use synthetic CVEs, and the primary environment is Windows with "
           "SQLite, so PostgreSQL is exercised by migration and parity tests rather than by a full run. "
-          "Browser coverage is two Playwright specifications, which is not a browser suite. And the "
-          "field rounds cover tens of hosts, not thousands, with no adversary actively trying to "
+          "Browser coverage is seven Playwright specifications, including axe accessibility checks and "
+          "a guarded-fixture Ask AI panel smoke, but still not a visual-regression suite. And the field rounds cover tens of hosts, not thousands, with no adversary actively trying to "
           "evade the agent."),
 ]
 

@@ -10,8 +10,8 @@ BLOCKS = [
     ("p", "The project delivered a working platform, not a specification of one: a monorepo with four "
           "workspaces (backend, frontend, agent, shared), a Windows-native launcher and a Docker Compose "
           "stack, a set of operational scripts (backup, restore, agent build, mirror synchronisation), and "
-          "the documentation that describes how to run, verify and hand it over. The backend holds fifteen "
-          "domain modules and fourteen self-scheduled workers; the console holds fifteen routes behind an "
+          "the documentation that describes how to run, verify and hand it over. The backend holds seventeen "
+          "domain modules and eighteen background workers; the console holds fifteen routes behind an "
           "authentication gate; the agent is one Go binary with five collectors and a closed vocabulary of "
           "twenty actions. Verification ships in the same repository as unit and integration suites, ten "
           "end-to-end scenarios and five PowerShell contract suites."),
@@ -121,10 +121,10 @@ BLOCKS = [
     ("h3", "2.8.2 Container installation and configuration"),
     ("p", "The Compose stack runs a migration job before the backend, so the API never starts against a "
           "schema it does not understand. A default `docker compose up` brings up PostgreSQL, the "
-          "migration job, the backend and the frontend; Redis, MinIO and NATS sit behind the `full` "
-          "profile, AWX behind `awx`, and the TLS terminator behind `tls`. NATS is present in that profile "
-          "but is not wired to the application, which is stated so that a reader does not infer a message "
-          "bus that does not exist."),
+          "migration job, the backend and the frontend; Redis and MinIO sit behind the `full` profile, "
+          "AWX behind `awx`, and the TLS terminator behind `tls`. There is no message broker: command "
+          "delivery is the agent's local long poll, and Redis can only wake a waiter on another API "
+          "instance."),
     ("code", "# development stack\n"
              "docker compose up --build\n\n"
              "# production: one public https origin, secrets generated, TLS provisioned\n"

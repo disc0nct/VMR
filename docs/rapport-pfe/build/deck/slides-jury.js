@@ -224,7 +224,7 @@ module.exports = function buildJury({ pres, T, head, deck, badge, card, noteFor 
     const steps = [
       ["DISCOVER", "Agent inventories packages, patches and running services. Nothing to install, no internet.",
         "Go binary · typed actions"],
-      ["RANK", "35.2 + 20 + 2.7 + 21 + 1.4 + 5 = 85.3",
+      ["RANK", "35.2 + 20 + 2.7 + 21 + 1.2 + 5 = 85.1",
         "severity · KEV · maturity · tier · exposure · internet"],
       ["FIX", "Approval, window, no freeze, one package per host, blast\u2011radius cap, signed command.",
         "refusal → code + reason + audit entry"],
@@ -384,7 +384,7 @@ module.exports = function buildJury({ pres, T, head, deck, badge, card, noteFor 
       line: { color: P.muted, width: 1.25, endArrowType: "triangle" },
     });
 
-    T(s, "13 background workers  ·  one process to run  ·  no internet required", {
+    T(s, "18 background workers  ·  one process to run  ·  no internet required", {
       x: MX, y: 6.42, w: 10.5, h: 0.3, fontSize: 12.5, color: P.muted,
     });
     s.addNotes(noteFor(9));
@@ -434,7 +434,7 @@ module.exports = function buildJury({ pres, T, head, deck, badge, card, noteFor 
     T(s, "10 / 10", { x: MX, y: 3.12, w: 4.6, h: 0.9, fontFace: HEAD, fontSize: 48, color: P.ink });
     T(s, "end-to-end acceptance scenarios", { x: MX, y: 4.02, w: 4.6, h: 0.3, fontSize: 12.5, color: P.muted });
 
-    ["73 verified / 17 failed in the board", "357 backend test files", "3,770 findings under governance"].forEach((line, i) => {
+    ["73 verified / 17 failed in the board", "460 backend test files", "3,770 findings under governance"].forEach((line, i) => {
       const y = 4.58 + i * 0.55;
       s.addShape(pres.ShapeType.ellipse, {
         x: MX, y: y + 0.13, w: 0.14, h: 0.14, fill: { color: P.teal }, line: { color: P.teal, width: 0 },
@@ -443,7 +443,7 @@ module.exports = function buildJury({ pres, T, head, deck, badge, card, noteFor 
     });
 
     T(s, "NEXT", { x: 6.6, y: 2.88, w: 4, h: 0.28, fontSize: 10.5, bold: true, charSpacing: 2.4, color: P.muted });
-    ["External timestamp on the ledger", "Separate the background workers", "Network and container scanning"].forEach((line, i) => {
+    ["External timestamp on the checkpoints", "Separate the background workers", "Network and container scanning"].forEach((line, i) => {
       const y = 3.3 + i * 0.68;
       T(s, "\u2192", { x: 6.6, y, w: 0.4, h: 0.4, fontSize: 18, color: P.crimson, fontFace: HEAD });
       T(s, line, { x: 7.05, y: y + 0.02, w: 5.3, h: 0.4, fontSize: 15.5, color: P.body });
@@ -507,9 +507,9 @@ module.exports = function buildJury({ pres, T, head, deck, badge, card, noteFor 
       ["Known exploited", "used in the wild now", "+20"],
       ["Exploitation", "9 out of 10", "2.7"],
       ["Asset tier", "tier 3 of 4", "21"],
-      ["Exposure", "7 out of 10", "1.4"],
+      ["Exposure", "6 out of 10 (observed cap)", "1.2"],
       ["Internet-facing", "reachable from outside", "+5"],
-      ["Total", "85.3, stored as 85", "85"],
+      ["Total", "85.1, stored as 85", "85"],
     ];
     const grid = [["Term", "How it is measured", "Points"], ...data];
     const rows = grid.map((r, i) => r.map((c, j) => ({
@@ -532,7 +532,7 @@ module.exports = function buildJury({ pres, T, head, deck, badge, card, noteFor 
     T(s, "Every term is shown on the row, so an operator can recompute it — and disagree with it.", {
       x: 8.9, y: 2.95, w: 3.55, h: 1.3, fontSize: 13.5, color: P.body, lineSpacingMultiple: 1.2,
     });
-    T(s, "35.2 + 20 + 2.7 + 21 + 1.4 + 5 = 85.3", {
+    T(s, "35.2 + 20 + 2.7 + 21 + 1.2 + 5 = 85.1", {
       x: 8.9, y: 4.4, w: 3.6, h: 0.35, fontSize: 13, bold: true, color: P.ink,
     });
     T(s, "Weights and caps: see section 3 of the report.", {

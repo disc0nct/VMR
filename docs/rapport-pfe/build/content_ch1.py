@@ -9,7 +9,7 @@ BLOCKS = [
           "cannot be explained by a criterion is a preference."),
 
     ("h2", "1.2 The host organisation and the problem"),
-    ("p", "The internship took place at **[Host Company]**, within the group responsible for the security "
+    ("p", "The internship took place at **STB (Soci\u00e9t\u00e9 Tunisienne de Banque)**, within the group responsible for the security "
           "of the internal estate. The organisation operates a mixed fleet of Windows workstations and "
           "servers, several Debian and Red Hat family Linux servers, and network segments that are either "
           "isolated by design or cannot be given outbound internet access. Vulnerability scanning already "

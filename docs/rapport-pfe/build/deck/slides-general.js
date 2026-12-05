@@ -492,9 +492,9 @@ module.exports = function buildGeneral({ pres, T, head, deck, badge, card, noteF
       ["Known exploited", "used in the wild now", "+20"],
       ["Exploitation", "9 out of 10", "2.7"],
       ["Asset tier", "tier 3 of 4", "21"],
-      ["Exposure", "7 out of 10", "1.4"],
+      ["Exposure", "6 out of 10 (observed cap)", "1.2"],
       ["Internet-facing", "reachable from outside", "+5"],
-      ["Total", "85.3, stored as 85", "85"],
+      ["Total", "85.1, stored as 85", "85"],
     ];
     const grid = [["Term", "How it is measured", "Points"], ...data];
     const rows = grid.map((r, i) => r.map((c, j) => ({
@@ -517,7 +517,7 @@ module.exports = function buildGeneral({ pres, T, head, deck, badge, card, noteF
     T(s, "Every term is shown on the row, so anyone can recompute it — and disagree with it.", {
       x: 8.9, y: 2.95, w: 3.55, h: 1.3, fontSize: 13.5, color: P.body, lineSpacingMultiple: 1.2,
     });
-    T(s, "35.2 + 20 + 2.7 + 21 + 1.4 + 5 = 85.3", {
+    T(s, "35.2 + 20 + 2.7 + 21 + 1.2 + 5 = 85.1", {
       x: 8.9, y: 4.4, w: 3.6, h: 0.35, fontSize: 13, bold: true, color: P.ink,
     });
     T(s, "Weights and caps: see section 3 of the report.", {

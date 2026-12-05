@@ -112,7 +112,9 @@ ABSTRACT = [
           "combines CVSS with CISA KEV membership, exploit maturity, asset criticality and exposure, "
           "and then remediates them through a governed pipeline: approval, maintenance window, change "
           "freeze, rollout ring, signed command, pre-check, execution, post-check, verification and "
-          "rollback."),
+          "rollback. A read-only Ask AI assistant answers operator questions over a server-resolved "
+          "pointer to the selected finding or device, under the same tenant boundary and with no write "
+          "path of its own."),
     ("p", "The platform is a TypeScript monorepo (Express 4 and Prisma 5 on the server, Next.js 16 and "
           "React 19 on the console) with a Go agent, a dual SQLite/PostgreSQL persistence strategy and "
           "an append-only, hash-chained audit trail in which every state transition is linked to its "
