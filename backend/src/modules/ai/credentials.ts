@@ -211,10 +211,14 @@ function storedProvider(row: AiCredentialRow): ProviderId {
 function resolveStoredCredential(
   row: AiCredentialRow,
   team: AiCredentialRow | null,
+  options?: { allowEmptyModel?: boolean },
 ): ResolvedCredential {
   const provider = storedProvider(row);
   const preset = getProviderPreset(provider);
-  if (!row.model.trim()) throw credentialUnreadable();
+  // Model-less rows exist for discovery-first setup (key saved, model not yet
+  // picked). Only the models route may resolve one (allowEmptyModel); chat
+  // resolution skips such rows instead (see resolveAiCredential).
+  if (!options?.allowEmptyModel && !row.model.trim()) throw credentialUnreadable();
   // A personal URL is forbidden at write time and refused here too, so a
   // corrupted/malicious row can never be combined with a tenant default key.
   if (row.userId !== null && row.baseUrl !== null) throw credentialUnreadable();
@@ -279,13 +283,20 @@ export async function resolveAiCredential(tenantId: string, userId: string): Pro
   if (!state.userTenantId || state.userTenantId !== tenantId) {
     throw new AiError('AI_FORBIDDEN', 'You cannot resolve an AI credential for another tenant');
   }
-  if (state.personal) return resolveStoredCredential(state.personal, state.team);
-  if (state.team) return resolveStoredCredential(state.team, null);
+  // A model-less saved row is a discovery-in-progress credential, not a chat
+  // credential: skip it like an absent row so a saved-but-unfinished personal
+  // key can never shadow a working team/env credential (or vice versa).
+  if (state.personal?.model.trim()) return resolveStoredCredential(state.personal, state.team);
+  if (state.team?.model.trim()) return resolveStoredCredential(state.team, null);
   return envCredential(tenantId, userId);
 }
 
 /** Resolve one exact saved row for save-and-test, including a disabled row. */
-export async function resolveAiCredentialForScope(actor: AiActor, scope: CredentialScope): Promise<ResolvedCredential> {
+export async function resolveAiCredentialForScope(
+  actor: AiActor,
+  scope: CredentialScope,
+  options?: { allowEmptyModel?: boolean },
+): Promise<ResolvedCredential> {
   authorize(actor.tenantId, actor, scope);
   const state = await withDb<{
     kind: 'db'; userTenantId: string | null; row: AiCredentialRow | null; team: AiCredentialRow | null;
@@ -310,7 +321,7 @@ export async function resolveAiCredentialForScope(actor: AiActor, scope: Credent
   if (!state.userTenantId || state.userTenantId !== actor.tenantId) {
     throw new AiError('AI_FORBIDDEN', 'You cannot resolve an AI credential for another tenant');
   }
-  return resolveStoredCredential(state.row, state.team);
+  return resolveStoredCredential(state.row, state.team, options);
 }
 
 /** Browser metadata only: mine plus the team row, with team endpoint host restricted to admins. */
@@ -348,7 +359,9 @@ export async function upsertAiCredential(
   }
   const provider = input.provider;
   const preset = getProviderPreset(provider);
-  const model = normalizeModel(input.model);
+  // Empty/omitted model = discovery-first save (see credentialRequestSchema):
+  // resolved against `existing` below — create stores "", update preserves.
+  const requestedModel = typeof input.model === 'string' ? input.model.trim() : '';
   const requestedBaseUrl = normalizeBaseUrl(input.baseUrl);
   const requestedNetworkMode = normalizeNetworkMode(input.networkMode);
   if (scope === 'me' && (requestedBaseUrl !== null || requestedNetworkMode !== null)) {
@@ -382,6 +395,7 @@ export async function upsertAiCredential(
     () => null,
   );
   if (existing && (existing.tenantId !== tenantId || existing.userId !== userId)) throw credentialUnreadable();
+  const model = requestedModel ? normalizeModel(requestedModel) : existing?.model ?? '';
   const baseUrl = scope === 'tenant-default'
     ? input.clearBaseUrl === true
       ? preset.defaultBaseUrl ?? null

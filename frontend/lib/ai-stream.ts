@@ -24,7 +24,7 @@ function isMeta(value: unknown): value is AiMeta {
     isText(value.requestId) &&
     (value.contextPreview === null || isAiContextPreview(value.contextPreview)) &&
     (context === null || (isRecord(context) &&
-      (context.type === "finding" || context.type === "device") &&
+      (context.type === "finding" || context.type === "device" || context.type === "page") &&
       isText(context.id) && isText(context.label)));
 }
 

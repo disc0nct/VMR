@@ -554,7 +554,9 @@ export function createAiRouter(options: AiRouterOptions = {}): express.Router {
     try {
       const credential = query.scope === 'auto'
         ? await resolveAiCredential(actor.tenantId, actor.id)
-        : await resolveAiCredentialForScope(actor, query.scope);
+        // Discovery-first rows (key saved, model not yet picked) must resolve
+        // here even though chat resolution skips them.
+        : await resolveAiCredentialForScope(actor, query.scope, { allowEmptyModel: true });
       const models = await listAiModels(credential, egressPolicy(), controller.signal, { force: query.refresh === '1' });
       res.json({ models });
     } finally {

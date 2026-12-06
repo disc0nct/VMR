@@ -192,15 +192,27 @@ export function AiSettingsModal({
     setModels([]);
     setModelReadState("loading");
     const refreshQuery = modelRefreshNonce > 0 ? "&refresh=1" : "";
-    void fetchApi(`/ai/models?scope=${discoveryScope}${refreshQuery}`, { signal: controller.signal }).then((body: unknown) => {
-      if (!openRef.current || modelGeneration.current !== current || controller.signal.aborted) return;
+    // Bound the wait: the egress timeout (120s) only covers the provider call,
+    // not a wedged backend/DB read in front of it. A hung discovery must
+    // surface as failed+retryable, never as perpetual loading.
+    const timeoutSignal = AbortSignal.timeout(30_000);
+    const requestSignal = typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([controller.signal, timeoutSignal])
+      : controller.signal;
+    void fetchApi(`/ai/models?scope=${discoveryScope}${refreshQuery}`, { signal: requestSignal }).then((body: unknown) => {
+      if (!openRef.current || modelGeneration.current !== current) return;
+      // Aborted by the busy/scope early-return branch below (which does not
+      // bump the generation): no successor run owns the state, so falling
+      // silent would leave "loading" - and a disabled Refresh - forever.
+      if (controller.signal.aborted) { setModelReadState("idle"); return; }
       if (!isAiModelsResponse(body)) throw contractError("The model-list response did not match the server contract.");
       loadedModelRequest.current = requestToken;
       setModels(body.models);
       setModelReadState("ok");
       if (!manualIntentRef.current) setManualModel(body.models.length === 0);
     }).catch(() => {
-      if (!openRef.current || modelGeneration.current !== current || controller.signal.aborted) return;
+      if (!openRef.current || modelGeneration.current !== current) return;
+      if (controller.signal.aborted) { setModelReadState("idle"); return; }
       loadedModelRequest.current = requestToken;
       setModels([]);
       setModelReadState("failed");
@@ -418,7 +430,10 @@ export function AiSettingsModal({
     const model = savingForm.model.trim();
     const baseUrl = savingForm.baseUrl.trim();
     const apiKey = savingForm.apiKey.trim();
-    if (!model) { showError("Enter a model ID before saving."); return; }
+    if (!model && !apiKey && !LOCAL_PROVIDERS.has(savingForm.provider) && savingCredential?.provider === savingForm.provider) {
+      showError("Enter a model ID before saving.");
+      return;
+    }
     if (savingScope === "tenant-default" && savingForm.provider === "custom" && savingForm.clearBaseUrl) {
       showError("A custom team provider endpoint cannot be cleared.");
       return;
@@ -584,8 +599,20 @@ export function AiSettingsModal({
   const sourceDotClass = config?.operatorDisabled || config?.enabled === false
     ? "bg-[var(--warning)]"
     : config?.resolvedProvider ? "bg-[var(--accent)]" : "bg-[var(--text-muted)]";
-  const canSave = useAi.allowed && readState === "ok" && busy === null && !!form.model.trim();
-  const canTest = canSave && config?.enabled === true;
+  // First-time setup may save WITHOUT a model: discovery is scope-local and
+  // needs the saved row, so requiring a model to save made discovery
+  // unreachable for anyone who did not already know a model ID (type key ->
+  // Refresh disabled, Save disabled without model). A key-only save persists
+  // model "" (preserved on later updates when blank), discovery then loads,
+  // and picking a model enables the final save. Editing a STORED credential
+  // for the SAME provider still requires a model, so clearing the field
+  // cannot blank a working row. Testing always requires a model.
+  const canSaveWithoutModel = !!form.apiKey.trim()
+    || LOCAL_PROVIDERS.has(form.provider)
+    || !selectedCredential
+    || selectedCredential.provider !== form.provider;
+  const canSave = useAi.allowed && readState === "ok" && busy === null && (!!form.model.trim() || canSaveWithoutModel);
+  const canTest = canSave && !!form.model.trim() && config?.enabled === true;
   const savedModelOmitted = !!form.model && !models.some((model) => model.id === form.model);
   const modelOptions: AiModelInfo[] = savedModelOmitted
     ? [...models, { id: form.model, label: `${form.model} (saved)` }]

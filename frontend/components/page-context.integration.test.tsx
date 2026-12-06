@@ -5,7 +5,7 @@ import type { AiConfig } from "../lib/ai-types";
 
 const observed = vi.hoisted(() => ({
   actions: [] as Array<{ id: string; label: string }>,
-  pointer: null as null | { owner: string; type: "finding" | "device"; id: string; label?: string },
+  pointer: null as null | { owner: string; type: "finding" | "device" | "page"; id: string; label?: string },
   close: null as null | (() => void),
 }));
 
@@ -99,6 +99,19 @@ function CleanupHarness() {
   );
 }
 
+function PageOnlyProbe() {
+  observed.pointer = usePageContext();
+  return <div data-testid="page-only-probe">probe</div>;
+}
+
+function PageOnlyHarness() {
+  return (
+    <PageContextProvider>
+      <PageOnlyProbe />
+    </PageContextProvider>
+  );
+}
+
 async function pump(host: { render(): unknown }, rounds = 3): Promise<void> {
   for (let index = 0; index < rounds; index++) {
     for (let microtask = 0; microtask < 24; microtask++) await Promise.resolve();
@@ -177,8 +190,25 @@ describe("real PageContextProvider config gating", () => {
     host.act(() => observed.close!());
 
     // No flushPassiveEffects() here: layout cleanup must already have mutated
-    // the real registry before a passive effect could run.
-    expect(registry!.getSnapshot().pointer).toBeNull();
+    // the real registry before a passive effect could run. The record pointer
+    // is gone; the pathname-derived page fallback is what remains.
+    expect(registry!.getSnapshot().pointer).toEqual({
+      owner: "/findings", type: "page", id: "/findings", label: "Findings",
+    });
     expect(registry!.getSnapshot().actions).toEqual([]);
+  });
+
+  it("derives a page pointer from the pathname when no record publisher exists", async () => {
+    const host = createHookHost(PageOnlyHarness, {}, {
+      seams: [PageContextProvider, PageOnlyProbe],
+    });
+    hosts.push(host);
+    host.render();
+    await pump(host);
+    // Positive control first: the probe really rendered under the real provider.
+    expect(nodeText(host.seamTree(PageOnlyProbe))).toBe("probe");
+    expect(observed.pointer).toEqual({
+      owner: "/findings", type: "page", id: "/findings", label: "Findings",
+    });
   });
 });

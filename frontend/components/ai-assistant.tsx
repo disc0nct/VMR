@@ -50,7 +50,7 @@ import {
 import type { AiChatMessage } from "../lib/use-ai-chat";
 import { AiSettingsModal } from "./ai-settings-modal";
 
-type PointerType = "finding" | "device";
+type PointerType = "finding" | "device" | "page";
 
 const QUICK_STARTS: Record<PointerType | "none", readonly [string, string, string]> = {
   finding: [
@@ -62,6 +62,11 @@ const QUICK_STARTS: Record<PointerType | "none", readonly [string, string, strin
     "Summarize this device",
     "Explain patch priorities",
     "What should I check before remediation?",
+  ],
+  page: [
+    "Summarize this page",
+    "What stands out here?",
+    "What should I do next?",
   ],
   none: [
     "What can you help with?",
@@ -77,9 +82,9 @@ const POLICY_LABEL: Record<AiContextPolicy, string> = {
 };
 
 const POLICY_DETAIL: Record<AiContextPolicy, string> = {
-  off: "No record context is sent.",
-  metadata_only: "CVE, package, and risk metadata for the selected record.",
-  full: "Curated finding or device context, never raw evidence or command output.",
+  off: "No record or page context is sent.",
+  metadata_only: "CVE, package, and risk metadata for the selected record, plus page summaries.",
+  full: "Curated record and page context, never raw evidence or command output.",
 };
 
 const PREVIEW_DEBOUNCE_MS = 250;
@@ -89,6 +94,7 @@ const GROUNDING_KIND_LABEL: Record<AiGroundingLink["kind"], string> = {
   device: "Device",
   evidence: "Evidence",
   task: "Task",
+  page: "Page",
 };
 
 const PREVIEW_FIELD_GROUPS: Record<string, string> = {
@@ -101,7 +107,7 @@ const PREVIEW_FIELD_GROUPS: Record<string, string> = {
 const PREVIEW_FIELD_GROUP_ORDER = ["record", "evidence", "remediationTasks", "findings", "device"] as const;
 
 function previewFieldGroups(preview: AiContextPreview): { key: string; label: string; fields: string[] }[] {
-  const primary = preview.pointer.type === "finding" ? "Finding fields" : "Device fields";
+  const primary = preview.pointer.type === "finding" ? "Finding fields" : preview.pointer.type === "page" ? "Page fields" : "Device fields";
   const groups = new Map<string, { label: string; fields: string[] }>();
   for (const field of preview.fields) {
     const head = field.split(".")[0];
@@ -215,8 +221,12 @@ function sourceName(source: "user" | "tenant" | "env"): string {
   return source === "user" ? "personal" : source === "tenant" ? "team" : "environment";
 }
 
+function pointerNoun(type: PointerType): string {
+  return type === "finding" ? "this finding" : type === "page" ? "this page" : "this device";
+}
+
 function typeLabel(type: PointerType): string {
-  return type === "finding" ? "Finding" : "Device";
+  return type === "finding" ? "Finding" : type === "page" ? "Page" : "Device";
 }
 
 function providerLine(provider: { provider: string; model: string } | null): string {
@@ -1373,8 +1383,8 @@ export function AiAssistantSession({ user }: { user: AuthUser | null }) {
                   <p className="mt-1 text-xs leading-relaxed text-text-secondary">
                     {pointer
                       ? displayedPolicy === "off"
-                        ? `Page context is off, so ${pointer.type === "finding" ? "this finding" : "this device"} will not be sent. Ask a general question, or turn context on in Settings.`
-                        : `The server will resolve ${pointer.type === "finding" ? "this finding" : "this device"} under your tenant and role. Raw evidence and command output are never sent.`
+                        ? `Page context is off, so ${pointerNoun(pointer.type)} will not be sent. Ask a general question, or turn context on in Settings.`
+                        : `The server will resolve ${pointerNoun(pointer.type)} under your tenant and role. Raw evidence and command output are never sent.`
                       : "No record is selected. Ask a general question about findings, remediation, or the console."}
                   </p>
                 </Card>

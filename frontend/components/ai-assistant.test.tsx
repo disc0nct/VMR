@@ -1623,7 +1623,7 @@ describe("context preview and deterministic citations", () => {
       expect(treeHasText(disclosure, "Included fields")).toBe(false);
       expect(treeHasText(disclosure, "cveId")).toBe(false);
       expect(policyText(host, "capsule"), "the loaded manifest's policy wins over config").toBe("Off");
-      expect(policyText(host, "row")).toBe("Off — No record context is sent.");
+      expect(policyText(host, "row")).toBe("Off — No record or page context is sent.");
       expect(policyText(host, "composer"), "the composer chip must not contradict a server-off manifest").toBe("Context off");
 
       const clipboard = vi.fn(async (text: string) => { void text; });

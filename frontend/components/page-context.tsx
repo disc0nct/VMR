@@ -14,9 +14,38 @@ import { usePathname } from "next/navigation";
 
 export interface PageContextPointer {
   owner: string;
-  type: "finding" | "device";
+  type: "finding" | "device" | "page";
   id: string;
   label?: string;
+}
+
+/**
+ * The fallback pointer for pages that publish no record pointer: the
+ * allowlisted console route itself (mirrors PAGE_CONTEXT_PATHS server-side;
+ * unknown routes yield null, i.e. no page context). The server resolves
+ * tenant-scoped aggregates for the route - the client supplies only the
+ * route key, never data. A record pointer (finding/device) always wins.
+ */
+const PAGE_POINTER_LABELS: Record<string, string> = {
+  "/": "Dashboard",
+  "/findings": "Findings",
+  "/remediations": "Remediations",
+  "/posture": "Posture",
+  "/devices": "Devices",
+  "/scans": "Scans",
+  "/eol": "Lifecycle",
+  "/policies": "Policies",
+  "/users": "Users",
+  "/audit": "Audit",
+  "/reports": "Reports",
+  "/integrations": "Integrations",
+  "/settings": "Settings",
+};
+
+export function pagePointerForPath(pathname: string): PageContextPointer | null {
+  const page = pathname.startsWith("/devices/") ? "/devices" : pathname;
+  const label = PAGE_POINTER_LABELS[page];
+  return label ? { owner: pathname, type: "page", id: page, label } : null;
 }
 
 export interface AiActionDescriptor {
@@ -61,6 +90,7 @@ function sameActions(a: AiActionDescriptor[], b: AiActionDescriptor[]): boolean 
  */
 export class PageContextRegistry {
   private pointer: PageContextPointer | null = null;
+  private fallbackPointer: PageContextPointer | null = null;
   private readonly actionEntries = new Map<string, ActionEntry>();
   private readonly listeners = new Set<() => void>();
   private snapshot: PageContextSnapshot = { pointer: null, actions: [] };
@@ -83,6 +113,20 @@ export class PageContextRegistry {
   clearPointer(owner: string): void {
     if (this.pointer?.owner !== owner) return;
     this.pointer = null;
+    this.publish();
+  }
+
+  /** The pathname-derived page pointer, used only while no record pointer is set. */
+  setFallbackPointer(pointer: PageContextPointer | null): void {
+    const next = pointer ? copyPointer(pointer) : null;
+    if (samePointer(this.fallbackPointer, next)) return;
+    this.fallbackPointer = next;
+    this.publish();
+  }
+
+  clearFallbackPointer(owner: string): void {
+    if (this.fallbackPointer?.owner !== owner) return;
+    this.fallbackPointer = null;
     this.publish();
   }
 
@@ -138,7 +182,7 @@ export class PageContextRegistry {
         actions.push(action);
       }
     }
-    this.snapshot = { pointer: this.pointer, actions };
+    this.snapshot = { pointer: this.pointer ?? this.fallbackPointer, actions };
     for (const listener of this.listeners) listener();
   }
 }
@@ -170,7 +214,12 @@ export function PageContextProvider({
 
   useLayoutEffect(() => () => {
     registry.clearPointer(pathname);
+    registry.clearFallbackPointer(pathname);
     registry.clearActions(pathname);
+  }, [registry, pathname]);
+
+  useLayoutEffect(() => {
+    registry.setFallbackPointer(pagePointerForPath(pathname));
   }, [registry, pathname]);
 
   useLayoutEffect(() => {

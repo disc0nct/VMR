@@ -35,6 +35,11 @@ export function buildSystemPrompt(role: string, pagePath?: string, features?: Pr
   const sections = [FIXED_SYSTEM_PROMPT];
   const normalizedPage = normalizePagePath(pagePath);
   if (normalizedPage) sections.push(`Current console page: ${normalizedPage}`);
+  // The server's clock is an established fact the grounding rule above can
+  // rely on; without it, date/time questions are unanswerable by design and
+  // the model correctly says the context does not establish them.
+  const now = new Date();
+  sections.push(`Current server date and time: ${now.toString()} (${now.toISOString()}). Treat this as an established fact for date/time questions.`);
   if (navigationEnabled) sections.push(`## VMR navigation reference\n${buildNavigationReference(role)}`);
   if (remediationEnabled) sections.push(`## VMR remediation workflow reference\n${buildRemediationReference()}`);
   return sections.join('\n\n');

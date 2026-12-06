@@ -103,6 +103,42 @@ describe('AI credential resolution and storage', () => {
     });
   });
 
+  it('saves a key-only credential for discovery-first setup, then accepts the picked model', async () => {
+    // First save: no model yet — the modal cannot discover models before a
+    // row exists, and cannot save before a model is known without this path.
+    const saved = await upsertAiCredential(tenantA, actorA, 'me', {
+      provider: 'nvidia', apiKey: KEY_A,
+    });
+    expect(saved.model).toBe('');
+    expect(saved.last4).toBe(KEY_A.slice(-4));
+
+    // Discovery resolves the model-less row; chat/test resolution does not.
+    await expect(resolveAiCredentialForScope(actorA, 'me', { allowEmptyModel: true })).resolves.toMatchObject({
+      provider: 'nvidia', model: '', apiKey: KEY_A,
+    });
+    await expect(resolveAiCredentialForScope(actorA, 'me')).rejects.toMatchObject({
+      code: 'AI_CREDENTIAL_UNREADABLE', status: 503,
+    });
+
+    // Chat resolution skips the model-less personal row and falls through.
+    setEnvCredential();
+    expect(await resolveAiCredential(tenantA, USER_A)).toMatchObject({
+      source: 'env', model: 'gpt-env', apiKey: KEY_ENV,
+    });
+
+    // A blank-model update preserves the stored model; an explicit one sets it.
+    await upsertAiCredential(tenantA, actorA, 'me', {
+      provider: 'nvidia', model: 'meta/llama-3.1-8b-instruct', apiKey: '',
+    });
+    const preserved = await upsertAiCredential(tenantA, actorA, 'me', {
+      provider: 'nvidia', model: '', apiKey: '',
+    });
+    expect(preserved.model).toBe('meta/llama-3.1-8b-instruct');
+    expect(await resolveAiCredential(tenantA, USER_A)).toMatchObject({
+      source: 'user', provider: 'nvidia', model: 'meta/llama-3.1-8b-instruct', apiKey: KEY_A,
+    });
+  });
+
   it('returns the durable non-secret keyRef and a secret-free env cache identity', async () => {
     const saved = await upsertAiCredential(tenantA, actorA, 'me', {
       provider: 'openai', model: 'gpt-personal', apiKey: KEY_A,

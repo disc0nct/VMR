@@ -19,7 +19,7 @@ export type AiContextPolicy = 'off' | 'metadata_only' | 'full';
 
 /** A deterministic console link derived server-side from the resolved record. */
 export interface AiGroundingLink {
-  kind: 'finding' | 'device' | 'evidence' | 'task';
+  kind: 'finding' | 'device' | 'evidence' | 'task' | 'page';
   id: string;
   label: string;
   href: string;
@@ -27,7 +27,7 @@ export interface AiGroundingLink {
 
 /** Field-name and display-label manifest of the context sent for one turn. */
 export interface AiContextPreview {
-  pointer: { type: 'finding' | 'device'; id: string };
+  pointer: { type: 'finding' | 'device' | 'page'; id: string };
   label: string;
   policy: AiContextPolicy;
   truncated: boolean;
@@ -86,7 +86,8 @@ export interface ResolvedCredential {
 
 export interface CredentialInput {
   provider: ProviderId;
-  model: string;
+  /** Empty/omitted: first save stores "" for discovery; update preserves the stored model. */
+  model?: string;
   baseUrl?: string;
   /** Explicitly restore the provider preset; omission preserves a stored team URL. */
   clearBaseUrl?: boolean;

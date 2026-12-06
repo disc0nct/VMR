@@ -219,7 +219,7 @@ describe('AI tenant-scoped context resolver', () => {
     expect(resolved.label).toBe(`${CVE} · ${PACKAGE}`);
     expect(resolved.truncated).toBe(false);
     expect(Object.keys(data).sort()).toEqual([
-      'cvss', 'cveId', 'epss', 'fixedVersion', 'installedVersion', 'kev', 'packageName', 'severity', 'status', 'type',
+      'cvss', 'cveId', 'epss', 'firstSeen', 'fixedVersion', 'installedVersion', 'kev', 'packageName', 'riskScore', 'severity', 'status', 'type',
     ].sort());
     expect(data).toEqual({
       type: 'finding',
@@ -232,6 +232,8 @@ describe('AI tenant-scoped context resolver', () => {
       kev: true,
       epss: 0.42,
       status: 'triaged',
+      riskScore: 98,
+      firstSeen: expect.any(String),
     });
     for (const forbidden of [HOSTNAME, HOST_IP, DESCRIPTION, RAW_STDOUT, RAW_STDERR, COMMAND, MFA, ENROLLMENT, FINGERPRINT, API_KEY, ACCESS_TOKEN, 'evidenceJson']) {
       expect(resolved.modelText).not.toContain(forbidden);
@@ -245,13 +247,14 @@ describe('AI tenant-scoped context resolver', () => {
     const data = model(resolved);
 
     expect(Object.keys(data).sort()).toEqual([
-      'cveId', 'cvss', 'description', 'epss', 'evidence', 'fixedVersion', 'hostname', 'installedVersion',
-      'kev', 'os', 'packageName', 'remediationTasks', 'severity', 'status', 'type',
+      'cveId', 'cvss', 'description', 'epss', 'evidence', 'firstSeen', 'fixedVersion', 'hostname', 'installedVersion',
+      'kev', 'os', 'packageName', 'remediationTasks', 'riskScore', 'severity', 'status', 'type',
     ].sort());
     expect(Object.keys(data.evidence[0]).sort()).toEqual(['kind', 'scanner', 'target', 'title'].sort());
     expect(Object.keys(data.remediationTasks[0]).sort()).toEqual([
-      'action', 'createdAt', 'id', 'status', 'targetCve', 'targetPkg',
+      'action', 'createdAt', 'exitCode', 'id', 'status', 'targetCve', 'targetPkg', 'updatedAt',
     ].sort());
+    expect(data.remediationTasks[0].exitCode).toBe(0);
     expect(data).toMatchObject({
       type: 'finding',
       hostname: HOSTNAME,
@@ -305,13 +308,14 @@ describe('AI tenant-scoped context resolver', () => {
     const metadata = await resolveAiContext(actorA, { type: 'device', id: deviceA }, 'metadata_only');
     expect(metadata).not.toBeNull();
     const meta = model(metadata!);
-    expect(Object.keys(meta).sort()).toEqual(['findings', 'type'].sort());
+    expect(Object.keys(meta).sort()).toEqual(['criticality', 'findings', 'findingsByStatus', 'group', 'lifecycleState', 'os', 'type'].sort());
     expect(Object.keys(meta.findings[0]).sort()).toEqual([
-      'cvss', 'cveId', 'epss', 'fixedVersion', 'installedVersion', 'kev', 'packageName', 'severity', 'status', 'type',
+      'cvss', 'cveId', 'epss', 'firstSeen', 'fixedVersion', 'installedVersion', 'kev', 'packageName', 'riskScore', 'severity', 'status', 'type',
     ].sort());
     expect(meta.findings).toEqual([expect.objectContaining({ packageName: PACKAGE, status: 'triaged', kev: true })]);
+    expect(meta.os).toBe('Debian 12');
+    expect(meta.criticality).toBe(4);
     expect(meta).not.toHaveProperty('hostname');
-    expect(meta).not.toHaveProperty('os');
     expect(metadata!.modelText).not.toContain(HOSTNAME);
     expect(metadata!.modelText).not.toContain(HOST_IP);
 
@@ -321,17 +325,22 @@ describe('AI tenant-scoped context resolver', () => {
       type: 'device', hostname: HOSTNAME, os: 'Debian 12',
     });
     const fullData = model(full!);
-    expect(Object.keys(fullData).sort()).toEqual(['findings', 'hostname', 'os', 'remediationTasks', 'type'].sort());
+    expect(Object.keys(fullData).sort()).toEqual([
+      'arch', 'criticality', 'findings', 'findingsByStatus', 'group', 'hostname', 'lifecycleState', 'os', 'remediationTasks', 'softwareCount', 'type',
+    ].sort());
     expect(Object.keys(fullData.findings[0]).sort()).toEqual([
-      'cveId', 'cvss', 'description', 'epss', 'evidence', 'fixedVersion', 'hostname', 'installedVersion',
-      'kev', 'os', 'packageName', 'severity', 'status', 'type',
+      'cveId', 'cvss', 'description', 'epss', 'evidence', 'firstSeen', 'fixedVersion', 'hostname', 'installedVersion',
+      'kev', 'os', 'packageName', 'riskScore', 'severity', 'status', 'type',
     ].sort());
     expect(Object.keys(fullData.findings[0].evidence[0]).sort()).toEqual(['kind', 'scanner', 'target', 'title'].sort());
     expect(Object.keys(fullData.remediationTasks[0]).sort()).toEqual([
-      'action', 'createdAt', 'id', 'status', 'targetCve', 'targetPkg',
+      'action', 'createdAt', 'exitCode', 'id', 'status', 'targetCve', 'targetPkg', 'updatedAt',
     ].sort());
     expect(fullData.remediationTasks).toEqual([expect.objectContaining({ id: taskA, action: 'pkg_update', status: 'pending_approval' })]);
-    for (const forbidden of [HOST_IP, FINGERPRINT, MFA, ENROLLMENT, ACCESS_TOKEN, RAW_STDOUT, 'certFingerprint', 'hostId', 'osVersion', 'arch', 'criticality', 'group', 'lifecycleState', 'lastSeen', 'postureScore']) {
+    // arch/criticality/group/lifecycleState are now intended full-tier device
+    // facts (see the keys assertion above); the secret/identity exclusions
+    // below still hold at full tier.
+    for (const forbidden of [HOST_IP, FINGERPRINT, MFA, ENROLLMENT, ACCESS_TOKEN, RAW_STDOUT, 'certFingerprint', 'hostId', 'osVersion', 'lastSeen', 'postureScore']) {
       expect(full!.modelText).not.toContain(forbidden);
     }
   });
@@ -483,7 +492,9 @@ describe('AI context preview manifest', () => {
       expect(metadata!.preview.fields).toContain(field);
     }
     expect(metadata!.preview.fields).not.toContain('hostname');
-    expect(metadata!.preview.fields).not.toContain('os');
+    // OS is fleet metadata (shared with every list view); hostname stays
+    // full-tier host identity.
+    expect(metadata!.preview.fields).toContain('os');
 
     const full = await resolveAiContext(actorA, { type: 'device', id: deviceA }, 'full');
     expect(full).not.toBeNull();
@@ -739,5 +750,98 @@ describe('AI context preview manifest', () => {
     expect(resolved!.preview.grounding).toEqual([
       { kind: 'device', id: deviceA, label: HOSTNAME, href: `/devices/${encodeURIComponent(deviceA)}` },
     ]);
+  });
+});
+
+describe('AI page context resolver', () => {
+  const page = (path: string, policy: 'metadata_only' | 'full' = 'metadata_only', actor: AiActor = actorA) =>
+    resolveAiContext(actor, { type: 'page', id: path }, policy);
+
+  it('dashboard metadata carries fleet aggregates without host identity or evidence bytes', async () => {
+    const resolved = await page('/');
+    expect(resolved).not.toBeNull();
+    const data = model(resolved!);
+    expect(data.type).toBe('page');
+    expect(data.page).toBe('/');
+    expect(resolved!.label).toContain('Dashboard');
+    expect(data.findings.total).toBeGreaterThanOrEqual(1);
+    expect(data.findings.highestRiskOpen).toBeGreaterThanOrEqual(1);
+    expect(data.findings.kevOpen).toBeGreaterThanOrEqual(1);
+    expect(data.devices.total).toBeGreaterThanOrEqual(1);
+    for (const forbidden of [HOSTNAME, HOST_IP, RAW_STDOUT, RAW_STDERR, FINGERPRINT, 'evidenceJson']) {
+      expect(resolved!.modelText).not.toContain(forbidden);
+    }
+    expect(resolved!.preview.grounding.some((l) => l.kind === 'page' && l.href === '/findings')).toBe(true);
+  });
+
+  it('dashboard full adds bounded host detail the metadata tier withholds', async () => {
+    const resolved = await page('/', 'full');
+    expect(resolved).not.toBeNull();
+    const data = model(resolved!);
+    expect(data.topDevicesByOpenFindings.length).toBeGreaterThanOrEqual(1);
+    expect(data.topDevicesByOpenFindings.map((d: any) => d.hostname)).toContain(HOSTNAME);
+    // Recent = newest firstSeen; the bulk fixtures are newer than CVE, so
+    // assert shape/recency keys rather than this fixture's CVE being present.
+    expect(data.recentFindings).toHaveLength(5);
+    expect(data.recentFindings.every((f: any) => typeof f.cveId === 'string')).toBe(true);
+  });
+
+  it('findings page aggregates match the tenant queue and stay tenant-scoped', async () => {
+    const mine = model((await page('/findings'))!);
+    expect(mine.findings.highestRiskOpen).toBeGreaterThanOrEqual(1);
+    const foreign = await page('/findings', 'metadata_only', actorB);
+    expect(foreign).not.toBeNull();
+    const foreignData = model(foreign!);
+    // TENANT_B owns deviceB but no findings of its own in this fixture set:
+    // tenant A's KEV/risk-98 finding must not leak into B's aggregates.
+    expect(foreignData.findings.total).toBe(0);
+    expect(foreignData.devices.total).toBe(1);
+  });
+
+  it('reports page resolves the canonical compliance summary fields', async () => {
+    const resolved = await page('/reports');
+    expect(resolved).not.toBeNull();
+    const data = model(resolved!);
+    expect(data.period).toBe('30d');
+    expect(typeof data.compliance.cisScore).toBe('number');
+    expect(data.findings.highestRiskOpen).toBeGreaterThanOrEqual(1);
+    expect(data.remediation.validationRatePercent).toBeGreaterThanOrEqual(0);
+    expect(data.remediation.validationRatePercent).toBeLessThanOrEqual(100);
+  });
+
+  it('devices full lists the fleet device with its open-findings count', async () => {
+    const resolved = await page('/devices', 'full');
+    expect(resolved).not.toBeNull();
+    const data = model(resolved!);
+    expect(data.devices.total).toBeGreaterThanOrEqual(1);
+    expect(data.devices.byOs.Debian).toBeGreaterThanOrEqual(1);
+    const mine = (data.deviceList as any[]).find((d: any) => d.hostname === HOSTNAME);
+    expect(mine, 'full device list must include the fixture device').toBeTruthy();
+    expect(mine.openFindings).toBeGreaterThanOrEqual(1);
+  });
+
+  it('settings page exposes AI feature state, never secrets', async () => {
+    const resolved = await page('/settings');
+    expect(resolved).not.toBeNull();
+    const data = model(resolved!);
+    expect(typeof data.ai.enabled).toBe('boolean');
+    expect(data.ai.contextPolicy).toBe('metadata_only');
+    expect(resolved!.modelText).not.toContain('secretEnc');
+    expect(resolved!.modelText).not.toContain(API_KEY);
+  });
+
+  it('role-gates page contexts by the route allowlist', async () => {
+    // /users is SuperAdmin-only in VMR_ROUTES: an Analyst gets no context
+    // (chat continues ungrounded rather than erroring).
+    await expect(page('/users')).resolves.toBeNull();
+    const admin: AiActor = { ...actorA, role: 'SuperAdmin' };
+    const resolved = await page('/users', 'metadata_only', admin);
+    expect(resolved).not.toBeNull();
+    expect(model(resolved!).usersByRole.Analyst).toBeGreaterThanOrEqual(1);
+  });
+
+  it('rejects an unsupported page key and returns null when policy is off', async () => {
+    await expect(page('/admin-secrets')).rejects.toMatchObject({ code: 'VALIDATION', status: 400 });
+    await expect(resolveAiContext(actorA, { type: 'page', id: '/reports' }, 'off')).resolves.toBeNull();
   });
 });

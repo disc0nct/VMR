@@ -24,10 +24,15 @@ const contextIdSchema = z.string().min(1).max(512).refine(
   (value) => !CONTROL_CHARACTERS.test(value),
   'Context id contains control characters',
 );
-const contextSchema = z.object({
-  type: z.enum(['finding', 'device']),
-  id: contextIdSchema,
-}).strict();
+const contextSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('finding'), id: contextIdSchema }).strict(),
+  z.object({ type: z.literal('device'), id: contextIdSchema }).strict(),
+  // Page context: `id` carries the allowlisted console route (see
+  // PAGE_CONTEXT_PATHS in context.ts); the server resolves tenant-scoped
+  // aggregates for that page. The client supplies only the route key -
+  // never record data - exactly as with finding/device pointers.
+  z.object({ type: z.literal('page'), id: contextIdSchema }).strict(),
+]);
 const pagePathSchema = z.string().min(1).max(512).refine(
   (value) => !CONTROL_CHARACTERS.test(value),
   'Page path contains control characters',
@@ -93,13 +98,19 @@ export const modelDiscoveryQuerySchema = z.object({
 
 /** The preview route accepts only the same bounded pointer the chat route accepts. */
 export const contextPreviewQuerySchema = z.object({
-  type: z.enum(['finding', 'device']),
+  type: z.enum(['finding', 'device', 'page']),
   id: contextIdSchema,
 }).strict();
 
 export const credentialRequestSchema = z.object({
   provider: z.enum(PROVIDER_IDS),
-  model: z.string().trim().min(1).max(200).refine((value) => !CONTROL_CHARACTERS.test(value), 'Model contains control characters'),
+  // Model may be empty/omitted on a FIRST save: the credential is persisted
+  // with its key so scope-local model discovery can resolve it, the operator
+  // picks a model from the discovered list, and saves again. On update an
+  // empty model PRESERVES the stored one (see upsertAiCredential) — clearing
+  // the field never blanks a working credential. Chat resolution skips
+  // model-less rows, so a discovery-only row is never used to answer.
+  model: z.string().trim().max(200).refine((value) => !CONTROL_CHARACTERS.test(value), 'Model contains control characters').optional(),
   baseUrl: z.preprocess(
     (value) => typeof value === 'string' && !value.trim() ? undefined : value,
     z.string().trim().max(2048).refine(safeBaseUrl, 'baseUrl must be an absolute HTTP(S) URL without credentials, query, or fragment').optional(),

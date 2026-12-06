@@ -470,6 +470,53 @@ describe("write-only AI credential Modal", () => {
     expect(treeHasText(host.tree(), "GPT Refreshed")).toBe(true);
   });
 
+  it("recovers from a discovery fetch aborted by a Save in flight instead of sticking on loading", async () => {
+    // The first discovery fetch never settles on its own; it only rejects
+    // when its signal aborts - the shape of a backend restart or a busy-state
+    // flap mid-flight. The old catch returned silently on abort, leaving
+    // modelReadState="loading" (Refresh disabled) with no fetch running.
+    // The PUT is held pending so NO successor fetch can mask the stuck
+    // state: the assertion between abort and PUT-resolution is the repro.
+    let modelReads = 0;
+    let finishPut: ((value: any) => void) | null = null;
+    api.mockImplementation(async (path: string, init: any) => {
+      if (path === "/ai/credentials") return { mine: fixture.mine, tenantDefault: fixture.team };
+      if (path.startsWith("/ai/models")) {
+        modelReads += 1;
+        if (modelReads === 1) {
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+          });
+        }
+        return { models: [{ id: "gpt-new", label: "GPT New" }] };
+      }
+      if (path === "/ai/config") return { enabled: true, operatorDisabled: false, features: { assistantEnabled: true, contextEnabled: true, navigationHelpEnabled: true, remediationGuidanceEnabled: true, actionChipsEnabled: true, historyEnabled: false }, contextPolicy: "metadata_only", monthlyTokenCap: null, keySource: "ring", resolvedProvider: fixture.resolved };
+      if (path.startsWith("/ai/credentials/") && init?.method === "PUT") {
+        return new Promise((resolve) => { finishPut = () => resolve({ ...fixture.mine, ...init.json }); });
+      }
+      return {};
+    });
+    const host = mount();
+    await pump(host);
+    expect(modelReads).toBe(1);
+    expect(refreshButton(host).props.disabled).toBe(true); // loading, by design
+    expect(treeHasText(host.tree(), /loading provider models/i)).toBe(true);
+
+    press(host, "Save");
+    // Drain microtasks only: the PUT stays pending (busy="save"), so the
+    // discovery effect has early-returned and aborted fetch #1 with no
+    // successor run yet. Loading must clear instead of sticking.
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    host.render();
+    expect(treeHasText(host.tree(), /loading provider models/i)).toBe(false);
+
+    finishPut!({} as any);
+    await pump(host);
+    expect(modelReads).toBeGreaterThanOrEqual(2);
+    expect(treeHasText(host.tree(), "GPT New")).toBe(true);
+    expect(refreshButton(host).props.disabled).toBe(false);
+  });
+
   it("uses only the selected scope's saved key and disables refresh when none exists", async () => {
     fixture.mine = null;
     fixture.team = null;
@@ -485,6 +532,59 @@ describe("write-only AI credential Modal", () => {
     expect(refreshButton(host).props.disabled).toBe(true);
     expect(api.mock.calls.some(([path]) => String(path).startsWith("/ai/models"))).toBe(false);
     expect(treeHasText(host.tree(), "Save this team provider once to discover its models")).toBe(true);
+  });
+
+  it("saves a key-only first credential so discovery can run, then accepts the picked model", async () => {
+    fixture.mine = null;
+    fixture.team = null;
+    fixture.resolved = null;
+    api.mockImplementation(async (path: string, init: any) => {
+      if (path === "/ai/credentials") return { mine: fixture.mine, tenantDefault: fixture.team };
+      if (path.startsWith("/ai/models")) return { models: [
+        { id: "gpt-personal", label: "GPT Personal" },
+        { id: "gpt-new", label: "GPT New" },
+      ] };
+      if (path === "/ai/config") return { enabled: true, operatorDisabled: false, features: { assistantEnabled: true, contextEnabled: true, navigationHelpEnabled: true, remediationGuidanceEnabled: true, actionChipsEnabled: true, historyEnabled: false }, contextPolicy: "metadata_only", monthlyTokenCap: null, keySource: "ring", resolvedProvider: fixture.resolved };
+      if (path.startsWith("/ai/credentials/") && init?.method === "PUT") {
+        const metadata = {
+          id: "credential-me", keyRef: "key-ref-me", scope: "me", source: "user",
+          networkMode: "cloud", enabled: true, last4: "7890",
+          ...init.json,
+        };
+        fixture.mine = metadata;
+        return metadata;
+      }
+      return {};
+    });
+    const host = mount();
+    await pump(host);
+    // POSITIVE CONTROL: nothing saved yet, refresh is disabled (asserted
+    // with its hint copy by the scope-local test above).
+    expect(refreshButton(host).props.disabled).toBe(true);
+
+    const provider = findNode(host.tree(), (element) => element.type === Select && element.props["aria-label"] === "AI provider");
+    host.act(() => (provider!.props.onChange as (value: string) => void)("nvidia"));
+    await pump(host);
+    type(host, "ai-api-key", "nvapi-first-secret");
+    await pump(host);
+
+    // The dead-end this guards: Save enabled with a typed key and no model,
+    // so the credential can persist and scope-local discovery can run.
+    const save = findNode(host.tree(), (element) => nodeText(element).trim() === "Save");
+    expect(save?.props.disabled).toBeFalsy();
+    press(host, "Save");
+    await pump(host);
+    expect(writes()[0]).toMatchObject({ provider: "nvidia", model: "", apiKey: "nvapi-first-secret" });
+    // Discovery ran against the just-saved credential and refresh unlocked.
+    expect(api.mock.calls.some(([path]) => String(path).startsWith("/ai/models?scope=me"))).toBe(true);
+    expect(refreshButton(host).props.disabled).toBe(false);
+    expect(treeHasText(host.tree(), "GPT New")).toBe(true);
+
+    host.act(() => (modelSelect(host).props.onChange as (value: string) => void)("gpt-new"));
+    await pump(host);
+    press(host, "Save");
+    await pump(host);
+    expect(writes()[1]).toMatchObject({ provider: "nvidia", model: "gpt-new" });
   });
 
   it("refreshes team models with the team key instead of borrowing the personal key", async () => {

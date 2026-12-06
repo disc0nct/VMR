@@ -111,9 +111,16 @@ describe('AI credential request schema', () => {
     }
   });
 
+  it('accepts an empty or omitted model for discovery-first saves', () => {
+    // The row is persisted with its key so scope-local discovery can run;
+    // the operator then picks a model and saves again. Chat resolution
+    // skips model-less rows, so this cannot answer a prompt model-less.
+    expect(credentialRequestSchema.safeParse({ provider: 'nvidia', model: '', apiKey: 'k' }).success).toBe(true);
+    expect(credentialRequestSchema.safeParse({ provider: 'nvidia', apiKey: 'k' }).success).toBe(true);
+  });
+
   it.each([
     ['unknown provider', { provider: 'vendor', model: 'm', apiKey: 'k' }],
-    ['empty model', { provider: 'openai', model: ' ', apiKey: 'k' }],
     ['oversized model', { provider: 'openai', model: 'x'.repeat(201), apiKey: 'k' }],
     ['newline in model', { provider: 'openai', model: 'model\n1', apiKey: 'k' }],
     ['relative base URL', { provider: 'custom', model: 'm', baseUrl: '/v1', apiKey: 'k' }],

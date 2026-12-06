@@ -17,7 +17,7 @@ export interface AiChatRequest {
   /** Required for a normal turn; omitted when threadMode reads the stored turn. */
   message?: string;
   history?: { role: "user" | "assistant"; content: string }[];
-  context?: { type: "finding" | "device"; id: string };
+  context?: { type: "finding" | "device" | "page"; id: string };
   includeContext?: boolean;
   pagePath?: string;
   sessionId?: string;
@@ -27,8 +27,10 @@ export interface AiChatRequest {
   threadMode?: AiThreadMode;
 }
 
+export type AiContextPointerType = "finding" | "device" | "page";
+
 export interface AiGroundingLink {
-  kind: "finding" | "device" | "evidence" | "task";
+  kind: "finding" | "device" | "evidence" | "task" | "page";
   id: string;
   label: string;
   href: string;
@@ -36,7 +38,7 @@ export interface AiGroundingLink {
 
 /** Field-name and display-label manifest of the context sent for one turn. */
 export interface AiContextPreview {
-  pointer: { type: "finding" | "device"; id: string };
+  pointer: { type: "finding" | "device" | "page"; id: string };
   label: string;
   policy: AiContextPolicy;
   truncated: boolean;
@@ -49,7 +51,7 @@ export interface AiMeta {
   model: string;
   source: "user" | "tenant" | "env";
   contextPolicy: "off" | "metadata_only" | "full";
-  context: { type: "finding" | "device"; id: string; label: string } | null;
+  context: { type: "finding" | "device" | "page"; id: string; label: string } | null;
   /** Exactly the preview resolved for this turn; null when no context was sent. */
   contextPreview: AiContextPreview | null;
   requestId: string;
@@ -121,7 +123,7 @@ export interface AiThreadMessage {
   model: string | null;
   source: AiMeta["source"] | null;
   contextPolicy: AiContextPolicy | null;
-  contextType: "finding" | "device" | null;
+  contextType: "finding" | "device" | "page" | null;
   contextId: string | null;
   contextLabel: string | null;
   usagePrompt: number | null;
@@ -285,7 +287,7 @@ function isPolicy(value: unknown): value is AiContextPolicy {
 }
 
 function isGroundingKind(value: unknown): value is AiGroundingLink["kind"] {
-  return value === "finding" || value === "device" || value === "evidence" || value === "task";
+  return value === "finding" || value === "device" || value === "evidence" || value === "task" || value === "page";
 }
 
 /** Only console-internal paths may become anchors, even if a manifest is malformed. */
@@ -305,7 +307,7 @@ function isGroundingLink(value: unknown): value is AiGroundingLink {
 export function isAiContextPreview(value: unknown): value is AiContextPreview {
   return isRecord(value) &&
     isRecord(value.pointer) &&
-    (value.pointer.type === "finding" || value.pointer.type === "device") &&
+    (value.pointer.type === "finding" || value.pointer.type === "device" || value.pointer.type === "page") &&
     isText(value.pointer.id) &&
     isText(value.label) &&
     isPolicy(value.policy) &&
@@ -342,7 +344,7 @@ export function isAiThreadMessage(value: unknown): value is AiThreadMessage {
     isNullableText(value.provider) && isNullableText(value.model) &&
     (value.source === null || value.source === "user" || value.source === "tenant" || value.source === "env") &&
     (value.contextPolicy === null || isPolicy(value.contextPolicy)) &&
-    (value.contextType === null || value.contextType === "finding" || value.contextType === "device") &&
+    (value.contextType === null || value.contextType === "finding" || value.contextType === "device" || value.contextType === "page") &&
     isNullableText(value.contextId) && isNullableText(value.contextLabel) &&
     isNullableTokenCount(value.usagePrompt) && isNullableTokenCount(value.usageCompletion) &&
     (value.contextPreview === null || isAiContextPreview(value.contextPreview)) &&
