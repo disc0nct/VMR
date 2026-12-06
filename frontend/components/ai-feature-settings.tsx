@@ -308,7 +308,7 @@ export function AiFeatureSettings() {
           </div>
 
           <div className="grid gap-4 border-t border-[var(--border-default)] pt-4 md:grid-cols-2">
-            <div>
+            <div className="flex h-full flex-col">
               <div className="mb-1 text-sm font-medium text-text-primary">Context policy</div>
               <div className="mb-2 text-xs leading-relaxed text-text-secondary">The server re-resolves the pointer. Full context still excludes raw command output, credentials, enrollment material, and host IP.</div>
               <Select
@@ -316,9 +316,9 @@ export function AiFeatureSettings() {
                 value={config?.contextPolicy ?? null}
                 onChange={savePolicy}
                 isDisabled={!capability.allowed || readState !== "ok" || savingKey !== null}
-                className="w-full"
+                className="mt-auto w-full"
               >
-                <Select.Trigger className="w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 text-sm text-text-primary">
+                <Select.Trigger className="h-10 w-full rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 text-sm text-text-primary">
                   <Select.Value /><Select.Indicator />
                 </Select.Trigger>
                 <Select.Popover>
@@ -330,10 +330,10 @@ export function AiFeatureSettings() {
               {disabledReason ? unavailableReason("AI context policy", disabledReason) : null}
               {!capability.allowed ? <div className="mt-1 text-xs text-text-muted">{capability.reason}</div> : null}
             </div>
-            <div>
+            <div className="flex h-full flex-col">
               <label htmlFor="ai-monthly-token-cap" className="mb-1 block text-sm font-medium text-text-primary">Monthly AI token cap</label>
               <div className="mb-2 text-xs leading-relaxed text-text-secondary">Soft tenant-wide cap including a bounded output reservation. Blank means no cap.</div>
-              <div className="flex items-center gap-2">
+              <div className="mt-auto flex items-center gap-2">
                 <Input
                   id="ai-monthly-token-cap"
                   aria-label="Monthly AI token cap"
@@ -343,7 +343,7 @@ export function AiFeatureSettings() {
                   value={capDraft}
                   onChange={(event: string | ChangeEvent<HTMLInputElement>) => setCapDraft(typeof event === "string" ? event : event.target.value)}
                   disabled={!capability.allowed || readState !== "ok" || savingKey !== null}
-                  className="w-40 mono"
+                  className="h-10 w-40 mono"
                   placeholder="No cap"
                 />
                 <Button variant="secondary" size="sm" onPress={saveCap} disabled={!capability.allowed || readState !== "ok" || savingKey !== null}>Save token cap</Button>

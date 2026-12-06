@@ -195,6 +195,7 @@ export function useFindingsActions(input: FindingsActionsInput) {
   // Keep the pinned snapshot current with refreshed rows and mutations without
   // stealing the drawer selection. findingsRef is replaced on every reload
   // (query hook + assignTo), so its identity is the refresh signal.
+  // eslint-disable-next-line react-hooks/refs -- the array identity IS the effect's refresh signal; reading it only inside the effect would drop the reload-only re-run (see findings-actions.test.tsx)
   const findingsList = findingsRef.current;
   useEffect(() => {
     if (!pinnedFinding) return;

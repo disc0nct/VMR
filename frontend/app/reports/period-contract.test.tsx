@@ -378,10 +378,10 @@ describe("a period with no data — the window is zero, the fleet is not", () =>
     // The dangerous half: a quiet week must not read as a quiet fleet. The
     // stocks are all-time and stay on screen at their real values.
     // EXACTLY "5", not `toContain("5")` over the tile's whole text. The
-    // concatenation the old read returned was "Open critical5", so `toContain`
+    // concatenation the old read returned was "Open highest-risk5", so `toContain`
     // was satisfied by any value ending in a 5 - 15, 25, 105 - and the
     // fixture's `criticalOpen: 5` is the whole point of the case.
-    expect(kpiTile(host, "Open critical")).toBe("5");
+    expect(kpiTile(host, "Open highest-risk")).toBe("5");
     expect(treeHasText(host.tree(), /412 findings/)).toBe(true);
     // ...and the page says so, rather than letting the reader assume the
     // window covers the fleet.

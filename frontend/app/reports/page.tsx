@@ -356,8 +356,8 @@ export default function ReportsPage() {
 
   const kpiCards = summary ? [
     ["Compliance %", kpi(summary?.compliance?.conformite ?? summary?.compliance?.slaCompliance, "%"), "display text-xl font-bold text-accent"],
-    ["Open critical", kpi(summary?.findings?.criticalOpen ?? summary?.findings?.critical), "display text-xl font-bold"],
-    ["Fixed critical", kpi(summary?.findings?.criticalFixed ?? summary?.findings?.fixed7d), "display text-xl font-bold text-accent"],
+    ["Open highest-risk", kpi(summary?.findings?.criticalOpen ?? summary?.findings?.critical), "display text-xl font-bold"],
+    ["Fixed highest-risk", kpi(summary?.findings?.criticalFixed ?? summary?.findings?.fixed7d), "display text-xl font-bold text-accent"],
     ["Auto rate", kpi(summary?.remediation?.autoRate, "%"), "display text-xl font-bold"],
     ["Playbook success", kpi(summary?.remediation?.playbookSuccessRate, "%"), "display text-xl font-bold text-accent"],
     ["MTTR", kpi(summary?.remediation?.mttrHours, "h"), "display text-xl font-bold"],
@@ -516,14 +516,14 @@ export default function ReportsPage() {
           </Card>
         </div>
 
-        {/* OS × severity matrix: findings per OS row and severity column */}
-        <Card title="Findings by OS and severity" subtitle={findingsCapped ? `Which operating systems carry the critical load • showing ${findingsLabel} findings (capped sample)` : "Which operating systems carry the critical load"}>
+        {/* OS × risk-band matrix: findings per OS row and risk-band column (bands are riskScore thresholds, not CVSS severity) */}
+        <Card title="Findings by OS and risk band" subtitle={findingsCapped ? `Which operating systems carry the highest-risk load • showing ${findingsLabel} findings (capped sample)` : "Which operating systems carry the highest-risk load"}>
           {sortedMatrix.length ? (
             <>
             <div className="overflow-auto">
               <Table>
                   <Table.ResizableContainer onResizeEnd={(widths) => saveColWidths(MATRIX_COLS_KEY, widths)}>
-                  <Table.Content aria-label="Findings by OS and severity" className="min-w-[560px]" sortDescriptor={matrixSort} onSortChange={handleMatrixSortChange}>
+                  <Table.Content aria-label="Findings by OS and risk band" className="min-w-[560px]" sortDescriptor={matrixSort} onSortChange={handleMatrixSortChange}>
                     <Table.Header>
                       <Table.Column isRowHeader id="os" allowsSorting defaultWidth={matrixWidths.os ?? "1fr"} minWidth={110}>
                         {({sortDirection}) => (
@@ -531,19 +531,19 @@ export default function ReportsPage() {
                         )}
                       </Table.Column>
                       <Table.Column id="critical" defaultWidth={matrixWidths.critical ?? "1fr"} minWidth={90}>
-                        Critical (≥90)
+                        Risk ≥90
                         <Table.ColumnResizer />
                       </Table.Column>
                       <Table.Column id="high" defaultWidth={matrixWidths.high ?? "1fr"} minWidth={90}>
-                        High (70–89)
+                        Risk 70–89
                         <Table.ColumnResizer />
                       </Table.Column>
                       <Table.Column id="medium" defaultWidth={matrixWidths.medium ?? "1fr"} minWidth={90}>
-                        Medium (40–69)
+                        Risk 40–69
                         <Table.ColumnResizer />
                       </Table.Column>
                       <Table.Column id="low" defaultWidth={matrixWidths.low ?? "1fr"} minWidth={80}>
-                        Low (&lt;40)
+                        Risk &lt;40
                         <Table.ColumnResizer />
                       </Table.Column>
                       <Table.Column id="total" allowsSorting defaultWidth={matrixWidths.total ?? "1fr"} minWidth={80}>
@@ -570,7 +570,7 @@ export default function ReportsPage() {
             </div>
             {findingsCapped && <div className="mt-2 mono text-2xs text-text-muted">Matrix sums to the capped slice ({matrixSum} of {findingsUncapped} fleet findings) — not the full fleet.</div>}
             </>
-          ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS/severity data — add hosts to generate distribution</div>}
+          ) : <div className="mono text-xs text-text-muted p-6 text-center">No OS/risk-band data — add hosts to generate distribution</div>}
         </Card>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -760,7 +760,7 @@ export default function ReportsPage() {
               <div className="text-2xs text-text-muted pt-2 border-t border-[var(--border-default)]">RBAC: Viewer read-only · Auditor audit+reports · Analyst triage · Operator approve · SuperAdmin all</div>
               {summary && <div className="pt-3 border-t border-[var(--border-default)] space-y-1 mono text-2xs">
                 <div>Compliance {summary?.compliance?.conformite ?? "—"}% • CIS {summary?.compliance?.cisScore ?? "—"} • SLA {summary?.compliance?.slaCompliance ?? "—"}%</div>
-                <div>Critical {summary?.findings?.critical ?? "—"} (open {summary?.findings?.criticalOpen ?? "—"} / fixed {summary?.findings?.criticalFixed ?? "—"})</div>
+                <div>Highest-risk {summary?.findings?.critical ?? "—"} (open {summary?.findings?.criticalOpen ?? "—"} / fixed {summary?.findings?.criticalFixed ?? "—"})</div>
                 <div>Auto rate {summary?.remediation?.autoRate ?? "—"}% • Playbook success {summary?.remediation?.playbookSuccessRate ?? "—"}% • MTTR {summary?.remediation?.mttrHours ?? "—"}h</div>
                 <div>Non-compliant {summary?.compliance?.nonConformes ?? "—"} • OS distribution Windows {summary?.distribution?.os?.Windows ?? "—"} / Linux {summary?.distribution?.os?.Linux ?? "—"} • Reappeared {summary?.findings?.reappeared ?? 0}</div>
                 <div>Detection to fix {summary?.remediation?.detectionToCorrectionHours ?? summary?.remediation?.mttrHours ?? "—"}h • Post validation {summary?.remediation?.validationRate ?? "—"}%</div>

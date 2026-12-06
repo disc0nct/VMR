@@ -115,10 +115,10 @@ const searchValue = (host: any) => String(searchBox(host).props.value ?? "");
 const typeQuery = (host: any, value: string) =>
   host.act(() => (searchBox(host).props.onChange as (v: string) => void)(value));
 
-/** Drive the severity Select through its visible label, like a click would. */
+/** Drive the risk-band Select through its visible label, like a click would. */
 function setSeverity(host: any, value: string) {
-  const el = controlForLabel(host.tree(), "Severity");
-  if (!el) throw new Error("findings page: severity control not found");
+  const el = controlForLabel(host.tree(), "Risk band");
+  if (!el) throw new Error("findings page: risk band control not found");
   host.act(() => (el.props.onChange as (v: string) => void)(value));
 }
 /** Drive the risk Slider through its aria-label. */
@@ -771,7 +771,7 @@ describe("findings header: a STOCK does not move with the filter, a FLOW does", 
     // not a count recomputed over the rows this page happened to load.
     const scoped = after.slice(after.indexOf("matching these filters:"));
     expect(scoped).toContain("matching these filters: 2 findings");
-    expect(scoped).toContain("1 critical");
+    expect(scoped).toContain("1 highest-risk");
     expect(scoped).toContain("0 overdue");
     // ...and the global 40 did not leak into it.
     expect(scoped).not.toContain("40");

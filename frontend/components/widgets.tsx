@@ -401,16 +401,19 @@ export function SeverityMix({ findings, total: totalProp, severity, loading }: {
   const router = useRouter();
   // Prefer exact fleet-wide buckets from /reports/summary when provided;
   // otherwise fall back to counting the loaded slice (memory mode).
+  // `name` is the API band value the click navigates with (?severity=Critical);
+  // `label` is what the axis shows. They differ on purpose: the bands are
+  // riskScore thresholds, not CVSS severity, so the axis reads as risk ranges.
   const bands = severity ? [
-    { name: "Critical", count: severity.critical, fill: "var(--danger)" },
-    { name: "High", count: severity.high, fill: "var(--warning)" },
-    { name: "Medium", count: severity.medium, fill: "var(--accent)" },
-    { name: "Low", count: severity.low, fill: "var(--text-muted)" },
+    { name: "Critical", label: "Risk ≥90", count: severity.critical, fill: "var(--danger)" },
+    { name: "High", label: "Risk 70–89", count: severity.high, fill: "var(--warning)" },
+    { name: "Medium", label: "Risk 40–69", count: severity.medium, fill: "var(--accent)" },
+    { name: "Low", label: "Risk <40", count: severity.low, fill: "var(--text-muted)" },
   ] : [
-    { name: "Critical", count: 0, fill: "var(--danger)" },
-    { name: "High", count: 0, fill: "var(--warning)" },
-    { name: "Medium", count: 0, fill: "var(--accent)" },
-    { name: "Low", count: 0, fill: "var(--text-muted)" },
+    { name: "Critical", label: "Risk ≥90", count: 0, fill: "var(--danger)" },
+    { name: "High", label: "Risk 70–89", count: 0, fill: "var(--warning)" },
+    { name: "Medium", label: "Risk 40–69", count: 0, fill: "var(--accent)" },
+    { name: "Low", label: "Risk <40", count: 0, fill: "var(--text-muted)" },
   ];
   if (!severity) {
     for (const f of findings || []) {
@@ -425,7 +428,7 @@ export function SeverityMix({ findings, total: totalProp, severity, loading }: {
   return (
     <Card className="h-full">
       <Card.Header className="flex flex-row items-center justify-between gap-2">
-        <Card.Title className="text-sm font-semibold">SEVERITY MIX</Card.Title>
+        <Card.Title className="text-sm font-semibold">RISK MIX</Card.Title>
         <Card.Description className="mono text-xs">{total} findings • click a bar</Card.Description>
       </Card.Header>
       <Card.Content>
@@ -441,7 +444,7 @@ export function SeverityMix({ findings, total: totalProp, severity, loading }: {
                   stay hidden (removed earlier by request) and the value scale
                   gets ~15% headroom so the tallest bar's label fits. */}
               <BarChart data={bands} margin={{ top: 4, right: 4, bottom: 0, left: -12 }}>
-                <XAxis dataKey="name" tick={{ fontSize: 11, fill: "var(--text-muted)" }} axisLine={false} tickLine={false} />
+                <XAxis dataKey="label" tick={{ fontSize: 11, fill: "var(--text-muted)" }} axisLine={false} tickLine={false} />
                 <YAxis allowDecimals={false} tick={false} domain={[0, (dataMax: number) => Math.ceil((dataMax || 0) * 1.15)]} axisLine={false} tickLine={false} width={28} />
                 <RechartsTooltip contentStyle={{ background: "var(--bg-surface)", border: "1px solid var(--border-default)", fontSize: 12 }} />
                 <Bar dataKey="count" radius={[4, 4, 0, 0]} cursor="pointer" onClick={(d: any) => { const name = d?.name ?? d?.payload?.name; if (name) router.push(`/findings?severity=${encodeURIComponent(name)}`); }}>

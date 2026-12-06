@@ -497,14 +497,20 @@ td .button--ghost[data-hovered="true"],
   width: 16px !important;
   height: 16px !important;
   border-radius: 9999px !important;
-  margin-inline-start: 2px !important;
+  margin-inline-start: 0 !important;
+  inset-inline-start: 2px !important;
 }
-/* Thumb travel: HeroUI positions via margin-inline-start percentages per
-   size on the root's aria-checked/data-selected state — pin the ON state
-   to the new geometry (2px inset each side on a 32px control). */
+/* Thumb travel: HeroUI v3 positions the thumb with inset-inline-start
+   (var(--switch-thumb-offset) when checked), NOT margin. The old override
+   set only margin-inline-start (2px OFF / 14px ON), which ADDED to
+   HeroUI's own inset (11.5px on the sm size) and threw the ON thumb to
+   25.5px — 9.5px past the 32px track's right edge, where the control's
+   overflow:hidden clipped it to a semicircle. Pin the inset itself:
+   2px inset each side on the 32px control (ON: 32 - 2 - 16 = 14px). */
 .switch[aria-checked="true"] .switch__thumb,
 .switch[data-selected="true"] .switch__thumb {
-  margin-inline-start: 14px !important;
+  inset-inline-start: 14px !important;
+  --switch-thumb-offset: 14px !important;
 }
 
 /* ═══ Switch visibility (platform-wide) ═══

@@ -1283,9 +1283,9 @@ export default function DevicePage() {
                   value={dSeverity}
                   onChange={(v) => setDSeverity(v == null ? "All" : String(v))}
                   placeholder="All"
-                  aria-label="Severity"
+                  aria-label="Risk band"
                 >
-                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Severity</Label>
+                  <Label className="block text-2xs font-mono uppercase tracking-wide text-text-muted mb-1">Risk band</Label>
                   <Select.Trigger>
                     <Select.Value />
                     <Select.Indicator />
@@ -1293,10 +1293,10 @@ export default function DevicePage() {
                   <Select.Popover>
                     <ListBox>
                       <ListBox.Item id="All" textValue="All">All<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="Critical" textValue="Critical (≥90)">Critical (≥90)<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="High" textValue="High (70–89)">High (70–89)<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="Medium" textValue="Medium (40–69)">Medium (40–69)<ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="Low" textValue="Low (<40)">{"Low (<40)"}<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Critical" textValue="Risk ≥90">Risk ≥90<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="High" textValue="Risk 70–89">Risk 70–89<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Medium" textValue="Risk 40–69">Risk 40–69<ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="Low" textValue="Risk <40">{"Risk <40"}<ListBox.ItemIndicator /></ListBox.Item>
                     </ListBox>
                   </Select.Popover>
                 </Select>

@@ -373,7 +373,7 @@ export default function Dashboard() {
             <Card.Header className="flex flex-row items-start justify-between gap-3">
               <div>
                 <Card.Title className="text-xs font-semibold uppercase tracking-wide">Findings</Card.Title>
-                <Card.Description className="text-2xs">{`${total} total · ${kev} KEV · ${critical} critical`}</Card.Description>
+                <Card.Description className="text-2xs">{`${total} total · ${kev} KEV · ${critical} highest-risk`}</Card.Description>
               </div>
               <Link href="/findings" className="text-xs text-accent hover:underline">View all →</Link>
             </Card.Header>
@@ -390,7 +390,7 @@ export default function Dashboard() {
                   <HTable.ScrollContainer className="overflow-auto">
                     <HTable.Content aria-label="Findings" className="min-w-[880px]">
                       <HTable.Header className="sticky top-0 z-10">
-                        <HTable.Column>Severity</HTable.Column>
+                        <HTable.Column>Risk band</HTable.Column>
                         <HTable.Column isRowHeader>CVE</HTable.Column>
                         <HTable.Column>Package</HTable.Column>
                         <HTable.Column>Description</HTable.Column>
@@ -484,7 +484,7 @@ export default function Dashboard() {
       },
     },
     kev: { title: "KEV countdown", render: () => <KevCountdown findings={findings} hostById={hostById} nextKev={fleet?.nextKev} /> },
-    severityMix: { title: "Severity mix", render: () => <SeverityMix findings={findings} total={fleet?.total} severity={fleet?.severity} loading={loading} /> },
+    severityMix: { title: "Risk mix", render: () => <SeverityMix findings={findings} total={fleet?.total} severity={fleet?.severity} loading={loading} /> },
     osMix: { title: "OS mix", render: () => <OsMix devices={devices} loading={loading} /> },
     eol: { title: "OS Lifecycle", render: () => <EolPosture /> },
     kanban: { title: "Remediation kanban", render: () => <RemediationKanban tasks={tasks} hostById={hostById} loading={loading} /> },
@@ -680,15 +680,15 @@ export default function Dashboard() {
                   <div className="display text-2xl font-bold mt-1">
                     <span className={total > 0 ? "text-warning" : "text-accent"}>{total}</span>
                   </div>
-                  <div className="text-2xs text-text-muted mt-0.5">{`${critical} critical · ${overdue} overdue`}</div>
+                  <div className="text-2xs text-text-muted mt-0.5">{`${critical} highest-risk · ${overdue} overdue`}</div>
                   {total > 0 ? (
                     <div className="mt-auto pt-2">
                       <div className="space-y-1">
-                        <Segments label={`${sev.critical} critical, ${sev.high} high, ${sev.medium} medium, ${sev.low} low`} parts={[
-                          { name: "Critical", value: sev.critical, color: "var(--danger)" },
-                          { name: "High", value: sev.high, color: "var(--warning)" },
-                          { name: "Medium", value: sev.medium, color: "var(--accent)" },
-                          { name: "Low", value: sev.low, color: "var(--text-muted)" },
+                        <Segments label={`${sev.critical} highest-risk, ${sev.high} high-risk, ${sev.medium} medium-risk, ${sev.low} low-risk`} parts={[
+                          { name: "Risk ≥90", value: sev.critical, color: "var(--danger)" },
+                          { name: "Risk 70–89", value: sev.high, color: "var(--warning)" },
+                          { name: "Risk 40–69", value: sev.medium, color: "var(--accent)" },
+                          { name: "Risk <40", value: sev.low, color: "var(--text-muted)" },
                         ]} />
                         <div className="flex gap-2 text-2xs font-mono text-text-muted">
                           <span><span className="inline-block w-1.5 h-1.5 rounded-full mr-1" style={{ backgroundColor: "var(--danger)" }} />{sev.critical}</span>

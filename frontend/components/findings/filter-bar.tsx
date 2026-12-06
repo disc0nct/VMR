@@ -64,8 +64,8 @@ export function renderFindingsFilterBar(query: FindingsQueryModel): ReactNode {
     <>
       {!query.riskWindow.satisfiable && (
         <div role="status" data-testid="findings-impossible-risk" className="mb-3 border border-vermilion/40 rounded p-2.5 bg-vermilion/10 mono text-2xs text-vermilion">
-          Impossible filter: risk min {query.riskWindow.min} and severity {query.severityFilter} (max {Math.floor(query.riskWindow.max ?? 0)}) cannot both
-          match - no request was sent. Lower the risk minimum or widen the severity.
+          Impossible filter: risk min {query.riskWindow.min} and risk band {query.severityFilter} (max {Math.floor(query.riskWindow.max ?? 0)}) cannot both
+          match - no request was sent. Lower the risk minimum or widen the risk band.
         </div>
       )}
       <Card>
@@ -129,14 +129,14 @@ export function renderFindingsFilterBar(query: FindingsQueryModel): ReactNode {
             </div>
             <div className="min-w-[140px]">
               <Select value={query.severityFilter} onChange={(value) => query.setSeverityFilter(value == null ? "All" : String(value))} placeholder="All">
-                <Label className={labelClass}>Severity</Label>
+                <Label className={labelClass}>Risk band</Label>
                 <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
                 <Select.Popover><ListBox>
                   <ListBox.Item id="All" textValue="All">All<ListBox.ItemIndicator /></ListBox.Item>
-                  <ListBox.Item id="Critical" textValue="Critical (≥90)">Critical (≥90)<ListBox.ItemIndicator /></ListBox.Item>
-                  <ListBox.Item id="High" textValue="High (70–89)">High (70–89)<ListBox.ItemIndicator /></ListBox.Item>
-                  <ListBox.Item id="Medium" textValue="Medium (40–69)">Medium (40–69)<ListBox.ItemIndicator /></ListBox.Item>
-                  <ListBox.Item id="Low" textValue="Low (<40)">{"Low (<40)"}<ListBox.ItemIndicator /></ListBox.Item>
+                  <ListBox.Item id="Critical" textValue="Risk ≥90">Risk ≥90<ListBox.ItemIndicator /></ListBox.Item>
+                  <ListBox.Item id="High" textValue="Risk 70–89">Risk 70–89<ListBox.ItemIndicator /></ListBox.Item>
+                  <ListBox.Item id="Medium" textValue="Risk 40–69">Risk 40–69<ListBox.ItemIndicator /></ListBox.Item>
+                  <ListBox.Item id="Low" textValue="Risk <40">{"Risk <40"}<ListBox.ItemIndicator /></ListBox.Item>
                 </ListBox></Select.Popover>
               </Select>
             </div>

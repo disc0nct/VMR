@@ -311,10 +311,10 @@ export function useFindingsQuery() {
     deviceFilter || severityFilter !== "All" || dateFrom || dateTo || search.submitted.trim() || sortDescriptor
   );
   const statsLine = stats
-    ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} critical · ${stats.overdue} overdue`
+    ? `${stats.total} total · ${stats.kevCount} KEV · ${stats.critical} highest-risk · ${stats.overdue} overdue`
     : "loading";
   const scopedLine = isScoped && scopedStats
-    ? ` · matching these filters: ${scopedStats.total} finding${scopedStats.total === 1 ? "" : "s"} · ${scopedStats.kevCount} KEV · ${scopedStats.critical} critical · ${scopedStats.overdue} overdue`
+    ? ` · matching these filters: ${scopedStats.total} finding${scopedStats.total === 1 ? "" : "s"} · ${scopedStats.kevCount} KEV · ${scopedStats.critical} highest-risk · ${scopedStats.overdue} overdue`
     : "";
 
   return {

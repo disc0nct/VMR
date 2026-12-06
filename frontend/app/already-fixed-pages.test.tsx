@@ -295,7 +295,7 @@ describe("FE-022 — the 7d/30d/90d control is not a decoration", () => {
     // The stub answers 7d with criticalOpen 7 and everything else with 1, so a
     // control that re-requested but did not re-render would still read 1.
     const criticalValue = () => {
-      const card = findNode(host.tree(), (e) => typeof e.type === "string" && e.type === "div" && nodeText(e).includes("Open critical") && nodeText(e).length < 60);
+      const card = findNode(host.tree(), (e) => typeof e.type === "string" && e.type === "div" && nodeText(e).includes("Open highest-risk") && nodeText(e).length < 60);
       return card ? nodeText(card) : "";
     };
     expect(criticalValue()).toMatch(/1/);

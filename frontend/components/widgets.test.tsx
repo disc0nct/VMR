@@ -271,7 +271,7 @@ describe("the widget module — each export renders what an operator reads", () 
     ["KevCountdown", () => mount(KevCountdown, { nextKev: null }).tree, "KEV COUNTDOWN"],
     ["FindingStream", () => mount(FindingStream, { findings: [finding()] }).tree, "PRIORITIZED FINDINGS"],
     ["RemediationKanban", () => RemediationKanban({ tasks: [] }), "REMEDIATION — KANBAN"],
-    ["SeverityMix", () => mount(SeverityMix, { findings: [finding({ riskScore: 95 })] }).tree, "SEVERITY MIX"],
+    ["SeverityMix", () => mount(SeverityMix, { findings: [finding({ riskScore: 95 })] }).tree, "RISK MIX"],
     ["OsMix", () => mount(OsMix, { devices: [{ os: "Windows Server 2022" }] }).tree, "OS MIX"],
     ["ComplianceFooter", () => ComplianceFooter({ summary: { compliance: { cisScore: 88, slaCompliance: 96 }, source: "db" } }), "Compliance"],
     ["KpiCard", () => KpiCard({ label: "RISK SCORE", value: "51", trend: "▲ 4", accent: "vermilion", foot: "source: db" }), "RISK SCORE"],
@@ -434,10 +434,10 @@ describe("SeverityMix — the server's buckets win, and the fallback counts by r
       severity: { critical: 3, high: 2, medium: 1, low: 0 },
     });
     expect((chartOf(tree, BarChart) as any).props.data).toEqual([
-      { name: "Critical", count: 3, fill: "var(--danger)" },
-      { name: "High", count: 2, fill: "var(--warning)" },
-      { name: "Medium", count: 1, fill: "var(--accent)" },
-      { name: "Low", count: 0, fill: "var(--text-muted)" },
+      { name: "Critical", label: "Risk ≥90", count: 3, fill: "var(--danger)" },
+      { name: "High", label: "Risk 70–89", count: 2, fill: "var(--warning)" },
+      { name: "Medium", label: "Risk 40–69", count: 1, fill: "var(--accent)" },
+      { name: "Low", label: "Risk <40", count: 0, fill: "var(--text-muted)" },
     ]);
   });
 
