@@ -335,6 +335,10 @@ async function runProductionLauncher() {
       join(repo, 'scripts', 'lib', 'vmr-console-env.ps1'),
       join(root, 'scripts', 'lib', 'vmr-console-env.ps1'),
     );
+    copyFileSync(
+      join(repo, 'scripts', 'lib', 'vmr-build-cache.ps1'),
+      join(root, 'scripts', 'lib', 'vmr-build-cache.ps1'),
+    );
     const stub = join(root, 'stubbin');
     mkdirSync(stub);
     for (const tool of ['npm', 'npx', 'go']) {
@@ -432,7 +436,7 @@ test(
     // boot CREATED rather than about what the harness provided.
     assert.deepEqual(
       tree,
-      ['run-windows.ps1', 'scripts', 'scripts/lib', 'scripts/lib/vmr-console-env.ps1'],
+      ['run-windows.ps1', 'scripts', 'scripts/lib', 'scripts/lib/vmr-build-cache.ps1', 'scripts/lib/vmr-console-env.ps1'],
       'a refused production boot touched something else in the working directory',
     );
   },

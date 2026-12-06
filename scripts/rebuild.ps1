@@ -63,6 +63,93 @@ function Invoke-Build([string]$File, [string[]]$BuildArgs, [string]$LogPath) {
   } finally { $ErrorActionPreference = $previous }
 }
 
+# --- Content-fingerprint build stamps (inline twin of scripts/lib/vmr-build-cache.ps1) ---
+# Deliberately INLINE, for the same reason as the lifecycle gates below: the
+# contract suites copy this file byte-for-byte into fake roots with no
+# scripts/lib (rebuild.ps1's frontend section dot-sourcing vmr-console-env.ps1
+# is only reached in the real root). Keep behavior identical to the lib:
+# skip only on stamp match AND required outputs present; any doubt builds.
+function Get-VmrBuildCacheDir([string]$RepoRoot) {
+  return (Join-Path $RepoRoot '.vmr-build-cache')
+}
+
+function Get-VmrFingerprint {
+  param(
+    [string[]]$Paths = @(),
+    [string[]]$ExcludeNamePatterns = @(),
+    [string[]]$ExcludeDirNames = @('node_modules', '.next', '.git', 'dist'),
+    [string[]]$ExtraStrings = @()
+  )
+  $entries = New-Object System.Collections.Generic.List[object]
+  foreach ($p in $Paths) {
+    if ([string]::IsNullOrWhiteSpace($p)) { continue }
+    if (-not (Test-Path -LiteralPath $p)) { continue }
+    $rootItem = Get-Item -LiteralPath $p
+    $files = @()
+    if ($rootItem.PSIsContainer) {
+      $files = @(Get-ChildItem -LiteralPath $p -Recurse -File -ErrorAction SilentlyContinue)
+    } else {
+      $files = @($rootItem)
+    }
+    foreach ($file in $files) {
+      $excluded = $false
+      foreach ($pat in $ExcludeNamePatterns) {
+        if ($file.Name -match $pat) { $excluded = $true; break }
+      }
+      if ($excluded) { continue }
+      if ($rootItem.PSIsContainer) {
+        $segments = $file.FullName.Substring($rootItem.FullName.Length) -split '[\\/]'
+        foreach ($seg in $segments) {
+          if ($ExcludeDirNames -contains $seg) { $excluded = $true; break }
+        }
+        if ($excluded) { continue }
+      }
+      $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+      $entries.Add([pscustomobject]@{ Key = $file.FullName; Hash = $hash })
+    }
+  }
+  if ($entries.Count -eq 0 -and $ExtraStrings.Count -eq 0) { return $null }
+  $sorted = @($entries | Sort-Object -Property Key)
+  $text = (@($sorted | ForEach-Object { "$($_.Key)|$($_.Hash)" }) -join "`n")
+  if ($ExtraStrings.Count -gt 0) { $text = $text + "`n--extra--`n" + ($ExtraStrings -join "`n") }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))
+    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+  } finally {
+    $sha.Dispose()
+  }
+}
+
+function Test-VmrBuildStamp {
+  param(
+    [string]$CacheDir,
+    [string]$Name,
+    $Fingerprint,
+    [string[]]$RequiredPaths = @()
+  )
+  if ([string]::IsNullOrWhiteSpace([string]$Fingerprint)) { return $false }
+  $stamp = Join-Path $CacheDir "$Name.stamp"
+  if (-not (Test-Path -LiteralPath $stamp)) { return $false }
+  try { $current = ([System.IO.File]::ReadAllText($stamp)).Trim() } catch { return $false }
+  if ($current -ne $Fingerprint) { return $false }
+  foreach ($r in $RequiredPaths) {
+    if (-not (Test-Path -LiteralPath $r)) { return $false }
+  }
+  return $true
+}
+
+function Set-VmrBuildStamp {
+  param(
+    [string]$CacheDir,
+    [string]$Name,
+    $Fingerprint
+  )
+  if ([string]::IsNullOrWhiteSpace([string]$Fingerprint)) { return }
+  New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $CacheDir "$Name.stamp"), "$Fingerprint`n", [System.Text.Encoding]::ASCII)
+}
+
 # --- P2 Task 30: the shared lifecycle postconditions -------------------------
 # Deliberately duplicated rather than dot-sourced from stop-windows.ps1:
 # backend\e2e-test.contract.test.ps1 copies THIS file byte for byte into a
@@ -208,6 +295,13 @@ try { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null } catch {}
 
 if ($Backend) {
   Write-Host "[backend] building (tsc)..."
+  $BuildCacheDir = Get-VmrBuildCacheDir $repoRoot
+  $BackendFingerprint = Get-VmrFingerprint -Paths @(
+    (Join-Path $repoRoot "backend\src"), (Join-Path $repoRoot "backend\tsconfig.json"),
+    (Join-Path $repoRoot "backend\package.json"), (Join-Path $repoRoot "backend\prisma\schema.sqlite.prisma")) -ExcludeNamePatterns @('\.test\.tsx?$')
+  if (Test-VmrBuildStamp $BuildCacheDir "backend-build" $BackendFingerprint @((Join-Path $repoRoot "backend\dist\main.js"))) {
+    Write-Host "  backend unchanged since last build - skipping tsc" -ForegroundColor Green
+  } else {
   Push-Location (Join-Path $repoRoot "backend")
   try {
     $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -215,8 +309,10 @@ if ($Backend) {
     $BuildCode = Invoke-Build "npx" @("tsc", "-p", "tsconfig.json") $LogFile
     Write-Host "  full log: $LogFile" -ForegroundColor Gray
     if ($BuildCode -ne 0) { Fail "backend tsc build failed - old instance left running (log: $LogFile)" }
+    Set-VmrBuildStamp $BuildCacheDir "backend-build" $BackendFingerprint
   } finally { Pop-Location }
   Write-Host "  backend build OK" -ForegroundColor Green
+  }
   if ($BuildOnly) {
     # Build only: the caller owns the process, so nothing is stopped or started
     # here - no second listener on 3001, no window to leak.
@@ -251,6 +347,16 @@ if ($Frontend) {
   }
   Set-Item -Path 'Env:NEXT_PUBLIC_API_URL' -Value $apiBase
   Write-Host "  NEXT_PUBLIC_API_URL=$apiBase (baked into the console build; also sets its connect-src)" -ForegroundColor Gray
+  $BuildCacheDir = Get-VmrBuildCacheDir $repoRoot
+  $FrontendFingerprint = Get-VmrFingerprint -Paths @(
+    (Join-Path $repoRoot "frontend\app"), (Join-Path $repoRoot "frontend\components"),
+    (Join-Path $repoRoot "frontend\lib"), (Join-Path $repoRoot "frontend\public"),
+    (Join-Path $repoRoot "frontend\package.json"), (Join-Path $repoRoot "frontend\tsconfig.json"),
+    (Join-Path $repoRoot "frontend\next.config.js"), (Join-Path $repoRoot "frontend\postcss.config.js"),
+    (Join-Path $repoRoot "frontend\proxy.ts")) -ExcludeNamePatterns @('\.test\.tsx?$') -ExtraStrings @($apiBase, "$env:NODE_ENV")
+  if (Test-VmrBuildStamp $BuildCacheDir "frontend-build" $FrontendFingerprint @((Join-Path $repoRoot "frontend\.next\BUILD_ID"))) {
+    Write-Host "  frontend unchanged since last build - skipping next build" -ForegroundColor Green
+  } else {
   Push-Location (Join-Path $repoRoot "frontend")
   try {
     $Stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -258,8 +364,10 @@ if ($Frontend) {
     $BuildCode = Invoke-Build "npm" @("run", "build") $LogFile
     Write-Host "  full log: $LogFile" -ForegroundColor Gray
     if ($BuildCode -ne 0) { Fail "frontend next build failed - old instance left running (log: $LogFile)" }
+    Set-VmrBuildStamp $BuildCacheDir "frontend-build" $FrontendFingerprint
   } finally { Pop-Location }
   Write-Host "  frontend build OK" -ForegroundColor Green
+  }
   if ($BuildOnly) {
     Write-Host "  build-only: not stopping or starting the service (the caller owns it)" -ForegroundColor Gray
   } else {

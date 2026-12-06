@@ -2,6 +2,7 @@ node_modules
 dist
 dist-scripts
 .next
+.vmr-build-cache/
 out
 .env
 .env.local

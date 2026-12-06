@@ -235,11 +235,58 @@ function Quarantine-StaleWin7([string]$Dir) {
 }
 
 # ---------------------------------------------------------------------------
+# Skip-already-staged logic. A full run re-verifies and restages all four
+# flavors, rewrites the .bak rotation, and re-runs the win7 module dance even
+# when no Go source and no toolchain changed. The fingerprint below (every
+# *.go file + go.mod/go.sum + the FULL version strings of both toolchains)
+# plus a stamp in the dist dir lets a repeat run reuse the staged artifacts
+# after re-verifying them byte-for-byte with the same Test-AgentBinary the
+# build path uses. Any doubt - missing stamp, missing artifact, failed
+# verification, stale win7 binary while the legacy toolchain is absent -
+# falls through to the full build. Test seams (-Win7Go/-DistDir) and
+# -RunTests always disable the skip: a contract fixture must really build.
+# ---------------------------------------------------------------------------
+function Get-GoVersionString([string]$exe) {
+  if (-not $exe -or -not (Test-Path $exe)) { return "" }
+  try {
+    $v = & $exe version 2>&1 | Select-Object -First 1
+    if ($LASTEXITCODE -ne 0 -or -not $v) { return "" }
+    return ([string]$v).Trim()
+  } catch { return "" }
+}
+
+function Get-AgentFingerprint([string]$SrcDir, [string]$ModernVersion, [string]$LegacyVersion) {
+  $files = @()
+  if (Test-Path -LiteralPath $SrcDir) {
+    $files += @(Get-ChildItem -LiteralPath $SrcDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+      $_.Extension -eq '.go' -or $_.Name -eq 'go.mod' -or $_.Name -eq 'go.sum'
+    })
+  }
+  if ($files.Count -eq 0) { return $null }
+  $lines = @($files | Sort-Object -Property FullName | ForEach-Object {
+    "$($_.FullName)|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)"
+  })
+  $text = ($lines -join "`n") + "`n--toolchains--`n" + $ModernVersion + "`n" + $LegacyVersion
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))
+    return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+  } finally {
+    $sha.Dispose()
+  }
+}
+
+# ---------------------------------------------------------------------------
 # Main. Reached only when this file is RUN, so a contract suite can dot-source
 # it and drive the verbs above directly (the same trick
 # check-run-windows-contract.ps1 uses to exercise the launcher's gate).
 # ---------------------------------------------------------------------------
 function Invoke-BuildAgents {
+  # Capture seam use BEFORE the $distDir/$win7Go locals below shadow the
+  # $DistDir/$Win7Go parameters (PowerShell variables are case-insensitive,
+  # so after those assignments the params read as the resolved paths and
+  # every seam check would see "provided").
+  $script:AgentSeamsUsed = [bool]$DistDir -or [bool]$Win7Go
   $repoRoot = Split-Path -Parent $PSScriptRoot
   $srcDir = Join-Path $repoRoot "agent\supervisor"
   $distDir = if ($DistDir) { $DistDir } else { Join-Path $repoRoot "agent\dist" }
@@ -258,6 +305,54 @@ function Invoke-BuildAgents {
     $goExe = (Get-Command go).Source
     $modern = Get-GoToolchainMarker $goExe
     $legacy = Get-GoToolchainMarker $win7Go
+
+    # Reuse already-staged artifacts when nothing that could change them has:
+    # sources, both toolchain versions, and the stamp from the run that staged
+    # them - plus a fresh Test-AgentBinary pass over every expected artifact
+    # in the dist dir. See Get-AgentFingerprint above.
+    $script:AgentFingerprint = $null
+    $noSeams = -not $script:AgentSeamsUsed
+    if ($noSeams) {
+      $modernFull = Get-GoVersionString $goExe
+      $legacyFull = if (-not [string]::IsNullOrWhiteSpace([string]$legacy)) { Get-GoVersionString $win7Go } else { "absent" }
+      $script:AgentFingerprint = Get-AgentFingerprint -SrcDir $srcDir -ModernVersion $modernFull -LegacyVersion $legacyFull
+    }
+    $cacheAllowed = $noSeams -and (-not $RunTests) -and (-not [string]::IsNullOrWhiteSpace([string]$modern))
+    if ($cacheAllowed) {
+      $fp = $script:AgentFingerprint
+      $expected = @(
+        @{ file = "vmr-agent-linux-amd64"; kind = "elf"; tool = $modern; forbid = @() },
+        @{ file = "vmr-agent-linux-arm64"; kind = "elf"; tool = $modern; forbid = @() },
+        @{ file = "vmr-agent-windows-amd64.exe"; kind = "mz"; tool = $modern; forbid = @() }
+      )
+      if (-not [string]::IsNullOrWhiteSpace([string]$legacy)) {
+        $expected += @{ file = "vmr-agent-windows-amd64-win7.exe"; kind = "mz"; tool = $legacy; forbid = @($modern) }
+      }
+      $staleWin7 = [string]::IsNullOrWhiteSpace([string]$legacy) -and (Test-Path (Join-Path $distDir "vmr-agent-windows-amd64-win7.exe"))
+      $stampPath = Join-Path $distDir ".build-stamp.txt"
+      $stampOk = $false
+      if ($fp -and -not $staleWin7 -and (Test-Path -LiteralPath $stampPath)) {
+        try { $stampOk = (([System.IO.File]::ReadAllText($stampPath)).Trim() -eq $fp) } catch { $stampOk = $false }
+      }
+      $artifactsOk = $stampOk
+      if ($artifactsOk) {
+        foreach ($f in $expected) {
+          $v = Test-AgentBinary -Path (Join-Path $distDir $f.file) -Kind $f.kind -Toolchain $f.tool -Forbid $f.forbid
+          if (-not $v.Ok) { $artifactsOk = $false; break }
+        }
+      }
+      if ($artifactsOk) {
+        $script:BuildStaged = $expected.Count
+        if (-not [string]::IsNullOrWhiteSpace([string]$legacy)) {
+          $script:BuildOutcome = "ok"
+          Write-Host "[skip] agent sources and toolchains unchanged since the last staged build - reusing verified artifacts in agent\dist"
+          return $EXIT_OK
+        }
+        $script:BuildOutcome = "declined"
+        Write-Host "[skip] agent sources unchanged since the last staged build (win7 declined then too) - reusing verified artifacts in agent\dist"
+        return $EXIT_DECLINED
+      }
+    }
 
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
     $env:CGO_ENABLED = "0"
@@ -350,6 +445,11 @@ function Invoke-BuildAgents {
     if ($staged.Count -lt 4) {
       $moved = Quarantine-StaleWin7 $distDir
       if ($moved) { Write-Host "  quarantined a stale win7 binary as *.stale (it would have been served to Win7 hosts)" -ForegroundColor Yellow }
+    }
+    if (-not $failed -and -not $script:AgentSeamsUsed -and $script:AgentFingerprint) {
+      try {
+        [System.IO.File]::WriteAllText((Join-Path $distDir ".build-stamp.txt"), "$($script:AgentFingerprint)`n", [System.Text.Encoding]::ASCII)
+      } catch {}
     }
     if ($failed) { $script:BuildOutcome = "failed"; return $EXIT_FAILED }
     if ($declined) { $script:BuildOutcome = "declined"; return $EXIT_DECLINED }

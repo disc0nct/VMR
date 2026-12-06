@@ -66,6 +66,12 @@ $ForbiddenProductionSecrets = @(
 # site below, exactly as before this moved.
 . (Join-Path $PSScriptRoot 'scripts\lib\vmr-console-env.ps1')
 
+# Content-fingerprint build stamps (scripts/lib/vmr-build-cache.ps1): steps
+# whose inputs are unchanged since their last successful run are skipped
+# instead of redone on every start. Definitions only - no file is touched at
+# dot-source time, so a refused -Production boot still creates nothing.
+. (Join-Path $PSScriptRoot 'scripts\lib\vmr-build-cache.ps1')
+
 $DotEnv = Read-DotEnv (Join-Path $VmrRoot "backend\.env")
 
 function Test-ProductionSecret($name) {
@@ -411,8 +417,20 @@ Write-Host "[2/5] Installing dependencies..." -ForegroundColor Yellow
 # P3: single root install — npm workspaces cover backend+frontend from the one
 # tracked root lockfile (workspace lockfiles are gitignored; per-workspace
 # installs risk lockfile drift and triple the start time).
-npm install @NpmQuiet; if ($LASTEXITCODE -ne 0) { Write-Host "Root install FAILED" -ForegroundColor Red; exit 1 }
-Write-Host "  Dependencies ready" -ForegroundColor Green
+# Skipped when the manifests/lockfile are unchanged since the last successful
+# install AND npm's own hidden lockfile is still on disk (see vmr-build-cache).
+$BuildCacheDir = Get-VmrBuildCacheDir $VmrRoot
+$InstallFingerprint = Get-VmrFingerprint -Paths @(
+  (Join-Path $VmrRoot "package.json"), (Join-Path $VmrRoot "package-lock.json"),
+  (Join-Path $VmrRoot "backend\package.json"), (Join-Path $VmrRoot "frontend\package.json"),
+  (Join-Path $VmrRoot "agent\supervisor\package.json"), (Join-Path $VmrRoot "shared\package.json"))
+if (Test-VmrBuildStamp $BuildCacheDir "npm-install" $InstallFingerprint @((Join-Path $VmrRoot "node_modules\.package-lock.json"))) {
+  Write-Host "  Dependencies unchanged since last install - skipping npm install" -ForegroundColor Green
+} else {
+  npm install @NpmQuiet; if ($LASTEXITCODE -ne 0) { Write-Host "Root install FAILED" -ForegroundColor Red; exit 1 }
+  Set-VmrBuildStamp $BuildCacheDir "npm-install" $InstallFingerprint
+  Write-Host "  Dependencies ready" -ForegroundColor Green
+}
 
 # Runs a command, shows its output ONLY on failure (keeps tips/banners out of the log)
 function Invoke-Step($label, [scriptblock]$cmd) {
@@ -437,7 +455,18 @@ try {
   & (Join-Path $VmrRoot "backend\scripts\backup-windows.ps1") -PreMigration
   if ($LASTEXITCODE -ne 0) { Write-Host "  Pre-migrate backup warning (continuing)" -ForegroundColor Yellow }
 } catch { Write-Host "  Pre-migrate backup warning (continuing): $($_.Exception.Message)" -ForegroundColor Yellow }
-$ok = Invoke-Step "Prisma client" { npx prisma generate --schema=prisma/schema.sqlite.prisma }
+# Generate is a pure function of the sqlite schema (+ the prisma version in
+# backend/package.json): skip both runs below when neither changed since the
+# last successful generate and the generated client is still on disk.
+$PrismaFingerprint = Get-VmrFingerprint -Paths @("prisma\schema.sqlite.prisma", "package.json")
+$SkipPrismaGenerate = Test-VmrBuildStamp $BuildCacheDir "prisma-generate" $PrismaFingerprint @((Join-Path $VmrRoot "node_modules\.prisma\client\index.js"))
+if ($SkipPrismaGenerate) {
+  Write-Host "  Prisma client unchanged since last generate - skipping" -ForegroundColor Green
+  $ok = $true
+} else {
+  $ok = Invoke-Step "Prisma client" { npx prisma generate --schema=prisma/schema.sqlite.prisma }
+  if ($ok) { Set-VmrBuildStamp $BuildCacheDir "prisma-generate" $PrismaFingerprint }
+}
 if ($ok) {
   $migOut = npx prisma migrate deploy --schema=prisma/schema.sqlite.prisma 2>&1
   if ($LASTEXITCODE -eq 0) { Write-Host "  Migrations OK" -ForegroundColor Green }
@@ -450,8 +479,18 @@ if ($ok) {
     $ok = $false
   }
 }
-if ($ok) { $ok = Invoke-Step "Prisma client (final)" { npx prisma generate --schema=prisma/schema.sqlite.prisma } }
+if ($ok -and -not $SkipPrismaGenerate) { $ok = Invoke-Step "Prisma client (final)" { npx prisma generate --schema=prisma/schema.sqlite.prisma } }
 if ($ok) {
+  # Seed + chain verification are skipped only when the database bytes (and
+  # the seed/chain-check scripts) are identical to the end of the last start
+  # that verified them. migrate deploy ran above, so an applied migration
+  # changes the bytes and forces the re-check; a restored older database
+  # likewise hashes differently from the post-seed stamp. When in doubt the
+  # fingerprint misses and both run, exactly as before.
+  $SeedFingerprint = Get-VmrFingerprint -Paths @("prisma\dev.db", "prisma\dev.db-wal", "src\seed.ts", "scripts\chain-check.ts") -ExtraStrings @("seed-chain-v1")
+  if (Test-VmrBuildStamp $BuildCacheDir "seed-chain" $SeedFingerprint @("prisma\dev.db")) {
+    Write-Host "  Database unchanged since last verified start - skipping seed + audit chain check" -ForegroundColor Green
+  } else {
   # Seed is chatty by design (shows tenants/users) - stream it live.
   # Create-only: seed.ts upserts the default tenant + 5 RBAC users and never
   # wipes fleet data on boot (chain-check below proves the audit chain survived).
@@ -476,19 +515,48 @@ if ($ok) {
       $ok = $false
     } else {
       Write-Host "  Audit chain OK" -ForegroundColor Green
+      # Stamp the POST-seed database hash: the next start compares against
+      # the database as this verified run left it, not as it found it.
+      $SeedFingerprintAfter = Get-VmrFingerprint -Paths @("prisma\dev.db", "prisma\dev.db-wal", "src\seed.ts", "scripts\chain-check.ts") -ExtraStrings @("seed-chain-v1")
+      Set-VmrBuildStamp $BuildCacheDir "seed-chain" $SeedFingerprintAfter
     }
+  }
   }
 }
 Pop-Location
 if (-not $ok) { exit 1 }
 
 Write-Host "[4/5] Building..." -ForegroundColor Yellow
-Push-Location backend; npx tsc -p tsconfig.json; $tscOk = ($LASTEXITCODE -eq 0); Pop-Location
-if (-not $tscOk) { Write-Host "  Backend build FAILED" -ForegroundColor Red; exit 1 }
-Write-Host "  Backend build OK" -ForegroundColor Green
-Push-Location frontend; npm run build; $feOk = ($LASTEXITCODE -eq 0); Pop-Location
-if (-not $feOk) { Write-Host "  Frontend build FAILED" -ForegroundColor Red; exit 1 }
-Write-Host "  Frontend build OK" -ForegroundColor Green
+# Both builds are content-fingerprinted (see vmr-build-cache.ps1): unchanged
+# inputs with outputs still on disk skip the compile entirely. Test files are
+# excluded from the backend fingerprint because tsconfig.json excludes them
+# from the build; the frontend fingerprint additionally keys on the baked
+# NEXT_PUBLIC_API_URL and NODE_ENV, which change the emitted bundle/CSP.
+$BackendFingerprint = Get-VmrFingerprint -Paths @(
+  (Join-Path $VmrRoot "backend\src"), (Join-Path $VmrRoot "backend\tsconfig.json"),
+  (Join-Path $VmrRoot "backend\package.json"), (Join-Path $VmrRoot "backend\prisma\schema.sqlite.prisma")) -ExcludeNamePatterns @('\.test\.tsx?$')
+if (Test-VmrBuildStamp $BuildCacheDir "backend-build" $BackendFingerprint @((Join-Path $VmrRoot "backend\dist\main.js"))) {
+  Write-Host "  Backend unchanged since last build - skipping tsc" -ForegroundColor Green
+} else {
+  Push-Location backend; npx tsc -p tsconfig.json; $tscOk = ($LASTEXITCODE -eq 0); Pop-Location
+  if (-not $tscOk) { Write-Host "  Backend build FAILED" -ForegroundColor Red; exit 1 }
+  Set-VmrBuildStamp $BuildCacheDir "backend-build" $BackendFingerprint
+  Write-Host "  Backend build OK" -ForegroundColor Green
+}
+$FrontendFingerprint = Get-VmrFingerprint -Paths @(
+  (Join-Path $VmrRoot "frontend\app"), (Join-Path $VmrRoot "frontend\components"),
+  (Join-Path $VmrRoot "frontend\lib"), (Join-Path $VmrRoot "frontend\public"),
+  (Join-Path $VmrRoot "frontend\package.json"), (Join-Path $VmrRoot "frontend\tsconfig.json"),
+  (Join-Path $VmrRoot "frontend\next.config.js"), (Join-Path $VmrRoot "frontend\postcss.config.js"),
+  (Join-Path $VmrRoot "frontend\proxy.ts")) -ExcludeNamePatterns @('\.test\.tsx?$') -ExtraStrings @($apiBase, "$env:NODE_ENV")
+if (Test-VmrBuildStamp $BuildCacheDir "frontend-build" $FrontendFingerprint @((Join-Path $VmrRoot "frontend\.next\BUILD_ID"))) {
+  Write-Host "  Frontend unchanged since last build - skipping next build" -ForegroundColor Green
+} else {
+  Push-Location frontend; npm run build; $feOk = ($LASTEXITCODE -eq 0); Pop-Location
+  if (-not $feOk) { Write-Host "  Frontend build FAILED" -ForegroundColor Red; exit 1 }
+  Set-VmrBuildStamp $BuildCacheDir "frontend-build" $FrontendFingerprint
+  Write-Host "  Frontend build OK" -ForegroundColor Green
+}
 
 # Agent binaries. ONE build implementation: scripts/build-agents.ps1 builds,
 # VERIFIES and stages all four flavors, and this launcher delegates to it.
