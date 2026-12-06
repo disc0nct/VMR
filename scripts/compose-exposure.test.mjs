@@ -427,7 +427,10 @@ IFS="
 set -- $out
 IFS=$old
 exec openssl.exe "$@"`;
-  writeStub(stubs, 'openssl', OPENSSL_SHIM);
+  // The shim exists only for Git-for-Windows (MSYS2), where the real openssl is
+  // a native binary that cannot read MSYS paths. On Linux the real openssl is
+  // already on PATH and must be used directly.
+  if (process.platform === 'win32') writeStub(stubs, 'openssl', OPENSSL_SHIM);
 
   writeFileSync(
     join(dir, 'run.sh'),

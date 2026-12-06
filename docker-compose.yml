@@ -244,7 +244,29 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       ENROLL_TOKEN_SECRET: ${ENROLL_TOKEN_SECRET:-}
       VAULT_MASTER_KEY: ${VAULT_MASTER_KEY:-}
+      # Optional authoritative ring. Empty preserves the existing no-ring path;
+      # when set, the backend validates it with the same production rules.
+      VAULT_KEYS: ${VAULT_KEYS:-}
+      VAULT_ACTIVE_KEY_ID: ${VAULT_ACTIVE_KEY_ID:-}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      # Ask AI is optional and console/vault-managed by default. These are
+      # deployment fallbacks, never new production preconditions. No provider or
+      # model-server service is started by this stack.
+      VMR_AI_DISABLED: ${VMR_AI_DISABLED:-}
+      VMR_AI_PROVIDER: ${VMR_AI_PROVIDER:-}
+      VMR_AI_BASE_URL: ${VMR_AI_BASE_URL:-}
+      VMR_AI_NETWORK_MODE: ${VMR_AI_NETWORK_MODE:-}
+      VMR_AI_MODEL: ${VMR_AI_MODEL:-}
+      VMR_AI_API_KEY: ${VMR_AI_API_KEY:-}
+      VMR_AI_ALLOW_LOCAL_EGRESS: ${VMR_AI_ALLOW_LOCAL_EGRESS:-}
+      VMR_AI_LOCAL_ORIGINS: ${VMR_AI_LOCAL_ORIGINS:-}
+      VMR_AI_EGRESS_ALLOWLIST: ${VMR_AI_EGRESS_ALLOWLIST:-}
+      VMR_AI_TIMEOUT_MS: ${VMR_AI_TIMEOUT_MS:-}
+      VMR_AI_MAX_RESPONSE_BYTES: ${VMR_AI_MAX_RESPONSE_BYTES:-}
+      # Reserved forward-compatible names; current AI code uses fixed limits.
+      VMR_AI_MAX_OUTPUT_TOKENS: ${VMR_AI_MAX_OUTPUT_TOKENS:-}
+      VMR_AI_USER_REQUESTS_PER_MIN: ${VMR_AI_USER_REQUESTS_PER_MIN:-}
+      VMR_AI_TENANT_MAX_CONCURRENT: ${VMR_AI_TENANT_MAX_CONCURRENT:-}
       # Container TLS paths — the repo's ./tls is bind-mounted read-only at /tls.
       # A host path here is a common mistake: the preflight reports the file it
       # could not find. setup-onprem.sh writes the container paths.

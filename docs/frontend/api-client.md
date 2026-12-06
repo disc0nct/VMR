@@ -10,11 +10,19 @@ per-page re-derivation.
 
 1. `window.__VMR_API_URL` — the **runtime override** from
    `/runtime-config.js` (served by the Next app from `frontend/public/`; a
-   Docker/on-prem operator can repoint a built console without a rebuild).
+   Docker/on-prem operator can override the API base at runtime, subject to the
+   build-time CSP origin constraint below).
 2. `process.env.NEXT_PUBLIC_API_URL` — the **build-time default** (a Docker
    build `arg`, passed in `docker-compose.yml`; must equal
    `<VMR_PUBLIC_URL>/api/v1`).
 3. `http://localhost:3001/api/v1` — local dev fallback.
+
+The console CSP is generated at build time from the same
+`NEXT_PUBLIC_API_URL`. A runtime override must therefore use the **same origin**
+as that baked value. Pointing `/runtime-config.js` at a different API origin does
+not widen `connect-src`: the browser blocks the request. Rebuild the frontend (or
+deliberately change its CSP) when moving API origins. AI chat/test/model calls
+use this VMR API transport; no AI provider origin is ever added to the console.
 
 `API` is a lazy `Proxy` over the base, so every read
 (`` `${API}/path` ``, `.replace`, …) re-resolves — a runtime override set
@@ -62,9 +70,11 @@ or internal URL).
 ## Raw + no-content siblings
 
 - `fetchRaw(path, init)` — same base/auth/credentials, returns the raw
-  `Response` (CSV export, evidence-bundle download).
-- `fetchNoContent` — reserved for routes DECLARED 204-only; wired to nothing
-  today (no backend route emits 204).
+  `Response` (CSV export, evidence-bundle download, and the AI normalized-SSE
+  transport).
+- `fetchNoContent` — for routes DECLARED 204-only; the AI credential Modal uses
+  it for `DELETE /ai/credentials/me` and
+  `DELETE /ai/credentials/tenant-default`.
 
 ## Usage notes
 

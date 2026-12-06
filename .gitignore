@@ -45,6 +45,7 @@ backend/backups/
 /artifacts/supply-chain/
 
 .playwright-mcp/
+test-results/
 
 # Playwright generated output. These are diagnostics and uploaded by CI on
 # failure, never tracked: test-results also holds failure screenshots/traces.

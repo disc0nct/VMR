@@ -13,6 +13,7 @@ The machine-readable contract is [`openapi.json`](./openapi.json), generated fro
 | `/api/v1/agent/est` | 2 |
 | `/api/v1/agent/offline-pkg` | 1 |
 | `/api/v1/agents` | 10 |
+| `/api/v1/ai` | 19 |
 | `/api/v1/audit` | 11 |
 | `/api/v1/auth` | 10 |
 | `/api/v1/devices` | 10 |
@@ -31,7 +32,7 @@ The machine-readable contract is [`openapi.json`](./openapi.json), generated fro
 | `/api/v1/users` | 4 |
 | `/metrics` | 1 |
 | `app` | 2 |
-| **Total** | **194** |
+| **Total** | **213** |
 <!-- openapi:route-count:end -->
 
 ## Machine-readable contract
@@ -358,6 +359,8 @@ App-level routes: `GET /api/v1/health` (no auth); `GET /metrics` (outside `/api/
 | Posture (`/api/v1/posture`) | 10 |
 | Users (`/api/v1/users`) | 4 |
 | Settings (`/api/v1/settings`) | 16 |
-| **Total (domains listed here)** | **180** |
+| Status (`/api/v1/status`) | 1 |
+| Ask AI (`/api/v1/ai`) | 19 |
+| **Total (domains listed here)** | **200** |
 
-The generated block above counts operations per mount (194 total): it lists the `/api/v1/agents` alias mount separately from `/api/v1/devices` (+10), and also counts `/api/v1/status`, `/metrics` and two app-level handlers (+4), which are not domain modules in this prose table (180 + 10 + 4 = 194).
+The generated block above counts operations per mount (213 total): it lists the `/api/v1/agents` alias mount separately from `/api/v1/devices` (+10), and also counts `/metrics` and two app-level handlers (+3), which are not domain modules in this prose table (200 + 10 + 3 = 213).

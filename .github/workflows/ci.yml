@@ -125,6 +125,7 @@ jobs:
 
   agent:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -134,7 +135,7 @@ jobs:
       - working-directory: agent/supervisor
         run: go vet ./...
       - working-directory: agent/supervisor
-        run: go test ./... -count=1
+        run: timeout --signal=KILL 8m go test ./... -count=1 -timeout 7m -v
       - working-directory: agent/supervisor
         run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /tmp/vmr-agent-linux-amd64 .
       - working-directory: agent/supervisor
@@ -159,15 +160,24 @@ jobs:
       # a developer's manual `npx playwright test` cannot create hosts on a
       # stack they did not mean to touch.
       VMR_E2E_FIXTURES: "1"
+      # One API base for the browser build, its baked CSP connect-src, and the
+      # Playwright client. A bare next build collapses connect-src to 'self'.
+      NEXT_PUBLIC_API_URL: http://localhost:3001/api/v1
+      # The browser lane signs in more than the 5/5-minute production guard
+      # allows across its collected specs. The backend ignores this flag
+      # when NODE_ENV=production.
+      VMR_E2E_LOGIN_UNLIMITED: '1'
+      # The browser lane exercises several AI turns across collected specs.
+      # The backend ignores this flag when NODE_ENV=production.
+      VMR_E2E_AI_UNLIMITED: '1'
+      # Across the collected specs the browser lane also exceeds the general
+      # 100/min user limiter, which turns findings/config reads into 429s.
+      # The backend ignores this flag when NODE_ENV=production.
+      VMR_E2E_RATE_UNLIMITED: '1'
       # The browser suite legitimately exceeds the human-shaped per-user
       # limiter (100/min); raise it for the test stack only (see
       # backend/src/middleware/rateLimit.ts). Production default is unchanged.
       VMR_USER_RATE_LIMIT_PER_MIN: "10000"
-      # Baked into the console at BUILD time. The value includes /api/v1
-      # because the client appends resource paths (`${API}/auth/login`); the
-      # bare origin makes every console request 404 and the smoke fail on
-      # login. It also sets the console's CSP connect-src.
-      NEXT_PUBLIC_API_URL: http://localhost:3001/api/v1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -194,8 +204,18 @@ jobs:
         run: npm run seed:lifecycle
       - working-directory: frontend
         run: npx next build
-      - run: npx playwright install --with-deps chromium
+      # npm ci installs the lockfile-pinned Playwright 1.63.0. Assert the
+      # browser revision it selects as well as installing it, so a lockfile
+      # change cannot silently move the e2e lane to another Chromium build.
+      - run: |
+          npx playwright install --with-deps chromium
+          browsers="$(npx playwright install --dry-run chromium)"
+          grep 'chromium v1243' <<< "$browsers" > /dev/null
       - name: boot stack and run smoke
+        env:
+          # Explicit test-only provider transport. The backend refuses this
+          # fixture when NODE_ENV=production; CI's e2e boot is development mode.
+          VMR_TEST_AI_FIXTURE: '1'
         run: |
           (cd backend && node dist/main.js > /tmp/vmr-backend.log 2>&1 & echo $! > /tmp/vmr-backend.pid)
           (cd frontend && npx next start -p 3000 > /tmp/vmr-frontend.log 2>&1 & echo $! > /tmp/vmr-frontend.pid)
@@ -244,7 +264,27 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: package-lock.json
+      # The agent-build contract verifies toolchain markers with the real Go
+      # toolchain; the runner image does not ship Go 1.27.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache-dependency-path: agent/supervisor/go.sum
       - run: npm ci
+      # The build-agents contract derives the legacy marker from the real
+      # C:\tools\go-1.20.14 toolchain the launcher documents. The runner has
+      # no legacy Go, so install the exact pinned version.
+      - name: install legacy Go 1.20.14 for the agent build contract
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'go1.20.14.zip'
+          Invoke-WebRequest -Uri 'https://go.dev/dl/go1.20.14.windows-amd64.zip' -OutFile $zip
+          $dest = Join-Path $env:RUNNER_TEMP 'go1.20.14'
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          New-Item -ItemType Directory -Force 'C:\tools\go-1.20.14' | Out-Null
+          Copy-Item (Join-Path $dest 'go\*') 'C:\tools\go-1.20.14' -Recurse -Force
+          & 'C:\tools\go-1.20.14\bin\go.exe' version
       - working-directory: backend
         run: npm run prisma:generate:sqlite
       - name: pin Pester 4
@@ -268,6 +308,7 @@ jobs:
           if ($r.TotalCount -eq 0) { throw 'CONTRACT SUITE DISCOVERED NO TESTS' }
           if ($r.SkippedCount -gt 0) { throw "CONTRACT SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
           if ($r.FailedCount -gt 0) { throw "CONTRACT SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+          exit 0
       # The backup/restore contract is the test that covers how you survive
       # losing the database, so it is the last thing that should be allowed to
       # rot. It is Windows-only, is a .ps1 (so it matches no vitest include
@@ -283,6 +324,7 @@ jobs:
           if ($r.TotalCount -eq 0) { throw 'BACKUP/RESTORE SUITE DISCOVERED NO TESTS' }
           if ($r.SkippedCount -gt 0) { throw "BACKUP/RESTORE SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
           if ($r.FailedCount -gt 0) { throw "BACKUP/RESTORE SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+          exit 0
       # P2 Task 31: the documentation contract. A doc that names a flag, a path,
       # a setting or a command that does not exist is worse than no doc, because
       # it is trusted — so the claims are checked against the real artifacts:
@@ -309,6 +351,7 @@ jobs:
           "documentation-contract: tests=$tests skipped=$skipped"
           if ($tests -lt 13) { throw "DOCUMENTATION CONTRACT DISCOVERED NO/TOO FEW TESTS: $tests" }
           if ($skipped -ne 0) { throw "DOCUMENTATION CONTRACT INCONCLUSIVE: $skipped skipped" }
+          exit 0
       # The agent build contract. scripts/build-agents.ps1 is the ONE
       # implementation of "how an agent flavor is built" (run-windows.ps1
       # delegates to it), and this suite is what keeps its verdicts honest:
@@ -326,11 +369,12 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $r = Invoke-Pester -Path scripts\build-agents.contract.test.ps1 -Show Summary -PassThru
+          $r = Invoke-Pester -Path scripts\build-agents.contract.test.ps1 -Show All -PassThru
           "total=$($r.TotalCount) passed=$($r.PassedCount) failed=$($r.FailedCount) skipped=$($r.SkippedCount) time=$($r.Time)"
           if ($r.TotalCount -eq 0) { throw 'AGENT BUILD SUITE DISCOVERED NO TESTS' }
           if ($r.SkippedCount -gt 0) { throw "AGENT BUILD SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
           if ($r.FailedCount -gt 0) { throw "AGENT BUILD SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+          exit 0
       # The trivy mirror staging contract. Guards the DECISION that the
       # vulnerability DB seed is worker-owned (refreshDbSeed drives the staged
       # engine with `image --download-db-only`) and that scripts/sync-trivy.ps1
@@ -360,6 +404,7 @@ jobs:
           if ($r.TotalCount -eq 0) { throw 'TRIVY SYNC SUITE DISCOVERED NO TESTS' }
           if ($r.SkippedCount -gt 0) { throw "TRIVY SYNC SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
           if ($r.FailedCount -gt 0) { throw "TRIVY SYNC SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+          exit 0
       # The Windows lifecycle contract (P2 Task 30). Covers the failure claims,
       # not just the happy path: rebuild.ps1 losing the port bind race and
       # reporting the PREVIOUS process's /health as its own success, and
@@ -380,3 +425,4 @@ jobs:
           if ($r.SkippedCount -gt 0) { throw "LIFECYCLE SUITE INCONCLUSIVE: $($r.SkippedCount) skipped" }
           if ($r.InconclusiveCount -gt 0) { throw "LIFECYCLE SUITE INCONCLUSIVE: $($r.InconclusiveCount) inconclusive" }
           if ($r.FailedCount -gt 0) { throw "LIFECYCLE SUITE FAILED: $($r.FailedCount) of $($r.TotalCount) failed" }
+          exit 0

@@ -8,6 +8,7 @@ Operational flows inside the VMR backend. Read the flow doc that matches the que
 | [`remediation.md`](remediation.md) | Task lifecycle: create → dispatch (`dispatchTaskCore`) → signed envelope → delivery (local long-poll authoritative, Redis optional second hop) → agent result (`/remediations/:id/result`) → receipt verification, proof, evidence, breaker, SLA. Includes the command store, timeouts, auto-retry, AWX path |
 | [`audit-chain.md`](audit-chain.md) | `appendAudit` / `appendAuditDurable` hash chain, verification, durability boundary, outbox of consumers |
 | [`posture.md`](posture.md) | Posture audit requests → signed commands → report ingest → verify; posture remediations: propose → approve → dispatch → applied → verified |
+| [`ai-ask.md`](ai-ask.md) | Pointer → tenant re-resolve → policy → server-owned prompt → pinned egress → provider → normalized SSE; read-only persistence boundary |
 | `database.md` (sibling of this file, `docs/`) | The SQLite/Postgres duality, Prisma models, and all `OperationRun` kinds |
 
 Cross-cutting primitives: `lib/operation-run.ts` (resumable operation runs + outbox),

@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { Button, Chip, Drawer } from "@heroui/react";
-import { Tag } from "lucide-react";
+import { Sparkles, Tag } from "lucide-react";
 import { capabilityFor } from "../rbac";
 import { findingChipColor, formatDeviceLifecycle, humanAction, humanStatus, shouldShowVerifiedOpenNote } from "../format";
 import { unavailableAction } from "../../lib/unavailable-action";
@@ -15,8 +15,10 @@ export function renderFindingDetailDrawer(options: {
   actions: FindingsActionsModel;
   role: string | null | undefined;
   canTriage: boolean;
+  registeredAiActions?: Array<{ id: string; label: string }>;
+  onRunAiAction?: (id: string) => void;
 }): ReactNode {
-  const { query, actions, role, canTriage } = options;
+  const { query, actions, role, canTriage, registeredAiActions = [], onRunAiAction } = options;
   const selected = actions.selected;
   const slaDue = selected?.slaDue ? new Date(selected.slaDue) : null;
   const kevDue = selected?.vulnerability?.kev && selected?.vulnerability?.kevDueDate ? new Date(selected.vulnerability.kevDueDate) : null;
@@ -165,6 +167,23 @@ export function renderFindingDetailDrawer(options: {
                 </div>
               ) : null}
               <div className="flex gap-2 pt-1 flex-wrap">
+                {selected && actions.canUseAi && actions.assistantAvailable ? (
+                  <Button variant="secondary" size="sm" onPress={actions.askAiAboutSelected}>
+                    <Sparkles size={14} className="shrink-0" aria-hidden="true" />Ask AI
+                  </Button>
+                ) : null}
+                {registeredAiActions.length > 0 && onRunAiAction ? (
+                  <div className="mb-1 basis-full rounded-lg border border-accent/40 bg-accent-soft/20 p-2">
+                    <div className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-text-muted">Ask AI actions</div>
+                    <div role="group" aria-label="Ask AI actions" className="flex flex-wrap gap-2">
+                      {registeredAiActions.map((action) => (
+                        <Button key={action.id} variant="secondary" size="sm" data-ai-action-id={action.id} onPress={() => onRunAiAction(action.id)}>
+                          {action.label}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
                 {canTriage ? (
                   <Button variant="primary" size="sm" onPress={() => selected && actions.openTriageFor(selected)}><Tag size={14} className="shrink-0" />Triage</Button>
                 ) : unavailableAction({ label: "Triage", reason: triageRefusal(selected ? findingActionSubject(selected, query.deviceNameById) : "the selected finding"), variant: "primary", icon: <Tag size={14} className="shrink-0" /> })}

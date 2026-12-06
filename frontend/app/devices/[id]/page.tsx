@@ -1,7 +1,7 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, usePathname, useRouter } from "next/navigation";
 import { parseDate } from "@internationalized/date";
 import { Alert, Calendar, Chip, DateField, DatePicker, Input, Label, ListBox, Modal, ScrollShadow, SearchField, Select, Slider, Switch, Table, Tabs, TextField, Tooltip } from "@heroui/react";
 import { Shell, PageHeader, Content } from "../../../components/shell";
@@ -24,6 +24,8 @@ import { submitRemediationTask } from "../../../components/remediation-actions";
 import { RemediateKbModal } from "../../../components/remediate-kb-modal";
 import { resolveRollbackTarget, rollbackTargetLabel } from "../../../lib/device-rollback";
 import { unavailableAction } from "../../../lib/unavailable-action";
+import { useRegisterAiActions, useSetPageContext } from "../../../components/page-context";
+import { buildAiActions } from "../../../lib/ai-actions";
 import {
   FINDING_STATUS_ALL,
   FINDING_STATUS_TABS,
@@ -76,6 +78,7 @@ export default function DevicePage() {
   // Next 15+: route params are read via useParams() (params prop is async)
   const routeParams = useParams();
   const router = useRouter();
+  const pathname = usePathname();
   const deviceId = String((routeParams as any)?.id || "");
   const [data, setData] = useState<any>(null);
   const [findings, setFindings] = useState<any[]>([]);
@@ -487,8 +490,8 @@ export default function DevicePage() {
   // consequence is the one the dropdown's target implies — and it names the
   // SELECTED finding, because this control carries no `subject` of its own and
   // `unavailable-action.tsx` requires the subject in the explanation as well as
-  // in the control's name. It says "this host" rather than reading `d`, which is
-  // not declared until below.
+  // in the control's name. It says "this host" rather than reading the loaded
+  // device record.
   const remEligibility = remTarget
     ? eligibilityFor(
         remTarget,
@@ -497,6 +500,66 @@ export default function DevicePage() {
           : `creates a remediation task for ${remTarget?.vulnerability?.cveId || "the selected finding"} and dispatches it to this host's agent`,
       )
     : null;
+
+  // ── Ask AI page context + deterministic action chips ──────────────────
+  // `data` can still belong to the previous route until its request resolves.
+  // Publish/register only when the loaded identity matches this route.
+  const d = data?.device || data || null;
+  const deviceLoadedForRoute = !!d && String(d.id) === deviceId;
+  const routeFindings = deviceLoadedForRoute
+    ? findings.filter((finding: any) => String(finding.deviceId) === deviceId)
+    : [];
+  const aiTaskSource = tasks.every((task: any) => String(task.deviceId) === deviceId) ? taskSource : null;
+  const aiPackageTarget = deviceLoadedForRoute && remTarget && String(remTarget.deviceId) === deviceId ? remTarget : null;
+  const aiKbTarget = routeFindings.find((finding: any) => {
+    const os = finding?.evidenceJson?.os;
+    return !!os?.fixedBuild && os.fixedBuild !== "*" &&
+      canCreateRemediationForFinding(finding, role, aiTaskSource).allowed;
+  }) || null;
+  const aiRemediationTarget = aiPackageTarget && canCreateRemediationForFinding(aiPackageTarget, role, aiTaskSource).allowed
+    ? aiPackageTarget
+    : aiKbTarget;
+  const aiPointer = deviceLoadedForRoute && !notFound
+    ? { type: "device" as const, id: deviceId, label: String(d.hostname || deviceId) }
+    : null;
+  const aiActions = buildAiActions({
+    pointer: aiPointer,
+    role,
+    available: {
+      remediation: aiRemediationTarget ? (aiRemediationTarget.evidenceJson?.os ? "kb" : "package") : null,
+      findings: deviceLoadedForRoute && !notFound,
+    },
+  });
+  const aiDeviceRef = useRef<{ deviceId: string; role: string | null; target: any | null; taskSource: typeof taskSource } | null>(null);
+  useLayoutEffect(() => {
+    aiDeviceRef.current = aiPointer ? { deviceId, role, target: aiRemediationTarget, taskSource: aiTaskSource } : null;
+    return () => { aiDeviceRef.current = null; };
+  });
+  const aiHandlers: Record<string, () => void> = {};
+  if (aiActions.some((action) => action.id === "device-remediate")) {
+    aiHandlers["device-remediate"] = () => {
+      const current = aiDeviceRef.current;
+      if (!current?.target || !capabilityFor(current.role, "dispatch").allowed) return;
+      const finding = current.target;
+      const os = finding?.evidenceJson?.os;
+      if (os && (!os.fixedBuild || os.fixedBuild === "*")) return;
+      if (!canCreateRemediationForFinding(finding, current.role, current.taskSource).allowed) return;
+      if (os) setKbPrompt(finding);
+      else {
+        setRemFindingId(finding.id);
+        void handleRemediate(finding);
+      }
+    };
+  }
+  if (aiActions.some((action) => action.id === "device-findings")) {
+    aiHandlers["device-findings"] = () => {
+      const current = aiDeviceRef.current;
+      if (!current || !capabilityFor(current.role, "use_ai_assistant").allowed) return;
+      router.push(`/findings?deviceId=${current.deviceId}`);
+    };
+  }
+  useSetPageContext(aiPointer);
+  useRegisterAiActions(pathname, aiActions, aiHandlers);
 
   /**
    * One row's Remediate cell.
@@ -692,7 +755,6 @@ export default function DevicePage() {
     );
   }
 
-  const d = data.device || data;
   const sw = data.software || [];
   // Ports/services ride on the device payload (inventory/routes.ts). They were
   // collected (and osquery-enriched) all along but never rendered, so a host

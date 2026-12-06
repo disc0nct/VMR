@@ -152,6 +152,34 @@ process-local plaintext.
 Only `frontend` and `backend` are published off-host; everything else binds
 loopback or not at all. See [`backend/src/lib/deploy-contract.ts`](../backend/src/lib/deploy-contract.ts).
 
+### Optional Ask AI deployment fallback
+
+Console/vault-managed personal/team credentials are the supported AI path.
+Optional `VMR_AI_*` values are a deployment-managed fallback after enabled
+personal/team rows; they do not change the production-precondition table above.
+Compose forwards the following to `backend` only:
+
+- `VMR_AI_DISABLED`, `VMR_AI_PROVIDER`, `VMR_AI_BASE_URL`,
+  `VMR_AI_NETWORK_MODE`, `VMR_AI_MODEL`, `VMR_AI_API_KEY`;
+- `VMR_AI_ALLOW_LOCAL_EGRESS`, `VMR_AI_LOCAL_ORIGINS`,
+  `VMR_AI_EGRESS_ALLOWLIST`, `VMR_AI_TIMEOUT_MS`,
+  `VMR_AI_MAX_RESPONSE_BYTES`;
+- reserved `VMR_AI_MAX_OUTPUT_TOKENS`, `VMR_AI_USER_REQUESTS_PER_MIN`, and
+  `VMR_AI_TENANT_MAX_CONCURRENT` (forwarded for compatibility, not read by the
+  current server).
+
+Unset values resolve empty. No AI value is a mandatory production secret, no
+launcher refusal was added, no `NEXT_PUBLIC_AI_*` flag exists, and Compose starts
+no Ollama/vLLM/LM Studio/NIM/model-server service. The backend still requires the
+existing `VAULT_MASTER_KEY` production precondition. Optional `VAULT_KEYS` and
+`VAULT_ACTIVE_KEY_ID` are also forwarded to the backend and validated only when
+configured.
+
+`scripts/production-deployment-contract.test.mjs` resolves the real Compose
+service environments and asserts optional AI/ring forwarding separately from
+mandatory production secrets. `backend/tests/op031-env-example.test.ts` checks
+the shipped env contract and the exact operator kill-switch value.
+
 ## `setup-onprem.sh` (Linux Mint 22 / Ubuntu 24.04 / Debian 12)
 
 ```
@@ -167,6 +195,10 @@ stack via compose → run the one-shot migration + seed → create the MinIO
 evidence bucket → verify `/health` and the console over HTTPS with the
 certificate validated against the provisioned CA → print URLs + default
 logins. Re-runs are upgrades, not re-provisions (`VMR_UPGRADE_ACK=upgrade` /
-`destructive`).
+`destructive`). An acknowledged upgrade preserves recognized secret values but
+**rewrites** `.env`, `backend/.env`, and `frontend/.env`; arbitrary manual keys
+are not retained. Prefer durable console/vault AI configuration, and reapply any
+intentional environment-only AI fallback or vault-ring override through the
+protected deployment process after the installer finishes.
 
 See [`docs/install.md`](install.md) for the operator-facing install runbook.

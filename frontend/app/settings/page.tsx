@@ -20,6 +20,7 @@ import { renderDeepToolsSection } from "../../components/settings/deep-tools";
 import { renderMirrorSection } from "../../components/settings/mirror-section";
 import { renderPlatformSections } from "../../components/settings/platform-section";
 import { renderDangerSection, renderSettingsDangerDialog } from "../../components/settings/danger-section";
+import { AiFeatureSettings } from "../../components/ai-feature-settings";
 
 export { Toggle } from "../../components/settings/toggle";
 export { SECTIONS, resolveScroller, isAtBottom, pickActiveSection } from "../../lib/settings-navigation";
@@ -70,6 +71,10 @@ export default function SettingsPage() {
               </div>
               {renderMirrorSection({ resource, mirrors, manageSettings })}
               {renderPlatformSections()}
+              {/* AI Assistant — remains available when the floating bubble is disabled. */}
+              <div id="ai-assistant" className="scroll-mt-4 space-y-5">
+                <AiFeatureSettings />
+              </div>
               {renderDangerSection({ manageSettings, danger })}
             </div>
           </div>

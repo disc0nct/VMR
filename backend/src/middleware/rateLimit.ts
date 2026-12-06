@@ -10,20 +10,43 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 // across instances. Exported names, options and call sites never change.
 /** Per-user request budget per minute. The default (100) is the production
  *  posture; the Playwright e2e job raises it explicitly
- *  (VMR_USER_RATE_LIMIT_PER_MIN) because a 33-spec browser suite legitimately
- *  makes more requests than one human operator, and a limiter shaped for
- *  humans must not make the test stack flake on a timer. Invalid or
- *  non-positive values fall back to the default. */
+ *  (VMR_USER_RATE_LIMIT_PER_MIN, or the VMR_E2E_RATE_UNLIMITED seam below)
+ *  because a browser suite legitimately makes more requests than one human
+ *  operator, and a limiter shaped for humans must not make the test stack
+ *  flake on a timer. Invalid or non-positive values fall back to the default. */
 export const USER_RATE_LIMIT_PER_MIN = ((): number => {
   const parsed = Number.parseInt(String(process.env.VMR_USER_RATE_LIMIT_PER_MIN ?? ''), 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : 100;
 })();
 
-const memoryUserLimiter = new RateLimiterMemory({ points: USER_RATE_LIMIT_PER_MIN, duration: 60, keyPrefix: 'user' });
-const memoryIpLimiter = new RateLimiterMemory({ points: 1000, duration: 60, keyPrefix: 'ip' });
+const USER_POINTS = e2eGeneralLimitPoints(USER_RATE_LIMIT_PER_MIN);
+const IP_POINTS = e2eGeneralLimitPoints(1000);
+const memoryUserLimiter = new RateLimiterMemory({ points: USER_POINTS, duration: 60, keyPrefix: 'user' });
+const memoryIpLimiter = new RateLimiterMemory({ points: IP_POINTS, duration: 60, keyPrefix: 'ip' });
+// The browser lane exercises several AI turns across two collected specs. It
+// opts into a higher counter in non-production only; production ignores the
+// flag and keeps the published limits.
+export function e2eGeneralLimitPoints(points: number, env: NodeJS.ProcessEnv = process.env): number {
+  return env.VMR_E2E_RATE_UNLIMITED === '1' && env.NODE_ENV !== 'production' ? Math.max(points, 1000) : points;
+}
+export function e2eAiLimitPoints(points: number, env: NodeJS.ProcessEnv = process.env): number {
+  return env.VMR_E2E_AI_UNLIMITED === '1' && env.NODE_ENV !== 'production' ? 1000 : points;
+}
+const AI_CHAT_USER_POINTS = e2eAiLimitPoints(10);
+const AI_CHAT_TENANT_POINTS = e2eAiLimitPoints(60);
+const AI_TEST_USER_POINTS = e2eAiLimitPoints(3);
+const AI_MODELS_USER_POINTS = e2eAiLimitPoints(10);
+const memoryAiChatUserLimiter = new RateLimiterMemory({ points: AI_CHAT_USER_POINTS, duration: 60, keyPrefix: 'ai:chat:user' });
+const memoryAiChatTenantLimiter = new RateLimiterMemory({ points: AI_CHAT_TENANT_POINTS, duration: 60, keyPrefix: 'ai:chat:tenant' });
+const memoryAiTestUserLimiter = new RateLimiterMemory({ points: AI_TEST_USER_POINTS, duration: 60, keyPrefix: 'ai:test:user' });
+const memoryAiModelsUserLimiter = new RateLimiterMemory({ points: AI_MODELS_USER_POINTS, duration: 60, keyPrefix: 'ai:models:user' });
 
 export let userLimiter: RateLimiterMemory | RateLimiterRedis = memoryUserLimiter;
 export let ipLimiter: RateLimiterMemory | RateLimiterRedis = memoryIpLimiter;
+export let aiChatUserLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiChatUserLimiter;
+export let aiChatTenantLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiChatTenantLimiter;
+export let aiTestUserLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiTestUserLimiter;
+export let aiModelsUserLimiter: RateLimiterMemory | RateLimiterRedis = memoryAiModelsUserLimiter;
 
 // Redis upgrade state. A Redis outage at runtime degrades to the memory
 // insurance limiters (never 500/429-everyone); the verify loop below also
@@ -32,7 +55,7 @@ let redisLimitersActive = false;
 let activeStoreClient: any = null;
 let redisWarned = false;
 
-async function ensureRedisLimiters(): Promise<void> {
+export async function ensureRedisLimiters(): Promise<void> {
   if (!process.env.REDIS_URL) return;
   try {
     const { getSharedRedis } = await import('../lib/redis-shared.js');
@@ -41,7 +64,7 @@ async function ensureRedisLimiters(): Promise<void> {
     if (redisLimitersActive && activeStoreClient === storeClient) return;
     userLimiter = new RateLimiterRedis({
       storeClient,
-      points: USER_RATE_LIMIT_PER_MIN,
+      points: USER_POINTS,
       duration: 60,
       keyPrefix: 'user',
       insuranceLimiter: memoryUserLimiter,
@@ -49,10 +72,42 @@ async function ensureRedisLimiters(): Promise<void> {
     });
     ipLimiter = new RateLimiterRedis({
       storeClient,
-      points: 1000,
+      points: IP_POINTS,
       duration: 60,
       keyPrefix: 'ip',
       insuranceLimiter: memoryIpLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiChatUserLimiter = new RateLimiterRedis({
+      storeClient,
+      points: AI_CHAT_USER_POINTS,
+      duration: 60,
+      keyPrefix: 'ai:chat:user',
+      insuranceLimiter: memoryAiChatUserLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiChatTenantLimiter = new RateLimiterRedis({
+      storeClient,
+      points: AI_CHAT_TENANT_POINTS,
+      duration: 60,
+      keyPrefix: 'ai:chat:tenant',
+      insuranceLimiter: memoryAiChatTenantLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiTestUserLimiter = new RateLimiterRedis({
+      storeClient,
+      points: AI_TEST_USER_POINTS,
+      duration: 60,
+      keyPrefix: 'ai:test:user',
+      insuranceLimiter: memoryAiTestUserLimiter,
+      rejectIfRedisNotReady: true,
+    });
+    aiModelsUserLimiter = new RateLimiterRedis({
+      storeClient,
+      points: 10,
+      duration: 60,
+      keyPrefix: 'ai:models:user',
+      insuranceLimiter: memoryAiModelsUserLimiter,
       rejectIfRedisNotReady: true,
     });
     redisLimitersActive = true;
@@ -116,7 +171,7 @@ export async function rateCheck(req: Request): Promise<{ retryAfterSeconds: numb
     try {
       await userLimiter.consume(userKey);
     } catch (rej: any) {
-      return { retryAfterSeconds: Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 60000) / 1000)), limit: USER_RATE_LIMIT_PER_MIN };
+      return { retryAfterSeconds: Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 60000) / 1000)), limit: USER_POINTS };
     }
   }
   return null;

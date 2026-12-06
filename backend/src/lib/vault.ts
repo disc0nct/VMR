@@ -508,6 +508,15 @@ export async function rewrapAllSecrets(): Promise<SecretRewrapCounts> {
     return counts;
   }
 
+  // Refuse BEFORE the first SecretVault write. Rotation is one verdict across
+  // several ciphertext stores: if the AI/thread delegates are missing we cannot
+  // know the keyset is complete, so a partial pass must not look like progress.
+  // The old placement (after the generic-vault loop) rewrapped and cached rows
+  // and only then threw, leaving the route a 500 over a half-applied pass.
+  if (!db.aiCredential || !db.aiThread || !db.aiThreadMessage) {
+    throw new Error('AiCredential/AiThread models are unavailable');
+  }
+
   const rows: Array<{ key: string; value: string }> = await db.secretVault.findMany({
     select: { key: true, value: true },
   });
@@ -534,6 +543,23 @@ export async function rewrapAllSecrets(): Promise<SecretRewrapCounts> {
     } catch {
       counts.failed += 1;
     }
+  }
+
+  // AI credentials use their own AAD and never enter the plaintext vault cache,
+  // but they share the same KEK ring. Dynamic import avoids vault <-> AI crypto
+  // runtime cycle; per-row AI failures/conflicts join the same incomplete verdict.
+  // Thread titles and messages do the same, so a half-rotated keyset cannot be
+  // reported as complete. The delegate guard above already proved both models
+  // exist before the first SecretVault write.
+  const ai = await import('../modules/ai/crypto.js');
+  const aiCounts = await ai.rewrapAiCredentials(ring, db);
+  const threadCounts = await ai.rewrapAiThreadMessages(ring, db);
+  for (const partial of [aiCounts, threadCounts]) {
+    counts.scanned += partial.scanned;
+    counts.rewrapped += partial.rewrapped;
+    counts.alreadyActive += partial.alreadyActive;
+    counts.conflicts += partial.conflicts;
+    counts.failed += partial.failed;
   }
   return counts;
 }

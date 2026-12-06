@@ -11,6 +11,8 @@ import {
   type MitigationDraft,
 } from "./findings-triage";
 import { remediationTaskSource } from "./remediation-eligibility";
+import { capabilityFor } from "../components/rbac";
+import { AI_CONFIG_CHANGED_EVENT, isAiConfig, notifyAiOpen } from "./ai-types";
 
 export const ASSIGNEE_DIRECTORY_LIMIT = 500;
 
@@ -33,6 +35,45 @@ type FindingsActionsInput = {
 export function useFindingsActions(input: FindingsActionsInput) {
   const { role, can, findingsRef, setFindings, ensurePage, page } = input;
   const [selected, setSelected] = useState<any | null>(null);
+  // The drawer's Ask AI action closes the drawer but keeps the selected record
+  // available to the assistant until another finding is opened.
+  const [pinnedFinding, setPinnedFinding] = useState<any | null>(null);
+  const activeFinding = selected ?? pinnedFinding;
+  const canUseAi = capabilityFor(role, "use_ai_assistant").allowed;
+  const [assistantAvailable, setAssistantAvailable] = useState(false);
+  const [aiConfigVersion, setAiConfigVersion] = useState(0);
+  // Gate the drawer handoff on the same server truth the floating assistant
+  // uses. A drawer that closes and dispatches with no panel is a dead end.
+  useEffect(() => {
+    if (!canUseAi) {
+      setAssistantAvailable(false);
+      return;
+    }
+    let alive = true;
+    fetchApi("/ai/config")
+      .then((body: unknown) => {
+        if (!alive) return;
+        if (!isAiConfig(body)) { setAssistantAvailable(false); return; }
+        setAssistantAvailable(body.enabled && !body.operatorDisabled && body.features.assistantEnabled);
+      })
+      .catch(() => { if (alive) setAssistantAvailable(false); });
+    return () => { alive = false; };
+  }, [canUseAi, aiConfigVersion]);
+  useEffect(() => {
+    const refresh = () => setAiConfigVersion((version) => version + 1);
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, refresh);
+  }, []);
+
+  function askAiAboutSelected(): void {
+    if (!selected || !canUseAi || !assistantAvailable) return;
+    // Pin before clearing the drawer selection so the page-context layout
+    // effect publishes the same finding on the very next render.
+    setPinnedFinding(selected);
+    setSelected(null);
+    setDescExpanded(false);
+    notifyAiOpen();
+  }
   const [descExpanded, setDescExpanded] = useState(false);
   const [triageTarget, setTriageTarget] = useState<any | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -116,7 +157,11 @@ export function useFindingsActions(input: FindingsActionsInput) {
     if (alive()) setEvLoading(false);
   }
 
-  const selectedId: string | null = selected?.id ? String(selected.id) : null;
+  const selectedId: string | null = activeFinding?.id ? String(activeFinding.id) : null;
+  // Re-run the linked-task read when the SAME id changes source (selected →
+  // pinned), because the drawer selection effect's cleanup would otherwise
+  // leave an in-flight read retired after the pin.
+  const activeFindingKey = selectedId ? `${selected ? "selected" : "pinned"}:${selectedId}` : null;
   const linkedTaskSource = remediationTaskSource(
     linkedTasks === null || !selectedId
       ? null
@@ -127,18 +172,12 @@ export function useFindingsActions(input: FindingsActionsInput) {
   );
 
   useEffect(() => {
-    if (!selected?.id) {
-      setLinkedTasks(null);
-      return;
-    }
-    const embedded = (selected as any).linkedTasks;
-    if (Array.isArray(embedded)) {
-      setLinkedTasks(embedded);
-      return;
-    }
+    if (!activeFinding?.id) { setLinkedTasks(null); setLinkedLoading(false); return; }
+    const embedded = (activeFinding as any).linkedTasks;
+    if (Array.isArray(embedded)) { setLinkedTasks(embedded); setLinkedLoading(false); return; }
     let alive = true;
     setLinkedLoading(true);
-    fetchApi(`/findings/${encodeURIComponent(String(selected.id))}`)
+    fetchApi(`/findings/${encodeURIComponent(String(activeFinding.id))}`)
       .then((body) => {
         if (!alive) return;
         const tasks = body?.finding?.linkedTasks;
@@ -147,9 +186,21 @@ export function useFindingsActions(input: FindingsActionsInput) {
       .catch(() => { if (alive) setLinkedTasks(null); })
       .finally(() => { if (alive) setLinkedLoading(false); });
     return () => { alive = false; };
-    // The selected id is the request identity; the full row object is not.
+    // `activeFinding` is a state-owned object (selected or pinned), stable
+    // until one of those states changes. Including it re-reads tasks when a
+    // refreshed row replaces the pinned snapshot.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected && (selected as any).id]);
+  }, [activeFindingKey, activeFinding]);
+
+  // Keep the pinned snapshot current with refreshed rows and mutations without
+  // stealing the drawer selection. findingsRef is replaced on every reload
+  // (query hook + assignTo), so its identity is the refresh signal.
+  const findingsList = findingsRef.current;
+  useEffect(() => {
+    if (!pinnedFinding) return;
+    const fresh = findingsList.find((finding: any) => String(finding.id) === String(pinnedFinding.id));
+    if (fresh && fresh !== pinnedFinding) setPinnedFinding(fresh);
+  }, [findingsList, pinnedFinding]);
 
   async function bulkTriage(action: "dismiss" | "reopen", reason?: string) {
     const ids = [...checked];
@@ -328,7 +379,9 @@ export function useFindingsActions(input: FindingsActionsInput) {
   }
 
   return {
-    selected, setSelected, descExpanded, setDescExpanded, triageTarget, setTriageTarget,
+    selected, setSelected, pinnedFinding, setPinnedFinding, activeFinding,
+    canUseAi, assistantAvailable, askAiAboutSelected,
+    descExpanded, setDescExpanded, triageTarget, setTriageTarget,
     bulkBusy, bulkDismissOpen, setBulkDismissOpen, bulkReason, setBulkReason, checked, setChecked,
     triageStatus, setTriageStatus, triageReason, setTriageReason, triageUntil, setTriageUntil,
     triageControlType, setTriageControlType, triageReference, setTriageReference, triageNotes, setTriageNotes,

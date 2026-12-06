@@ -93,7 +93,11 @@ func TestAG014TreeFixtureActuallyProducesAGrandchild(t *testing.T) {
 	// DIRECTLY rather than through runCmdFull - the point is only that the
 	// fixture produces a grandchild which writes the sentinel when nothing
 	// kills anything.
+	// The production runner puts every child in its OWN process group before
+	// Start; a direct exec.Command does NOT. Without the same setup, the deferred
+	// terminateProcessTree would signal the test runner's own group on Unix.
 	cmd := exec.Command(argv[0], argv[1:]...)
+	applyProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("POSITIVE CONTROL FAILED: the fixture would not even start: %v", err)
 	}

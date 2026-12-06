@@ -22,6 +22,7 @@ export default defineConfig({
     'responsive-tabs.spec.ts',
     'accessibility-actions.spec.ts',
     'console-a11y.spec.ts',
+    'ai-panel.spec.ts',
   ],
   timeout: 120_000,
   expect: { timeout: 15_000 },

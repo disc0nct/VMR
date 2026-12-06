@@ -47,6 +47,12 @@ Helmet with HSTS (2y, includeSubDomains, preload) + CSP `default-src 'self'`,
 `frameAncestors 'none'`, `objectSrc 'none'`. The console self-hosts its fonts;
 no external style/font host is allowed. Air-gapped by default.
 
+The Next console has its own CSP: `connect-src` is `'self'` plus the origin of
+the build-time `NEXT_PUBLIC_API_URL`. It never includes an AI provider origin.
+A runtime `/runtime-config.js` API override must match that baked origin or the
+browser blocks the request; moving the API origin requires a frontend rebuild
+(or an explicit CSP change). Provider calls are backend-only.
+
 ## Origin allow-lists — `backend/src/lib/deploy-contract.ts` + `lib/net.ts`
 
 - **CORS allow-list** is derived from the deployment contract; the loopback
@@ -115,6 +121,105 @@ versioned cache keys, which remain out of scope. A post-commit `SETEX` failure
 leaves the new row durable but reports an ambiguous failure to the caller.
 Rotation guidance and the exact residuals are in
 [`decisions/2026-11-25-secret-key-hierarchy.md`](decisions/2026-11-25-secret-key-hierarchy.md).
+
+## Ask AI credentials and outbound egress
+
+Durable AI provider keys are `AiCredential.secretEnc` secret-box v2 envelopes,
+not `SecretVault` or `PlatformSetting` rows. The optional environment fallback
+remains process configuration and is not persisted by AI. Payload AAD is
+`ai:<tenantId>:<scopeKey>:<provider>`; opening accepts only v2 envelopes, and
+AI does not use the generic plaintext vault cache. `rewrapAiCredentials` is part
+of `rewrapAllSecrets()` and uses `id` plus the exact old ciphertext as its
+compare-and-set predicate. Thread titles/messages participate through the same
+rotation pass with their `ai-thread:` AAD chain. Any AI credential/thread
+failure or conflict keeps rotation incomplete. Keys and thread text are never
+returned, logged, or audited. The full team endpoint is visible only to
+TenantAdmin/SuperAdmin, while audit metadata omits endpoint fields entirely.
+
+The browser sends a finding/device pointer, never record JSON or a system
+prompt. The backend re-resolves it in the authenticated tenant and applies
+`off | metadata_only | full` (default `metadata_only`; `full` is an explicit
+tenant-admin opt-in). **`off` means zero record-context bytes, not zero provider
+traffic:** the user's message and server-owned prompt still go to the selected
+provider. AI has no finding/remediation/policy/scan/agent-command write path.
+Conversation history is off by default and is never a tenant-wide transcript.
+
+### Ask AI conversation history
+
+- **Two explicit opt-ins.** A TenantAdmin/SuperAdmin must enable the tenant
+  `historyEnabled` capability, and each user must turn on **Save this
+  conversation** for that thread. Otherwise prompts and answers stay in browser
+  memory. The tenant default is false.
+- **Owner-only, not admin-visible.** Every list/detail/delete is scoped by
+  `tenantId + userId`. No admin listing exists. Foreign, unknown and
+  already-deleted ids return the same `404`, so delete is not an existence
+  oracle.
+- **Encrypted text.** `AiThread.titleEnc` and `AiThreadMessage.textEnc` are
+  secret-box v2 envelopes with AAD
+  `ai-thread:<tenantId>:<userId>:<threadId>[:<messageId>]`. Rotation includes
+  them and remains incomplete if any row cannot be rewrapped. Plaintext titles,
+  prompts, answers and context values are never logged or audited; create/delete
+  audit rows carry only `{ messageCount }`.
+- **Bounded storage.** A normal message turn reserves two rows before provider
+  work: the encrypted user message and a hidden leased assistant placeholder.
+  Retry reuses the stored user row and reserves only an assistant placeholder;
+  regenerate leases the existing assistant row in place and restores/keeps it on
+  failure or Stop. A thread is capped at 500 physical messages (250 complete
+  turns); a normal send with no room or a retry at 500 refuses with `409` before
+  provider work, while regenerate does not consume an extra row. At most one turn
+  is in flight. The assistant lease is at least 10 minutes or the effective
+  provider timeout plus drain and a 60-second grace; stop/error deletes a retry
+  placeholder or clears a regenerate lease and retains the previous answer.
+- **Expiry and deletion.** A startup/hourly maintenance pass reaps expired
+  placeholders, then deletes threads whose `updatedAt` is older than 30 days.
+  Owners can delete immediately; the cascade removes messages. `?ifEmpty=1`
+  refuses with 409 `CONFLICT` when the thread holds any message or reservation,
+  which is how the console removes a just-created thread without racing a turn.
+  Disabling tenant
+  history stops new creates, appends and mode turns but deliberately leaves owner
+  reads/deletes available so an admin cannot trap encrypted data, and does not
+  erase it; a turn already reserved under the lock finishes and persists.
+- **Bounded reads.** The owner list is keyset-paginated at 100 threads
+  (`updatedAt desc, id desc`) and follows `nextCursor`. Detail returns the newest
+  messages within 500 rows and a 1 MiB pre-decrypt byte budget, ascending, with
+  `truncated` naming omitted older turns and the full count reported separately.
+  Invalid/foreign cursors are
+  `400`; cached responses are forbidden by `Cache-Control: no-store` on every
+  thread outcome.
+- **Stored citations are manifests only.** Each assistant row may store the
+  exact `AiContextPreview` manifest (pointer identity, label, policy, truncation,
+  field names, grounding links) as validated scalar JSON text. It never stores
+  context values, evidence JSON, command output, credentials or host IPs.
+  Resumed answers render that stored manifest; a new prompt still uses the
+  current page pointer and never a historical pointer automatically.
+- **Persistence failure is explicit.** Pre-provider storage failure fails
+  closed. Post-stream failure retains the delivered answer and reports
+  `done.persisted:false`; it never claims the answer was saved.
+
+Outbound controls (`backend/src/modules/ai/egress.ts` plus
+`backend/src/lib/public-destination.ts`):
+
+- Public endpoints require HTTPS. The selected preset contributes one fixed
+  host; a custom host must be operator-listed in `VMR_AI_EGRESS_ALLOWLIST`.
+- DNS is resolved and the socket IP pinned on every request, then the connected
+  peer is re-checked. Save-time DNS approval is not trusted.
+- Redirects are disabled. Timeout and response-byte caps apply to discovery and
+  chat, including bytes actually read.
+- Local mode requires exact `VMR_AI_ALLOW_LOCAL_EGRESS=1` and an exact
+  scheme/host/port origin in operator-managed `VMR_AI_LOCAL_ORIGINS`.
+  Metadata/link-local destinations stay blocked in both modes.
+- Tenant admins cannot widen either operator list. The pinned direct path does
+  not inherit `HTTPS_PROXY` and never falls back to an unvalidated proxy.
+- Model discovery uses the saved credential and the same pinned transport. Its
+  HTTP responses are `no-store` before auth/validation, and its five-minute
+  server cache uses non-secret identity, never the API key.
+- `VMR_TEST_AI_FIXTURE=1` selects an in-process transport and is refused in
+  production. Tests otherwise inject an explicit transport; no test reaches a
+  provider.
+
+No raw prompt, response, or provider error is written to logs/audit. The console
+CSP never gains a provider origin. The decidable contract is
+[`decisions/2026-11-27-ai-assistant-credentials-and-egress.md`](decisions/2026-11-27-ai-assistant-credentials-and-egress.md).
 
 ## Deploy contract — `backend/src/lib/deploy-contract.ts`
 

@@ -26,7 +26,13 @@ export const authRouter = Router();
 // directory from one IP now hits the same counter, and the global IP limiter
 // caps the total. The IP is the socket peer unless TRUST_PROXY=true.
 // Redis-backed when available (multi-instance safe), memory insurance otherwise.
-const loginMemory = new RateLimiterMemory({ points: 5, duration: 300 });
+// The e2e browser lane opts into a higher counter in non-production only; a
+// production process ignores the flag and keeps the 5/5-minute guard.
+export function loginRateLimitPoints(env: NodeJS.ProcessEnv = process.env): number {
+  return env.VMR_E2E_LOGIN_UNLIMITED === '1' && env.NODE_ENV !== 'production' ? 1000 : 5;
+}
+const LOGIN_POINTS = loginRateLimitPoints();
+const loginMemory = new RateLimiterMemory({ points: LOGIN_POINTS, duration: 300 });
 let loginLimiter: any = loginMemory;
 async function getLoginLimiter(): Promise<any> {
   try {
@@ -36,7 +42,7 @@ async function getLoginLimiter(): Promise<any> {
       if (client) {
         if (!(getLoginLimiter as any)._redis || (getLoginLimiter as any)._client !== client) {
           const { RateLimiterRedis: RLR } = await import('rate-limiter-flexible');
-          loginLimiter = new RLR({ storeClient: client, points: 5, duration: 300, keyPrefix: 'login', insuranceLimiter: loginMemory, rejectIfRedisNotReady: true });
+          loginLimiter = new RLR({ storeClient: client, points: LOGIN_POINTS, duration: 300, keyPrefix: 'login', insuranceLimiter: loginMemory, rejectIfRedisNotReady: true });
           (getLoginLimiter as any)._redis = true; (getLoginLimiter as any)._client = client;
         }
       }
@@ -175,7 +181,7 @@ authRouter.post('/login', asyncHandler(async (req, res) => {
     // Field-test fix (P1): 429s carry Retry-After + X-RateLimit-* so callers back off precisely.
     const secs = Math.max(1, Math.ceil((Number(rej?.msBeforeNext) || 300000) / 1000));
     res.set('Retry-After', String(secs));
-    res.set('X-RateLimit-Limit', '5');
+    res.set('X-RateLimit-Limit', String(LOGIN_POINTS));
     res.set('X-RateLimit-Remaining', '0');
     return res.status(429).json({ error: 'Too many login attempts - wait 5 minutes', retryAfterSeconds: secs });
   }

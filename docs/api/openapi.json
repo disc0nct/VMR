@@ -2851,6 +2851,955 @@
         "x-vmr-validation": "hand"
       }
     },
+    "/api/v1/ai/chat": {
+      "post": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "post_api_v1_ai_chat",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonObject"
+              }
+            }
+          },
+          "description": "JSON body parsed by express.json; the route validates it by hand. No key list is claimed.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "POST /api/v1/ai/chat",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/config": {
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/config",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      },
+      "put": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "put_api_v1_ai_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonObject"
+              }
+            }
+          },
+          "description": "JSON body parsed by express.json; the route validates it by hand. No key list is claimed.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "PUT /api/v1/ai/config",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/context-preview": {
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_context_preview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/context-preview",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/credentials": {
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_credentials",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/credentials",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/credentials/me": {
+      "delete": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "delete_api_v1_ai_credentials_me",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "DELETE /api/v1/ai/credentials/me",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      },
+      "put": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "put_api_v1_ai_credentials_me",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonObject"
+              }
+            }
+          },
+          "description": "JSON body parsed by express.json; the route validates it by hand. No key list is claimed.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "PUT /api/v1/ai/credentials/me",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/credentials/tenant-default": {
+      "delete": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "delete_api_v1_ai_credentials_tenant_default",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "DELETE /api/v1/ai/credentials/tenant-default",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      },
+      "put": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "put_api_v1_ai_credentials_tenant_default",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonObject"
+              }
+            }
+          },
+          "description": "JSON body parsed by express.json; the route validates it by hand. No key list is claimed.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "PUT /api/v1/ai/credentials/tenant-default",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/models": {
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_models",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/models",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/pricing": {
+      "delete": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "delete_api_v1_ai_pricing",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "DELETE /api/v1/ai/pricing",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      },
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_pricing",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/pricing",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      },
+      "put": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "put_api_v1_ai_pricing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonObject"
+              }
+            }
+          },
+          "description": "JSON body parsed by express.json; the route validates it by hand. No key list is claimed.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "PUT /api/v1/ai/pricing",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/test": {
+      "post": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "post_api_v1_ai_test",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonObject"
+              }
+            }
+          },
+          "description": "JSON body parsed by express.json; the route validates it by hand. No key list is claimed.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "POST /api/v1/ai/test",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/threads": {
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_threads",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/threads",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      },
+      "post": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "post_api_v1_ai_threads",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JsonObject"
+              }
+            }
+          },
+          "description": "JSON body parsed by express.json; the route validates it by hand. No key list is claimed.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "POST /api/v1/ai/threads",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/threads/{id}": {
+      "delete": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "delete_api_v1_ai_threads_by_id",
+        "parameters": [
+          {
+            "description": "Path parameter from the mounted route template.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "DELETE /api/v1/ai/threads/{id}",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-write",
+          "enforcedAt": "gate",
+          "note": "Global gate requires a write role; Auditor and Viewer are read-only.",
+          "writeRoles": [
+            "SuperAdmin",
+            "TenantAdmin",
+            "Analyst",
+            "Operator"
+          ]
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      },
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_threads_by_id",
+        "parameters": [
+          {
+            "description": "Path parameter from the mounted route template.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/threads/{id}",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
+    "/api/v1/ai/usage": {
+      "get": {
+        "description": "Mounted at /api/v1/ai by src/modules/ai/routes.ts.",
+        "operationId": "get_api_v1_ai_usage",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JsonObject"
+                }
+              }
+            },
+            "description": "Success. The error envelope below is the only failure shape."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "GET /api/v1/ai/usage",
+        "tags": [
+          "system"
+        ],
+        "x-vmr-auth": {
+          "class": "user-read",
+          "enforcedAt": "gate",
+          "note": "Any authenticated role. When VMR_PUBLIC_READ=true (development opt-in) the gate lets GETs through without a JWT."
+        },
+        "x-vmr-authored": false,
+        "x-vmr-mount": "/api/v1/ai",
+        "x-vmr-router": "src/modules/ai/routes.ts",
+        "x-vmr-validation": "hand"
+      }
+    },
     "/api/v1/audit": {
       "get": {
         "description": "Mounted at /api/v1/audit by src/modules/audit/routes.ts.",

@@ -120,6 +120,63 @@ configJson), `MaintenanceBlackout`, `PlatformSetting` (settings keys incl.
 `scan_frequency_hours`, `default_scan_group`, `lifecycle_feed_*`, `trivy_update_available`),
 `LifecycleRelease` (product_cycle unique).
 
+### Ask AI
+
+- `AiCredential` — one personal or team provider credential per non-null unique
+  `scopeKey` (`tenant:<tenantId>` or `user:<tenantId>:<userId>`). Holds provider,
+  model, optional team `baseUrl`/`networkMode`, nullable secret-box v2
+  `secretEnc`, unique random non-secret `keyRef`, `labelLast4`, `enabled`, and
+  timestamps. Tenant/user relations cascade. Personal rows cannot store an
+  endpoint; custom/local personal rows inherit a matching enabled team endpoint.
+- `AiTenantConfig` — one row per tenant with six feature flags
+  (`assistantEnabled`, `contextEnabled`, `navigationHelpEnabled`,
+  `remediationGuidanceEnabled`, `actionChipsEnabled`, `historyEnabled`), `contextPolicy`
+  (`off|metadata_only|full`, default `metadata_only`), nullable `monthlyTokenCap`,
+  and `updatedAt`. A missing row reads as defaults and is not created by GET.
+  `historyEnabled` defaults **false**.
+- `AiUsageDaily` — token totals keyed by
+  `(tenantId,userId,day,provider,model)`, where `day` is a UTC `YYYY-MM-DD` string;
+  `promptTokens`, `completionTokens`, `requests` (completions counted from the
+  counter's release onward; older rows stay `0`), and `estimated` are scalar columns.
+- `AiModelPrice` — tenant-scoped administrator-entered costs keyed by
+  `(tenantId,provider,model)`; rates are integer micro-USD per 1M tokens, never a
+  seeded vendor price. Deleting the tenant cascades.
+- `AiThread` — one conversation per owner. `(tenantId,userId)` is the complete
+  access scope; `updatedAt` is both the newest-first ordering key and the
+  30-day retention clock. `titleEnc` is a secret-box v2 envelope whose AAD is
+  `ai-thread:<tenantId>:<userId>:<threadId>`. Indexed by
+  `[tenantId,userId,updatedAt]`; deleting the owner/tenant cascades.
+- `AiThreadMessage` — one encrypted message or hidden reservation in a thread.
+  `textEnc` uses AAD `ai-thread:<tenantId>:<userId>:<threadId>:<messageId>`;
+  assistant rows may also carry non-secret provider/model/source/context/usage
+  metadata and `contextPreviewJson`. That field is scalar text in both schemas
+  (not native `Json`) and is parsed with one strict manifest schema on read and
+  write. `reservedAt`/`expiresAt` identify an assistant placeholder: it is
+  excluded from reads/counts until filled, and an hourly/startup reaper deletes
+  an expired lease. `[threadId,createdAt]` and `[expiresAt]` are indexed.
+  A turn reserves two rows; 500 physical messages is the hard write ceiling.
+  Retry reuses the stored user row and reserves only an assistant placeholder;
+  regenerate leases the existing assistant row in place and restores/keeps it on
+  failure or Stop.
+
+Both schemas contain the six AI models and inverse `Tenant`/`User` relations.
+Both migration trees contain these additive migrations:
+
+- `20261127182946_ask_ai` — credentials, tenant config, daily usage.
+- `20261128190000_ai_threads` — threads and messages.
+- `20261129020000_ai_thread_reservations` — nullable reservation lease columns
+  and `[expiresAt]`.
+- `20261129030000_ai_thread_context_preview` — nullable `contextPreviewJson`.
+- `20261130000000_ai_usage_pricing` — `AiUsageDaily.requests` default 0 and
+  `AiModelPrice` (composite tenant/provider/model key, tenant index, tenant
+  cascade); no vendor price is seeded.
+
+The thread migrations add no native JSON columns, so there is no
+SQLite/Postgres JSON-text split in these queries. AI credential ciphertext stays
+in `AiCredential.secretEnc`, not `SecretVault` or `PlatformSetting`; thread
+ciphertext stays in the two thread tables. Key-ring rotation includes both
+through `rewrapAiCredentials` and the thread rewrap pass.
+
 ### Scan lifecycle
 
 `Scan` (deviceId, policyId, status: running/completed/failed, reportHash).

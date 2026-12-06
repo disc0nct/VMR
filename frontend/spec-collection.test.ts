@@ -45,6 +45,7 @@ const REQUIRED = [
   "responsive-tabs.spec.ts",
   "accessibility-actions.spec.ts",
   "console-a11y.spec.ts",
+  "ai-panel.spec.ts",
 ];
 
 function specFiles(): string[] {

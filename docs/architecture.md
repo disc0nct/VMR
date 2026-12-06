@@ -60,9 +60,9 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 
 | Path | Holds |
 |---|---|
-| `modules/` | 16 domain routers: `auth`, `inventory`, `vuln`, `lifecycle`, `remediation`, `policy`, `scan`, `report`, `audit`, `integration`, `intel`, `agent`, `posture`, `users`, `settings`, `status` |
+| `modules/` | 17 domain routers: `auth`, `inventory`, `vuln`, `lifecycle`, `remediation`, `policy`, `scan`, `report`, `audit`, `integration`, `intel`, `agent`, `posture`, `users`, `settings`, `status`, `ai` |
 | `lib/` | Every cross-cutting derivation and contract — see below |
-| `worker/` | Background workers: 14 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
+| `worker/` | Background workers: 16 self-scheduled on import, plus `trivy-release` (started explicitly, 12 h poll) and `lifecycle-feed` (7 d, registered from `modules/lifecycle/routes.ts:20`) - see the table below |
 | `middleware/` | `auth.ts` (JWT + RBAC), `async-handler.ts`, `rateLimit.ts`, `errorHandler.ts` |
 | `security/` | Adversarial regression suites (paranoia tests), not runtime code |
 
@@ -74,9 +74,9 @@ Docker is the Linux alternative: `docker compose up --build` runs Postgres + bac
 - **Wire contracts** — `command-envelope.ts`, `result-proof.ts`, `remediation-contract.ts`, `artifact-manifest.ts`.
 - **Operations** — `operation-run.ts`, `audit-chain.ts`, `realtime.ts`, `agent-mirror.ts`, `msu-*.ts`, `offline-pkg-sources.ts`, `metrics.ts` (dependency-free Prometheus registry), `status.ts` (bounded operational snapshot).
 
-### Mounts (`main.ts:720-761`)
+### Mounts (`backend/src/main.ts`)
 
-`/api/v1/auth`, `/devices`, `/findings`, `/lifecycle`, `/remediations`, `/policies`, `/scans`, `/reports`, `/audit`, `/integrations`, `/intel`, `/agent/offline-pkg`, `/agent`, `/agent/est`, `/posture`, `/users`, `/settings`, `/status`; `/agents` is the legacy alias of the device router and `/enroll` is an enrollment-only alias (deliberately not the whole auth router). `/metrics` sits outside the `/api/v1` JWT gate and uses its own fail-closed bearer token. Unmatched `/api/v1/*` answers a JSON 404 (`main.ts:766`), never Express' HTML page.
+`/api/v1/auth`, `/devices`, `/findings`, `/lifecycle`, `/remediations`, `/policies`, `/scans`, `/reports`, `/audit`, `/integrations`, `/intel`, `/agent/offline-pkg`, `/agent`, `/agent/est`, `/posture`, `/users`, `/settings`, `/status`, `/ai`; `/agents` is the legacy alias of the device router and `/enroll` is an enrollment-only alias (deliberately not the whole auth router). `/metrics` sits outside the `/api/v1` JWT gate and uses its own fail-closed bearer token. Unmatched `/api/v1/*` answers a JSON 404, never Express' HTML page.
 
 ### Request pipeline (`main.ts`)
 
@@ -114,7 +114,7 @@ Three credentials, one gate:
 
 ### Data model
 
-36 Prisma models, grouped by role:
+42 Prisma models, grouped by role:
 
 | Group | Models |
 |---|---|
@@ -124,6 +124,7 @@ Three credentials, one gate:
 | Scans & posture | `Scan`, `PostureAudit`, `PostureFinding`, `PostureAuditRequest`, `PostureRemediation` |
 | Policy & reporting | `Policy`, `MaintenanceBlackout`, `ComplianceReport` |
 | Integrity & archives | `AuditEvent`, `AuditCheckpoint`, `AuditArchiveSegment`, `TicketLink`, `TicketLinkEvent`, `ReportSchedule`, `IdempotencyKey`, `SchemaRepairAudit` |
+| Ask AI | `AiCredential`, `AiTenantConfig`, `AiUsageDaily`, `AiModelPrice`, `AiThread`, `AiThreadMessage` |
 
 Device context is operator-owned and additive: `owner`, lowercase-slug
 `environment`, nullable tri-state `internetFacing` (null=unknown), and `portsAt`.
@@ -160,6 +161,20 @@ Two conventions matter more than the list. **Denormalized index columns** (`Find
 
 `worker/audit-checkpoint.ts` signs contiguous UTC windows of that chain. `worker/audit-archive.ts` then seals unarchived checkpoint windows into byte-exact signed JSONL (`lib/audit-archive.ts`) and verifies them independently (`lib/audit-archive-verify.ts`). Archives are copy-on-write: no audit row is deleted and database retention is unchanged. `GET /api/v1/audit/verify` stays full-chain by default; explicit `?mode=incremental` verifies the full archived prefix plus the unsealed tail, and reports `sealedPrefixContentVerified: true` only when every archive through the anchor actually verified. See `docs/decisions/2026-11-29-audit-archive.md`.
 
+### Flow 4 — Ask AI pointer to normalized SSE
+
+1. The console sends a bounded finding/device pointer, message/history, allowlisted page path, and session id — never record JSON or a system prompt.
+2. Every `/api/v1/ai` route requires a live Analyst/Operator/TenantAdmin/SuperAdmin session even under public-read mode. Chat/test apply the operator kill switch and tenant feature flags, then enforce request/concurrency limits. The read-only preview route is **not** gated by `assistantEnabled` or `VMR_AI_DISABLED`, and the console does not request it while the assistant is hidden.
+3. Credential resolution is enabled personal → enabled team → optional `VMR_AI_*` fallback. Secret-box v2 AI AAD binds tenant, scope, and provider; a key and endpoint resolve as one unit.
+4. The server re-resolves the pointer in the caller's tenant and projects `off`, `metadata_only`, or explicit-admin `full` context. Raw command output, secrets, enrollment material, and host IP stay excluded.
+5. `GET /ai/context-preview` re-runs that resolution for the pre-send disclosure and returns a manifest: pointer, label, policy, truncation, included **field names**, and server-built grounding links — never values. It sets `Cache-Control: no-store` on every outcome and shares the model-discovery 10/user/minute bucket; it makes no provider call, durable write, or audit row.
+6. The server builds its own system prompt, role-filtered navigation/remediation knowledge, and a random-boundary JSON data envelope. No tools/functions are exposed.
+7. Every provider request uses the pinned direct dialer: HTTPS for public hosts, call-time DNS/IP pinning plus peer re-check, no redirects, timeout/byte caps, and exact operator origins for local mode.
+8. An owner-scoped `threadId` is accepted only when `historyEnabled` is true and the caller opted in. Before SSE headers the server locks the parent thread, enforces the 500-message ceiling, and commits the encrypted user message plus a hidden leased assistant placeholder. Successful completion fills that placeholder and emits `done.persisted:true`; post-stream failure keeps the answer and emits `false`; stop/error deletes the placeholder and retains the user row. Retry reuses the stored user row and reserves only an assistant placeholder; regenerate leases the existing assistant row in place and restores/keeps it on failure or Stop. Thread titles and text use secret-box v2 `ai-thread:` AADs; list reads are keyset-paginated at 100, detail reads the newest messages within 500 rows and a 1 MiB pre-decrypt byte budget, ascending, with `truncated` naming omitted older turns, and hourly maintenance reaps expired reservations before deleting threads older than 30 days.
+9. OpenAI-compatible (including NVIDIA NIM) or Anthropic adapters normalize upstream output to VMR `meta/delta/done/error` SSE. `meta.contextPreview` carries that turn's manifest, and each answer's citations come only from that meta — model text is never parsed for links. Resumed threads render each assistant row's stored manifest. The completion path cannot mutate fleet/domain state; it records token usage plus opt-in thread rows, and never a default server-side transcript.
+
+Model discovery (`GET /ai/models`), context preview (`GET /ai/context-preview`), and history (`GET|POST|DELETE /ai/threads`) use the same saved-credential/authentication boundary, `Cache-Control: no-store` before auth/validation, and non-cacheable error paths. See [`modules/ai.md`](modules/ai.md) and [`flows/ai-ask.md`](flows/ai-ask.md).
+
 ## Background workers
 
 Imported for side effects by `main.ts`'s worker block; each is registered with `worker-registry.ts`, which stops them before Prisma disconnects on shutdown and bounds the drain. Registry-scheduled ticks record process-local runs, failures, duration, last success, last tick and derived lag; the ingest worker instruments its raw timer through the same `runWorkerTick` boundary. `worker/trivy-release.ts` is started explicitly rather than self-scheduled, because it exists to watch for a release artifact; it still polls the release feed on a 12 h interval. `worker/lifecycle-feed.ts` also self-registers from `modules/lifecycle/routes.ts` on a 7 d interval.
@@ -183,6 +198,7 @@ Two legacy timers remain deliberately outside that ownership: the 15 s liveness 
 | `msrc-refresh` | 10 min | Pull Microsoft security updates + KB oracle |
 | `posture-sweep` | 24 h | Retain the latest posture audit per device |
 | `offline-bundle-gc` | 24 h | Delete unreferenced bundles, never active ones |
+| `ai-thread-retention` | startup + 1 h | Reap expired assistant reservations, then delete threads older than 30 days; counts only in logs |
 | `trivy-release` | 12 h (explicit start) | Watch for a new trivy release artifact and refresh the mirror |
 | `lifecycle-feed` | 7 d (registered from `modules/lifecycle/routes.ts:20`) | Refresh the lifecycle/EOL feed |
 
@@ -203,17 +219,17 @@ Two legacy timers remain deliberately outside that ownership: the 15 s liveness 
 
 Frontend feature docs (routes, API client, UI system) live in [`docs/frontend/`](frontend/).
 
-**Providers** (outer to inner): `ThemeProvider` → `AuthProvider` → page. `ThemeProvider` applies the saved/OS theme before first paint via an inline script in `layout.tsx`, so there is no light flash. `AuthProvider` deliberately starts with `user = null` on both server and client and loads localStorage in an effect; initializing from storage causes a hydration mismatch on every authenticated page (`components/auth.tsx:43`).
+**Providers** (outer to inner): `ThemeProvider` → `AuthProvider` → `PageContextProvider` → page, with the persistent `AiAssistant` mounted inside that authenticated tree. Conversation/stream state therefore survives navigation while selected-record pointers remain page-local. `ThemeProvider` applies the saved/OS theme before first paint via an inline script in `layout.tsx`, so there is no light flash. `AuthProvider` deliberately starts with `user = null` on both server and client and loads localStorage in an effect; initializing from storage causes a hydration mismatch on every authenticated page (`components/auth.tsx:43`).
 
 **The auth gate is `proxy.ts`**, Next 16's replacement for `middleware.ts`. It checks only for the *presence* of the `vmr_token` cookie and redirects anonymous traffic to `/login?next=<full path+query>`; token verification stays backend-side, where it already happens on every route. Trusting cookie *content* here would be a second implementation that drifts from the first.
 
 **One shell, one permission table.** `components/shell.tsx` renders the sidebar/topbar and asks `canViewPage(action)` for each entry; the same predicate drives the forbidden-page redirect (`components/rbac.tsx:453`). Sidebar collapse state is applied pre-paint (`data-sb="collapsed"`).
 
-**API client** (`components/api.ts`): base URL resolves at call time — runtime `/runtime-config.js` override → build-time `NEXT_PUBLIC_API_URL` → `http://localhost:3001/api/v1`. `API` is a lazy `Proxy` so a runtime override set after import still applies; a frozen import-time constant is what once shipped production images pointed at localhost. `authHeaders()` attaches the Bearer token; `credentials: "include"` lets the HttpOnly cookie ride along.
+**API client** (`components/api.ts`): base URL resolves at call time — runtime `/runtime-config.js` override → build-time `NEXT_PUBLIC_API_URL` → `http://localhost:3001/api/v1`. `API` is a lazy `Proxy` so a runtime override set after import still applies; a frozen import-time constant is what once shipped production images pointed at localhost. `authHeaders()` attaches the Bearer token; `credentials: "include"` lets the HttpOnly cookie ride along. A runtime override must use the same origin baked into the console CSP; moving to a new API origin requires rebuilding the frontend (or deliberately changing its CSP). AI uses this same VMR API transport and never adds a provider origin to the console.
 
 **UI system**: HeroUI v3 compound components (`Card.Header`, `Table.Content`, …) over Tailwind v4 tokens (`--surface`, `--text-muted`, `--accent`, …). Pages use those components directly; `components/ui.tsx` adds the shared primitives (`Button`, `Card`, `Stat`, `Meter`, `EmptyState`, `ErrorState`, `RefreshButton`, `Badge`, `Segments`, `Skeleton`, `CopyButton`, `SectionLabel`, and the `riskColor` helper). Resizable tables use `Table.ResizableContainer` + `Table.ColumnResizer` with widths persisted per page. Long tables clamp text with explicit `-webkit-box` mechanics when a `block` utility would otherwise win the cascade.
 
-**Tests run in `node` — there is no jsdom and no @testing-library.** `lib/hook-host.ts` mounts the real component (state, refs, effects, cleanups) and returns the real element tree, so `expect(renderedText).toContain(...)` is a behavioural assertion. Source-text assertions are explicitly rejected as evidence. A Playwright spec runs only if it is listed in `playwright.config.ts`'s `testMatch` (currently six specs — `e2e`, `audit-paging`, `accessibility-actions`, `console-a11y`, `posture-actions`, `responsive-tabs` — 33 tests, one worker); `spec-collection.test.ts` fails the build on any spec that is not collected (its `DEFERRED` allowlist is empty).
+**Tests run in `node` — there is no jsdom and no @testing-library.** `lib/hook-host.ts` mounts the real component (state, refs, effects, cleanups) and returns the real element tree, so `expect(renderedText).toContain(...)` is a behavioural assertion. Source-text assertions are explicitly rejected as evidence. A Playwright spec runs only if it is listed in `playwright.config.ts`'s `testMatch` (currently seven specs — `e2e`, `audit-paging`, `accessibility-actions`, `console-a11y`, `posture-actions`, `responsive-tabs`, `ai-panel` — one worker); `spec-collection.test.ts` fails the build on any spec that is not collected (its `DEFERRED` allowlist is empty).
 
 ## Agent (`agent/supervisor/`)
 
@@ -256,6 +272,11 @@ The deployment contract (`lib/deploy-contract.ts`) is resolved once at boot and 
 | `TLS_CERT_PATH`, `TLS_KEY_PATH` | HTTPS listener; production requires existing, matching, SAN-covering files |
 | `VAULT_MASTER_KEY` | Legacy/no-ring vault key; production requires it |
 | `VAULT_KEYS`, `VAULT_ACTIVE_KEY_ID` | Optional authoritative key ring and sealing-key id; backend production preflight validates every ring entry |
+| `VMR_AI_DISABLED` | Optional operator kill switch; exact `1` overrides tenant flags for chat/test and assistant visibility |
+| `VMR_AI_PROVIDER`, `VMR_AI_BASE_URL`, `VMR_AI_NETWORK_MODE`, `VMR_AI_MODEL`, `VMR_AI_API_KEY` | Optional deployment-managed AI credential fallback after personal/team rows; cloud fallback requires a key |
+| `VMR_AI_ALLOW_LOCAL_EGRESS`, `VMR_AI_LOCAL_ORIGINS`, `VMR_AI_EGRESS_ALLOWLIST` | Operator-only local/custom-egress policy; exact local origins and custom cloud hostnames |
+| `VMR_AI_TIMEOUT_MS`, `VMR_AI_MAX_RESPONSE_BYTES` | Optional positive timeout/byte caps (defaults 120000 ms / 262144 bytes) |
+| `VMR_AI_MAX_OUTPUT_TOKENS`, `VMR_AI_USER_REQUESTS_PER_MIN`, `VMR_AI_TENANT_MAX_CONCURRENT` | Reserved/forwarded only; current code uses fixed 1024 output tokens, 10 chat requests/user/min, and 4 concurrent completions/tenant |
 | `MTLS_CA_PATH`, `VMR_CRL_DP_URL` | Optional client-cert request and CRL distribution point (default off) |
 | `REDIS_URL`, `S3_ENDPOINT` / `S3_BUCKET` | Optional shared cache/realtime fan-out and evidence backends; with both `DATABASE_URL` and `REDIS_URL` configured, a Redis outage fails vault cache operations closed |
 | `VMR_PUBLIC_READ`, `CORS_ORIGIN` | Read-gate opt-out; additional console origins |
@@ -278,14 +299,21 @@ Integration credentials are stored as `SecretVault` rows keyed
 documented environment variable only when the row is absent; the authenticated
 `POST /api/v1/settings/vault/rotate` route is the key-ring rewrap entry point.
 
-Docker is the Linux path: Postgres + `migrate` + backend + frontend, with `full`/`tls`/`awx` profiles. `setup-onprem.sh` generates secrets, provisions `./tls`, writes `.env`, then starts the profile set (`--profile full --profile tls`; the non-TLS path exists only when TLS is declined). `ansible/` carries signed playbooks (precheck, patch, postcheck, rollback, validation) used by the AWX orchestrator path.
+AI credentials are separate `AiCredential` rows, never `SecretVault` or
+`PlatformSetting`. They use secret-box v2 with AAD
+`ai:<tenantId>:<scopeKey>:<provider>`, no plaintext cache, and the same rotation
+route through `rewrapAiCredentials`. Optional `VMR_AI_*` values are fallbacks
+only after enabled personal/team rows. Compose forwards them to the backend
+only; it starts no model server and defines no `NEXT_PUBLIC_AI_*` flag.
+
+Docker is the Linux path: Postgres + `migrate` + backend + frontend, with `full`/`tls`/`awx` profiles. `setup-onprem.sh` generates secrets, provisions `./tls`, writes `.env`, then starts the profile set (`--profile full --profile tls`; the non-TLS path exists only when TLS is declined). Acknowledged upgrades preserve recognized secret values but rewrite `.env`, `backend/.env`, and `frontend/.env`; unrecognized manual keys are not retained, so durable console/vault AI configuration is the supported installer path. `ansible/` carries signed playbooks (precheck, patch, postcheck, rollback, validation) used by the AWX orchestrator path.
 
 ## Verification architecture
 
 The test layout is part of the architecture because several rules exist to stop a green run from lying:
 
 - **Backend** — `vitest` with `fileParallelism: false`. Parallel workers fork the audit hash-chain and flake on SQLite. Test databases are **provisioned from migrations** into a per-run file, never copied from `dev.db`; `dev.db` is hashed before and after and the run aborts if it changed.
-- **Frontend** — `vitest` in `node` via `hook-host.ts`, `tsc --noEmit`, `eslint`, then `next build`. Playwright is a separate runner; its `testMatch` lists six specs (33 tests, `workers: 1`, fixtures gated by `VMR_E2E_FIXTURES=1`).
+- **Frontend** — `vitest` in `node` via `hook-host.ts`, `tsc --noEmit`, `eslint`, then `next build`. Playwright is a separate runner; its `testMatch` lists seven specs (`workers: 1`, fixtures gated by `VMR_E2E_FIXTURES=1`, AI smoke on the guarded fixture).
 - **Agent** — `go vet`, `go test -count=1`, and cross-compiles for Linux/Windows so a platform-specific break is caught before release.
 - **Live smoke** — `backend/e2e-test.ps1` boots the real `dist/main.js`, enrolls a device, and reports exit 0 only when failures, unclaimed errors, and missing steps are all zero. Its result is the **process exit code** plus a machine-readable `E2E_EXIT_STATUS` line, not a printed sentence.
 - **PowerShell contract suites** — five suites in CI (`e2e-test`, backup/restore, agent build, trivy sync, Windows lifecycle). They run on Windows because they exercise real scripts and real ports; each asserts a non-zero test count and zero skips, so a preflight abort cannot read as green.
@@ -304,4 +332,5 @@ Stated so a reader does not infer capability from a file name:
 - **mTLS is migration mode by default**: the server may *request* a client certificate, but the app-layer fingerprint pin remains authoritative. Enforced tenants are an explicit opt-in.
 - **AWX is optional, and its absence is not papered over.** When policy selects AWX and the launch is refused, the task stays `scheduled` and the operator gets a flat `{error, code}` with an `awx` discriminator — the command is never re-routed onto the agent behind the operator's back. A signed dry run that cannot be evaluated refuses with `503 DRY_RUN_UNAVAILABLE` rather than claiming success.
 - **Win7 support** is a separate legacy build (Go 1.20) with its own artifact; the modern binary targets current Windows/Linux.
+- **Ask AI is backend-only provider egress.** The pinned direct transport does not inherit `HTTPS_PROXY`; the console CSP never gains a provider origin. Conversation history is off by default and, when a tenant enables it and a user opts in, stores only encrypted owner-scoped threads for 30 days — never an admin-browsable transcript. The monthly token cap is soft, and without Redis the AI rate/concurrency state is per-instance.
 - **What is stubbed vs shipped** is recorded per phase in `docs/adr/`; capability claims belong there, not in a comment.

@@ -29,6 +29,32 @@ export type ErrorCode =
   | 'TIMEOUT'
   | 'UPSTREAM_UNAVAILABLE'
   | 'DB_UNAVAILABLE'
+  // AI failures cross the same global funnel as domain failures. Keeping the
+  // complete closed catalog here prevents a provider refusal becoming INTERNAL.
+  | 'AI_DISABLED'
+  | 'AI_NOT_CONFIGURED'
+  | 'AI_KEY_STORAGE_UNAVAILABLE'
+  | 'AI_CREDENTIAL_UNREADABLE'
+  | 'AI_FORBIDDEN'
+  | 'AI_CONTEXT_NOT_FOUND'
+  | 'AI_EGRESS_DENIED'
+  | 'AI_LOCAL_EGRESS_DISABLED'
+  | 'AI_RATE_LIMITED'
+  | 'AI_CONCURRENCY_LIMITED'
+  | 'AI_TOKEN_CAP'
+  | 'AI_PROVIDER_AUTH'
+  | 'AI_PROVIDER_RATE_LIMIT'
+  | 'AI_PROVIDER_TIMEOUT'
+  | 'AI_PROVIDER_UNAVAILABLE'
+  | 'AI_CONTENT_FILTERED'
+  | 'AI_UPSTREAM_INVALID'
+  | 'AI_UPSTREAM_TOO_LARGE'
+  | 'AI_TEST_TRANSPORT_REQUIRED'
+  // Saved-thread retry/regenerate refusals. Each is a 409 with a distinct code
+  // so the console can tell a full thread from an in-flight turn or a stale mode.
+  | 'AI_THREAD_LIMIT'
+  | 'AI_THREAD_TURN_IN_PROGRESS'
+  | 'AI_THREAD_TURN_STATE'
   // P1 Task 13: the multi-step operation run (lib/operation-run.ts).
   //  * REQUIRES_DATABASE - a resumable run was asked for with no DATABASE_URL.
   //    Retryable in the sense that configuring a database fixes it, and it is a
@@ -70,6 +96,28 @@ export class VmrError extends Error {
     TIMEOUT: 408,
     UPSTREAM_UNAVAILABLE: 502,
     DB_UNAVAILABLE: 503,
+    AI_DISABLED: 403,
+    AI_NOT_CONFIGURED: 409,
+    AI_KEY_STORAGE_UNAVAILABLE: 503,
+    AI_CREDENTIAL_UNREADABLE: 503,
+    AI_FORBIDDEN: 403,
+    AI_CONTEXT_NOT_FOUND: 404,
+    AI_EGRESS_DENIED: 400,
+    AI_LOCAL_EGRESS_DISABLED: 403,
+    AI_RATE_LIMITED: 429,
+    AI_CONCURRENCY_LIMITED: 429,
+    AI_TOKEN_CAP: 429,
+    AI_PROVIDER_AUTH: 502,
+    AI_PROVIDER_RATE_LIMIT: 502,
+    AI_PROVIDER_TIMEOUT: 504,
+    AI_PROVIDER_UNAVAILABLE: 502,
+    AI_CONTENT_FILTERED: 422,
+    AI_UPSTREAM_INVALID: 502,
+    AI_UPSTREAM_TOO_LARGE: 502,
+    AI_TEST_TRANSPORT_REQUIRED: 503,
+    AI_THREAD_LIMIT: 409,
+    AI_THREAD_TURN_IN_PROGRESS: 409,
+    AI_THREAD_TURN_STATE: 409,
     OPERATION_RUN_REQUIRES_DATABASE: 503,
     OPERATION_RUN_BUSY: 409,
     OPERATION_RUN_FAILED: 503,

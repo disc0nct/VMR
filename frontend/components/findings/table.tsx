@@ -184,7 +184,7 @@ export function renderFindingsTable(options: FindingsTableOptions): ReactNode {
                             const description = finding.description || finding.vulnerability?.description || "—";
                             const subject = findingActionSubject(finding, query.deviceNameById);
                             return (
-                              <Table.Row key={finding.id} id={finding.id} className="cursor-pointer" onAction={() => { actions.setSelected(finding); actions.setDescExpanded(false); }}>
+                              <Table.Row key={finding.id} id={finding.id} className="cursor-pointer" onAction={() => { actions.setPinnedFinding(null); actions.setSelected(finding); actions.setDescExpanded(false); }}>
                                 <Table.Cell className="pe-0">
                                   <Checkbox aria-label={`Select finding ${finding.id}`} slot="selection" className="shrink-0">
                                     <Checkbox.Content><Checkbox.Control><Checkbox.Indicator /></Checkbox.Control></Checkbox.Content>

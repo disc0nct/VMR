@@ -1,8 +1,11 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import express from 'express';
 import { app } from '../main.js';
 import { prisma } from '../lib/prisma.js';
+import { AiError, type AiErrorCode } from '../modules/ai/errors.js';
+import { errorHandler } from './errorHandler.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_change_me_32_chars_min';
 function bearer(role: string) {
@@ -76,6 +79,47 @@ describe('uniform error shape (404 NOT_FOUND + 401 AUTH_REQUIRED)', () => {
 // answered at all (Express 4 discards the promise an async handler returns), so
 // there was no shape to lock. This case is the shape contract for the funnel
 // path that a database/filesystem/upstream failure takes.
+describe('AI errors through the global funnel', () => {
+  it('preserves every stable AI code and its exact HTTP status in a flat body', async () => {
+    const expected: Record<AiErrorCode, number> = {
+      AI_DISABLED: 403,
+      AI_NOT_CONFIGURED: 409,
+      AI_KEY_STORAGE_UNAVAILABLE: 503,
+      AI_CREDENTIAL_UNREADABLE: 503,
+      AI_FORBIDDEN: 403,
+      AI_CONTEXT_NOT_FOUND: 404,
+      AI_EGRESS_DENIED: 400,
+      AI_LOCAL_EGRESS_DISABLED: 403,
+      AI_RATE_LIMITED: 429,
+      AI_CONCURRENCY_LIMITED: 429,
+      AI_TOKEN_CAP: 429,
+      AI_PROVIDER_AUTH: 502,
+      AI_PROVIDER_RATE_LIMIT: 502,
+      AI_PROVIDER_TIMEOUT: 504,
+      AI_PROVIDER_UNAVAILABLE: 502,
+      AI_CONTENT_FILTERED: 422,
+      AI_UPSTREAM_INVALID: 502,
+      AI_UPSTREAM_TOO_LARGE: 502,
+      AI_TEST_TRANSPORT_REQUIRED: 503,
+      AI_THREAD_LIMIT: 409,
+      AI_THREAD_TURN_IN_PROGRESS: 409,
+      AI_THREAD_TURN_STATE: 409,
+    };
+    const probe = express();
+    probe.get('/:code', (req, res, next) => {
+      next(new AiError(req.params.code as AiErrorCode, 'Safe AI refusal'));
+    });
+    probe.use(errorHandler);
+
+    for (const [code, status] of Object.entries(expected)) {
+      const response = await request(probe).get(`/${code}`);
+      expect(response.status, code).toBe(status);
+      expect(response.type, code).toBe('application/json');
+      expect(response.body, code).toEqual({ error: 'Safe AI refusal', code });
+    }
+  });
+});
+
 describe('uniform error shape for a rejected async route', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 

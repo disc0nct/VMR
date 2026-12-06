@@ -10,8 +10,16 @@
 // "undetermined". `PublicDestinationError` already carried the distinction in its `code`, so the fix
 // was to surface it rather than to invent a third answer.
 
-import { describe, it, expect } from 'vitest';
-import { isPrivateTarget, inspectPublicTarget, PublicDestinationError, type Resolver } from './public-destination.js';
+import { describe, it, expect, vi } from 'vitest';
+import {
+  __setPinnedTransportForTests,
+  isPrivateTarget,
+  inspectPublicTarget,
+  PublicDestinationError,
+  requestPinnedPublicUrlStream,
+  type ConnectFn,
+  type Resolver,
+} from './public-destination.js';
 
 // The resolver contract is `(hostname, {all}) => Promise<DnsAnswer[]>` - a bare ARRAY of answers,
 // each `{address, family}`. The first draft of these fixtures answered `{addrs: [...]}`, which the
@@ -98,5 +106,36 @@ describe('public-destination: an undetermined target is not a private target', (
     expect(got.private).toBe(true);
     expect(got.error!.code).toBe('SSRF_URL_INVALID');
     expect(got.error!.status).toBe(400);
+  });
+});
+
+describe('public-destination: an inspection verdict is not a reusable dial authorization', () => {
+  it('the streaming request resolves again and refuses a host that rebound after inspection', async () => {
+    const resolver = vi
+      .fn<Resolver>()
+      .mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }])
+      .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }])
+      .mockResolvedValue([{ address: '93.184.216.34', family: 4 }]);
+    const connect = vi.fn<ConnectFn>(async (destination) => ({
+      peerAddress: destination.address,
+      response: new Response('ok', { status: 200 }),
+    }));
+    __setPinnedTransportForTests({ resolver, connect });
+
+    try {
+      const url = 'https://example.com/stream';
+      expect((await inspectPublicTarget(url, { resolver })).private).toBe(false);
+      await expect(requestPinnedPublicUrlStream(url)).rejects.toMatchObject({ code: 'SSRF_TARGET_NOT_PUBLIC' });
+      expect(connect).not.toHaveBeenCalled();
+
+      // POSITIVE CONTROL: the same streaming path really delivers when the call-time answer is
+      // public. Without it, "the rebound host never connected" could mean no request ever ran.
+      const response = await requestPinnedPublicUrlStream(url);
+      expect(await response.text()).toBe('ok');
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(connect.mock.calls[0]![0].address).toBe('93.184.216.34');
+    } finally {
+      __setPinnedTransportForTests(null);
+    }
   });
 });

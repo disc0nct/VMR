@@ -202,6 +202,10 @@ const PERM_MAP: Record<string, string[]> = {
   // allowed. `settings-permissions.test.tsx` carries the test that names this
   // reason, so a later reader does not "fix" it into a denial.
   trigger_scan: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  // AI routes mirror the backend's Analyst+ gate. Team configuration is
+  // deliberately narrower and matches requireAiAdmin in modules/ai/routes.ts.
+  use_ai_assistant: ["Analyst", "Operator", "TenantAdmin", "SuperAdmin"],
+  manage_ai_settings: ["TenantAdmin", "SuperAdmin"],
 
   // ── Page read gates ───────────────────────────────────────────────────
   // `view_lifecycle` is a MIRROR. lifecycle/routes.ts: every lifecycle-DATA GET
@@ -349,6 +353,8 @@ export const ACTION_LABEL: Record<string, string> = {
   manage_settings: "Change platform settings",
   preview_auto_remediation: "Preview auto-remediation",
   trigger_scan: "Trigger a fleet scan",
+  use_ai_assistant: "Use the AI assistant",
+  manage_ai_settings: "Manage AI settings",
   posture_remediate: "Posture remediation",
   lifecycle_exception: "End-of-life exception",
   // The four PAGE READ GATES. No control in the console refuses them today — a
@@ -391,6 +397,8 @@ export const ACTION_DOES: Record<string, string> = {
   manage_settings: "rewrites the platform settings this console owns, fleet-wide",
   preview_auto_remediation: "lists the remediation tasks auto-remediation WOULD create, without creating them",
   trigger_scan: "makes every enrolled host run a vulnerability scan now",
+  use_ai_assistant: "asks the server-resolved AI provider a read-only question using the selected page context",
+  manage_ai_settings: "changes tenant-wide AI features, context policy, provider defaults and token limits",
   posture_remediate: "asks the host's agent to fix a failing posture check, and records what it did",
   lifecycle_exception: "records a time-boxed acceptance that this host is past vendor support, so the fleet report stops counting it as an unapproved risk",
   view_lifecycle: "reads the fleet's end-of-life posture, the release feed and the exceptions already recorded",

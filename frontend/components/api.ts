@@ -6,10 +6,10 @@
 // applied (`${API}/path` concatenation style stays valid everywhere).
 //
 // Base-URL precedence (first non-empty wins):
-//   1. window.__VMR_API_URL — RUNTIME override from /runtime-config.js, so a
-//      Docker/on-prem operator can repoint a BUILT console at any backend by
-//      editing one static file instead of rebuilding (the old build-time-only
-//      default silently pointed prod images at localhost).
+//   1. window.__VMR_API_URL — RUNTIME override from /runtime-config.js. It can
+//      change the API base without a rebuild only when the origin matches the
+//      build-time CSP allowance; moving to a new origin requires rebuilding the
+//      frontend (or deliberately changing its CSP).
 //   2. process.env.NEXT_PUBLIC_API_URL — build-time default.
 //   3. http://localhost:3001/api/v1 — local dev fallback.
 function normalizeBase(v: string): string {
@@ -107,12 +107,10 @@ export function notifyAuthChange() {
  *      parseable JSON, is JSON `null`, carries a non-JSON content type, or is
  *      a bodiless 204/205 REJECTS with API_CONTRACT_ERROR_CODE. There is no
  *      longer any `undefined` success for a JSON route.
- *   2. `fetchNoContent()` — reserved for a route DECLARED 204-only. It accepts
- *      204/205 (and a 2xx with an empty body) and REJECTS a body it did not
- *      expect, so a 204-only route that quietly starts answering with a payload
- *      is caught instead of silently ignored. Verified against the backend: no
- *      route in `backend/src/modules/*` emits 204 today, so this helper is
- *      deliberately wired to NOTHING until one is declared.
+ *   2. `fetchNoContent()` — for a route DECLARED 204-only, such as owner thread
+ *      delete. It accepts 204/205 (and a 2xx with an empty body) and REJECTS a
+ *      body it did not expect, so a 204-only route that quietly starts answering
+ *      with a payload is caught instead of silently ignored.
  *   3. `requireArrayField()` / `requireArrayBody()` — the minimum shape a route
  *      promises, checked at the call boundary so a `{}` body becomes an error
  *      state and never an empty list.
@@ -377,10 +375,8 @@ export async function fetchApi<T = any>(path: string, init?: RequestInit & { jso
  * the route was never supposed to send, so a silent contract change on either
  * side of the wire is an error rather than a shrug.
  *
- * Deliberately wired to nothing today: verified across
- * `backend/src/modules/*` that no route emits 204, so the honest answer to
- * "which endpoint is 204-only?" is none. A route that adopts 204 gets this
- * helper, and `fetchApi` then rejects it if it ever starts sending JSON again.
+ * Used by the owner-only AI thread delete route. A 204-only route uses this
+ * helper, and `fetchApi` rejects it if it ever starts sending JSON again.
  */
 export async function fetchNoContent(path: string, init?: RequestInit & { json?: any }): Promise<{ ok: true }> {
   const { headers, body } = requestInit(init);

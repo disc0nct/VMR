@@ -52,6 +52,7 @@ import { postureRouter } from '../../src/modules/posture/routes.js';
 import { usersRouter } from '../../src/modules/users/routes.js';
 import { settingsRouter } from '../../src/modules/settings/routes.js';
 import { metricsRouter, statusRouter } from '../../src/modules/status/routes.js';
+import { aiRouter } from '../../src/modules/ai/routes.js';
 
 export interface TopLevelMount {
   /** Exact mount string passed to app.use, as main.ts declares it. */
@@ -96,6 +97,7 @@ export const TOP_LEVEL_MOUNTS: readonly TopLevelMount[] = [
   { path: '/api/v1/users', router: usersRouter, module: 'src/modules/users/routes.ts' },
   { path: '/api/v1/settings', router: settingsRouter, module: 'src/modules/settings/routes.ts' },
   { path: '/api/v1/status', router: statusRouter, module: 'src/modules/status/routes.ts' },
+  { path: '/api/v1/ai', router: aiRouter, module: 'src/modules/ai/routes.ts' },
   { path: '/api/v1/agents', router: inventoryRouter, module: 'src/modules/inventory/routes.ts' },
   { path: '/api/v1/enroll', router: enrollRouter, module: 'src/modules/auth/routes.ts' },
 ];

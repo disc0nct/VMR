@@ -23,6 +23,7 @@ import { postureRouter } from './modules/posture/routes.js';
 import { usersRouter } from './modules/users/routes.js';
 import { settingsRouter } from './modules/settings/routes.js';
 import { metricsRouter, statusRouter } from './modules/status/routes.js';
+import { aiRouter } from './modules/ai/routes.js';
 import { rateLimitMiddleware } from './middleware/rateLimit.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { shutdownWorkers } from './worker/worker-registry.js';
@@ -60,6 +61,7 @@ import './worker/epss-refresh.js';
 import './worker/msrc-refresh.js';
 import './worker/posture-sweep.js';
 import './worker/offline-bundle-gc.js';
+import './worker/ai-thread-retention.js';
 import { startTrivyReleaseWatcher } from './worker/trivy-release.js';
 if (process.env.NODE_ENV !== 'test') startTrivyReleaseWatcher();
 
@@ -182,6 +184,18 @@ app.use((req: any, res, next) => {
   // signature fail on key order/whitespace, so this route keeps the raw Buffer.
   if (req.method === 'POST' && TICKET_WEBHOOK_POST_RE.test((req.originalUrl || req.url).split('?')[0])) {
     return express.raw({ type: '*/*', limit: '256kb' })(req, res, next);
+  }
+  next();
+});
+// AI routes that are never cacheable, including responses terminated by the
+// global rate limiter, the /api/v1 auth gate, or a body-parser failure. This
+// MUST precede express.json so a malformed 400 or an oversized 413 on an AI
+// path still carries no-store. Match Express's case-insensitive route and
+// optional trailing-slash alias. Query strings (scope/refresh/type/id) do not
+// change the route; unrelated paths (including a deeper sub-path) stay out.
+app.use((req, res, next) => {
+  if (/^\/api\/v1\/ai\/(?:models|context-preview|threads(?:\/[^/]+)?)\/?$/i.test((req.originalUrl || req.url).split('?')[0])) {
+    res.set('Cache-Control', 'no-store');
   }
   next();
 });
@@ -739,6 +753,10 @@ app.use('/api/v1', asyncHandler(async (req: any, res, next) => {
   // boundary that wraps the gate wraps the inner call.
   return asyncHandler(authRequired)(req as any, res, async () => {
     if (req.method === 'GET') return next(); // reads: any authenticated role (Viewer/Auditor included); router-level RBAC still applies
+    // AI carries the same WRITE_ROLES gate in its own router so its stable
+    // AI_FORBIDDEN taxonomy survives. Delegating here does not widen access:
+    // aiAuthentication re-checks the role on every mounted AI route.
+    if (req.path === '/ai' || req.path.startsWith('/ai/')) return next();
     requireRole(...WRITE_ROLES)(req, res, next);
   });
 }));
@@ -778,6 +796,8 @@ app.use('/api/v1/users', usersRouter);
 // Platform settings — all authenticated users can read, SuperAdmin only for writes
 app.use('/api/v1/settings', settingsRouter);
 app.use('/api/v1/status', statusRouter);
+// The AI router owns its public-read-closing auth guard and Analyst+ role gate.
+app.use('/api/v1/ai', aiRouter);
 
 // agent compatibility (legacy)
 app.use('/api/v1/agents', inventoryRouter);
