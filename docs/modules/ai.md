@@ -7,7 +7,7 @@
 
 ## Purpose and trust boundary
 
-The browser sends a bounded `{type,id}` finding/device pointer, conversation text, an allowlisted page path, and a session id. It never sends record JSON, evidence, a system prompt, a provider URL for chat, or a provider key. The server re-resolves the pointer under the authenticated caller's tenant, applies the tenant context policy, builds the server-owned prompt, and calls the selected provider through the pinned egress guard. The preview route returns a field-name and display-label manifest, never a second copy of the context values.
+The browser sends a bounded `{type,id}` finding/device/page pointer, conversation text, an allowlisted page path, and a session id. It never sends record JSON, evidence, a system prompt, a provider URL for chat, or a provider key. The server re-resolves the pointer under the authenticated caller's tenant, applies the tenant context policy, builds the server-owned prompt, and calls the selected provider through the pinned egress guard. The preview route returns a field-name and display-label manifest, never a second copy of the context values.
 
 AI is advisory. It has no route or service path that creates or changes findings, remediation tasks, policies, scans, agent commands, or command receipts. A completion can persist `AiUsageDaily` token/request accounting; the aggregate-only usage view derives estimated costs only from administrator-entered tenant rates, and credential/config/pricing mutations persist their dedicated rows and a secret-free audit event in one durable transaction. Conversation history is **off by default**: when a tenant enables `historyEnabled`, a user may opt in per conversation, and only then are encrypted owner-scoped thread rows persisted.
 
@@ -28,7 +28,7 @@ Paths below are relative to `/api/v1/ai`.
 | DELETE | `/credentials/tenant-default` | Delete the team credential; idempotent 204 | TenantAdmin/SuperAdmin |
 | POST | `/test` | Minimal no-record-context completion; optional `credentialScope=me|tenant-default` selects an exact saved row, including a disabled row; 3/user/min | Analyst+; team scope admin-only |
 | GET | `/models` | Discover chat models through the saved/resolved credential; `scope=auto|me|tenant-default`, optional `refresh=1`; 10/user/min; `Cache-Control: no-store` on success and every earlier refusal/error | Analyst+; team scope admin-only |
-| GET | `/context-preview` | Server-resolved manifest for `type=finding|device&id=…`: pointer, display label, effective policy, truncation flag, included field **names**, and deterministic grounding links. No context values. 10/user/min shared with `/models`; `Cache-Control: no-store` on every outcome; unknown/foreign record is `404 AI_CONTEXT_NOT_FOUND` | Analyst+ |
+| GET | `/context-preview` | Server-resolved manifest for `type=finding|device|page&id=…` (for `page`, `id` is the allowlisted route): pointer, display label, effective policy, truncation flag, included field **names**, and deterministic grounding links. No context values. 10/user/min shared with `/models`; `Cache-Control: no-store` on every outcome; unknown/foreign record is `404 AI_CONTEXT_NOT_FOUND` | Analyst+ |
 | POST | `/chat` | Bounded message/history plus optional context pointer and owner `threadId`; optional `threadMode=retry|regenerate` with `threadId` reads the stored turn and omits client message/history; normalized SSE `meta`, `delta`, `done`, `error`; `meta.contextPreview` carries that turn's manifest; a thread request adds `done.persisted`; 10/user/min and 60/tenant/min | Analyst+ |
 | GET | `/threads` | Own threads newest first, keyset-paginated with `nextCursor`; metadata only | Analyst+; owner scope |
 | POST | `/threads` | Create an own empty thread, or seed its title with optional `firstPrompt`; requires `historyEnabled` | Analyst+; owner scope; admin config |
@@ -74,7 +74,7 @@ NVIDIA NIM uses the hosted `integrate.api.nvidia.com` endpoint and a bearer `NVI
 
 `GET /models` accepts no browser-supplied key or URL. It uses the saved/resolved credential and the same pinned transport as chat, calls `GET {baseUrl}/models`, normalizes `{id,label,contextWindow,maxOutput,deprecated}`, filters obvious non-chat entries, and bounds pagination/response bytes. Anthropic follows `after_id` pagination with a 20-page ceiling. A custom endpoint without a model-list API returns an empty list so the operator can use manual entry.
 
-Results are cached for five minutes under `keyRef` plus provider/base URL, or a non-secret caller/provider/base URL identity for environment fallback. Plaintext keys are never cache keys. `refresh=1` bypasses a successful cache entry. The settings dropdown preserves a saved model that disappears from the provider list and always offers **Custom model ID…** for new releases, custom endpoints, and discovery failures. Discovery in the credential console is scope-local: the Personal tab uses the saved personal credential and the Team tab uses the saved team credential. A scope with no saved key keeps **Refresh models** disabled and never borrows the other scope's key; saving a key enables discovery for that scope.
+Results are cached for five minutes under `keyRef` plus provider/base URL, or a non-secret caller/provider/base URL identity for environment fallback. Plaintext keys are never cache keys. `refresh=1` bypasses a successful cache entry. The settings dropdown preserves a saved model that disappears from the provider list and always offers **Custom model ID…** for new releases, custom endpoints, and discovery failures. Discovery in the credential console is scope-local: the Personal tab uses the saved personal credential and the Team tab uses the saved team credential. A scope with no saved key keeps **Refresh models** disabled and never borrows the other scope's key; saving a key enables discovery for that scope. A first save may omit the model (key-only): the row persists with an empty model so discovery can run and the operator can pick from the discovered list, chat resolution skips model-less rows (falling through to team/env), and a blank model on update preserves the stored model.
 
 ## Tenant feature controls
 
@@ -110,11 +110,13 @@ Rates are **micro-USD per million tokens** (`$3.00/1M = 3_000_000`). Prompt and 
 | `metadata_only` (default) | CVE/package/installed/fixed versions, CVSS/severity, KEV/EPSS, and finding status. No hostname, description, evidence, IP, or command output. |
 | `full` | Adds hostname/OS, bounded CVE description, curated evidence fields, and linked-task summaries. Raw evidence JSON, command output, tokens, MFA/enrollment material, and host IPv4/IPv6 remain excluded. |
 
+**Page contexts (`type=page`).** When no finding/device publisher is active, the console derives a page pointer from the pathname (allowlisted routes only; a record pointer always wins). The server resolves tenant-scoped aggregates per page, role-gated by the route's own allowlist in `VMR_ROUTES`: Dashboard/Findings fleet counts (totals, open, risk bands, KEV, overdue, by-status), Devices (online/stale, OS/criticality/lifecycle distributions, agent versions), Scans (by-status, last-24h), Remediations (by-status/action, failed-24h), Posture (grade distribution, average score, check counts from latest audits), Lifecycle (by-state counts, accepted exceptions), Reports (the canonical 30d summary projection — compliance, findings, remediation rates, OS risk matrix), Policies (name/type/enabled registries), Users (role counts; SuperAdmin-only route), Audit (event count/recency and degraded flag — integrity verification itself is never run for a context snapshot), Integrations (ticket-link counts and configured provider names from vault keys, never values), and Settings (effective AI feature state plus allowlisted platform toggles). `metadata_only` carries these aggregates; `full` adds bounded detail lists (top/recent records, capped at 5–20 rows, redacted through the same `safeText` projection). Finding/device pointers were enriched in the same pass: risk score, SLA/first-seen/KEV-due dates at both tiers; task exit codes and timestamps, vulnerability aliases, device agent/posture/software facts at `full`.
+
 Selecting `full` is an explicit TenantAdmin/SuperAdmin opt-in. Context is JSON data inside a random per-request boundary, with `<`, U+2028, and U+2029 escaped. Metadata/full envelopes are bounded to 8,000/24,000 serialized UTF-16 code units and report truncation on the per-turn manifest (`meta.contextPreview.truncated`); the top-level SSE meta does not duplicate the flag.
 
 ## Context preview and deterministic citations
 
-`GET /context-preview?type=finding|device&id=<id>` re-resolves the pointer through the same tenant-scoped resolver and returns `{ preview }`:
+`GET /context-preview?type=finding|device|page&id=<id>` re-resolves the pointer through the same tenant-scoped resolver and returns `{ preview }`:
 
 | Field | Meaning |
 | --- | --- |
@@ -132,7 +134,8 @@ Grounding links are deterministic and built only from the tenant-scoped resolved
 - finding → `/findings?deviceId=<deviceId>&q=<cveId>`, falling back to the package name when no CVE is available;
 - device → `/devices/<id>`;
 - evidence → `/devices/<deviceId>#evidence`;
-- task → `/remediations?task=<id>` (tasks are selected only under `full`).
+- task → `/remediations?task=<id>` (tasks are selected only under `full`);
+- page → the allowlisted route itself plus closely related console pages (kind `page`).
 
 The primary record is first, `kind:id` duplicates are removed, and at most five links are returned. Every path/query value is percent-encoded; labels pass the same redaction/cap as model text and are bounded to 160 bytes. Model output is never parsed for links, and the browser never supplies one.
 
