@@ -16,7 +16,9 @@ package main
 // part of the tested contract instead of an accident of the status check.
 
 import (
+	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -246,6 +248,113 @@ func TestEnrollAdoptsDeviceIDFromDataDirConfig(t *testing.T) {
 	}
 	if gotBody["deviceId"] != "dev-datadir-1" {
 		t.Fatalf("enroll must declare the adopted data-dir device id, got %q (body keys: %v)", gotBody["deviceId"], gotBody)
+	}
+}
+
+// testEnrollJWT mints an UNSIGNED-shaped enroll JWT carrying a jti — the
+// agent only decodes the payload (the server verifies the signature), so
+// the signature segment is filler by construction.
+func testEnrollJWT(jti string) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." +
+		enc([]byte(`{"scope":"enroll","tenantId":"t_default","jti":"`+jti+`"}`)) + ".sig"
+}
+
+func seedPreexistingResultKey(t *testing.T, dir string) (ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range resultIdentityFiles(priv, pub) {
+		if err := os.WriteFile(filepath.Join(dir, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return pub, priv
+}
+
+// R2-04: a declared re-enroll holding a PRE-EXISTING result key signs the
+// reclaim text (declared-reclaim-v1|jti|deviceId) — the server verifies it
+// against the registered public key before rotating the cert pin.
+func TestEnrollDeclaredProofSignedWithExistingResultKey(t *testing.T) {
+	isolateEnroll(t)
+	dir := t.TempDir()
+	pub, _ := seedPreexistingResultKey(t, dir)
+	var gotBody map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/enroll" {
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		}
+		w.Write([]byte(`{"deviceId":"dev-declared-1","hostId":"HOST-x-1","serverPublicKey":"key","certFingerprint":"fp"}`))
+	}))
+	defer srv.Close()
+	cfg := Config{ServerURL: srv.URL, DataDir: dir, EnrollToken: testEnrollJWT("jti-proof-1"), DeviceID: "dev-declared-1"}
+	if _, _, _, err := enroll(cfg); err != nil {
+		t.Fatalf("declared enroll with existing result key must succeed: %v", err)
+	}
+	if gotBody["deviceId"] != "dev-declared-1" {
+		t.Fatalf("deviceId must be declared, got %q", gotBody["deviceId"])
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(gotBody["declaredProof"])
+	if err != nil {
+		t.Fatalf("declaredProof must be base64url: %v (got %q)", err, gotBody["declaredProof"])
+	}
+	if !ed25519.Verify(pub, []byte("declared-reclaim-v1|jti-proof-1|dev-declared-1"), sig) {
+		t.Fatal("declaredProof must verify against the pre-existing result public key over declared-reclaim-v1|jti|deviceId")
+	}
+}
+
+// R2-04 fallback: when the server refuses the reclaim (this agent's key is
+// NOT the registered one — catastrophic local identity loss), enroll
+// retries ONCE undeclared instead of looping stub-exits forever.
+func TestEnrollReclaimRefusalFallsBackUndeclared(t *testing.T) {
+	isolateEnroll(t)
+	dir := t.TempDir()
+	seedPreexistingResultKey(t, dir)
+	var bodies []map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/enroll" {
+			var m map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&m)
+			bodies = append(bodies, m)
+			if len(bodies) == 1 {
+				w.WriteHeader(401)
+				w.Write([]byte(`{"error":"declared re-enroll requires proof of possession of the enrolled result key","code":"ENROLLMENT_RECLAIM_PROOF_REQUIRED"}`))
+				return
+			}
+		}
+		w.Write([]byte(`{"deviceId":"dev-fresh-9","hostId":"HOST-fresh-9","serverPublicKey":"key","certFingerprint":"fp"}`))
+	}))
+	defer srv.Close()
+	cfg := Config{ServerURL: srv.URL, DataDir: dir, EnrollToken: testEnrollJWT("jti-proof-2"), DeviceID: "dev-declared-1"}
+	id, _, _, err := enroll(cfg)
+	if err != nil {
+		t.Fatalf("fallback undeclared enroll must succeed: %v", err)
+	}
+	if id != "dev-fresh-9" {
+		t.Fatalf("fallback must return the freshly minted id, got %q", id)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("want exactly 2 attempts (declared refused, undeclared retry), got %d", len(bodies))
+	}
+	if bodies[0]["deviceId"] != "dev-declared-1" || bodies[0]["declaredProof"] == "" {
+		t.Fatalf("first attempt must be declared WITH proof, got deviceId=%q proof=%q", bodies[0]["deviceId"], bodies[0]["declaredProof"])
+	}
+	if _, declared := bodies[1]["deviceId"]; declared {
+		t.Fatalf("fallback attempt must NOT declare, got %q", bodies[1]["deviceId"])
+	}
+	if _, proof := bodies[1]["declaredProof"]; proof {
+		t.Fatalf("fallback attempt must NOT carry a proof, got %q", bodies[1]["declaredProof"])
+	}
+	block, _ := pem.Decode([]byte(bodies[1]["csr"]))
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatalf("fallback CSR must parse: %v", err)
+	}
+	hostname, _ := os.Hostname()
+	if csr.Subject.CommonName != hostname {
+		t.Fatalf("fallback CSR CN must be the hostname, got %q want %q", csr.Subject.CommonName, hostname)
 	}
 }
 

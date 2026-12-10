@@ -9,7 +9,7 @@ import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 
 import { issueDeviceCert, serverPublicKeyB64, isRevoked, validateDeviceCsr, assertIssuedCertMatchesCsr, type ValidatedDeviceCsr, type IssuedCert } from '../../lib/pki.js';
 import { appendAuditDurable } from '../audit/routes.js';
-import { enrollmentResultKeyChallenge, issueResultKeyChallenge } from '../../lib/result-proof.js';
+import { enrollmentResultKeyChallenge, issueResultKeyChallenge, verifyDeclaredReclaimProof } from '../../lib/result-proof.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
 import { resolveSessionUser } from '../../lib/session.js';
 import { isDemoFallbackEnabled, demoUsers } from '../../lib/demo-users.js';
@@ -582,7 +582,9 @@ function isLockContention(e: any): boolean {
   return code === 'P2024' || /database is locked|database table is locked|SQLITE_BUSY/i.test(String(e?.message ?? ''));
 }
 function isEnrollmentControlError(e: any): boolean {
-  return e?.status === 409 || e?.status === 400;
+  // 401 = declared-reclaim proof gate (ENROLLMENT_RECLAIM_PROOF_REQUIRED):
+  // a deliberate refusal, never a lock-retryable contention failure.
+  return e?.status === 409 || e?.status === 400 || e?.status === 401;
 }
 
 /** Retry the whole transaction on SQLite write-lock contention. */
@@ -620,6 +622,11 @@ function classifyRepeatClaim(
 interface EnrollIdentityFields {
   tenantId: string;
   requestedDeviceId: string | null;
+  // Declared-reclaim possession proof (R2-04): required when the declared
+  // row already exists AND has a registered result key. enrollChallenge is
+  // the token jti the proof is bound to (server-derived, never client-sent).
+  declaredProof?: string;
+  enrollChallenge?: string | null;
   host: string;
   os: string;
   osVersion: string;
@@ -639,6 +646,30 @@ function deviceIdentityData(fields: EnrollIdentityFields, issued: IssuedCert) {
     certFingerprint: issued.fingerprintSha256,
     lastSeen: new Date(),
   };
+}
+
+/**
+ * R2-04 possession gate for DECLARED re-claims: when the declared row
+ * already exists AND has a registered result key, the enrollee must prove
+ * possession of that key (signature over the token-jti-bound reclaim
+ * text). Token possession alone rotates the cert pin onto a claimant's
+ * key — with the proof, a cloned config + leaked token is not enough.
+ * Rows with NO registered key (legacy) keep the token-only path; the
+ * audit's declaredReclaim fields keep either path visible. The agent
+ * treats ENROLLMENT_RECLAIM_PROOF_REQUIRED as "fall back to undeclared
+ * enrollment" (catastrophic-loss case: data dir gone incl. result key).
+ */
+async function assertDeclaredReclaimProof(tx: any, deviceId: string, fields: EnrollIdentityFields): Promise<void> {
+  const storedKey: any = await tx.deviceResultKey.findFirst({ where: { deviceId, revokedAt: null } });
+  if (!storedKey) return;
+  const ok = fields.enrollChallenge
+    ? verifyDeclaredReclaimProof({ challenge: fields.enrollChallenge, deviceId, publicKeyB64: String(storedKey.publicKeyB64), declaredProof: fields.declaredProof })
+    : false;
+  if (!ok) {
+    throw Object.assign(new Error('declared re-enroll requires proof of possession of the enrolled result key'), {
+      status: 401, code: 'ENROLLMENT_RECLAIM_PROOF_REQUIRED',
+    });
+  }
 }
 
 /**
@@ -677,6 +708,7 @@ async function commitEnrollment(input: {
       // must never change it, otherwise the operator's support ticket reference
       // silently stops matching the host.
       enrolledHostId = row?.hostId || deriveHostId(fields.host, deviceId);
+      await assertDeclaredReclaimProof(tx, deviceId, fields);
       // Declared re-claim of an EXISTING row (R2-04): possession of a valid
       // tenant enroll token + knowledge of the device id rotates the cert
       // pin onto the claimant's new key. The token is the credential here
@@ -760,6 +792,7 @@ async function retryEnrolledIdentity(input: {
       });
     }
     const stableHostId = row.hostId || deriveHostId(fields.host, deviceId);
+    await assertDeclaredReclaimProof(tx, deviceId, fields);
     await tx.device.update({ where: { id: deviceId }, data: { ...deviceIdentityData(fields, issued), hostId: stableHostId } });
     await tx.agent.upsert({
       where: { deviceId },
@@ -805,8 +838,11 @@ async function resolveEnrollmentTenant(tenantIdRaw: string): Promise<string> {
 // redeems that challenge against POST /api/v1/agent/result-key once it knows the
 // device id this call mints for it.
 async function enrollDevice(req: any, res: any) {
-  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild, deviceId: declaredDeviceId } = req.body;
+  const { enrollToken, csr, hostname, os, osVersion, arch, ipAddress, osBuild, deviceId: declaredDeviceId, declaredProof } = req.body;
   if (!enrollToken || !csr) return res.status(400).json({ error: 'enrollToken and csr required' });
+  if (declaredProof !== undefined && (typeof declaredProof !== 'string' || declaredProof.length > 256)) {
+    return res.status(400).json({ error: 'declaredProof must be a base64url Ed25519 signature', code: 'VALIDATION' });
+  }
   if ([hostname, os, osVersion, arch].some(invalidEnrollField)) return res.status(400).json({ error: 'hostname/os/osVersion/arch must be non-empty strings (max 128 chars)' });
   if (invalidOsBuildField(osBuild)) return res.status(400).json({ error: 'osBuild must be a string (max 128 chars)' });
   if (invalidDeviceIdField(declaredDeviceId)) return res.status(400).json({ error: 'deviceId must be 1-128 chars of [A-Za-z0-9._:-]' });
@@ -846,6 +882,8 @@ async function enrollDevice(req: any, res: any) {
   const fields: EnrollIdentityFields = {
     tenantId,
     requestedDeviceId: typeof declaredDeviceId === 'string' ? declaredDeviceId : null,
+    declaredProof: typeof declaredProof === 'string' ? declaredProof : undefined,
+    enrollChallenge: enrollmentResultKeyChallenge(payload),
     host: hostname || `host-${uidish()}`,
     os: os || 'Unknown',
     osVersion: osVersion || '0.0.0',

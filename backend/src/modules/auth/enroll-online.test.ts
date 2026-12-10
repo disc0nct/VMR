@@ -15,6 +15,8 @@ import {
   __setEnrollmentFailurePointForTests,
   enrollmentClaimKey,
 } from './routes.js';
+import { registerDeviceResultKey } from '../../lib/command-store.js';
+import { declaredReclaimProofText, enrollmentResultKeyProofText } from '../../lib/result-proof.js';
 
 // P1 Task 4 / BE-007 — single-use, strict, durably acknowledged enrollment.
 //
@@ -298,6 +300,69 @@ describe('strict one-time enrollment', () => {
     const untouched: any = await prisma.device.findUnique({ where: { id: otherDevice } });
     expect(untouched.tenantId).toBe(OTHER_TENANT);
     expect(untouched.certFingerprint).toBe('ab'.repeat(32));
+  }, 60000);
+
+  // R2-04: a declared re-claim of a row WITH a registered result key must
+  // prove possession of that key. Token possession alone rotates the cert
+  // pin — with the proof, a cloned config + leaked token cannot impersonate
+  // the host. Keyless legacy rows keep the token-only path.
+  async function registerResultKey(deviceId: string, tenant: string) {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const pubB64 = (publicKey.export({ type: 'spki', format: 'der' }) as Buffer).subarray(-32).toString('base64url');
+    const challenge = `setup-${uid()}`;
+    const msg = Buffer.from(enrollmentResultKeyProofText({ challenge, deviceId, tenantId: tenant }), 'utf8');
+    const proof = crypto.sign(null, msg, privateKey).toString('base64url');
+    await registerDeviceResultKey({
+      deviceId, tenantId: tenant, challenge,
+      resultKeyId: `rk-${uid()}`, resultPublicKeyB64: pubB64, resultKeyProof: proof,
+    });
+    return { privateKey, publicKeyB64: pubB64 };
+  }
+
+  it('declared reclaim of a keyed device without possession proof is refused, pin untouched', async () => {
+    await requireDb('modules/auth/enroll-online.test.ts');
+    createdDevices.add(deviceA);
+    const first = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    expect(first.status).toBe(200);
+    await registerResultKey(deviceA, TENANT);
+    const before: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    const res = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe('ENROLLMENT_RECLAIM_PROOF_REQUIRED');
+    const after: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    expect(after.certFingerprint).toBe(before.certFingerprint);
+  }, 60000);
+
+  it('declared reclaim with a valid possession proof rotates the cert on the same row and audits the reclaim', async () => {
+    await requireDb('modules/auth/enroll-online.test.ts');
+    createdDevices.add(deviceA);
+    const first = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    expect(first.status).toBe(200);
+    const { privateKey } = await registerResultKey(deviceA, TENANT);
+    const before: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    const jti2 = `jti-reclaim-${uid()}`;
+    const token2 = enrollToken(TENANT, jti2);
+    const proof = crypto.sign(null, Buffer.from(declaredReclaimProofText({ challenge: jti2, deviceId: deviceA }), 'utf8'), privateKey).toString('base64url');
+    const res = await postEnroll(enrollBody(token2, deviceA, makeCsr(deviceA), { declaredProof: proof }));
+    expect(res.status).toBe(200);
+    expect(res.body.deviceId).toBe(deviceA);
+    const after: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    expect(after.certFingerprint).not.toBe(before.certFingerprint);
+    expect(after.hostId).toBe(before.hostId);
+    const audit: any = await prisma.auditEvent.findFirst({ where: { action: 'device.enrolled', targetId: deviceA }, orderBy: { createdAt: 'desc' } });
+    const aj = typeof audit.afterJson === 'string' ? JSON.parse(audit.afterJson) : audit.afterJson;
+    expect(aj.declaredReclaim).toBe(true);
+    expect(aj.priorCertFingerprint).toBe(before.certFingerprint);
+  }, 60000);
+
+  it('declared reclaim of a keyless legacy row needs no proof', async () => {
+    await requireDb('modules/auth/enroll-online.test.ts');
+    createdDevices.add(deviceA);
+    const first = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    expect(first.status).toBe(200);
+    const second = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    expect(second.status).toBe(200);
+    expect(second.body.deviceId).toBe(deviceA);
   }, 60000);
 });
 

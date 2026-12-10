@@ -8432,6 +8432,44 @@ func declaredDeviceIDForEnroll(cfg Config) string {
 	return id
 }
 
+// enrollTokenJTI extracts the jti claim from the enroll JWT this agent
+// itself holds. The payload is public (the server verifies the signature
+// before trusting anything); the jti is the challenge the R2-04 reclaim
+// proof binds to. Returns "" for any malformed token.
+func enrollTokenJTI(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Jti string `json:"jti"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ""
+	}
+	jti := strings.TrimSpace(claims.Jti)
+	if jti == "" || len(jti) > 512 || strings.ContainsAny(jti, "| \t\r\n") {
+		return ""
+	}
+	return jti
+}
+
+// enrollRejectCode reads the flat {error, code} envelope's code field from
+// an enrollment refusal body ("" when absent/unparseable).
+func enrollRejectCode(body []byte) string {
+	var env struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return ""
+	}
+	return env.Code
+}
+
 func enroll(cfg Config) (string, string, string, error) {
 	// Generate real RSA keypair + CSR (like Wazuh agent enrollment).
 	// Every failure returns a non-nil error alongside the "dev_stub"
@@ -8465,52 +8503,86 @@ func enroll(cfg Config) (string, string, string, error) {
 		cn = declaredID
 		log.Printf("re-enrolling with declared device identity %s", declaredID)
 	}
-	template := &x509.CertificateRequest{
-		Subject: pkix.Name{
-			CommonName:         cn,
-			Organization:       []string{"VMR"},
-			OrganizationalUnit: []string{"device"},
-		},
-	}
-	csrDER, err := x509.CreateCertificateRequest(rand.Reader, template, key)
-	if err != nil {
-		log.Printf("CSR create fail: %v", err)
-		return "dev_stub", "", "", fmt.Errorf("enroll: CSR create failed: %w", err)
-	}
-	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
 	// AG-003: the result key is generated HERE, on the device, BEFORE the
 	// enrollment request goes out - the server never generates or transports a
 	// result private key.
-	resultPrivate, resultPublic, _, err := loadResultIdentity(cfg.DataDir)
+	resultPrivate, resultPublic, resultKeyExisted, err := loadResultIdentity(cfg.DataDir)
 	if err != nil {
 		log.Printf("enroll: result key unavailable: %v", err)
 		return "dev_stub", "", "", fmt.Errorf("enroll: result key unavailable: %w", err)
 	}
-	// JSON body: use json.Marshal for proper escaping (PEM newlines become \n in JSON, server unescapes them)
-	body := map[string]string{"enrollToken": cfg.EnrollToken, "csr": string(csrPEM)}
-	for k, val := range basicSystemInfo() { // stamp the device row with the REAL identity at enroll
-		body[k] = val
+	// R2-04 possession proof: when re-enrolling declared with a PRE-EXISTING
+	// result key (not minted by this attempt), sign the reclaim text bound
+	// to this token's jti — the server verifies it against the key it has
+	// registered for the declared row before rotating the cert pin. Mirror
+	// of DECLARED_RECLAIM_PREFIX in backend lib/result-proof.ts.
+	declaredProof := ""
+	if declaredID != "" && resultKeyExisted {
+		if jti := enrollTokenJTI(cfg.EnrollToken); jti != "" {
+			declaredProof = base64.RawURLEncoding.EncodeToString(ed25519.Sign(resultPrivate, []byte("declared-reclaim-v1|"+jti+"|"+declaredID)))
+		}
 	}
-	if declaredID != "" {
-		body["deviceId"] = declaredID
+	// attempt posts one enrollment request (CSR CN + optional declaration).
+	// The RSA key is generated once above and reused across a fallback retry.
+	attempt := func(attemptCN, attemptDeclaredID, attemptProof string) (int, []byte, error) {
+		template := &x509.CertificateRequest{
+			Subject: pkix.Name{
+				CommonName:         attemptCN,
+				Organization:       []string{"VMR"},
+				OrganizationalUnit: []string{"device"},
+			},
+		}
+		csrDER, cerr := x509.CreateCertificateRequest(rand.Reader, template, key)
+		if cerr != nil {
+			return 0, nil, fmt.Errorf("enroll: CSR create failed: %w", cerr)
+		}
+		csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+		// JSON body: use json.Marshal for proper escaping (PEM newlines become \n in JSON, server unescapes them)
+		body := map[string]string{"enrollToken": cfg.EnrollToken, "csr": string(csrPEM)}
+		for k, val := range basicSystemInfo() { // stamp the device row with the REAL identity at enroll
+			body[k] = val
+		}
+		if attemptDeclaredID != "" {
+			body["deviceId"] = attemptDeclaredID
+			if attemptProof != "" {
+				body["declaredProof"] = attemptProof
+			}
+		}
+		bodyBytes, merr := json.Marshal(body)
+		if merr != nil {
+			return 0, nil, fmt.Errorf("enroll: request marshal failed: %w", merr)
+		}
+		log.Printf("enrolling with real CSR (%d bytes)...", len(csrPEM))
+		resp, perr := tryPost(cfg, "/api/v1/enroll", bodyBytes)
+		if perr != nil {
+			return 0, nil, perr
+		}
+		defer resp.Body.Close()
+		rb, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, rb, nil
 	}
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		log.Printf("json marshal: %v", err)
-		return "dev_stub", "", "", fmt.Errorf("enroll: request marshal failed: %w", err)
-	}
-	log.Printf("enrolling with real CSR (%d bytes)...", len(csrPEM))
-
-	resp, err := tryPost(cfg, "/api/v1/enroll", bodyBytes)
+	status, b, err := attempt(cn, declaredID, declaredProof)
 	if err != nil {
 		log.Printf("enroll fail: %v", err)
 		return "dev_stub", "", "", fmt.Errorf("enroll: transport failed: %w", err)
 	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		log.Printf("enroll HTTP %d: %s", resp.StatusCode, truncate(string(b), 200))
-		return "dev_stub", "", "", fmt.Errorf("enroll: server refused (HTTP %d): %s", resp.StatusCode, truncate(string(b), 200))
+	// R2-04 fallback: the server refused the declared reclaim because this
+	// agent's result key is not the one registered for that row (catastrophic
+	// local identity loss — the old key is gone). Retry ONCE undeclared
+	// (fresh row) rather than looping stub-exits forever; the log line keeps
+	// the loss visible to the operator.
+	if status == 401 && declaredID != "" && enrollRejectCode(b) == "ENROLLMENT_RECLAIM_PROOF_REQUIRED" {
+		log.Printf("declared re-enroll as %s refused (no valid possession proof) - falling back to undeclared enrollment (new device row)", declaredID)
+		declaredID = ""
+		status, b, err = attempt(hostname, "", "")
+		if err != nil {
+			log.Printf("enroll fail: %v", err)
+			return "dev_stub", "", "", fmt.Errorf("enroll: transport failed: %w", err)
+		}
+	}
+	if status >= 300 {
+		log.Printf("enroll HTTP %d: %s", status, truncate(string(b), 200))
+		return "dev_stub", "", "", fmt.Errorf("enroll: server refused (HTTP %d): %s", status, truncate(string(b), 200))
 	}
 	var res struct {
 		DeviceId           string `json:"deviceId"`
