@@ -663,8 +663,9 @@ async function commitEnrollment(input: {
 
     let deviceId = fields.requestedDeviceId;
     let enrolledHostId = '';
+    let reclaimPriorFingerprint = '';
     if (deviceId) {
-      const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true } });
+      const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true, certFingerprint: true } });
       // A device id is a primary key, and re-using another tenant's id would
       // silently move a host between tenants (and re-point its cert pin).
       if (row && String(row.tenantId) !== fields.tenantId) {
@@ -676,6 +677,16 @@ async function commitEnrollment(input: {
       // must never change it, otherwise the operator's support ticket reference
       // silently stops matching the host.
       enrolledHostId = row?.hostId || deriveHostId(fields.host, deviceId);
+      // Declared re-claim of an EXISTING row (R2-04): possession of a valid
+      // tenant enroll token + knowledge of the device id rotates the cert
+      // pin onto the claimant's new key. The token is the credential here
+      // (operator-minted, 15-minute, single-use — the same trust root as
+      // first enrollment); device ids are not secrets (console/log visible),
+      // so the reclaim is made FORENSICALLY LOUD in the audit below
+      // (declaredReclaim + prior fingerprint) rather than silently routine.
+      // A future old-result-key possession proof can gate this path without
+      // changing the agent contract.
+      reclaimPriorFingerprint = row?.certFingerprint || '';
       await tx.device.upsert({
         where: { id: deviceId },
         update: { ...deviceIdentityData(fields, issued), hostId: enrolledHostId },
@@ -720,6 +731,7 @@ async function commitEnrollment(input: {
         hostId: enrolledHostId,
         certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
         via: 'enroll', credential: 'token', deviceTenant: fields.tenantId,
+        ...(reclaimPriorFingerprint ? { declaredReclaim: true, priorCertFingerprint: reclaimPriorFingerprint } : {}),
       },
     });
     maybeFailEnrollmentAt('after-audit');
@@ -741,7 +753,7 @@ async function retryEnrolledIdentity(input: {
 }): Promise<EnrollOutcome> {
   const { deviceId, issued, fields } = input;
   return withEnrollmentLockRetry(() => prisma.$transaction(async (tx: any) => {
-    const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true } });
+    const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true, certFingerprint: true } });
     if (!row || String(row.tenantId) !== fields.tenantId) {
       throw Object.assign(new Error('the device this token enrolled no longer exists'), {
         status: 409, code: 'ENROLLMENT_CLAIM_CONSUMED',
@@ -763,6 +775,7 @@ async function retryEnrolledIdentity(input: {
         hostId: stableHostId,
         certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
         via: 'enroll', credential: 'token', retry: true, deviceTenant: fields.tenantId,
+        ...(row.certFingerprint ? { declaredReclaim: true, priorCertFingerprint: String(row.certFingerprint) } : {}),
       },
     });
     return { kind: 'retry', deviceId } as EnrollOutcome;

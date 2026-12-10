@@ -112,12 +112,12 @@ describe('per-route body limits', () => {
     expect(r.status).toBe(413);
   });
 
-  it('inventory POST between 1mb and 25mb is accepted (route-level override)', async () => {
+  it('inventory POST between 1mb and 64mb is accepted (route-level override)', async () => {
     await requireDb('middleware/gate.test.ts');
     const dev = await createDevice();
     try {
       // ~300 entries × ~4KB ≈ 1.2MB JSON — over the 1mb global limit, well
-      // under the 25mb route override. CVE year 2999 is a dedicated test prefix
+      // under the 64mb route override. CVE year 2999 is a dedicated test prefix
       // (cleaned below, never colliding with other fixtures). Row count is
       // deliberately modest: each trivy row fans out to vuln upsert + finding
       // + policy/audit writes, and 1200 rows on a production-sized sqlite file
@@ -131,13 +131,56 @@ describe('per-route body limits', () => {
       const r = await request(app).post(`/api/v1/agents/${dev.id}/inventory`)
         .set('Authorization', op())
         .send({ os: 'Windows', osVersion: '10', hostname: 'trivy-size-host', collectors: { trivy } });
-      // Not 413: the 25mb route parser accepted the >1mb body (a 1mb parser
+      // Not 413: the 64mb route parser accepted the >1mb body (a 1mb parser
       // would have rejected it before the route ran).
       expect(r.status).not.toBe(413);
       expect(r.status).toBe(200);
     } finally {
       try { await prisma.vulnerability.deleteMany({ where: { cveId: { startsWith: 'CVE-2999-' } } }); } catch {}
       await cleanup(dev.id);
+    }
+  }, 120000);
+
+  it('inventory POST over 25mb is accepted by the 64mb route parser (404 for unknown device, not 413)', async () => {
+    await requireDb('middleware/gate.test.ts');
+    // One entry with a >25MB description: the body-limit contract under test
+    // is the PARSER, and an unknown device id 404s right after parsing
+    // (sync ingest returns null) — no ingest fan-out, so this stays fast
+    // where a full 26MB ingest would blow the test budget. At the old 25mb
+    // limit this answered 413 before the route ever ran.
+    const raw = JSON.stringify({
+      os: 'Linux', osVersion: '22.04', hostname: 'oversize-host',
+      collectors: { trivy: [{ cve: 'CVE-2999-99999', pkg: 'pad', installed: '1.0', fixed: '2.0', cvss: 5.0, severity: 'MEDIUM', description: 'x'.repeat(26 * 1024 * 1024) }] },
+    });
+    const r = await request(app)
+      .post('/api/v1/agents/dev-gate-unknown-oversize/inventory')
+      .set('Authorization', op())
+      .set('Content-Type', 'application/json')
+      .send(raw);
+    expect(r.status).not.toBe(413);
+    expect(r.status).toBe(404);
+    // The oversized entry must never reach the catalog.
+    const leaked = await prisma.vulnerability.findUnique({ where: { cveId: 'CVE-2999-99999' } }).catch(() => null);
+    expect(leaked).toBeNull();
+    // Positive control (R2-06): the 404 above must come from the inventory
+    // ROUTE (unknown device), not an unmounted-route catch-all. A known
+    // device with an equally oversized but schema-invalid body (no `os`)
+    // must answer the route's own 400 validation — parser accepted the
+    // >25MB body AND the inventory handler ran.
+    const dev2 = await createDevice();
+    try {
+      const invalidRaw = JSON.stringify({
+        hostname: 'oversize-host',
+        collectors: { trivy: [{ cve: 'CVE-2999-99999', pkg: 'pad', installed: '1.0', fixed: '2.0', cvss: 5.0, severity: 'MEDIUM', description: 'x'.repeat(26 * 1024 * 1024) }] },
+      });
+      const r2 = await request(app)
+        .post(`/api/v1/agents/${dev2.id}/inventory`)
+        .set('Authorization', op())
+        .set('Content-Type', 'application/json')
+        .send(invalidRaw);
+      expect(r2.status).toBe(400);
+    } finally {
+      await cleanup(dev2.id);
     }
   }, 120000);
 });

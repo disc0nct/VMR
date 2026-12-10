@@ -118,4 +118,58 @@ describe('trivy ingest package identity', () => {
     expect(v.aliases).toContain(pA.toLowerCase());
     expect(v.aliases).toContain(pB.toLowerCase());
   });
+
+  // Live failure (Ubuntu lab host): the first 3,131-CVE ingest produced
+  // ZERO trivy findings — one rejected row in the 500-way Promise.all chunk
+  // fan-out (the bare update arm) threw out of the loop into the stage
+  // catch and aborted the whole ingest, silently. The update arm must be
+  // per-row isolated like the create arm: the failing CVE keeps stale
+  // catalog metadata, every finding still lands.
+  it('one failing vuln upsert must not abort the whole trivy ingest', async () => {
+        await requireDb('trivy-package');
+    const badCve = 'CVE-2099-TPK5' + uid().toUpperCase();
+    const good1 = 'CVE-2099-TPK6' + uid().toUpperCase();
+    const good2 = 'CVE-2099-TPK7' + uid().toUpperCase();
+    createdCves.push(badCve, good1, good2);
+    // Pre-existing catalog row -> its entry takes the UPDATE path.
+    await prisma.vulnerability.create({ data: { cveId: badCve, aliases: 'tpk5', fixedVersion: '2.0', cvss: 5.0 } as any });
+    // Failure injection at the client middleware seam: a one-shot throw on
+    // this CVE's update simulates the SQLite-busy rejection. (vi.spyOn on
+    // prisma.vulnerability.update does NOT intercept calls — Prisma vends a
+    // fresh bound method per access, measured live — while $use wraps the
+    // shared client every production call goes through. The middleware
+    // stays registered for the file; the armed flag makes it inert after
+    // this test.)
+    let armed = true;
+    let updateAttempts = 0;
+    (prisma as any).$use(async (params: any, next: any) => {
+      if (armed && params.model === 'Vulnerability' && params.action === 'update' && params.args?.where?.cveId === badCve) {
+        updateAttempts++;
+        armed = false;
+        throw new Error('simulated SQLITE_BUSY');
+      }
+      return next(params);
+    });
+    try {
+      await processInventoryJob(deviceId, body([
+        { cve: badCve, pkg: 'tpk5pkg', installed: '1.0', fixed: '2.0', cvss: 9.0, target: '/' },
+        { cve: good1, pkg: 'tpk6pkg', installed: '1.0', fixed: '2.0', cvss: 7.0, target: '/' },
+        { cve: good2, pkg: 'tpk7pkg', installed: '1.0', fixed: '2.0', cvss: 8.0, target: '/' },
+      ]));
+    } finally {
+      armed = false;
+    }
+    // Positive control: the failing update really was attempted (and refused).
+    expect(updateAttempts).toBe(1);
+    for (const cve of [badCve, good1, good2]) {
+      const f = await findingFor(cve);
+      expect(f, cve).toBeTruthy();
+      expect(f!.evidenceKind, cve).toBe('trivy');
+    }
+    // The refused update must leave the pre-existing row untouched: stale
+    // metadata is the accepted degradation, and silently applying the
+    // update on a retry would mask the failure accounting.
+    const badRow: any = await prisma.vulnerability.findUnique({ where: { cveId: badCve } });
+    expect(badRow.cvss).toBe(5.0);
+  });
 });

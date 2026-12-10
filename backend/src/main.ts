@@ -163,21 +163,64 @@ app.use((req: any, res, next) => {
   if (!verdict.blocked) return next();
   return res.status(403).json({ error: verdict.message, code: verdict.code });
 });
+// AI routes that are never cacheable, including responses terminated by the
+// global rate limiter, the /api/v1 auth gate, or a body-parser failure. This
+// MUST precede the rate limiter and every body parser so a 429, a malformed
+// 400 or an oversized 413 on an AI path still carries no-store. Match
+// Express's case-insensitive route and optional trailing-slash alias. Query
+// strings (scope/refresh/type/id) do not change the route; unrelated paths
+// (including a deeper sub-path) stay out.
+app.use((req, res, next) => {
+  if (/^\/api\/v1\/ai\/(?:models|context-preview|threads(?:\/[^/]+)?)\/?$/i.test((req.originalUrl || req.url).split('?')[0])) {
+    res.set('Cache-Control', 'no-store');
+  }
+  next();
+});
+app.use(pinoHttp(httpLoggerOptions(logger)));
+// Rate limiting runs BEFORE body parsing (R2-03): the inventory parser
+// accepts up to 64mb and previously sat in front of both this limiter and
+// the auth gate, so any unauthenticated caller could force a 64mb
+// allocation + JSON parse per request, unthrottled. rateCheck needs only
+// the socket IP pre-auth (user bucket keyed post-auth via req.user), so
+// moving it ahead of the parsers changes no counting semantics — requests
+// the parsers reject now simply consume a point first.
+app.use(asyncHandler(rateLimitMiddleware));
 // Body limits (per-route): 1mb is a generous default for every console/API JSON
-// route; the agent inventory POST needs 25mb because a real trivy scan on Win10
-// is ~23MB of JSON. The override must be matched BEFORE the global parser —
-// body-parser sets req._body once parsed, so the global parser below skips
-// requests the inventory parser already handled.
-const INVENTORY_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/(inventory|posture)$/;
+// route; the agent inventory POST needs 64mb because a real trivy scan on Win10
+// is ~23MB of JSON and a busy multi-venv host measured 31MB raw (agent-slimmed
+// to ~16MB). 64mb is ~2x the worst raw payload observed, bounding parse memory
+// per request; the agent guarantees delivery under it via its strip/shed retry
+// ladder. This parser still sits BEFORE the auth/device-identity gate (the
+// gate needs the parsed route params, not the body — but the body must be
+// bounded first), so the rate limiter above is the unauthenticated-flood
+// control and a declared Content-Length over the cap is rejected pre-parse.
+// Posture reports are Lynis-scale (KBs), NOT inventory-scale: they get their
+// own 8mb parser instead of sharing the 64mb allocation. The override must
+// be matched BEFORE the global parser — body-parser sets req._body once
+// parsed, so the global parser below skips requests already handled here.
+const INVENTORY_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/inventory$/;
+const POSTURE_POST_RE = /^\/api\/v1\/(?:agents|devices)\/[^/]+\/posture$/;
+const INVENTORY_MAX_BYTES = 64 * 1024 * 1024;
 const TICKET_WEBHOOK_POST_RE = /^\/api\/v1\/integrations\/ticketing\/webhook\/(?:jira|servicenow)$/;
 app.use((req: any, res, next) => {
-  if (req.method === 'POST' && INVENTORY_POST_RE.test((req.originalUrl || req.url).split('?')[0])) {
+  const routePath = (req.originalUrl || req.url).split('?')[0];
+  if (req.method === 'POST' && POSTURE_POST_RE.test(routePath)) {
+    return express.json({ limit: '8mb' })(req, res, next);
+  }
+  if (req.method === 'POST' && INVENTORY_POST_RE.test(routePath)) {
     // Per-route upload-bytes metric (log only): content-length when present.
+    let declaredLen = 0;
     try {
-      const len = Number(req.headers?.['content-length'] || 0);
-      if (Number.isFinite(len) && len > 0) logger.info({ route: 'inventory-post', bytes: len, url: (req.originalUrl || req.url).split('?')[0] }, '[upload-bytes]');
+      declaredLen = Number(req.headers?.['content-length'] || 0);
+      if (Number.isFinite(declaredLen) && declaredLen > 0) logger.info({ route: 'inventory-post', bytes: declaredLen, url: routePath }, '[upload-bytes]');
     } catch {}
-    return express.json({ limit: '25mb' })(req, res, next);
+    // Pre-parse reject for honestly-declared oversize bodies: no allocation
+    // spent reading what the limit will refuse anyway. Chunked senders skip
+    // the header and are bounded by the streaming parser limit below.
+    if (Number.isFinite(declaredLen) && declaredLen > INVENTORY_MAX_BYTES) {
+      return res.status(413).json({ error: 'Request body too large', code: 'VALIDATION' });
+    }
+    return express.json({ limit: '64mb' })(req, res, next);
   }
   // F-07: the inbound ticketing signature covers the EXACT bytes the provider
   // sent. Parsing to an object first and re-serializing would make a valid
@@ -187,23 +230,9 @@ app.use((req: any, res, next) => {
   }
   next();
 });
-// AI routes that are never cacheable, including responses terminated by the
-// global rate limiter, the /api/v1 auth gate, or a body-parser failure. This
-// MUST precede express.json so a malformed 400 or an oversized 413 on an AI
-// path still carries no-store. Match Express's case-insensitive route and
-// optional trailing-slash alias. Query strings (scope/refresh/type/id) do not
-// change the route; unrelated paths (including a deeper sub-path) stay out.
-app.use((req, res, next) => {
-  if (/^\/api\/v1\/ai\/(?:models|context-preview|threads(?:\/[^/]+)?)\/?$/i.test((req.originalUrl || req.url).split('?')[0])) {
-    res.set('Cache-Control', 'no-store');
-  }
-  next();
-});
 app.use(express.json({ limit: '1mb' }));
 // Handle preflight quickly
 app.options('*', cors(corsOptions));
-app.use(pinoHttp(httpLoggerOptions(logger)));
-app.use(asyncHandler(rateLimitMiddleware));
 
 let lastDenormalize: { findingsSeen: number; findingsUpdated: number; tasksSeen: number; tasksUpdated: number; failed: number; at: string } | null = null;
 export function getLastDenormalize() { return lastDenormalize; }

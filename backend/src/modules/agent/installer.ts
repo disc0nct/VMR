@@ -71,14 +71,19 @@ Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
 # 2b. Write config with server failover list (used if the primary address ever changes).
 # Preserve serverPubKey from a previous install - reinstalling keeps the device
 # identity, and without the key the agent refuses every signed command (fail-closed).
+# Preserve deviceId too (re-enroll declaration; dropping it mints a duplicate host).
 $OldPub = ""
+$OldDeviceId = ""
 if (Test-Path "$DataDir\\config.json") {
-  try { $OldPub = (Get-Content "$DataDir\\config.json" -Raw | ConvertFrom-Json).serverPubKey } catch {}
+  try {
+    $OldCfg = (Get-Content "$DataDir\\config.json" -Raw | ConvertFrom-Json); $OldPub = $OldCfg.serverPubKey; $OldDeviceId = $OldCfg.deviceId
+  } catch {}
 }
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
+if ($OldDeviceId) { Write-Host "      preserving deviceId from previous install" -ForegroundColor DarkGray }
 $ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
 $DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
-$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "deviceId": "' + $OldDeviceId + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (the agent auto-enrolls on first boot using the token).
@@ -247,12 +252,15 @@ chmod 700 "$DATA_DIR/vmr-agent"
 echo "[2/4] Configuring..."
 FAILOVER_JSON='${escapeShSingleQuoted(failoverJson)}'
 OLD_PUB=""
+OLD_DEVICE_ID=""
 if [ -f "$DATA_DIR/config.json" ]; then
   OLD_PUB=$(sed -n 's/.*"serverPubKey"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\\1/p' "$DATA_DIR/config.json" 2>/dev/null | head -1)
   [ -n "$OLD_PUB" ] && echo "      preserving serverPubKey from previous install"
+  OLD_DEVICE_ID=$(sed -n 's/.*"deviceId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\\1/p' "$DATA_DIR/config.json" 2>/dev/null | head -1)
+  [ -n "$OLD_DEVICE_ID" ] && echo "      preserving deviceId from previous install"
 fi
 cat > "$DATA_DIR/config.json" <<EOF2
-{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR","serverPubKey":"$OLD_PUB","serverKeyFingerprint":"$EXPECTED_SERVER_KEY_FINGERPRINT"}
+{"serverUrl":"$SERVER_URL","serverUrls":$FAILOVER_JSON,"enrollToken":"$TOKEN","dataDir":"$DATA_DIR","serverPubKey":"$OLD_PUB","deviceId":"$OLD_DEVICE_ID","serverKeyFingerprint":"$EXPECTED_SERVER_KEY_FINGERPRINT"}
 EOF2
 
 # 4. Create systemd service (auto-start on boot, auto-restart on crash)
@@ -530,18 +538,21 @@ Write-Host "      OK ($([math]::Round($dlLen/1MB,1)) MB)" -ForegroundColor Green
 # 2b. Write config with failover list. Preserve serverPubKey from a previous
 # install: reinstalling keeps the device identity, and without the key the agent
 # refuses every signed command (fail-closed). PS2.0 lacks the JSON cmdlet, so
-# peek at the key with a regex on the raw text.
+# peek at key+deviceId with regexes on the raw text.
 $OldPub = ""
+$OldDeviceId = ""
 if (Test-Path "$DataDir\\config.json") {
   try {
     $OldJson = [System.IO.File]::ReadAllText("$DataDir\\config.json")
     if ($OldJson -match '"serverPubKey"\\s*:\\s*"([^"]*)"') { $OldPub = $Matches[1] }
+    if ($OldJson -match '"deviceId"\\s*:\\s*"([^"]*)"') { $OldDeviceId = $Matches[1] }
   } catch {}
 }
 if ($OldPub) { Write-Host "      preserving serverPubKey from previous install" -ForegroundColor DarkGray }
+if ($OldDeviceId) { Write-Host "      preserving deviceId from previous install" -ForegroundColor DarkGray }
 $ServerFailover = '${escapePsSingleQuoted(failoverJson)}'
 $DataDirJson = $DataDir.Replace('\\', '\\\\')  # JSON-escape backslashes: C:\ProgramData\VMR would otherwise emit invalid \P escapes
-$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
+$ConfigJson = '{ "serverUrl": "' + $ServerUrl + '", "serverUrls": ' + $ServerFailover + ', "enrollToken": "' + $Token + '", "dataDir": "' + $DataDirJson + '", "serverPubKey": "' + $OldPub + '", "deviceId": "' + $OldDeviceId + '", "serverKeyFingerprint": "' + $ExpectedServerKeyFingerprint + '" }'
 Set-Content -Path "$DataDir\\config.json" -Value $ConfigJson -Encoding Ascii
 
 # 3. Install as Windows service (x/sys svc works on Win7). Fallback: schtasks

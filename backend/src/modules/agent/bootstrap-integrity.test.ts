@@ -80,6 +80,25 @@ describe("bootstrap trust", () => {
     }
     expect(verifyArtifactManifest(manifest, bytes, publicKeyB64)).toMatchObject({ ok: true });
   });
+
+  // Reinstall preservation (R2-02): every template rewrites config.json;
+  // serverPubKey was preserved, deviceId was dropped — destroying the
+  // declared-re-enroll source and minting a duplicate host row on the very
+  // reinstall cycle the declaration exists for. All three templates must
+  // carry BOTH fields from the previous install into the new config.
+  it.each([
+    ["/api/v1/agent/install.ps1", "$OldDeviceId", '"deviceId": "'],
+    ["/api/v1/agent/install-win7.ps1", "$OldDeviceId", '"deviceId": "'],
+    ["/api/v1/agent/install.sh", "OLD_DEVICE_ID", '"deviceId":"$OLD_DEVICE_ID"'],
+  ])("preserves deviceId (and serverPubKey) across reinstall in %s", async (route, deviceVar, configFragment) => {
+    process.env.NODE_ENV = "production";
+    process.env.VMR_PUBLIC_URL = "https://vmr.example";
+    const res = await request(app).get(route);
+    expect(res.status).toBe(200);
+    expect(res.text).toContain(deviceVar);
+    expect(res.text).toContain(configFragment);
+    expect(res.text).toContain("serverPubKey");
+  });
 });
 
 describe("signed installer manifest boundary", () => {

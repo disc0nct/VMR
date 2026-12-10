@@ -67,6 +67,24 @@ export async function applyTrivyIngest(state: IngestState): Promise<void> {
         // Upsert in chunks of 500 (Prisma has no bulk upsert, but this is much faster than per-item)
         const CHUNK = 500;
         const vulnIdMap = new Map<string, string>(); // cveId -> vuln.id
+        // Per-row upsert failures (SQLite busy under the 500-way chunk fan-out)
+        // must degrade to "that row keeps stale catalog metadata", never to
+        // "the whole trivy ingest aborted". The update arm previously sat
+        // bare in Promise.all, so ONE rejected row threw out of the chunk
+        // loop into the stage catch — a live 3,131-CVE scan then produced
+        // zero catalog updates AND zero findings, silently, until the next
+        // scan cycle. Creates already had the per-row catch; updates now do
+        // too, and failures are counted into one warn line.
+        let upsertFailures = 0;
+        const upsertFailureCodes = new Map<string, number>();
+        let firstUpsertError = '';
+        const noteUpsertFailure = (e: any) => {
+          upsertFailures++;
+          const code = String(e?.code || 'unknown');
+          upsertFailureCodes.set(code, (upsertFailureCodes.get(code) || 0) + 1);
+          if (!firstUpsertError) firstUpsertError = String(e?.message || e).slice(0, 200);
+          return null;
+        };
         for (let i = 0; i < trivyList.length; i += CHUNK) {
           const chunk = trivyList.slice(i, i + CHUNK);
           // Separate into creates and updates
@@ -93,10 +111,12 @@ export async function applyTrivyIngest(state: IngestState): Promise<void> {
               const stored = String((existingVuln as any).description || '');
               const description = incomingFull && incomingFull.length > stored.length ? incomingFull
                 : (!stored && incomingTitle ? incomingTitle : undefined);
-              toUpdate.push(prisma.vulnerability.update({
-                where: { cveId },
-                data: { cvss: cvss ?? undefined, kev: kevUpgraded, description, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
-              }));
+              try {
+                toUpdate.push(prisma.vulnerability.update({
+                  where: { cveId },
+                  data: { cvss: cvss ?? undefined, kev: kevUpgraded, description, fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases },
+                }).catch(noteUpsertFailure));
+              } catch (e: any) { noteUpsertFailure(e); }
               vulnIdMap.set(cveId, existingVuln.id);
             } else {
               // New CVE: honor agent-side KEV cache flag (agent merges CISA KEV offline bundle)
@@ -104,10 +124,14 @@ export async function applyTrivyIngest(state: IngestState): Promise<void> {
               const aliasNames = Array.from(new Set([tv.pkg, ...((tv as any).alsoPkgs || [])].filter(Boolean).map((p: string) => String(p).toLowerCase())));
               toCreate.push(prisma.vulnerability.create({
                 data: { cveId, cvss, kev: tv.kev === true, description: fullDesc || (tv.title ? String(tv.title).slice(0, 500) : `Trivy: ${tv.pkg}`), fixedVersion: tv.fixed ? String(tv.fixed) : undefined, aliases: aliasNames.length ? `${aliasNames.join(',')},trivy` : 'trivy' },
-              }).then((v: any) => { vulnIdMap.set(cveId, v.id); return v; }).catch(() => null));
+              }).then((v: any) => { vulnIdMap.set(cveId, v.id); return v; }).catch((e: any) => { noteUpsertFailure(e); return null; }));
             }
           }
           await Promise.all([...toUpdate, ...toCreate]);
+        }
+        if (upsertFailures) {
+          const byCode = [...upsertFailureCodes.entries()].map(([c, n]) => `${c}x${n}`).join(', ');
+          console.warn(`[trivy] ${upsertFailures} vulnerability upsert(s) failed (${byCode}; first: ${firstUpsertError}) - update failures keep stale catalog metadata and still create findings; create failures skip their CVE`);
         }
         // KEV just flipped false->true on some rows (agent CISA cache): recompute
         // risk/SLA on their OPEN findings cluster-wide, like the intel importer
