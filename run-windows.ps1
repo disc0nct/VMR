@@ -624,7 +624,25 @@ Write-Host "[5/5] Starting backend and frontend (compiled production builds from
 # that is exactly how a failed restart came to print "VMR Running" and exit 0.
 $BackendPriorOwner = Get-VmrPortOwner 3001
 $FrontendPriorOwner = Get-VmrPortOwner 3000
-$backend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal -PassThru
+# Backend output also goes to a timestamped log file: cmd-level redirection
+# captures stdout+stderr (npm, node, pino AND plain console.* — the silent-
+# abort class, e.g. a swallowed ingest-stage warning, is console output
+# that otherwise dies with the window). Newest 7 logs kept; a single boot's
+# file grows until the next restart (rotation across boots, not within —
+# ship it externally in production if retention matters).
+$BackendLogDir = Join-Path $PSScriptRoot "backend\data\logs"
+New-Item -ItemType Directory -Force -Path $BackendLogDir | Out-Null
+$BackendLog = Join-Path $BackendLogDir ("backend-" + (Get-Date -Format "yyyyMMdd-HHmmssfff") + ".log")
+# cmd expands %VAR% inside the quoted redirect target too: a repo under a
+# "%TEMP%"-style directory name would silently break the redirection.
+if ($BackendLog -like "*%*") {
+  Write-Host "ERROR: backend log path contains '%' which cmd would expand in the redirect target: $BackendLog" -ForegroundColor Red
+  Write-Host "       Move the repo out of a %-named directory (or launch the backend manually with redirection) and retry." -ForegroundColor Red
+  exit 1
+}
+Get-ChildItem $BackendLogDir -Filter "backend-*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 7 | Remove-Item -Force -ErrorAction SilentlyContinue
+Write-Host "  Backend log: $BackendLog" -ForegroundColor Gray
+$backend = Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start > `"$BackendLog`" 2>&1" -WindowStyle Normal -PassThru
 # Both windows open back to back: no fixed sleep between them, and nothing here
 # treats "the process was created" as "the service is up". The gate below is the
 # only thing that may print success.
@@ -637,9 +655,10 @@ if (-not $Verdict.Ready) {
   Write-Host ""
   Write-Host "=== STARTUP FAILED: VMR did not come up ===" -ForegroundColor Red
   Write-Host $Verdict.Detail -ForegroundColor Red
-  Write-Host "The windows this launcher opened are STILL OPEN so you can read the error:" -ForegroundColor Yellow
+  Write-Host "Backend output went to the log file below (its window only shows the exit state); the frontend window is still open with its error:" -ForegroundColor Yellow
   Write-Host "  VMR Backend  (cmd PID $($backend.Id))" -ForegroundColor Yellow
   Write-Host "  VMR Frontend (cmd PID $($frontend.Id))" -ForegroundColor Yellow
+  Write-Host "  Backend log file (full output incl. errors): $BackendLog" -ForegroundColor Yellow
   Write-Host "This launcher exits NONZERO - nothing is being claimed as running." -ForegroundColor Yellow
   Write-Host "Read the window above, then run .\stop-windows.ps1 before retrying." -ForegroundColor Yellow
   exit 1
@@ -658,6 +677,7 @@ if ($Production) {
   Write-Host "Origin:    $env:VMR_PUBLIC_URL" -ForegroundColor Yellow
 }
 Write-Host "Backend:  http://localhost:3001/health"
+Write-Host "Backend log: $BackendLog"
 Write-Host "Frontend: http://localhost:3000"
 # P1 Task 34: a production seed no longer mints a published password — it prints
 # a unique one per account, once, in the seed output above. Printing

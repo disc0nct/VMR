@@ -322,8 +322,16 @@ if ($Backend) {
     # below can refuse to accept that same PID as "the new service".
     $BackendPriorOwner = Get-PortOwner 3001
     Stop-Side "VMR Backend" 3001 'tsx.*\s+watch'
-    Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start" -WindowStyle Normal -PassThru | Out-Null
-    if (-not (Wait-Url "backend" "http://localhost:3001/health" 18 -PriorOwner $BackendPriorOwner)) { Fail "backend did not come up - check the VMR Backend window" }
+    # Same timestamped backend log as run-windows.ps1 (stdout+stderr to file,
+    # newest 7 kept) so a restart's failures survive the window closing.
+    $BackendLogDir = Join-Path $repoRoot "backend\data\logs"
+    New-Item -ItemType Directory -Force -Path $BackendLogDir | Out-Null
+    $BackendLog = Join-Path $BackendLogDir ("backend-" + (Get-Date -Format "yyyyMMdd-HHmmssfff") + ".log")
+    if ($BackendLog -like "*%*") { Fail "backend log path contains '%' which cmd would expand in the redirect target: $BackendLog - move the repo out of a %-named directory" }
+    Get-ChildItem $BackendLogDir -Filter "backend-*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip 7 | Remove-Item -Force -ErrorAction SilentlyContinue
+    Write-Host "  Backend log: $BackendLog" -ForegroundColor Gray
+    Start-Process -FilePath "cmd" -ArgumentList "/k title VMR Backend && npm --prefix backend run start > `"$BackendLog`" 2>&1" -WindowStyle Normal -PassThru | Out-Null
+    if (-not (Wait-Url "backend" "http://localhost:3001/health" 18 -PriorOwner $BackendPriorOwner)) { Fail "backend did not come up - check the VMR Backend window or the backend log: $BackendLog" }
   }
 }
 
