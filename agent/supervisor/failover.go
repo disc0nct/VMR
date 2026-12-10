@@ -19,6 +19,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -27,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -151,6 +154,14 @@ type serverPool struct {
 	primary    string
 	active     int
 	init       bool
+	// refusedAnnounced is the sorted-set key of the refused advertised URLs
+	// last logged by merge. An identical refusal set on later heartbeats is
+	// not re-logged: the dev-mode server advertises its pinned loopback
+	// origin to LAN agents on EVERY heartbeat, and per-cycle logging flooded
+	// the journal with a permanent, expected refusal (2 lines / ~30s for the
+	// life of the host). A changed set — new URL refused, or set cleared and
+	// later reappearing — announces once again.
+	refusedAnnounced string
 }
 
 var defaultPool = &serverPool{}
@@ -273,6 +284,8 @@ func (p *serverPool) merge(fresh []string) bool {
 	changed := false
 	dropped := 0
 	refused := 0
+	var refusedURLs []string
+	seenRefused := map[string]bool{}
 	for _, s := range fresh {
 		s = normBase(s)
 		if s == "" {
@@ -280,7 +293,10 @@ func (p *serverPool) merge(fresh []string) bool {
 		}
 		if !validateServerURL(s) || !isAllowedServerOrigin(s, p.authorized, p.primary) {
 			refused++
-			log.Printf("%s: refusing server-advertised URL that is not operator-configured: %q", failoverLogPrefix, s)
+			if !seenRefused[s] {
+				seenRefused[s] = true
+				refusedURLs = append(refusedURLs, s)
+			}
 			continue
 		}
 		found := false
@@ -300,9 +316,29 @@ func (p *serverPool) merge(fresh []string) bool {
 		p.list = append(p.list, s)
 		changed = true
 	}
+	// Announce refusals only when the refused SET changes (see the field
+	// comment): the refusal itself is unchanged every cycle, the log line
+	// is the waste. Key is a hash of the sorted distinct set (length-
+	// prefixed entries, so separator bytes inside a crafted advertisement
+	// cannot collide two different sets into one silent key, and the
+	// retained state is a fixed-size digest, not the set itself).
+	sortedRefused := append([]string(nil), refusedURLs...)
+	sort.Strings(sortedRefused)
+	keyHash := sha256.New()
+	for _, s := range sortedRefused {
+		fmt.Fprintf(keyHash, "%d:%s;", len(s), s)
+	}
+	refusedKey := hex.EncodeToString(keyHash.Sum(nil))
+	announceRefusals := refusedKey != p.refusedAnnounced
+	p.refusedAnnounced = refusedKey
 	p.mu.Unlock()
-	if refused > 0 {
-		log.Printf("%s: %d advertised address(es) refused (pool is operator-pinned)", failoverLogPrefix, refused)
+	if announceRefusals {
+		for _, s := range refusedURLs {
+			log.Printf("%s: refusing server-advertised URL that is not operator-configured: %q", failoverLogPrefix, s)
+		}
+		if refused > 0 {
+			log.Printf("%s: %d advertised address(es) refused (pool is operator-pinned)", failoverLogPrefix, refused)
+		}
 	}
 	if dropped > 0 {
 		log.Printf("%s: list full (%d) — dropped %d advertised URL(s)", failoverLogPrefix, maxServerURLs, dropped)

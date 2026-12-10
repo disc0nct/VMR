@@ -68,7 +68,8 @@ type Config struct {
 	ServerURLs           []string `json:"serverUrls,omitempty"` // ordered failover list (primary first); installer-baked, self-healing via heartbeat
 	EnrollToken          string   `json:"enrollToken"`
 	DataDir              string   `json:"dataDir"`
-	HostID               string   `json:"hostId,omitempty"` // stable display id from enrollment; the device key remains the auth identity
+	HostID               string   `json:"hostId,omitempty"`   // stable display id from enrollment; the device key remains the auth identity
+	DeviceID             string   `json:"deviceId,omitempty"` // server-issued device id, persisted at enroll and DECLARED on re-enroll so the server updates this row (cert rotated, findings/hostId kept) instead of minting a duplicate host per reinstall/wipe cycle
 	CaPin                string   `json:"caPin"`
 	DeviceCertPath       string   `json:"deviceCertPath"`
 	DeviceKeyPath        string   `json:"deviceKeyPath"`
@@ -171,7 +172,11 @@ func queueFileExpired(modTime, now time.Time) bool {
 	return now.Sub(modTime) > queueTTL
 }
 
-// queueDirSize sums regular file sizes in dir. Pure-ish (reads the FS only).
+// queueDirSize sums regular file sizes in dir for the enqueue cap. Pure-ish
+// (reads the FS only). Quarantined .poison files are EXCLUDED: they are
+// dead evidence awaiting TTL expiry, and counting them would let one large
+// rejected payload (a 31MB inventory measured live) permanently eat a
+// third of the offline queue budget for NEW work.
 func queueDirSize(dir string) int64 {
 	var total int64
 	entries, err := os.ReadDir(dir)
@@ -179,7 +184,7 @@ func queueDirSize(dir string) int64 {
 		return 0
 	}
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".poison") {
 			continue
 		}
 		if info, err := e.Info(); err == nil {
@@ -278,6 +283,13 @@ func drainQueue(cfg Config, deviceID string) {
 			_ = os.Remove(p)
 			continue
 		}
+		if strings.HasSuffix(e.Name(), ".poison") {
+			// Quarantined evidence is never replayed. Without this skip the
+			// drain re-POSTed the same server-rejected body every cycle,
+			// renaming it .poison.poison... forever (live: a 29.9MB inventory
+			// against the server's 25MB limit, re-uploaded each heartbeat).
+			continue
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -286,7 +298,11 @@ func drainQueue(cfg Config, deviceID string) {
 		var resp *http.Response
 		var postErr error
 		if strings.Contains(url, "/inventory") {
-			resp, postErr = tryPostBulk(cfg, url, body) // queued full inventory: bulk timeout
+			// Queued full inventory: bulk timeout + the same fit ladder as
+			// the live push (QA-01: a body queued while the server was down
+			// never saw a 413 live — without the ladder its first replay
+			// 413 would quarantine it forever, snapshot lost).
+			resp, body, postErr = postFittingInventory(cfg, url, body)
 		} else {
 			resp, postErr = tryPost(cfg, url, body)
 		}
@@ -2431,12 +2447,30 @@ func isScannerSelfTarget(target string) bool {
 	return scannerSelfBinaries[base]
 }
 
+// capRunes caps s at n runes. Rune-based so a cut never splits UTF-8.
+// The 500-rune prose cap at the trivy call site is deliberate and tighter
+// than the server's 2000-char storage cap: payload is per-TUPLE entries
+// (~21k on a busy host, not per-CVE), so a 2000 cap would re-blow the
+// server's 25MB inventory limit on every scan and force the stripped
+// retry — losing ALL descriptions instead of the tail of most.
+func capRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
 // trivyVulnsFromReport maps parsed trivy JSON to the collector payload.
 // Package identity must survive: lockfile/rootfs adapters can leave PkgName
 // blank while PkgID/PkgPath still carry it (production readiness 2026-09-15 -
 // blank pkg made findings render with an empty Package column server-side).
 func trivyVulnsFromReport(parsed trivyReport, kevSet map[string]bool) []map[string]interface{} {
 	var vulns []map[string]interface{}
+	seenAt := map[string]int{}
 	for _, r := range parsed.Results {
 		if isScannerSelfTarget(r.Target) {
 			continue
@@ -2452,11 +2486,28 @@ func trivyVulnsFromReport(parsed trivyReport, kevSet map[string]bool) []map[stri
 				}
 			}
 			pkg := firstNonEmptyStr(v.PkgName, v.PkgID, v.PkgPath)
-			vulns = append(vulns, map[string]interface{}{
+			// Exact-duplicate collapse: one CVE in one package version recurs
+			// across every venv/layer copy of it on a busy host (measured
+			// live: 21,997 entries / 3,131 unique CVEs; descriptions alone
+			// were 24MB of a 31MB inventory the server's 25MB body limit
+			// refused with 413, so NO inventory ever landed). The server
+			// dedupes by CVE keeping the highest-CVSS entry, so a repeated
+			// tuple only matters when its score is higher — replace the kept
+			// entry then, drop the repeat otherwise.
+			key := v.VulnerabilityID + "\x00" + pkg + "\x00" + v.InstalledVersion + "\x00" + v.FixedVersion
+			entry := map[string]interface{}{
 				"cve": v.VulnerabilityID, "pkg": pkg, "installed": v.InstalledVersion,
-				"fixed": v.FixedVersion, "cvss": score, "severity": v.Severity, "title": v.Title,
-				"description": v.Description, "target": r.Target, "kev": kevSet[strings.ToUpper(v.VulnerabilityID)],
-			})
+				"fixed": v.FixedVersion, "cvss": score, "severity": v.Severity, "title": capRunes(v.Title, 500),
+				"description": capRunes(v.Description, 500), "target": r.Target, "kev": kevSet[strings.ToUpper(v.VulnerabilityID)],
+			}
+			if at, dup := seenAt[key]; dup {
+				if kept, _ := vulns[at]["cvss"].(float64); score > kept {
+					vulns[at] = entry
+				}
+				continue
+			}
+			seenAt[key] = len(vulns)
+			vulns = append(vulns, entry)
 		}
 	}
 	return vulns
@@ -4078,9 +4129,8 @@ var scanInventory = collectInventory
 // and there is no task left to report for (the restart re-enrolls).
 func handleRunScan(cfg Config, deviceID string) (string, int) {
 	inv := scanInventory(cfg)
-	b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
 	scanPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
-	resp, err := tryPostBulk(cfg, scanPath, b) // full scan payload: bulk timeout
+	resp, b, err := pushInventory(cfg, scanPath, inv)
 	if err != nil || resp.StatusCode >= 300 {
 		status := 0
 		if resp != nil {
@@ -4101,6 +4151,163 @@ func handleRunScan(cfg Config, deviceID string) (string, int) {
 	_ = resp.Body.Close()
 	log.Printf("Scan results sent to the VMR platform (%.1f KB).", float64(len(b))/1024)
 	return fmt.Sprintf("scan completed and inventory pushed (%.1f KB)", float64(len(b))/1024), 0
+}
+
+// inventoryPayloadBytes marshals the inventory subset both push paths send.
+func inventoryPayloadBytes(inv map[string]interface{}) []byte {
+	b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
+	return b
+}
+
+// stripTrivyDescriptions returns a copy of an inventory JSON body with every
+// collectors.trivy[].description removed — the bulk of an oversized payload
+// (measured 24MB of 31MB live) — keeping title (bounded 500 runes, and the
+// server's catalog-text fallback) and all CVE/pkg/version identity that
+// findings and remediation key on. Works at the JSON level so live pushes
+// and queued-replay bodies go through the same code regardless of the Go
+// types collectors were assembled from. Returns nil when the body does not
+// have the expected shape or stripping would not shrink it (callers must
+// not claim a strip happened then).
+func stripTrivyDescriptions(body []byte) []byte {
+	var root map[string]interface{}
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil
+	}
+	collectors, ok := root["collectors"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	trivy, ok := collectors["trivy"].([]interface{})
+	if !ok {
+		return nil
+	}
+	removed := 0
+	for _, item := range trivy {
+		entry, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if _, had := entry["description"]; had {
+			delete(entry, "description")
+			removed++
+		}
+	}
+	if removed == 0 {
+		return nil
+	}
+	out, err := json.Marshal(root)
+	if err != nil || len(out) >= len(body) {
+		return nil
+	}
+	return out
+}
+
+// trivyEntryRank ranks one collectors.trivy entry for severity shedding:
+// CRITICAL 4 > HIGH 3 > MEDIUM 2 > LOW 1 > UNKNOWN 0, from the severity
+// string when present, else from the numeric CVSS (trivy adapters that omit
+// severity still carry scores).
+func trivyEntryRank(entry map[string]interface{}) int {
+	switch strings.ToUpper(strings.TrimSpace(fmt.Sprint(entry["severity"]))) {
+	case "CRITICAL":
+		return 4
+	case "HIGH":
+		return 3
+	case "MEDIUM":
+		return 2
+	case "LOW":
+		return 1
+	}
+	cvss, _ := entry["cvss"].(float64)
+	switch {
+	case cvss >= 9:
+		return 4
+	case cvss >= 7:
+		return 3
+	case cvss >= 4:
+		return 2
+	case cvss > 0:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// shedTrivyBelowSeverity returns a copy of an inventory body with
+// collectors.trivy entries ranked below minRank removed — the last fit
+// levels for a host whose payload no strip can bound. Shed entries lose
+// their findings for this cycle only (the next scan re-derives them; the
+// escalation is logged at the call site). Returns nil when nothing would
+// be shed or the shape is unexpected.
+func shedTrivyBelowSeverity(body []byte, minRank int) []byte {
+	var root map[string]interface{}
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil
+	}
+	collectors, ok := root["collectors"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	trivy, ok := collectors["trivy"].([]interface{})
+	if !ok || len(trivy) == 0 {
+		return nil
+	}
+	kept := make([]interface{}, 0, len(trivy))
+	for _, item := range trivy {
+		entry, ok := item.(map[string]interface{})
+		if !ok || trivyEntryRank(entry) >= minRank {
+			kept = append(kept, item)
+		}
+	}
+	if len(kept) == len(trivy) {
+		return nil
+	}
+	collectors["trivy"] = kept
+	out, err := json.Marshal(root)
+	if err != nil || len(out) >= len(body) {
+		return nil
+	}
+	return out
+}
+
+// postFittingInventory posts one inventory body, escalating down a fit
+// ladder on HTTP 413 (the server's inventory body limit): full body →
+// trivy descriptions stripped → sub-MEDIUM entries shed → sub-HIGH entries
+// shed. Each level derives from the previous and must strictly shrink it
+// (no-op levels are skipped), so a host always delivers SOME findings
+// instead of none — queueing an oversized body unchanged would only earn a
+// poison-quarantine on replay. Returns the final response, the body
+// actually sent last (so callers queue exactly what failed), and the
+// transport error.
+func postFittingInventory(cfg Config, invPath string, body []byte) (*http.Response, []byte, error) {
+	b := body
+	resp, err := tryPostBulk(cfg, invPath, b)
+	steps := []struct {
+		name  string
+		apply func([]byte) []byte
+	}{
+		{"trivy descriptions stripped", stripTrivyDescriptions},
+		{"sub-MEDIUM trivy entries shed", func(x []byte) []byte { return shedTrivyBelowSeverity(x, 2) }},
+		{"sub-HIGH trivy entries shed", func(x []byte) []byte { return shedTrivyBelowSeverity(x, 3) }},
+	}
+	for _, st := range steps {
+		if err != nil || resp == nil || resp.StatusCode != http.StatusRequestEntityTooLarge {
+			break
+		}
+		_ = resp.Body.Close()
+		next := st.apply(b)
+		if next == nil {
+			continue
+		}
+		log.Printf("inventory push answered 413 (payload %.1f KB over the server limit) - retrying with %s (%.1f KB)", float64(len(b))/1024, st.name, float64(len(next))/1024)
+		b = next
+		resp, err = tryPostBulk(cfg, invPath, b)
+	}
+	return resp, b, err
+}
+
+// pushInventory posts one freshly collected inventory (live push path).
+func pushInventory(cfg Config, invPath string, inv map[string]interface{}) (*http.Response, []byte, error) {
+	return postFittingInventory(cfg, invPath, inventoryPayloadBytes(inv))
 }
 
 // reportCommandResult is `postResult` plus the durable completion of this
@@ -7335,6 +7542,13 @@ func persistConfig(cfg Config) {
 			cfg.HostID = existing.HostID
 		}
 	}
+	// Same guard for DeviceID: a partial-Config persist must never erase the
+	// re-enroll declaration source (omitempty would drop the key entirely).
+	if cfg.DeviceID == "" {
+		if existing := loadConfig(filepath.Join(cfg.DataDir, "config.json")); existing.DeviceID != "" {
+			cfg.DeviceID = existing.DeviceID
+		}
+	}
 	if j, err := json.MarshalIndent(cfg, "", "  "); err == nil {
 		if err := writeFileAtomic(filepath.Join(cfg.DataDir, "config.json"), j, 0600); err != nil {
 			log.Printf("ERROR: cannot persist config.json: %v", err)
@@ -8196,6 +8410,28 @@ func enrollRetryDelay(err error) time.Duration {
 	return 30*time.Second + jitter
 }
 
+// declaredDeviceIDForEnroll returns the previously issued device id this
+// agent should declare when (re-)enrolling, or "" for a first enrollment.
+// The value comes only from this agent's own persisted config — written at
+// enroll time and deliberately spared by the 404 identity wipe (which
+// removes device.key/crt/fingerprint/device_id but not config.json) —
+// never from the wire. Charset mirrors the server's ENROLL_DEVICE_ID_RE so
+// a corrupt local value degrades to first-enrollment instead of a 400 loop.
+func declaredDeviceIDForEnroll(cfg Config) string {
+	id := strings.TrimSpace(cfg.DeviceID)
+	if id == "" || isStubIdentity(id) || len(id) > 128 {
+		return ""
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == ':', r == '-':
+		default:
+			return ""
+		}
+	}
+	return id
+}
+
 func enroll(cfg Config) (string, string, string, error) {
 	// Generate real RSA keypair + CSR (like Wazuh agent enrollment).
 	// Every failure returns a non-nil error alongside the "dev_stub"
@@ -8207,9 +8443,31 @@ func enroll(cfg Config) (string, string, string, error) {
 		return "dev_stub", "", "", fmt.Errorf("enroll: keygen failed: %w", err)
 	}
 	hostname, _ := os.Hostname()
+	// Adoption before declaration (R2-01): enrollments persist ids into
+	// <dataDir>/config.json (persistConfig), but callers load cfg from the
+	// -config path — in the default console layout those differ, and the
+	// Windows-service caller never adopts at all. Filling DeviceID from the
+	// data-dir config HERE makes every enroll caller declare consistently.
+	if cfg.DeviceID == "" {
+		if loaded := loadConfig(filepath.Join(cfg.DataDir, "config.json")); loaded.DeviceID != "" {
+			cfg.DeviceID = loaded.DeviceID
+		}
+	}
+	// Declared re-enrollment: when this agent already HAS an issued device
+	// id (persisted config — survives the identity wipe), declare it so the
+	// server rotates the cert onto the SAME row instead of creating a
+	// duplicate host. The server binds a declared enroll to CSR CN ==
+	// deviceId exactly, so the CN follows the declaration; first enrollments
+	// keep CN = hostname and declare nothing.
+	declaredID := declaredDeviceIDForEnroll(cfg)
+	cn := hostname
+	if declaredID != "" {
+		cn = declaredID
+		log.Printf("re-enrolling with declared device identity %s", declaredID)
+	}
 	template := &x509.CertificateRequest{
 		Subject: pkix.Name{
-			CommonName:         hostname,
+			CommonName:         cn,
 			Organization:       []string{"VMR"},
 			OrganizationalUnit: []string{"device"},
 		},
@@ -8232,6 +8490,9 @@ func enroll(cfg Config) (string, string, string, error) {
 	body := map[string]string{"enrollToken": cfg.EnrollToken, "csr": string(csrPEM)}
 	for k, val := range basicSystemInfo() { // stamp the device row with the REAL identity at enroll
 		body[k] = val
+	}
+	if declaredID != "" {
+		body["deviceId"] = declaredID
 	}
 	bodyBytes, err := json.Marshal(body)
 	if err != nil {
@@ -8265,12 +8526,16 @@ func enroll(cfg Config) (string, string, string, error) {
 		log.Printf("enroll: no deviceId in response")
 		return "dev_stub", "", "", fmt.Errorf("enroll: no deviceId in response: %s", truncate(string(b), 200))
 	}
+	// Persist the issued ids into config: HostID for the startup banner, and
+	// DeviceID as the declaration source for any FUTURE re-enroll (it must
+	// survive into config.json here — the identity wipe removes the
+	// device_id FILE but spares this config, which is exactly the gap the
+	// declaration closes).
+	cfg.DeviceID = res.DeviceId
 	if res.HostId != "" {
-		// Display identity only: the device id remains the auth identity. Persist
-		// it so the startup banner stays readable across restarts.
 		cfg.HostID = res.HostId
-		persistConfig(cfg)
 	}
+	persistConfig(cfg)
 	// AG-003: ONE atomic identity set - device key, cert, CA chain, cert pin,
 	// result key and its fingerprint. A device that persisted a cert without its
 	// result key could never report a success, so the set is written as a unit
@@ -11152,10 +11417,9 @@ func runAgent(cfg Config, deviceID string) {
 
 	doInventory := func() {
 		inv := collectInventory(cfg)
-		b, _ := json.Marshal(map[string]interface{}{"os": inv["os"], "osVersion": inv["osVersion"], "osBuild": inv["osBuild"], "arch": inv["arch"], "hostname": inv["hostname"], "ipAddress": inv["ipAddress"], "collectors": inv["collectors"]})
-		setLastInventoryHash(hashInventoryBytes(b)) // heartbeats advertise this hash until the next push
 		invPath := fmt.Sprintf("/api/v1/agents/%s/inventory", deviceID)
-		resp, err := tryPostBulk(cfg, invPath, b) // full inventory: bulk timeout
+		resp, b, err := pushInventory(cfg, invPath, inv)
+		setLastInventoryHash(hashInventoryBytes(b)) // heartbeats advertise this hash until the next push
 		if err != nil || resp.StatusCode >= 300 {
 			log.Printf("inventory push failed, queued: %v", err)
 			_ = enqueueTo(cfg, invPath, b)
@@ -11345,6 +11609,20 @@ func main() {
 			log.Printf("ERROR: no device_id and no enroll token - use -server URL -token TOKEN for auto-enroll")
 			os.Exit(1)
 		}
+	}
+	// Adopt the resolved device id into config when it is missing there
+	// (configs written before the field existed, or an env/file-sourced id):
+	// declaredDeviceIDForEnroll reads it on the NEXT identity wipe, which is
+	// the only path that enrolls again. Persisting here migrates old
+	// configs in place, once.
+	if cfg.DeviceID == "" {
+		if loaded := loadConfig(filepath.Join(cfg.DataDir, "config.json")); loaded.DeviceID != "" {
+			cfg.DeviceID = loaded.DeviceID
+		}
+	}
+	if cfg.DeviceID == "" && deviceID != "" && !isStubIdentity(deviceID) {
+		cfg.DeviceID = deviceID
+		persistConfig(cfg)
 	}
 	if cfg.ServerPubKey == "" && serverPub != "" {
 		cfg.ServerPubKey = serverPub

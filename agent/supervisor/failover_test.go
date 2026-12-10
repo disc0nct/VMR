@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,6 +109,60 @@ func TestMergeRejectsBadSchemes(t *testing.T) {
 	}
 	if got := p.snapshot(); len(got) != 1 || got[0] != "http://a:3001" {
 		t.Fatalf("unauthorized origin leaked into pool: %v", got)
+	}
+}
+
+// The refusal is correct AG-007 behavior, but logging it on EVERY heartbeat
+// (~30s, for the life of the host) flooded the journal with a permanent,
+// expected refusal: the dev-mode server advertises its pinned loopback
+// origin to LAN agents every cycle. Identical refused sets stay silent;
+// a changed set (new URL, or cleared-then-reappearing) announces once.
+func TestMergeRefusalAnnouncedOncePerDistinctSet(t *testing.T) {
+	oldPath := configFilePath
+	configFilePath = ""
+	defer func() { configFilePath = oldPath }()
+
+	var buf bytes.Buffer
+	prevOut := log.Writer()
+	prevFlags := log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) }()
+
+	p := &serverPool{}
+	p.ensure(Config{ServerURL: "http://a:3001"})
+	countRefusals := func() int { return strings.Count(buf.String(), "refusing server-advertised URL") }
+	countSummaries := func() int { return strings.Count(buf.String(), "advertised address(es) refused") }
+
+	// Positive control: the first refusal really is announced.
+	p.merge([]string{"http://localhost:3001"})
+	if countRefusals() != 1 || countSummaries() != 1 {
+		t.Fatalf("positive control: first refusal must announce once, got refusals=%d summaries=%d (log: %q)", countRefusals(), countSummaries(), buf.String())
+	}
+	// Identical set on later heartbeats: silent (this was the flood).
+	p.merge([]string{"http://localhost:3001"})
+	p.merge([]string{"http://localhost:3001/"}) // normBase strips the slash: same set
+	if countRefusals() != 1 || countSummaries() != 1 {
+		t.Fatalf("identical refusal set must not re-announce, got refusals=%d summaries=%d", countRefusals(), countSummaries())
+	}
+	// Changed set: announces again with the new URL included.
+	p.merge([]string{"http://localhost:3001", "http://evil.example:3001"})
+	if countRefusals() != 3 || countSummaries() != 2 {
+		t.Fatalf("changed refusal set must re-announce, got refusals=%d summaries=%d (log: %q)", countRefusals(), countSummaries(), buf.String())
+	}
+	// Cleared set: silent, and resets the announcement memory.
+	p.merge([]string{"http://a:3001"})
+	if countRefusals() != 3 {
+		t.Fatalf("cleared set must not log refusals, got %d", countRefusals())
+	}
+	// Reappearing refusal after a clear announces once more.
+	p.merge([]string{"http://localhost:3001"})
+	if countRefusals() != 4 || countSummaries() != 3 {
+		t.Fatalf("reappearing refusal must re-announce, got refusals=%d summaries=%d", countRefusals(), countSummaries())
+	}
+	// And the pool itself never widened throughout.
+	if got := p.snapshot(); len(got) != 1 || got[0] != "http://a:3001" {
+		t.Fatalf("pool must stay operator-pinned: %v", got)
 	}
 }
 
