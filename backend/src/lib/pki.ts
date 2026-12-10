@@ -631,6 +631,28 @@ export function assertIssuedCertMatchesCsr(certPem: string, validated: Validated
 }
 
 /**
+ * SHA-256 (hex) of a CSR public key's SPKI DER. The declared-reclaim
+ * possession proof (lib/result-proof.ts) binds to this fingerprint so a
+ * captured (token, proof) pair cannot be replayed under a different CSR:
+ * the proof authorizes THIS key's enrollment, not just this device row.
+ * Agent mirror: x509.MarshalPKIXPublicKey + SHA-256 (standard SPKI DER).
+ */
+export function csrPublicKeyFingerprint(csrPem: string): string {
+  const csr = forge.pki.certificationRequestFromPem(csrPem);
+  if (!csr.publicKey) {
+    throw Object.assign(new Error('CSR missing public key'), { status: 400 });
+  }
+  const spki = (forge.pki as any).publicKeyToSubjectPublicKeyInfo;
+  if (typeof spki !== 'function') {
+    throw Object.assign(new Error('this node-forge build cannot encode SubjectPublicKeyInfo'), {
+      status: 500, code: 'CERT_ISSUANCE_FAILED',
+    });
+  }
+  const der = forge.asn1.toDer(spki(csr.publicKey)).getBytes();
+  return crypto.createHash('sha256').update(Buffer.from(der, 'binary')).digest('hex');
+}
+
+/**
  * Validate + sign a device CSR. Returns real X.509 device cert (1y).
  * CSR CN becomes part of the cert subject; fingerprint is stored on Device for mTLS checks.
  *

@@ -439,30 +439,36 @@ export const DECLARED_RECLAIM_PREFIX = "declared-reclaim-v1";
  * the enroll token's jti (unique per minted token, already held by the
  * device — same derivation as enrollmentResultKeyChallenge), so the proof
  * is bound to THIS enrollment attempt and cannot be replayed under a
- * different token. Tenant binding is deliberately absent: the caller has
- * already verified the token (scope + tenant resolution) before this gate,
- * and the agent cannot know the RESOLVED tenant id (the token may carry
- * the 't_default' alias). Cross-language mirror: agent/supervisor/main.go
- * declaredReclaimProofText — keep byte-identical.
+ * different token; csrKeyFingerprint additionally binds it to the exact
+ * CSR key being enrolled, so a captured (token, proof) pair is useless
+ * under a different CSR. Tenant binding is deliberately absent: the caller
+ * has already verified the token (scope + tenant resolution) before this
+ * gate, and the agent cannot know the RESOLVED tenant id (the token may
+ * carry the 't_default' alias). Cross-language mirror:
+ * agent/supervisor/main.go declaredReclaimProofText — keep byte-identical.
  */
-export function declaredReclaimProofText(input: { challenge: string; deviceId: string }): string {
+export function declaredReclaimProofText(input: { challenge: string; deviceId: string; csrKeyFingerprint: string }): string {
   if (typeof input.challenge !== "string" || !CHALLENGE_TOKEN.test(input.challenge)) {
     invalid("RESULT_ENROLLMENT_PROOF_INVALID", "declaredReclaimProof challenge is not a bare token");
   }
+  if (typeof input.csrKeyFingerprint !== "string" || !/^[0-9a-f]{64}$/.test(input.csrKeyFingerprint)) {
+    invalid("RESULT_ENROLLMENT_PROOF_INVALID", "declaredReclaimProof csrKeyFingerprint must be lowercase sha256 hex");
+  }
   const deviceId = requireToken(input.deviceId, "declaredReclaimProof deviceId");
-  return `${DECLARED_RECLAIM_PREFIX}|${input.challenge}|${deviceId}`;
+  return `${DECLARED_RECLAIM_PREFIX}|${input.challenge}|${deviceId}|${input.csrKeyFingerprint}`;
 }
 
 /** Verify a declared-reclaim possession proof against the STORED public key. Never throws. */
 export function verifyDeclaredReclaimProof(input: {
   challenge: string;
   deviceId: string;
+  csrKeyFingerprint: string;
   publicKeyB64: string;
   declaredProof: unknown;
 }): boolean {
   try {
     if (typeof input.declaredProof !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(input.declaredProof)) return false;
-    const message = Buffer.from(declaredReclaimProofText({ challenge: input.challenge, deviceId: input.deviceId }), "utf8");
+    const message = Buffer.from(declaredReclaimProofText({ challenge: input.challenge, deviceId: input.deviceId, csrKeyFingerprint: input.csrKeyFingerprint }), "utf8");
     const signature = Buffer.from(input.declaredProof, "base64url");
     if (signature.length !== 64) return false;
     return crypto.verify(null, message, publicKeyFromB64(input.publicKeyB64), signature);

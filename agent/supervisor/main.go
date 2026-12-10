@@ -8435,7 +8435,10 @@ func declaredDeviceIDForEnroll(cfg Config) string {
 // enrollTokenJTI extracts the jti claim from the enroll JWT this agent
 // itself holds. The payload is public (the server verifies the signature
 // before trusting anything); the jti is the challenge the R2-04 reclaim
-// proof binds to. Returns "" for any malformed token.
+// proof binds to. Validation mirrors the server's BARE_TOKEN exactly
+// (charset [A-Za-z0-9._:-]{1,256} on the RAW claim, no trimming) so a token
+// this agent signs for is always one the server will derive the same
+// challenge from; padded base64url segments are tolerated on decode.
 func enrollTokenJTI(token string) string {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -8443,7 +8446,10 @@ func enrollTokenJTI(token string) string {
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return ""
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return ""
+		}
 	}
 	var claims struct {
 		Jti string `json:"jti"`
@@ -8451,11 +8457,34 @@ func enrollTokenJTI(token string) string {
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return ""
 	}
-	jti := strings.TrimSpace(claims.Jti)
-	if jti == "" || len(jti) > 512 || strings.ContainsAny(jti, "| \t\r\n") {
+	jti := claims.Jti
+	if len(jti) == 0 || len(jti) > 256 {
 		return ""
 	}
+	for _, r := range jti {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == ':', r == '-':
+		default:
+			return ""
+		}
+	}
 	return jti
+}
+
+// csrKeyFingerprint is SHA-256 (hex) of a CSR public key's SPKI DER — the
+// R2-04 proof binds to the key being enrolled. Mirror of
+// csrPublicKeyFingerprint in backend lib/pki.ts.
+func csrKeyFingerprint(csrDER []byte) (string, error) {
+	csr, err := x509.ParseCertificateRequest(csrDER)
+	if err != nil {
+		return "", err
+	}
+	spki, err := x509.MarshalPKIXPublicKey(csr.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(spki)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // enrollRejectCode reads the flat {error, code} envelope's code field from
@@ -8513,18 +8542,15 @@ func enroll(cfg Config) (string, string, string, error) {
 	}
 	// R2-04 possession proof: when re-enrolling declared with a PRE-EXISTING
 	// result key (not minted by this attempt), sign the reclaim text bound
-	// to this token's jti — the server verifies it against the key it has
-	// registered for the declared row before rotating the cert pin. Mirror
-	// of DECLARED_RECLAIM_PREFIX in backend lib/result-proof.ts.
-	declaredProof := ""
-	if declaredID != "" && resultKeyExisted {
-		if jti := enrollTokenJTI(cfg.EnrollToken); jti != "" {
-			declaredProof = base64.RawURLEncoding.EncodeToString(ed25519.Sign(resultPrivate, []byte("declared-reclaim-v1|"+jti+"|"+declaredID)))
-		}
-	}
+	// to this token's jti AND this attempt CSR's key fingerprint — the
+	// server verifies it against the key it has registered for the declared
+	// row before rotating the cert pin, and a captured (token, proof) pair
+	// cannot be replayed under a different CSR. Mirror of
+	// DECLARED_RECLAIM_PREFIX in backend lib/result-proof.ts. Computed
+	// inside attempt() because the CSR (and its fingerprint) is per-attempt.
 	// attempt posts one enrollment request (CSR CN + optional declaration).
 	// The RSA key is generated once above and reused across a fallback retry.
-	attempt := func(attemptCN, attemptDeclaredID, attemptProof string) (int, []byte, error) {
+	attempt := func(attemptCN, attemptDeclaredID string) (int, []byte, error) {
 		template := &x509.CertificateRequest{
 			Subject: pkix.Name{
 				CommonName:         attemptCN,
@@ -8544,8 +8570,12 @@ func enroll(cfg Config) (string, string, string, error) {
 		}
 		if attemptDeclaredID != "" {
 			body["deviceId"] = attemptDeclaredID
-			if attemptProof != "" {
-				body["declaredProof"] = attemptProof
+			if resultKeyExisted {
+				if jti := enrollTokenJTI(cfg.EnrollToken); jti != "" {
+					if fp, ferr := csrKeyFingerprint(csrDER); ferr == nil {
+						body["declaredProof"] = base64.RawURLEncoding.EncodeToString(ed25519.Sign(resultPrivate, []byte("declared-reclaim-v1|"+jti+"|"+attemptDeclaredID+"|"+fp)))
+					}
+				}
 			}
 		}
 		bodyBytes, merr := json.Marshal(body)
@@ -8561,7 +8591,7 @@ func enroll(cfg Config) (string, string, string, error) {
 		rb, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, rb, nil
 	}
-	status, b, err := attempt(cn, declaredID, declaredProof)
+	status, b, err := attempt(cn, declaredID)
 	if err != nil {
 		log.Printf("enroll fail: %v", err)
 		return "dev_stub", "", "", fmt.Errorf("enroll: transport failed: %w", err)
@@ -8574,7 +8604,7 @@ func enroll(cfg Config) (string, string, string, error) {
 	if status == 401 && declaredID != "" && enrollRejectCode(b) == "ENROLLMENT_RECLAIM_PROOF_REQUIRED" {
 		log.Printf("declared re-enroll as %s refused (no valid possession proof) - falling back to undeclared enrollment (new device row)", declaredID)
 		declaredID = ""
-		status, b, err = attempt(hostname, "", "")
+		status, b, err = attempt(hostname, "")
 		if err != nil {
 			log.Printf("enroll fail: %v", err)
 			return "dev_stub", "", "", fmt.Errorf("enroll: transport failed: %w", err)

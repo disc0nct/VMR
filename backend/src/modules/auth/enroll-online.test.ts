@@ -17,6 +17,7 @@ import {
 } from './routes.js';
 import { registerDeviceResultKey } from '../../lib/command-store.js';
 import { declaredReclaimProofText, enrollmentResultKeyProofText } from '../../lib/result-proof.js';
+import { csrPublicKeyFingerprint } from '../../lib/pki.js';
 
 // P1 Task 4 / BE-007 — single-use, strict, durably acknowledged enrollment.
 //
@@ -326,11 +327,25 @@ describe('strict one-time enrollment', () => {
     expect(first.status).toBe(200);
     await registerResultKey(deviceA, TENANT);
     const before: any = await prisma.device.findUnique({ where: { id: deviceA } });
-    const res = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    const refusedToken = enrollToken(TENANT);
+    const res = await postEnroll(enrollBody(refusedToken, deviceA));
     expect(res.status).toBe(401);
     expect(res.body.code).toBe('ENROLLMENT_RECLAIM_PROOF_REQUIRED');
     const after: any = await prisma.device.findUnique({ where: { id: deviceA } });
     expect(after.certFingerprint).toBe(before.certFingerprint);
+    // QA-04: the refusal rolled the claim back with its transaction — the
+    // agent's undeclared fallback (same token, new row) depends on it.
+    const claimKey = enrollmentClaimKey(refusedToken, jwt.decode(refusedToken) as any);
+    expect(await prisma.enrollmentClaim.findUnique({ where: { jtiHash: claimKey } })).toBeNull();
+    const retryId = `dev-retry-undeclared-${suffix}`;
+    const retry = await postEnroll({
+      enrollToken: refusedToken, csr: makeCsr(retryId), hostname: 'retry-host', os: 'Linux', osVersion: '1', arch: 'x64',
+    });
+    expect(retry.status).toBe(200);
+    // Undeclared enrollments get a server-minted id (the CSR CN is not reused).
+    expect(retry.body.deviceId).toBeTruthy();
+    expect(retry.body.deviceId).not.toBe(deviceA);
+    createdDevices.add(retry.body.deviceId);
   }, 60000);
 
   it('declared reclaim with a valid possession proof rotates the cert on the same row and audits the reclaim', async () => {
@@ -342,8 +357,9 @@ describe('strict one-time enrollment', () => {
     const before: any = await prisma.device.findUnique({ where: { id: deviceA } });
     const jti2 = `jti-reclaim-${uid()}`;
     const token2 = enrollToken(TENANT, jti2);
-    const proof = crypto.sign(null, Buffer.from(declaredReclaimProofText({ challenge: jti2, deviceId: deviceA }), 'utf8'), privateKey).toString('base64url');
-    const res = await postEnroll(enrollBody(token2, deviceA, makeCsr(deviceA), { declaredProof: proof }));
+    const csr2 = makeCsr(deviceA);
+    const proof = crypto.sign(null, Buffer.from(declaredReclaimProofText({ challenge: jti2, deviceId: deviceA, csrKeyFingerprint: csrPublicKeyFingerprint(csr2) }), 'utf8'), privateKey).toString('base64url');
+    const res = await postEnroll(enrollBody(token2, deviceA, csr2, { declaredProof: proof }));
     expect(res.status).toBe(200);
     expect(res.body.deviceId).toBe(deviceA);
     const after: any = await prisma.device.findUnique({ where: { id: deviceA } });
@@ -353,6 +369,52 @@ describe('strict one-time enrollment', () => {
     const aj = typeof audit.afterJson === 'string' ? JSON.parse(audit.afterJson) : audit.afterJson;
     expect(aj.declaredReclaim).toBe(true);
     expect(aj.priorCertFingerprint).toBe(before.certFingerprint);
+    expect(aj.reclaimProof).toBe('verified');
+  }, 60000);
+
+  // QA-05: a well-shaped but wrong signature, and a valid proof replayed
+  // under a DIFFERENT token's jti, both refuse — a verifier regression
+  // that accepts any 86-char string must not pass this suite.
+  it('declared reclaim refuses garbage proofs and cross-token proof replay', async () => {
+    await requireDb('modules/auth/enroll-online.test.ts');
+    createdDevices.add(deviceA);
+    const first = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    expect(first.status).toBe(200);
+    const { privateKey } = await registerResultKey(deviceA, TENANT);
+    const before: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    const garbage = await postEnroll(enrollBody(enrollToken(TENANT), deviceA, makeCsr(deviceA), { declaredProof: 'A'.repeat(86) }));
+    expect(garbage.status).toBe(401);
+    expect(garbage.body.code).toBe('ENROLLMENT_RECLAIM_PROOF_REQUIRED');
+    const jtiA = `jti-a-${uid()}`;
+    const jtiB = `jti-b-${uid()}`;
+    const csrA = makeCsr(deviceA);
+    const proofForA = crypto.sign(null, Buffer.from(declaredReclaimProofText({ challenge: jtiA, deviceId: deviceA, csrKeyFingerprint: csrPublicKeyFingerprint(csrA) }), 'utf8'), privateKey).toString('base64url');
+    const replay = await postEnroll(enrollBody(enrollToken(TENANT, jtiB), deviceA, csrA, { declaredProof: proofForA }));
+    expect(replay.status).toBe(401);
+    expect(replay.body.code).toBe('ENROLLMENT_RECLAIM_PROOF_REQUIRED');
+    const after: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    expect(after.certFingerprint).toBe(before.certFingerprint);
+  }, 60000);
+
+  // QA-07: a REVOKED registered key blocks declared reclaim outright —
+  // revoking a compromised key must never silently reopen token-only
+  // reclaim, and a proof by the revoked key itself does not authorize.
+  it('declared reclaim is blocked when the registered result key is revoked', async () => {
+    await requireDb('modules/auth/enroll-online.test.ts');
+    createdDevices.add(deviceA);
+    const first = await postEnroll(enrollBody(enrollToken(TENANT), deviceA));
+    expect(first.status).toBe(200);
+    const { privateKey } = await registerResultKey(deviceA, TENANT);
+    await prisma.deviceResultKey.update({ where: { deviceId: deviceA }, data: { revokedAt: new Date() } });
+    const before: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    const jti2 = `jti-revoked-${uid()}`;
+    const csr2 = makeCsr(deviceA);
+    const proof = crypto.sign(null, Buffer.from(declaredReclaimProofText({ challenge: jti2, deviceId: deviceA, csrKeyFingerprint: csrPublicKeyFingerprint(csr2) }), 'utf8'), privateKey).toString('base64url');
+    const res = await postEnroll(enrollBody(enrollToken(TENANT, jti2), deviceA, csr2, { declaredProof: proof }));
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe('ENROLLMENT_RECLAIM_PROOF_REQUIRED');
+    const after: any = await prisma.device.findUnique({ where: { id: deviceA } });
+    expect(after.certFingerprint).toBe(before.certFingerprint);
   }, 60000);
 
   it('declared reclaim of a keyless legacy row needs no proof', async () => {

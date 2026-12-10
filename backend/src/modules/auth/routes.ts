@@ -7,7 +7,7 @@ import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { verifyTotp, generateMfaSecret, otpauthUrl } from '../../lib/totp.js';
 import { RateLimiterMemory, RateLimiterRedis } from 'rate-limiter-flexible';
 
-import { issueDeviceCert, serverPublicKeyB64, isRevoked, validateDeviceCsr, assertIssuedCertMatchesCsr, type ValidatedDeviceCsr, type IssuedCert } from '../../lib/pki.js';
+import { issueDeviceCert, serverPublicKeyB64, isRevoked, validateDeviceCsr, assertIssuedCertMatchesCsr, csrPublicKeyFingerprint, type ValidatedDeviceCsr, type IssuedCert } from '../../lib/pki.js';
 import { appendAuditDurable } from '../audit/routes.js';
 import { enrollmentResultKeyChallenge, issueResultKeyChallenge, verifyDeclaredReclaimProof } from '../../lib/result-proof.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
@@ -627,6 +627,7 @@ interface EnrollIdentityFields {
   // the token jti the proof is bound to (server-derived, never client-sent).
   declaredProof?: string;
   enrollChallenge?: string | null;
+  csrKeyFingerprint: string;
   host: string;
   os: string;
   osVersion: string;
@@ -659,17 +660,63 @@ function deviceIdentityData(fields: EnrollIdentityFields, issued: IssuedCert) {
  * treats ENROLLMENT_RECLAIM_PROOF_REQUIRED as "fall back to undeclared
  * enrollment" (catastrophic-loss case: data dir gone incl. result key).
  */
-async function assertDeclaredReclaimProof(tx: any, deviceId: string, fields: EnrollIdentityFields): Promise<void> {
-  const storedKey: any = await tx.deviceResultKey.findFirst({ where: { deviceId, revokedAt: null } });
-  if (!storedKey) return;
+async function assertDeclaredReclaimProof(tx: any, deviceId: string, fields: EnrollIdentityFields): Promise<'verified' | 'keyless-legacy'> {
+  const storedKey: any = await tx.deviceResultKey.findFirst({ where: { deviceId } });
+  if (!storedKey) return 'keyless-legacy';
+  if (storedKey.revokedAt) {
+    // A REVOKED key must not silently downgrade the reclaim to token-only
+    // (QA-07): the row stays blocked for declared reclaim until the key is
+    // re-registered through a possession-proven path. Same refusal code —
+    // the agent falls back to undeclared enrollment and logs it loudly.
+    throw Object.assign(new Error('declared re-enroll refused: the registered result key for this device is revoked'), {
+      status: 401, code: 'ENROLLMENT_RECLAIM_PROOF_REQUIRED',
+    });
+  }
   const ok = fields.enrollChallenge
-    ? verifyDeclaredReclaimProof({ challenge: fields.enrollChallenge, deviceId, publicKeyB64: String(storedKey.publicKeyB64), declaredProof: fields.declaredProof })
+    ? verifyDeclaredReclaimProof({ challenge: fields.enrollChallenge, deviceId, csrKeyFingerprint: fields.csrKeyFingerprint, publicKeyB64: String(storedKey.publicKeyB64), declaredProof: fields.declaredProof })
     : false;
   if (!ok) {
     throw Object.assign(new Error('declared re-enroll requires proof of possession of the enrolled result key'), {
       status: 401, code: 'ENROLLMENT_RECLAIM_PROOF_REQUIRED',
     });
   }
+  return 'verified';
+}
+
+/** Refusal visibility (QA-08): gate throws roll back their transaction, so the refusal audit is a separate best-effort append outside it. */
+async function auditReclaimRefusal(deviceId: string | null, jtiHash: string): Promise<void> {
+  try {
+    const auditMod: any = await import('../audit/routes.js');
+    await auditMod.appendAudit({
+      action: 'device.enroll_reclaim_refused', targetType: 'device', targetId: deviceId || 'unknown',
+      afterJson: { jtiHash: jtiHash.slice(0, 12), reason: 'proof-required' },
+    });
+  } catch { /* best-effort: the 401 already answered */ }
+}
+
+/**
+ * The gated identity rotation shared by both retry shapes (sequential claim
+ * replay inside commitEnrollment's transaction, and the concurrent-race
+ * loser via retryEnrolledIdentity's own transaction): tenant guard,
+ * possession gate, identity update, agent upsert. Returns the prior pin
+ * and gate mode for the caller's audit row.
+ */
+async function rotateDeclaredIdentity(tx: any, deviceId: string, issued: IssuedCert, fields: EnrollIdentityFields): Promise<{ hostId: string; priorFingerprint: string; mode: 'verified' | 'keyless-legacy' }> {
+  const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true, certFingerprint: true } });
+  if (!row || String(row.tenantId) !== fields.tenantId) {
+    throw Object.assign(new Error('the device this token enrolled no longer exists'), {
+      status: 409, code: 'ENROLLMENT_CLAIM_CONSUMED',
+    });
+  }
+  const mode = await assertDeclaredReclaimProof(tx, deviceId, fields);
+  const hostId = row.hostId || deriveHostId(fields.host, deviceId);
+  await tx.device.update({ where: { id: deviceId }, data: { ...deviceIdentityData(fields, issued), hostId } });
+  await tx.agent.upsert({
+    where: { deviceId },
+    update: { status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
+    create: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
+  });
+  return { hostId, priorFingerprint: row.certFingerprint ? String(row.certFingerprint) : '', mode };
 }
 
 /**
@@ -686,7 +733,26 @@ async function commitEnrollment(input: {
   const { jtiHash, expiresAt, issued, fields } = input;
   return withEnrollmentLockRetry(() => prisma.$transaction(async (tx: any) => {
     const existing: any = await tx.enrollmentClaim.findUnique({ where: { jtiHash } });
-    if (existing) return classifyRepeatClaim(existing, fields.requestedDeviceId);
+    if (existing) {
+      const classified = classifyRepeatClaim(existing, fields.requestedDeviceId);
+      if (classified.kind !== 'retry') return classified;
+      // QA-01: sequential same-token retry rotates through the SAME gate as
+      // every other reclaim. Returning the pre-issued cert here without
+      // rotation (the pre-gate behavior) bypassed possession proof entirely
+      // and left the stored pin stale.
+      const rotated = await rotateDeclaredIdentity(tx, classified.deviceId, issued, fields);
+      await appendAuditDurable(tx, {
+        action: 'device.enrolled', targetType: 'device', targetId: classified.deviceId,
+        afterJson: {
+          hostname: fields.host, os: fields.os, certSerial: issued.serial,
+          hostId: rotated.hostId,
+          certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
+          via: 'enroll', credential: 'token', retry: true, deviceTenant: fields.tenantId,
+          declaredReclaim: true, priorCertFingerprint: rotated.priorFingerprint, reclaimProof: rotated.mode,
+        },
+      });
+      return { kind: 'retry' as const, deviceId: classified.deviceId };
+    }
     await tx.enrollmentClaim.create({
       data: { jtiHash, tenantId: fields.tenantId, deviceId: fields.requestedDeviceId, expiresAt, consumedAt: new Date() },
     });
@@ -695,6 +761,7 @@ async function commitEnrollment(input: {
     let deviceId = fields.requestedDeviceId;
     let enrolledHostId = '';
     let reclaimPriorFingerprint = '';
+    let reclaimMode = '';
     if (deviceId) {
       const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true, certFingerprint: true } });
       // A device id is a primary key, and re-using another tenant's id would
@@ -708,16 +775,12 @@ async function commitEnrollment(input: {
       // must never change it, otherwise the operator's support ticket reference
       // silently stops matching the host.
       enrolledHostId = row?.hostId || deriveHostId(fields.host, deviceId);
-      await assertDeclaredReclaimProof(tx, deviceId, fields);
-      // Declared re-claim of an EXISTING row (R2-04): possession of a valid
-      // tenant enroll token + knowledge of the device id rotates the cert
-      // pin onto the claimant's new key. The token is the credential here
-      // (operator-minted, 15-minute, single-use — the same trust root as
-      // first enrollment); device ids are not secrets (console/log visible),
-      // so the reclaim is made FORENSICALLY LOUD in the audit below
-      // (declaredReclaim + prior fingerprint) rather than silently routine.
-      // A future old-result-key possession proof can gate this path without
-      // changing the agent contract.
+      reclaimMode = await assertDeclaredReclaimProof(tx, deviceId, fields);
+      // Declared re-claim of an EXISTING row (R2-04): the possession gate
+      // above ran BEFORE this upsert — a claimant needs the tenant enroll
+      // token AND a signature by the result key already registered for this
+      // row over the token-jti/CSR-bound reclaim text. The audit below
+      // records the reclaim (prior fingerprint + gate mode) either way.
       reclaimPriorFingerprint = row?.certFingerprint || '';
       await tx.device.upsert({
         where: { id: deviceId },
@@ -763,7 +826,7 @@ async function commitEnrollment(input: {
         hostId: enrolledHostId,
         certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
         via: 'enroll', credential: 'token', deviceTenant: fields.tenantId,
-        ...(reclaimPriorFingerprint ? { declaredReclaim: true, priorCertFingerprint: reclaimPriorFingerprint } : {}),
+        ...(reclaimPriorFingerprint ? { declaredReclaim: true, priorCertFingerprint: reclaimPriorFingerprint, reclaimProof: reclaimMode } : {}),
       },
     });
     maybeFailEnrollmentAt('after-audit');
@@ -785,30 +848,17 @@ async function retryEnrolledIdentity(input: {
 }): Promise<EnrollOutcome> {
   const { deviceId, issued, fields } = input;
   return withEnrollmentLockRetry(() => prisma.$transaction(async (tx: any) => {
-    const row: any = await tx.device.findUnique({ where: { id: deviceId }, select: { tenantId: true, hostId: true, certFingerprint: true } });
-    if (!row || String(row.tenantId) !== fields.tenantId) {
-      throw Object.assign(new Error('the device this token enrolled no longer exists'), {
-        status: 409, code: 'ENROLLMENT_CLAIM_CONSUMED',
-      });
-    }
-    const stableHostId = row.hostId || deriveHostId(fields.host, deviceId);
-    await assertDeclaredReclaimProof(tx, deviceId, fields);
-    await tx.device.update({ where: { id: deviceId }, data: { ...deviceIdentityData(fields, issued), hostId: stableHostId } });
-    await tx.agent.upsert({
-      where: { deviceId },
-      update: { status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
-      create: { deviceId, version: '0.1.0', status: 'active', lastHeartbeat: new Date(), certExpiry: issued.expiresAt },
-    });
+    const rotated = await rotateDeclaredIdentity(tx, deviceId, issued, fields);
     await appendAuditDurable(tx, {
       action: 'device.enrolled',
       targetType: 'device',
       targetId: deviceId,
       afterJson: {
         hostname: fields.host, os: fields.os, certSerial: issued.serial,
-        hostId: stableHostId,
+        hostId: rotated.hostId,
         certFingerprint: issued.fingerprintSha256, keyBits: input.validated.keyBits,
         via: 'enroll', credential: 'token', retry: true, deviceTenant: fields.tenantId,
-        ...(row.certFingerprint ? { declaredReclaim: true, priorCertFingerprint: String(row.certFingerprint) } : {}),
+        declaredReclaim: true, priorCertFingerprint: rotated.priorFingerprint, reclaimProof: rotated.mode,
       },
     });
     return { kind: 'retry', deviceId } as EnrollOutcome;
@@ -884,6 +934,7 @@ async function enrollDevice(req: any, res: any) {
     requestedDeviceId: typeof declaredDeviceId === 'string' ? declaredDeviceId : null,
     declaredProof: typeof declaredProof === 'string' ? declaredProof : undefined,
     enrollChallenge: enrollmentResultKeyChallenge(payload),
+    csrKeyFingerprint: csrPublicKeyFingerprint(validated.csrPem),
     host: hostname || `host-${uidish()}`,
     os: os || 'Unknown',
     osVersion: osVersion || '0.0.0',
@@ -908,7 +959,16 @@ async function enrollDevice(req: any, res: any) {
         const raced = classifyRepeatClaim(winner, fields.requestedDeviceId);
         if (raced.kind === 'retry') {
           try { outcome = await retryEnrolledIdentity({ deviceId: raced.deviceId, validated, issued, fields }); }
-          catch (inner: any) { return enrollmentFailure(res, inner, jtiHash); }
+          catch (inner: any) {
+            // QA-02: control refusals (incl. the reclaim proof gate) keep
+            // their exact status/code — converting them to a generic 503
+            // would strand the agent's undeclared-fallback keying on 401.
+            if (isEnrollmentControlError(inner)) {
+              if (inner.code === 'ENROLLMENT_RECLAIM_PROOF_REQUIRED') void auditReclaimRefusal(fields.requestedDeviceId, jtiHash);
+              return res.status(inner.status).json({ error: inner.message, code: inner.code });
+            }
+            return enrollmentFailure(res, inner, jtiHash);
+          }
         } else {
           return conflictResponse(res, raced.reason);
         }
@@ -916,6 +976,7 @@ async function enrollDevice(req: any, res: any) {
         return enrollmentFailure(res, e, jtiHash);
       }
     } else if (isEnrollmentControlError(e)) {
+      if (e.code === 'ENROLLMENT_RECLAIM_PROOF_REQUIRED') void auditReclaimRefusal(fields.requestedDeviceId, jtiHash);
       return res.status(e.status).json({ error: e.message, code: e.code });
     } else {
       return enrollmentFailure(res, e, jtiHash);

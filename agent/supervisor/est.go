@@ -21,11 +21,15 @@ package main
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -213,11 +217,37 @@ func validateCSRForDevice(csrPEM, deviceID string) error {
 	return nil
 }
 
+// estDeclaredProof signs the R2-04 reclaim text with a PRE-EXISTING result
+// key when one is held (challenge = token jti on the token path, pinned
+// cert fingerprint on the cert path); "" otherwise — loadResultIdentity
+// mints (but does not persist) a fresh pair when none exists, and that
+// minted key proves nothing about the registered one. Mirror of
+// declaredReclaimProofText in backend lib/result-proof.ts.
+func estDeclaredProof(dataDir, challenge, deviceID, csrPEM string) string {
+	if strings.TrimSpace(challenge) == "" || strings.TrimSpace(deviceID) == "" {
+		return ""
+	}
+	priv, _, existed, err := loadResultIdentity(dataDir)
+	if err != nil || !existed {
+		return ""
+	}
+	block, _ := pem.Decode([]byte(csrPEM))
+	if block == nil {
+		return ""
+	}
+	fp, ferr := csrKeyFingerprint(block.Bytes)
+	if ferr != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte("declared-reclaim-v1|"+challenge+"|"+deviceID+"|"+fp)))
+}
+
 // estEnrollRequestJSON is the simpleenroll envelope: token-authenticated CSR.
 type estEnrollRequestJSON struct {
-	EnrollToken string `json:"enrollToken"`
-	DeviceID    string `json:"deviceId"`
-	CSR         string `json:"csr"`
+	EnrollToken   string `json:"enrollToken"`
+	DeviceID      string `json:"deviceId"`
+	CSR           string `json:"csr"`
+	DeclaredProof string `json:"declaredProof,omitempty"`
 }
 
 // estEnrollResponseJSON is the server's issuance reply (PEM fields).
@@ -235,7 +265,7 @@ type estEnrollResponseJSON struct {
 // other server call uses, so EST cannot become a second, unpinned egress path,
 // and fingerprintRoundTripper attaches the CURRENT device pin, which the
 // server requires to match the enrolled binding.
-func buildEstSimpleEnrollJSON(baseURL, enrollToken, deviceID, csrPEM string) (*http.Request, error) {
+func buildEstSimpleEnrollJSON(baseURL, enrollToken, deviceID, csrPEM, declaredProof string) (*http.Request, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, fmt.Errorf("est: no server URL (set VMR_EST_URL to enable EST enroll)")
 	}
@@ -250,9 +280,10 @@ func buildEstSimpleEnrollJSON(baseURL, enrollToken, deviceID, csrPEM string) (*h
 	}
 	target := strings.TrimRight(strings.TrimSpace(baseURL), "/") + estAgentSimpleEnrollPath
 	body, err := json.Marshal(estEnrollRequestJSON{
-		EnrollToken: strings.TrimSpace(enrollToken),
-		DeviceID:    strings.TrimSpace(deviceID),
-		CSR:         csrPEM,
+		EnrollToken:   strings.TrimSpace(enrollToken),
+		DeviceID:      strings.TrimSpace(deviceID),
+		CSR:           csrPEM,
+		DeclaredProof: declaredProof,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("est: marshal enroll request: %w", err)
@@ -405,7 +436,8 @@ func doEstEnroll(cfg Config, deviceID, enrollToken string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req, err := buildEstSimpleEnrollJSON(estEnrollURL(), enrollToken, id, csrPEM)
+	proof := estDeclaredProof(cfg.DataDir, enrollTokenJTI(enrollToken), id, csrPEM)
+	req, err := buildEstSimpleEnrollJSON(estEnrollURL(), enrollToken, id, csrPEM, proof)
 	if err != nil {
 		return "", err
 	}
@@ -552,9 +584,10 @@ const certRenewalOverdueMarker = "cert_renewal_overdue"
 // estRenewRequestJSON is the simplereenroll envelope: cert-credentialed CSR.
 // No enroll token — the currently enrolled device cert IS the credential.
 type estRenewRequestJSON struct {
-	DeviceID   string `json:"deviceId"`
-	CSR        string `json:"csr"`
-	ClientCert string `json:"clientCert"`
+	DeviceID      string `json:"deviceId"`
+	CSR           string `json:"csr"`
+	ClientCert    string `json:"clientCert"`
+	DeclaredProof string `json:"declaredProof,omitempty"`
 }
 
 // buildEstSimpleRenewJSON assembles the cert-credentialed simplereenroll POST
@@ -563,7 +596,7 @@ type estRenewRequestJSON struct {
 // simpleenroll - and fingerprintRoundTripper attaches the CURRENT device pin
 // alongside, which the server accepts on the token path and ignores on the
 // cert path.
-func buildEstSimpleRenewJSON(baseURL, deviceID, csrPEM, clientCertPEM string) (*http.Request, error) {
+func buildEstSimpleRenewJSON(baseURL, deviceID, csrPEM, clientCertPEM, declaredProof string) (*http.Request, error) {
 	if strings.TrimSpace(baseURL) == "" {
 		return nil, fmt.Errorf("est: no server URL (set VMR_EST_URL to enable EST renew)")
 	}
@@ -578,9 +611,10 @@ func buildEstSimpleRenewJSON(baseURL, deviceID, csrPEM, clientCertPEM string) (*
 	}
 	target := strings.TrimRight(strings.TrimSpace(baseURL), "/") + estAgentSimpleRenewPath
 	body, err := json.Marshal(estRenewRequestJSON{
-		DeviceID:   strings.TrimSpace(deviceID),
-		CSR:        csrPEM,
-		ClientCert: clientCertPEM,
+		DeviceID:      strings.TrimSpace(deviceID),
+		CSR:           csrPEM,
+		ClientCert:    clientCertPEM,
+		DeclaredProof: declaredProof,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("est: marshal renew request: %w", err)
@@ -693,7 +727,14 @@ func doEstRenew(cfg Config, deviceID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req, err := buildEstSimpleRenewJSON(estEnrollURL(), id, csrPEM, string(credPEM))
+	// R2-04: cert-path challenge is the presented cert's fingerprint (the
+	// pin the server verified) — sha256 of its DER, as everywhere else.
+	proof := ""
+	if block, _ := pem.Decode(credPEM); block != nil {
+		sum := sha256.Sum256(block.Bytes)
+		proof = estDeclaredProof(cfg.DataDir, hex.EncodeToString(sum[:]), id, csrPEM)
+	}
+	req, err := buildEstSimpleRenewJSON(estEnrollURL(), id, csrPEM, string(credPEM), proof)
 	if err != nil {
 		return "", err
 	}

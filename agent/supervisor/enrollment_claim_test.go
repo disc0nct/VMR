@@ -17,8 +17,10 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"net/http"
@@ -300,8 +302,21 @@ func TestEnrollDeclaredProofSignedWithExistingResultKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("declaredProof must be base64url: %v (got %q)", err, gotBody["declaredProof"])
 	}
-	if !ed25519.Verify(pub, []byte("declared-reclaim-v1|jti-proof-1|dev-declared-1"), sig) {
-		t.Fatal("declaredProof must verify against the pre-existing result public key over declared-reclaim-v1|jti|deviceId")
+	// v2 text binds the CSR key being enrolled (QA-09): recompute its
+	// fingerprint from the captured CSR and verify over the full text.
+	csrBlock, _ := pem.Decode([]byte(gotBody["csr"]))
+	csrParsed, err := x509.ParseCertificateRequest(csrBlock.Bytes)
+	if err != nil {
+		t.Fatalf("captured CSR must parse: %v", err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(csrParsed.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fpSum := sha256.Sum256(spki)
+	wantMsg := "declared-reclaim-v1|jti-proof-1|dev-declared-1|" + hex.EncodeToString(fpSum[:])
+	if !ed25519.Verify(pub, []byte(wantMsg), sig) {
+		t.Fatal("declaredProof must verify against the pre-existing result public key over declared-reclaim-v1|jti|deviceId|csrKeyFingerprint")
 	}
 }
 
@@ -355,6 +370,42 @@ func TestEnrollReclaimRefusalFallsBackUndeclared(t *testing.T) {
 	hostname, _ := os.Hostname()
 	if csr.Subject.CommonName != hostname {
 		t.Fatalf("fallback CSR CN must be the hostname, got %q want %q", csr.Subject.CommonName, hostname)
+	}
+}
+
+// enrollTokenJTI parity with the server's BARE_TOKEN (QA-06): charset and
+// the 256-char bound apply to the RAW claim; padded base64url payload
+// segments decode; anything else yields "" (no proof — server falls back
+// or refuses per its own derivation, never a signing mismatch).
+func TestEnrollTokenJTIParity(t *testing.T) {
+	mk := func(payloadJSON string, padded bool) string {
+		enc := base64.RawURLEncoding.EncodeToString
+		if padded {
+			enc = base64.URLEncoding.EncodeToString
+		}
+		return enc([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + enc([]byte(payloadJSON)) + ".sig"
+	}
+	long257 := strings.Repeat("a", 257)
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  string
+	}{
+		{"plain", mk(`{"jti":"abc-123"}`, false), "abc-123"},
+		{"padded-segment", mk(`{"jti":"abc-123"}`, true), "abc-123"},
+		{"256-boundary", mk(`{"jti":"` + strings.Repeat("a", 256) + `"}`, false), strings.Repeat("a", 256)},
+		{"257-too-long", mk(`{"jti":"` + long257 + `"}`, false), ""},
+		{"bad-charset-slash", mk(`{"jti":"a/b+c"}`, false), ""},
+		{"pipe-in-jti", mk(`{"jti":"a|b"}`, false), ""},
+		{"space-in-jti", mk(`{"jti":"a b"}`, false), ""},
+		{"empty-jti", mk(`{"jti":""}`, false), ""},
+		{"no-jti-claim", mk(`{"scope":"enroll"}`, false), ""},
+		{"not-a-jwt", "garbage", ""},
+		{"two-segments", "a.b", ""},
+	} {
+		if got := enrollTokenJTI(tc.token); got != tc.want {
+			t.Errorf("%s: enrollTokenJTI = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 

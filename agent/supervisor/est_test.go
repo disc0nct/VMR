@@ -7,12 +7,14 @@ package main
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -261,7 +263,7 @@ func TestEstSimpleEnrollJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build CSR: %v", err)
 	}
-	req, err := buildEstSimpleEnrollJSON("https://vmr.local:3001/", "tok123", "dev_abc123", csrPEM)
+	req, err := buildEstSimpleEnrollJSON("https://vmr.local:3001/", "tok123", "dev_abc123", csrPEM, "")
 	if err != nil {
 		t.Fatalf("valid enroll must build: %v", err)
 	}
@@ -287,7 +289,7 @@ func TestEstSimpleEnrollJSONShape(t *testing.T) {
 		"empty dev":   {"https://vmr.local:3001", "tok123", "", csrPEM},
 		"bad csr":     {"https://vmr.local:3001", "tok123", "dev_abc123", "garbage"},
 	} {
-		if _, err := buildEstSimpleEnrollJSON(args[0], args[1], args[2], args[3]); err == nil {
+		if _, err := buildEstSimpleEnrollJSON(args[0], args[1], args[2], args[3], ""); err == nil {
 			t.Fatalf("%s must be rejected before any request is built", name)
 		}
 	}
@@ -689,7 +691,7 @@ func TestBuildEstSimpleRenewJSONShape(t *testing.T) {
 		t.Fatalf("build CSR: %v", err)
 	}
 	certPEM, _, _ := makeTestCertPEM(t, "dev_abc123")
-	req, err := buildEstSimpleRenewJSON("https://vmr.local:3001/", "dev_abc123", csrPEM, certPEM)
+	req, err := buildEstSimpleRenewJSON("https://vmr.local:3001/", "dev_abc123", csrPEM, certPEM, "")
 	if err != nil {
 		t.Fatalf("valid renew must build: %v", err)
 	}
@@ -715,7 +717,7 @@ func TestBuildEstSimpleRenewJSONShape(t *testing.T) {
 		"bad csr":    {"https://vmr.local:3001", "dev_abc123", "garbage", certPEM},
 		"bad cert":   {"https://vmr.local:3001", "dev_abc123", csrPEM, "not-a-cert"},
 	} {
-		if _, err := buildEstSimpleRenewJSON(args[0], args[1], args[2], args[3]); err == nil {
+		if _, err := buildEstSimpleRenewJSON(args[0], args[1], args[2], args[3], ""); err == nil {
 			t.Fatalf("%s must be rejected before any request is built", name)
 		}
 	}
@@ -864,5 +866,44 @@ func TestDoEstRenewRefusalPersistsNothing(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(empty); len(entries) != 0 {
 		t.Fatalf("disabled renew must touch nothing, found %v", entries)
+	}
+}
+
+// R2-04 (QA-03): EST rotations sign the declared-reclaim proof with a
+// PRE-EXISTING result key (challenge = token jti on simpleenroll, pinned
+// cert fingerprint on simplereenroll); without a stored key there is no
+// proof to give and the server's keyless path applies.
+func TestEstDeclaredProofSignsWithPreexistingResultKey(t *testing.T) {
+	dir := t.TempDir()
+	pub, _ := seedPreexistingResultKey(t, dir)
+	key, _, err := loadOrGenerateDeviceKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM, err := buildDeviceCSRPEM(key, "dev-est-proof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := estDeclaredProof(dir, "jti-est-1", "dev-est-proof", csrPEM)
+	if proof == "" {
+		t.Fatal("pre-existing result key must produce a proof")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(proof)
+	if err != nil {
+		t.Fatalf("proof must be raw base64url: %v", err)
+	}
+	block, _ := pem.Decode([]byte(csrPEM))
+	fp, err := csrKeyFingerprint(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ed25519.Verify(pub, []byte("declared-reclaim-v1|jti-est-1|dev-est-proof|"+fp), sig) {
+		t.Fatal("proof must verify over declared-reclaim-v1|challenge|deviceId|csrKeyFingerprint")
+	}
+	if got := estDeclaredProof(t.TempDir(), "jti-est-1", "dev-est-proof", csrPEM); got != "" {
+		t.Fatalf("no stored result key must yield no proof, got %q", got)
+	}
+	if got := estDeclaredProof(dir, "", "dev-est-proof", csrPEM); got != "" {
+		t.Fatalf("empty challenge must yield no proof, got %q", got)
 	}
 }

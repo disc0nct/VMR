@@ -137,8 +137,12 @@ describe('policy-scope lock: no raw global policy reads outside lib/policy.ts', 
       let idx = -1;
       while ((idx = t.indexOf('prisma.policy.findMany', idx + 1)) !== -1) {
         if (!pinned.has(rel)) { offenders.push(`${rel} (unlisted file)`); break; }
-        const window = t.slice(Math.max(0, idx - 800), idx + 800);
-        if (!/tenantId/.test(window)) offenders.push(`${rel} (no tenantId ±800 chars of findMany)`);
+        // QA-BASE-01: the pin must be inside the findMany CALL itself
+        // (where: { ... tenantId: ... } in the argument head), not merely
+        // nearby prose — files dense with the word tenantId (ai/context.ts)
+        // made the old ±800-char window near-vacuous.
+        const callHead = t.slice(idx, idx + 400);
+        if (!/where\s*:\s*\{[^}]*tenantId\s*:/.test(callHead)) offenders.push(`${rel} (findMany where lacks tenantId)`);
       }
     }
     expect(offenders, 'raw/unscoped prisma.policy.findMany (use policiesScoped/overridePoliciesByTenant/policiesByTenant):\n' + offenders.join('\n')).toEqual([]);

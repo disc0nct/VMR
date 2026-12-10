@@ -18,7 +18,10 @@
  * currently enrolled pin, else 401. Forgery analysis: SHA-256 preimage
  * resistance means only the genuinely issued cert can match the pin, and the
  * CA-signature check additionally rejects any foreign-issuer cert even if a
- * row's pin were ever attacker-set (locked by est-renew.test.ts).
+ * row's pin were ever attacker-set (locked by est-renew.test.ts). Note the
+ * presented cert PEM and the pin header are bearer values on their own —
+ * R2-04 closes that gap with a result-key possession proof whenever the
+ * device has a registered result key (see assertEstReclaimProof).
  *
  * Gating: mounted but inert unless mTLS material is configured — without
  * MTLS_CA_PATH the routes answer 503 (default-off preserved, never crash).
@@ -64,9 +67,9 @@ import jwt from 'jsonwebtoken';
 import forge from 'node-forge';
 import { getEnrollSecret } from '../../lib/vault.js';
 import { isMtlsEnabled } from '../../lib/mtls.js';
-import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint, validateDeviceCsr } from '../../lib/pki.js';
+import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint, validateDeviceCsr, csrPublicKeyFingerprint } from '../../lib/pki.js';
 import { registerDeviceResultKey } from '../../lib/command-store.js';
-import { enrollmentResultKeyChallenge, rotationResultKeyChallenge, verifyEnrollmentResultKeyProof } from '../../lib/result-proof.js';
+import { enrollmentResultKeyChallenge, rotationResultKeyChallenge, verifyDeclaredReclaimProof, verifyEnrollmentResultKeyProof } from '../../lib/result-proof.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { getEnrollLimiter } from '../auth/routes.js';
@@ -477,6 +480,35 @@ export async function estPinBinding(
   return { ok: false, state: verdict.state, reason: verdict.reason };
 }
 
+/**
+ * R2-04 possession gate for EST rotations (QA-03): both EST credential paths
+ * historically proved only knowledge of bearer values (enroll token, pin
+ * fingerprint string, presented cert PEM copy) — none proves possession of
+ * a device private key. When the device has a registered result key,
+ * rotation now additionally requires the same declared-reclaim proof as
+ * /enroll (old-key signature over challenge|deviceId|csrKeyFingerprint;
+ * challenge = token jti on the token path, pinned-cert fingerprint on the
+ * cert path). A revoked key blocks outright (never silently downgrades to
+ * token-only); keyless rows keep the prior path. Throws 401
+ * ENROLLMENT_RECLAIM_PROOF_REQUIRED — agents fall back per the /enroll
+ * contract.
+ */
+async function assertEstReclaimProof(deviceId: string, declaredProof: unknown, challenge: string | null, csrPem: string): Promise<void> {
+  const storedKey: any = await prisma.deviceResultKey.findFirst({ where: { deviceId } });
+  if (!storedKey) return;
+  const fail = (): never => {
+    throw Object.assign(new Error('declared re-enroll requires proof of possession of the enrolled result key'), {
+      status: 401, code: 'ENROLLMENT_RECLAIM_PROOF_REQUIRED',
+    });
+  };
+  if (storedKey.revokedAt) fail();
+  if (!challenge) fail();
+  const ch = challenge as string; // guarded non-null immediately above
+  let csrFp = '';
+  try { csrFp = csrPublicKeyFingerprint(csrPem); } catch { fail(); }
+  if (!verifyDeclaredReclaimProof({ challenge: ch, deviceId, csrKeyFingerprint: csrFp, publicKeyB64: String(storedKey.publicKeyB64), declaredProof })) fail();
+}
+
 function readDeviceId(req: any, body: any): string {
   return (
     (typeof body.deviceId === 'string' && body.deviceId.trim()) ||
@@ -551,6 +583,12 @@ estRouter.post('/simpleenroll', asyncHandler(estIpGuard), asyncHandler(async (re
       if (!bound.ok) {
         return res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'EST_FINGERPRINT_MISMATCH' });
       }
+    }
+    // R2-04: possession gate before any rotation (see assertEstReclaimProof).
+    try {
+      await assertEstReclaimProof(deviceId, body.declaredProof, tokenChallenge, validated.csrPem);
+    } catch (e: any) {
+      return res.status(e?.status || 401).json({ error: e?.message || 'declared re-enroll requires proof of possession of the enrolled result key', code: e?.code || 'ENROLLMENT_RECLAIM_PROOF_REQUIRED' });
     }
     // Issue the 1y device cert from the operator CA (same issuer as /enroll).
     let resultKey: { resultKeyId: string; resultKeyFingerprint: string } | null = null;
@@ -689,6 +727,13 @@ estRouter.post('/simplereenroll', asyncHandler(estIpGuard), asyncHandler(async (
           return res.status(401).json({ error: 'Invalid or missing client cert fingerprint', code: 'EST_FINGERPRINT_MISMATCH' });
         }
       }
+    }
+    // R2-04: possession gate before any rotation (see assertEstReclaimProof).
+    // Challenge mirrors the result-key challenge derivation below.
+    try {
+      await assertEstReclaimProof(deviceId, body.declaredProof, tokenChallenge || (credential === 'cert' ? estRotationResultKeyChallenge(effectivePin) : null), validated.csrPem);
+    } catch (e: any) {
+      return res.status(e?.status || 401).json({ error: e?.message || 'declared re-enroll requires proof of possession of the enrolled result key', code: e?.code || 'ENROLLMENT_RECLAIM_PROOF_REQUIRED' });
     }
     // AG-003: the same result-key step regular enrollment performs. The
     // challenge is the credential's own value - the token jti on the token path,
