@@ -41,6 +41,8 @@ describe('RISK_MODEL_V2', () => {
   });
 
   it('uses only fresh observed exposure when enabled and never infers internet-facing from ports', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
     vi.stubEnv('RISK_MODEL_V2', '1');
     const observed = { ...internal, portsJson: JSON.stringify([{ port: 443, state: 'LISTEN', local: '0.0.0.0:443' }]), portsAt: NOW };
     expect(findingRiskFor(vuln, observed).riskScore).toBe(52);
@@ -49,6 +51,8 @@ describe('RISK_MODEL_V2', () => {
   });
 
   it('treats null internet-facing as unknown, not as an operator No assertion', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
     vi.stubEnv('RISK_MODEL_V2', 'true');
     const unknown = { ...internal, portsJson: JSON.stringify([{ port: 443, state: 'LISTEN', local: '0.0.0.0:443' }]), portsAt: NOW };
     expect(findingRiskFor(vuln, unknown).riskScore).toBe(52);

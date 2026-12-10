@@ -129,7 +129,7 @@ describe('policy-scope lock: no raw global policy reads outside lib/policy.ts', 
     // Tenant-pinned readers: every findMany occurrence must have tenantId
     // within ±800 chars (the where construction). A future unscoped read in
     // these files will not trip a file allowlist — it trips here.
-    const pinned = new Set(['modules/policy/routes.ts', 'modules/remediation/routes.ts']);
+    const pinned = new Set(['modules/policy/routes.ts', 'modules/remediation/routes.ts', 'modules/ai/context.ts']);
     for (const file of walk(src)) {
       const rel = path.relative(src, file).replace(/\\/g, '/');
       if (rel === 'lib/policy.ts') continue;

@@ -366,15 +366,21 @@ describe('AI router authentication and authorization', () => {
     expect(anonymous.headers['cache-control']).toBe('no-store');
 
     const limiter: any = await import('../../middleware/rateLimit.js');
-    const ipKey = '::ffff:127.0.0.1';
+    // The limiter keys on the socket peer as Express normalizes it
+    // ('::ffff:127.0.0.1' on dual-stack Linux, '::1' on Windows) — exhaust
+    // every loopback spelling so the 429 arm is deterministic cross-platform
+    // (the single hardcoded IPv4-mapped key silently missed on Windows).
+    const ipKeys = ['::ffff:127.0.0.1', '::1', '127.0.0.1'];
     try {
-      for (let i = 0; i < 1000; i++) await limiter.ipLimiter.consume(ipKey).catch(() => undefined);
+      for (const ipKey of ipKeys) {
+        for (let i = 0; i < 1000; i++) await limiter.ipLimiter.consume(ipKey).catch(() => undefined);
+      }
       const limited = await request(mainApp).get(`${modelPath}?scope=auto`);
       expect(limited.status).toBe(429);
       expect(limited.body.error).toBe('Too many requests');
       expect(limited.headers['cache-control']).toBe('no-store');
     } finally {
-      await limiter.ipLimiter.delete(ipKey);
+      for (const ipKey of ipKeys) await limiter.ipLimiter.delete(ipKey);
     }
 
     const { token } = await freshPrincipal();

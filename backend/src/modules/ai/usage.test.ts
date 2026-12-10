@@ -118,7 +118,10 @@ async function seedUsage(input: {
 
 describe('AI monthly token-cap preflight', () => {
   it('allows the exact prompt-plus-reservation boundary and rejects one token over it', async () => {
-    await seedUsage({ promptTokens: 60, completionTokens: 40, requests: 1 });
+    // Seed on the CURRENT day: the budget preflight sums the current month,
+    // so the helper's fixed November default would silently seed outside
+    // the window (this is what rotted when the calendar left November).
+    await seedUsage({ day, promptTokens: 60, completionTokens: 40, requests: 1 });
     await expect(assertAiTokenBudget(tenantId, 1_134, 10, 1_024)).resolves.toBeUndefined();
     await expect(assertAiTokenBudget(tenantId, 1_134, 11, 1_024)).rejects.toMatchObject({
       code: 'AI_TOKEN_CAP', status: 429,
@@ -126,7 +129,7 @@ describe('AI monthly token-cap preflight', () => {
   });
 
   it('counts every user and provider in the tenant, not only the caller or key source', async () => {
-    await seedUsage({ userId: USER_B, provider: 'anthropic', model: 'claude-test', promptTokens: 500, requests: 1 });
+    await seedUsage({ day, userId: USER_B, provider: 'anthropic', model: 'claude-test', promptTokens: 500, requests: 1 });
     await expect(assertAiTokenBudget(tenantId, 1_000, 1, 1_024)).rejects.toMatchObject({ code: 'AI_TOKEN_CAP' });
     await expect(assertAiTokenBudget(tenantId, null, 100_000, 4_096)).resolves.toBeUndefined();
   });
