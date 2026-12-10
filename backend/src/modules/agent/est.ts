@@ -1,64 +1,22 @@
 /**
- * Task 2 (mTLS rollout) — EST RFC 7030 `simpleenroll` (migration-mode).
- * Task 6 (mTLS rollout) — EST `simplereenroll` (renewal automation).
+ * Task 2 (mTLS rollout) — EST RFC 7030 `simpleenroll` (migration-mode). Task 6 (mTLS rollout) — EST `simplereenroll` (renewal automation).
  *
  * POST /api/v1/agent/est/simpleenroll — PKCS#10 in, device cert (PEM) out.
- * POST /api/v1/agent/est/simplereenroll — PKCS#10 in, FRESH device cert out
- *   (same CSR validation + issuance internals, shared helpers below — the
- *   validation chain is never duplicated).
+ * POST /api/v1/agent/est/simplereenroll — PKCS#10 in, FRESH device cert out (same CSR validation + issuance internals, shared helpers below — the validation chain is never duplicated).
  *
- * Auth: the SAME enroll-token contract as /enroll (auth/routes.ts
- * enrollDevice): HS256 JWT verified with the enroll secret, scope=enroll.
- * Invalid/expired/wrong-scope token -> 401. No second token scheme.
- * simplereenroll ALSO accepts a still-valid device client cert bound to the
- * device as the credential (envelope field `clientCert`, X.509 PEM): a
- * renewing agent may no longer hold a fresh enroll-token. The presented cert
- * MUST verify against the issuing VMR CA (the same root the MTLS_CA_PATH
- * bundle distributes) AND its SHA-256 fingerprint must equal the device's
- * currently enrolled pin, else 401. Forgery analysis: SHA-256 preimage
- * resistance means only the genuinely issued cert can match the pin, and the
- * CA-signature check additionally rejects any foreign-issuer cert even if a
- * row's pin were ever attacker-set (locked by est-renew.test.ts). Note the
- * presented cert PEM and the pin header are bearer values on their own —
- * R2-04 closes that gap with a result-key possession proof whenever the
- * device has a registered result key (see assertEstReclaimProof).
+ * Auth: the SAME enroll-token contract as /enroll (auth/routes.ts enrollDevice): HS256 JWT verified with the enroll secret, scope=enroll. Invalid/expired/wrong-scope token -> 401. No second token scheme.
+ * simplereenroll ALSO accepts a still-valid device client cert bound to the device as the credential (envelope field `clientCert`, X.509 PEM): a renewing agent may no longer hold a fresh enroll-token. The presented cert MUST verify against the issuing VMR CA (the same root the MTLS_CA_PATH bundle distributes) AND its SHA-256 fingerprint must equal the device's currently enrolled pin, else 401. Forgery analysis: SHA-256 preimage resistance means only the genuinely issued cert can match the pin, and the CA-signature check additionally rejects any foreign-issuer cert even if a row's pin were ever attacker-set (locked by est-renew.test.ts). Note the presented cert PEM and the pin header are bearer values on their own — R2-04 closes that gap with a result-key possession proof whenever the device has a registered result key (see assertEstReclaimProof in est-reclaim.ts).
  *
- * Gating: mounted but inert unless mTLS material is configured — without
- * MTLS_CA_PATH the routes answer 503 (default-off preserved, never crash).
- * The global /api/v1 gate (main.ts agentPath) lets /agent/* through
- * pre-auth; these routes enforce their credential themselves, exactly like
- * /enroll.
+ * Gating: mounted but inert unless mTLS material is configured — without MTLS_CA_PATH the routes answer 503 (default-off preserved, never crash). The global /api/v1 gate (main.ts agentPath) lets /agent/* through pre-auth; these routes enforce their credential themselves, exactly like /enroll.
  *
- * CSR strictness (plan Task 2 Step 3, shared by both routes; the rules
- * themselves live in lib/pki.ts as `validateDeviceCsr`, which regular
- * enrollment also uses — P1 Task 4 / BE-007):
+ * CSR strictness (plan Task 2 Step 3, shared by both routes; the rules themselves live in lib/pki.ts as `validateDeviceCsr`, which regular enrollment also uses — P1 Task 4 / BE-007):
  *   - parseable PKCS#10 (PEM or base64-DER) with a valid self-signature
- *   - RSA >= 2048 bits. Non-RSA keys (incl. ECDSA) are rejected: the server
- *     CA library (vendored node-forge, RSA-only — no EC OIDs) cannot
- *     represent EC keys, and the sole CSR producer (the Go agent) generates
- *     RSA-2048. One named branch to extend when the CA library gains EC.
- *   - subject CN must equal the enrolling device id; empty subjects and
- *     wildcards are rejected.
+ *   - RSA >= 2048 bits. Non-RSA keys (incl. ECDSA) are rejected: the server CA library (vendored node-forge, RSA-only — no EC OIDs) cannot represent EC keys, and the sole CSR producer (the Go agent) generates RSA-2048. One named branch to extend when the CA library gains EC.
+ *   - subject CN must equal the enrolling device id; empty subjects and wildcards are rejected.
  *
- * Binding with NO new DB columns: the request must carry the device's
- * currently-pinned X-VMR-Cert-Fingerprint (the existing pinning). On success the
- * pin is REPLACED with the newly issued cert — but AG-029 changed WHEN:
- * a rotation is a two-party transition, so for a device that already HAS a pin
- * the server records a PENDING transition (`est-pin.ts`) and leaves the old pin
- * and the old `certExpiry` in place. They are promoted together, as a
- * compare-and-set, when the device next presents the new pin — which is the
- * agent's own `X-VMR-Cert-Fingerprint` on the request after
- * `persistIdentitySet` succeeded, and therefore the acknowledgement, on every
- * device path (main.ts `deviceIdentityCheck`) and at
- * `/agent/result-key/challenge`. A device with a NULL stored pin
- * (dashboard-created) has no old pin to strand and is promoted immediately;
- * deferring would leave it with no identity at all.
- * Unknown device ids -> 404 (Task-1 gate contract).
+ * Binding with NO new DB columns: the request must carry the device's currently-pinned X-VMR-Cert-Fingerprint (the existing pinning). On success the pin is REPLACED with the newly issued cert — but AG-029 changed WHEN: a rotation is a two-party transition, so for a device that already HAS a pin the server records a PENDING transition (`est-pin.ts`) and leaves the old pin and the old `certExpiry` in place. They are promoted together, as a compare-and-set, when the device next presents the new pin — which is the agent's own `X-VMR-Cert-Fingerprint` on the request after `persistIdentitySet` succeeded, and therefore the acknowledgement, on every device path (main.ts `deviceIdentityCheck`) and at `/agent/result-key/challenge`. A device with a NULL stored pin (dashboard-created) has no old pin to strand and is promoted immediately; deferring would leave it with no identity at all. Unknown device ids -> 404 (Task-1 gate contract).
  *
- * Audit: simpleenroll emits `device.cert_issued`; simplereenroll emits the
- * distinct `device.cert_renewed` (with the credential used: token|cert). Both
- * carry `pinTransition: promoted|pending` in afterJson, and the second phase
- * emits `device.cert_pin_promoted` when it commits.
+ * Audit: simpleenroll emits `device.cert_issued`; simplereenroll emits the distinct `device.cert_renewed` (with the credential used: token|cert). Both carry `pinTransition: promoted|pending` in afterJson, and the second phase emits `device.cert_pin_promoted` when it commits.
  */
 import { Router } from 'express';
 import express from 'express';
@@ -67,9 +25,10 @@ import jwt from 'jsonwebtoken';
 import forge from 'node-forge';
 import { getEnrollSecret } from '../../lib/vault.js';
 import { isMtlsEnabled } from '../../lib/mtls.js';
-import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint, validateDeviceCsr, csrPublicKeyFingerprint } from '../../lib/pki.js';
+import { issueDeviceCert, getOrCreateCa, serverPublicKeyB64, serverKeyId, serverKeyFingerprint, validateDeviceCsr } from '../../lib/pki.js';
 import { registerDeviceResultKey } from '../../lib/command-store.js';
-import { enrollmentResultKeyChallenge, rotationResultKeyChallenge, verifyDeclaredReclaimProof, verifyEnrollmentResultKeyProof } from '../../lib/result-proof.js';
+import { enrollmentResultKeyChallenge, rotationResultKeyChallenge, verifyEnrollmentResultKeyProof } from '../../lib/result-proof.js';
+import { assertEstReclaimProof } from './est-reclaim.js';
 import { prisma, isDbAvailable } from '../../lib/prisma.js';
 import { getIpKey } from '../../middleware/rateLimit.js';
 import { getEnrollLimiter } from '../auth/routes.js';
@@ -478,35 +437,6 @@ export async function estPinBinding(
   const verdict = await acceptEstPinPresentation({ deviceId, storedPin, presentedPin: presented });
   if (verdict.ok) return { ok: true, state: verdict.state };
   return { ok: false, state: verdict.state, reason: verdict.reason };
-}
-
-/**
- * R2-04 possession gate for EST rotations (QA-03): both EST credential paths
- * historically proved only knowledge of bearer values (enroll token, pin
- * fingerprint string, presented cert PEM copy) — none proves possession of
- * a device private key. When the device has a registered result key,
- * rotation now additionally requires the same declared-reclaim proof as
- * /enroll (old-key signature over challenge|deviceId|csrKeyFingerprint;
- * challenge = token jti on the token path, pinned-cert fingerprint on the
- * cert path). A revoked key blocks outright (never silently downgrades to
- * token-only); keyless rows keep the prior path. Throws 401
- * ENROLLMENT_RECLAIM_PROOF_REQUIRED — agents fall back per the /enroll
- * contract.
- */
-async function assertEstReclaimProof(deviceId: string, declaredProof: unknown, challenge: string | null, csrPem: string): Promise<void> {
-  const storedKey: any = await prisma.deviceResultKey.findFirst({ where: { deviceId } });
-  if (!storedKey) return;
-  const fail = (): never => {
-    throw Object.assign(new Error('declared re-enroll requires proof of possession of the enrolled result key'), {
-      status: 401, code: 'ENROLLMENT_RECLAIM_PROOF_REQUIRED',
-    });
-  };
-  if (storedKey.revokedAt) fail();
-  if (!challenge) fail();
-  const ch = challenge as string; // guarded non-null immediately above
-  let csrFp = '';
-  try { csrFp = csrPublicKeyFingerprint(csrPem); } catch { fail(); }
-  if (!verifyDeclaredReclaimProof({ challenge: ch, deviceId, csrKeyFingerprint: csrFp, publicKeyB64: String(storedKey.publicKeyB64), declaredProof })) fail();
 }
 
 function readDeviceId(req: any, body: any): string {
